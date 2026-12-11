@@ -4,8 +4,8 @@ use crate::support::{require_live, signature_value, value_without_fields, verify
 use a2a_crypto::{operation_digest, sign_jcs};
 use a2a_protocol::{
     ApprovalDecision, ApprovalRecord, CheckpointState, Decision, DecisionKind, DecisionRequest,
-    ErrorCode, ImpactCheckpoint, OperationDigestInput, RiskClass, SideEffect, Signature,
-    SubjectStatus, Usage,
+    ErrorCode, ImpactCheckpoint, OperationDigestInput, RevocationSubjectType, RiskClass,
+    SideEffect, Signature, SubjectStatus, Usage,
 };
 use ed25519_dalek::SigningKey;
 use std::collections::BTreeSet;
@@ -15,6 +15,7 @@ pub struct PolicyEvaluation<'a> {
     pub digest_input: &'a OperationDigestInput,
     pub grant: &'a a2a_protocol::CapabilityGrant,
     pub approvals: &'a [ApprovalRecord],
+    pub expected_revocation_challenge: &'a str,
     pub resource_policy_hash: String,
     pub decided_at: String,
 }
@@ -31,6 +32,7 @@ pub fn evaluate_policy(
         digest_input,
         grant,
         approvals,
+        expected_revocation_challenge,
         resource_policy_hash,
         decided_at,
     } = evaluation;
@@ -72,7 +74,14 @@ pub fn evaluate_policy(
         }
         grant.risk_class
     } else {
-        validate_dangerous(request, grant, approvals, now, keyring)?
+        validate_dangerous(
+            request,
+            grant,
+            approvals,
+            expected_revocation_challenge,
+            now,
+            keyring,
+        )?
     };
 
     let usage_after = request
@@ -114,6 +123,7 @@ fn validate_dangerous(
     request: &DecisionRequest,
     grant: &a2a_protocol::CapabilityGrant,
     approvals: &[ApprovalRecord],
+    expected_revocation_challenge: &str,
     now: &str,
     keyring: &Keyring,
 ) -> Result<RiskClass, ErrorCode> {
@@ -161,6 +171,11 @@ fn validate_dangerous(
         }
         require_live(now, &approval.issued_at, &approval.expires_at)
             .map_err(|_| ErrorCode::ApprovalExpired)?;
+        if keyring.principal_organization(&approval.approver.principal_id)?
+            != approval.approver.org_id
+        {
+            return Err(ErrorCode::IdCrossOrgAuthorityDenied);
+        }
         verify_record(
             approval,
             &approval.human_signature,
@@ -182,7 +197,29 @@ fn validate_dangerous(
 
     let mut active_proof_orgs = BTreeSet::new();
     for proof in &grant.revocation_proofs {
-        verify_revocation_proof(proof, &grant.network_id, now, keyring)?;
+        let (expected_subject_id, expected_subject_type) =
+            if proof.issuer_org_id == grant.revocation_epochs.caller_org.org_id {
+                (
+                    grant.subject.principal_id.as_str(),
+                    RevocationSubjectType::Principal,
+                )
+            } else if proof.issuer_org_id == grant.revocation_epochs.resource_org.org_id {
+                (
+                    grant.revocation_epochs.resource_org.org_id.as_str(),
+                    RevocationSubjectType::Organization,
+                )
+            } else {
+                return Err(ErrorCode::IdRevocationStateStale);
+            };
+        verify_revocation_proof(
+            proof,
+            &grant.network_id,
+            now,
+            expected_revocation_challenge,
+            expected_subject_id,
+            expected_subject_type,
+            keyring,
+        )?;
         if proof.status != SubjectStatus::Active {
             return Err(ErrorCode::IdSubjectRevoked);
         }

@@ -15,6 +15,7 @@ pub struct Keyring {
     pub organization_keys: BTreeMap<String, VerifyingKey>,
     pub organization_keys_by_org: BTreeMap<String, BTreeMap<String, VerifyingKey>>,
     pub human_keys: BTreeMap<String, VerifyingKey>,
+    principal_organizations: BTreeMap<String, String>,
 }
 
 impl Keyring {
@@ -39,6 +40,19 @@ impl Keyring {
             .entry(org_id.into())
             .or_default()
             .insert(key_id.into(), key);
+    }
+
+    pub fn insert_human_key(&mut self, principal_id: &str, org_id: &str, key: VerifyingKey) {
+        self.human_keys.insert(principal_id.into(), key);
+        self.principal_organizations
+            .insert(principal_id.into(), org_id.into());
+    }
+
+    pub fn principal_organization(&self, principal_id: &str) -> Result<&str, ErrorCode> {
+        self.principal_organizations
+            .get(principal_id)
+            .map(String::as_str)
+            .ok_or(ErrorCode::ApprovalHumanRequired)
     }
 
     pub fn organization_key(&self, key_id: &str) -> Result<&VerifyingKey, ErrorCode> {

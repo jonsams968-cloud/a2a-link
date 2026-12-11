@@ -48,15 +48,14 @@ pub fn verify_ownership_chain(
     }
     let attestation_key = match harness.owner_attestation.signer_type {
         OwnerSignerType::OrganizationIdentityBroker => {
-            if let Some(issuer) = &harness.owner_attestation.oidc_issuer {
-                if issuer != &principal.authn.issuer {
-                    return Err(ErrorCode::IdOwnershipChainInvalid);
+            match (
+                harness.owner_attestation.oidc_issuer.as_ref(),
+                harness.owner_attestation.oidc_subject.as_ref(),
+            ) {
+                (Some(issuer), Some(subject))
+                    if issuer == &principal.authn.issuer && subject == &principal.authn.subject => {
                 }
-            }
-            if let Some(subject) = &harness.owner_attestation.oidc_subject {
-                if subject != &principal.authn.subject {
-                    return Err(ErrorCode::IdOwnershipChainInvalid);
-                }
+                _ => return Err(ErrorCode::IdOwnershipChainInvalid),
             }
             keyring
                 .organization_key_for(&harness.org_id, &harness.owner_attestation.signature.key_id)
@@ -193,10 +192,20 @@ pub fn verify_revocation_proof(
     proof: &RevocationProof,
     network_id: &str,
     now: &str,
+    expected_challenge: &str,
+    expected_subject_id: &str,
+    expected_subject_type: a2a_protocol::RevocationSubjectType,
     keyring: &Keyring,
 ) -> Result<(), ErrorCode> {
-    if proof.network_id != network_id || proof.nonce.is_empty() {
+    if proof.network_id != network_id {
         return Err(ErrorCode::EnvNetworkMismatch);
+    }
+    if expected_challenge.is_empty()
+        || proof.nonce != expected_challenge
+        || proof.subject_id != expected_subject_id
+        || proof.subject_type != expected_subject_type
+    {
+        return Err(ErrorCode::IdRevocationStateStale);
     }
     require_live(now, &proof.as_of, &proof.expires_at)
         .map_err(|_| ErrorCode::IdRevocationStateStale)?;
