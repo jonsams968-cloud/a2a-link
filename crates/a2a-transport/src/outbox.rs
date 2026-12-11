@@ -12,6 +12,12 @@ pub struct StoredEnvelope {
     pub ciphertext: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingEnvelope {
+    pub message_id: String,
+    pub wire: Vec<u8>,
+}
+
 pub struct EncryptedOutbox {
     keys: HpkeKeyPair,
     entries: Vec<StoredEnvelope>,
@@ -54,7 +60,7 @@ impl EncryptedOutbox {
         Ok(())
     }
 
-    pub fn pending(&self) -> Result<Vec<Vec<u8>>, ErrorCode> {
+    pub fn pending(&self) -> Result<Vec<PendingEnvelope>, ErrorCode> {
         self.entries
             .iter()
             .map(|entry| {
@@ -64,13 +70,17 @@ impl EncryptedOutbox {
                 let ciphertext = URL_SAFE_NO_PAD
                     .decode(&entry.ciphertext)
                     .map_err(|_| ErrorCode::EnvPayloadInvalid)?;
-                hpke_open(
+                let wire = hpke_open(
                     &self.keys.private_key,
                     &encapsulated_key,
                     entry.message_id.as_bytes(),
                     &ciphertext,
                 )
-                .map_err(|_| ErrorCode::EnvPayloadInvalid)
+                .map_err(|_| ErrorCode::EnvPayloadInvalid)?;
+                Ok(PendingEnvelope {
+                    message_id: entry.message_id.clone(),
+                    wire,
+                })
             })
             .collect()
     }

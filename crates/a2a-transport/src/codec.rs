@@ -2,7 +2,7 @@ use a2a_crypto::{
     hpke_aad_bytes, hpke_open, hpke_seal, jcs_bytes, sha256_jcs, sign_jcs, verify_jcs, HpkeAad,
     HPKE_AAD_DOMAIN,
 };
-use a2a_protocol::{parse_strict_ijson, Envelope, ErrorCode, Signature};
+use a2a_protocol::{parse_strict_ijson, Envelope, ErrorCode, Signature, SPEC_VERSION};
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use ed25519_dalek::{Signature as DalekSignature, SigningKey, VerifyingKey};
 use serde_json::Value;
@@ -11,6 +11,19 @@ use time::{format_description::well_known::Rfc3339, OffsetDateTime};
 
 pub const MAX_ENVELOPE_BYTES: usize = 1024 * 1024;
 pub const HPKE_SUITE: &str = "DHKEM_X25519_HKDF_SHA256_HKDF_SHA256_CHACHA20_POLY1305";
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct VerifiedEnvelope(Envelope);
+
+impl VerifiedEnvelope {
+    pub fn envelope(&self) -> &Envelope {
+        &self.0
+    }
+
+    pub fn into_inner(self) -> Envelope {
+        self.0
+    }
+}
 
 pub fn encode_envelope(envelope: &Envelope) -> Result<Vec<u8>, ErrorCode> {
     let bytes = jcs_bytes(envelope).map_err(|_| ErrorCode::EnvPayloadInvalid)?;
@@ -24,13 +37,16 @@ pub fn decode_envelope(
     bytes: &[u8],
     verifying_key: &VerifyingKey,
     now: &str,
-) -> Result<Envelope, ErrorCode> {
+) -> Result<VerifiedEnvelope, ErrorCode> {
     if bytes.len() > MAX_ENVELOPE_BYTES {
         return Err(ErrorCode::EnvPayloadTooLarge);
     }
     let value = parse_strict_ijson(bytes).map_err(|_| ErrorCode::EnvPayloadInvalid)?;
     let envelope: Envelope =
         serde_json::from_value(value).map_err(|_| ErrorCode::EnvPayloadInvalid)?;
+    if envelope.spec_version != SPEC_VERSION {
+        return Err(ErrorCode::EnvUnsupportedVersion);
+    }
     if !envelope.critical_extensions.is_empty() {
         return Err(ErrorCode::EnvPayloadInvalid);
     }
@@ -41,7 +57,7 @@ pub fn decode_envelope(
     if now >= expires {
         return Err(ErrorCode::EnvExpired);
     }
-    Ok(envelope)
+    Ok(VerifiedEnvelope(envelope))
 }
 
 pub fn seal_and_sign_envelope(
@@ -76,9 +92,10 @@ pub fn seal_and_sign_envelope(
 }
 
 pub fn open_envelope(
-    envelope: &Envelope,
+    verified: &VerifiedEnvelope,
     recipient_private_key: &[u8],
 ) -> Result<Vec<u8>, ErrorCode> {
+    let envelope = verified.envelope();
     let aad = envelope_aad(envelope, envelope.payload.plaintext_hash.clone());
     let expected_aad_hash = sha256_jcs(&aad).map_err(|_| ErrorCode::EnvPayloadInvalid)?;
     if envelope.payload.encryption.aad_hash != expected_aad_hash {

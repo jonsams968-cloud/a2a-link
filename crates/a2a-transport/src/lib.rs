@@ -7,11 +7,13 @@ mod outbox;
 mod relay;
 
 pub use a2a_crypto::HPKE_INFO;
-pub use client::{flush_outbox, send_envelope};
+pub use client::{
+    flush_outbox, flush_outbox_with_config, send_envelope, send_envelope_with_config, ClientConfig,
+};
 pub use codec::{
-    decode_envelope, encode_envelope, open_envelope, seal_and_sign_envelope, HPKE_SUITE,
-    MAX_ENVELOPE_BYTES,
+    decode_envelope, encode_envelope, open_envelope, seal_and_sign_envelope, VerifiedEnvelope,
+    HPKE_SUITE, MAX_ENVELOPE_BYTES,
 };
 pub use delivery::{DeliveryCache, DeliveryReceipt};
-pub use outbox::{EncryptedOutbox, StoredEnvelope};
+pub use outbox::{EncryptedOutbox, PendingEnvelope, StoredEnvelope};
 pub use relay::{BlindRelay, RelayPacket};

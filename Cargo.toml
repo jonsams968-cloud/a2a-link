@@ -40,6 +40,7 @@ time = { version = "0.3", features = ["parsing", "formatting"] }
 tokio = { version = "1", features = ["macros", "net", "rt-multi-thread"] }
 tokio-tungstenite = "0.28"
 unicode-normalization = "0.1"
+url = "2"
 zeroize = { version = "1", features = ["derive"] }
 
 [profile.release]
