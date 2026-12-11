@@ -121,6 +121,7 @@ pub enum DigestValidationError {
     InvalidNormalizationVersion,
     UnsafeJsonNumber,
     InvalidRiskProfile,
+    InvalidConstraints(&'static str),
     InvalidDecimal(String),
 }
 
@@ -132,6 +133,9 @@ impl fmt::Display for DigestValidationError {
             Self::InvalidNormalizationVersion => write!(f, "normalization_version is required"),
             Self::UnsafeJsonNumber => write!(f, "parameters contain a non-I-JSON number"),
             Self::InvalidRiskProfile => write!(f, "A-class side effect must be none or reversible"),
+            Self::InvalidConstraints(message) => {
+                write!(f, "invalid normalized constraints: {message}")
+            }
             Self::InvalidDecimal(value) => write!(f, "invalid normalized decimal: {value}"),
         }
     }
@@ -144,8 +148,33 @@ impl OperationDigestInput {
         if self.digest_domain != DIGEST_DOMAIN {
             return Err(DigestValidationError::InvalidDomain);
         }
-        if self.resource.contains('*') || self.resource.trim().is_empty() {
+        if !self.resource.starts_with("a2a://")
+            || self.resource.contains('*')
+            || self.resource.trim().is_empty()
+        {
             return Err(DigestValidationError::InvalidResource);
+        }
+        if self.caller.key_epoch == 0 {
+            return Err(DigestValidationError::InvalidConstraints(
+                "key_epoch must be >= 1",
+            ));
+        }
+        if self.normalized_constraints.max_effect_count == 0 {
+            return Err(DigestValidationError::InvalidConstraints(
+                "max_effect_count must be >= 1",
+            ));
+        }
+        if self.normalized_constraints.max_delegation_depth > 2 {
+            return Err(DigestValidationError::InvalidConstraints(
+                "max_delegation_depth must be <= 2",
+            ));
+        }
+        if self.normalized_constraints.rate_limit.count == 0
+            || self.normalized_constraints.rate_limit.window_seconds == 0
+        {
+            return Err(DigestValidationError::InvalidConstraints(
+                "rate_limit count/window_seconds must be >= 1",
+            ));
         }
         if !SUPPORTED_NORMALIZATION_VERSIONS.contains(&self.normalization_version.as_str()) {
             return Err(DigestValidationError::InvalidNormalizationVersion);
@@ -202,10 +231,7 @@ impl DecimalString {
     pub fn new(value: impl Into<String>) -> Result<Self, DigestValidationError> {
         let value = value.into();
         let normalized = Self::normalize(&value)?;
-        if normalized != value {
-            return Err(DigestValidationError::InvalidDecimal(value));
-        }
-        Ok(Self(value))
+        Ok(Self(normalized))
     }
 
     pub fn normalize(value: &str) -> Result<String, DigestValidationError> {
