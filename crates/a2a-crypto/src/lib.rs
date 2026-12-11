@@ -43,6 +43,13 @@ pub fn jcs_bytes<T: Serialize>(value: &T) -> Result<Vec<u8>, CryptoError> {
     Ok(serde_jcs::to_vec(value)?)
 }
 
+pub fn sha256_jcs<T: Serialize>(value: &T) -> Result<String, CryptoError> {
+    Ok(format!(
+        "sha256:{}",
+        URL_SAFE_NO_PAD.encode(Sha256::digest(jcs_bytes(value)?))
+    ))
+}
+
 pub fn operation_digest(input: &OperationDigestInput) -> Result<String, CryptoError> {
     input.validate()?;
     let normalized = input.clone().normalized();

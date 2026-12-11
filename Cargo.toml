@@ -25,6 +25,7 @@ a2a-adapter = { path = "crates/a2a-adapter" }
 a2a-identity-policy = { path = "crates/a2a-identity-policy" }
 async-trait = "0.1"
 base64 = "0.22"
+bigdecimal = "0.4"
 ed25519-dalek = { version = "2", features = ["rand_core"] }
 hpke = { version = "0.13", features = ["std", "x25519"] }
 rand08 = { package = "rand", version = "0.8" }
@@ -34,6 +35,7 @@ serde_jcs = "0.1"
 serde_json = "1"
 sha2 = "0.10"
 thiserror = "2"
+time = { version = "0.3", features = ["parsing", "formatting"] }
 unicode-normalization = "0.1"
 zeroize = { version = "1", features = ["derive"] }
 

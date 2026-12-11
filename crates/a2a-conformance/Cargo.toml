@@ -10,4 +10,7 @@ license.workspace = true
 [dev-dependencies]
 a2a-protocol.workspace = true
 a2a-crypto.workspace = true
+a2a-identity-policy.workspace = true
+ed25519-dalek.workspace = true
+serde.workspace = true
 serde_json.workspace = true

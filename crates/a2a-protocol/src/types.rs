@@ -1,6 +1,8 @@
+use bigdecimal::BigDecimal;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::Value;
 use std::fmt;
+use std::str::FromStr;
 
 pub const SPEC_PACKAGE_VERSION: &str = "0.2.1";
 pub const DIGEST_DOMAIN: &str = "a2a-operation-digest/v0.2";
@@ -277,6 +279,54 @@ impl DecimalString {
 
     pub fn as_str(&self) -> &str {
         &self.0
+    }
+
+    pub fn checked_add(&self, other: &Self) -> Result<Self, DigestValidationError> {
+        let left = BigDecimal::from_str(&self.0)
+            .map_err(|_| DigestValidationError::InvalidDecimal(self.0.clone()))?;
+        let right = BigDecimal::from_str(&other.0)
+            .map_err(|_| DigestValidationError::InvalidDecimal(other.0.clone()))?;
+        Self::new((left + right).to_string())
+    }
+
+    pub fn cmp_value(&self, other: &Self) -> std::cmp::Ordering {
+        fn parts(value: &DecimalString) -> (bool, &str, &str) {
+            let negative = value.0.starts_with('-');
+            let unsigned = value.0.trim_start_matches('-');
+            let mut split = unsigned.split('.');
+            (
+                negative,
+                split.next().unwrap_or("0"),
+                split.next().unwrap_or(""),
+            )
+        }
+        fn compare_absolute(left: &DecimalString, right: &DecimalString) -> std::cmp::Ordering {
+            let (_, left_integer, left_fraction) = parts(left);
+            let (_, right_integer, right_fraction) = parts(right);
+            left_integer
+                .len()
+                .cmp(&right_integer.len())
+                .then_with(|| left_integer.cmp(right_integer))
+                .then_with(|| {
+                    let width = left_fraction.len().max(right_fraction.len());
+                    left_fraction
+                        .bytes()
+                        .chain(std::iter::repeat(b'0'))
+                        .take(width)
+                        .cmp(
+                            right_fraction
+                                .bytes()
+                                .chain(std::iter::repeat(b'0'))
+                                .take(width),
+                        )
+                })
+        }
+        match (parts(self).0, parts(other).0) {
+            (true, false) => std::cmp::Ordering::Less,
+            (false, true) => std::cmp::Ordering::Greater,
+            (true, true) => compare_absolute(self, other).reverse(),
+            (false, false) => compare_absolute(self, other),
+        }
     }
 }
 
