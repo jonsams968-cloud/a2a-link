@@ -3,8 +3,9 @@
 mod lightweight;
 
 pub use lightweight::{
-    envelope_hash, lightweight_operation_digest, DelegationParent, LightweightExecution,
-    LightweightGateway, LightweightOutcome, OwnershipContext,
+    envelope_hash, lightweight_operation_digest, CallbackRule, DelegationParent,
+    LightweightExecution, LightweightGateway, LightweightOutcome, OwnershipContext,
+    SignedResourcePolicy,
 };
 
 use a2a_adapter::{AdapterCapabilities, FenceMode};

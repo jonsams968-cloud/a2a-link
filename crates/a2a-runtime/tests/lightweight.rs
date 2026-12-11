@@ -8,8 +8,8 @@ use a2a_protocol::{
     Signature, SubjectStatus, TaskState, TraceBudget, DIGEST_DOMAIN, SPEC_VERSION,
 };
 use a2a_runtime::{
-    envelope_hash, DelegationParent, LightweightExecution, LightweightGateway, LightweightOutcome,
-    OwnershipContext,
+    envelope_hash, CallbackRule, DelegationParent, LightweightExecution, LightweightGateway,
+    LightweightOutcome, OwnershipContext, SignedResourcePolicy,
 };
 use a2a_transport::seal_and_sign_envelope;
 use ed25519_dalek::SigningKey;
@@ -142,7 +142,6 @@ impl Fixture {
             &human_key,
             "human-a",
         );
-        let instance_key = key(30);
         let mut lease = InstanceLease {
             record_type: "InstanceLease".into(),
             instance_id: "instance-a".into(),
@@ -150,7 +149,7 @@ impl Fixture {
             device_public_key_hash: "sha256:device-a".into(),
             instance_public_key: public_key_bytes(
                 "instance-key",
-                instance_key.verifying_key().to_bytes(),
+                sender_key.verifying_key().to_bytes(),
             ),
             issued_at: ISSUED.into(),
             expires_at: EXPIRES.into(),
@@ -381,6 +380,17 @@ impl Fixture {
         parent: Option<DelegationParent<'_>>,
         callback: bool,
     ) -> Result<LightweightOutcome, ErrorCode> {
+        self.execute_with_sender(gateway, node, parent, callback, &self.sender_key)
+    }
+
+    fn execute_with_sender(
+        &self,
+        gateway: &mut LightweightGateway,
+        node: &Node,
+        parent: Option<DelegationParent<'_>>,
+        callback: bool,
+        sender_key: &SigningKey,
+    ) -> Result<LightweightOutcome, ErrorCode> {
         let org = &node.envelope.recipient.org_id;
         let actor = IdentityChain {
             org_id: org.clone(),
@@ -389,10 +399,30 @@ impl Fixture {
             instance_id: format!("instance-{org}"),
             key_epoch: 1,
         };
+        let mut resource_policy = SignedResourcePolicy {
+            org_id: org.clone(),
+            policy_hash: format!("sha256:{org}-lightweight-policy"),
+            allowed_callbacks: if callback {
+                vec![CallbackRule {
+                    org_id: "org-a".into(),
+                    harness_id: "harness-a".into(),
+                    resource_operation: format!("{RESOURCE}:resource.read"),
+                }]
+            } else {
+                vec![]
+            },
+            signature: empty_signature(&format!("{org}-root")),
+        };
+        resource_policy.signature = sign_excluding(
+            &resource_policy,
+            &["signature"],
+            &self.org_keys[org],
+            &format!("{org}-root"),
+        );
         gateway.execute(
             LightweightExecution {
                 wire: &node.wire,
-                sender_verifying_key: &self.sender_key.verifying_key(),
+                sender_verifying_key: &sender_key.verifying_key(),
                 recipient_private_key: &self.encryption_keys[org].private_key,
                 keyring: &self.keyring,
                 ownership: OwnershipContext {
@@ -406,7 +436,7 @@ impl Fixture {
                 grant: &node.grant,
                 digest_input: &node.digest_input,
                 parent,
-                explicitly_allowed_callback: callback,
+                resource_policy: &resource_policy,
                 now: NOW,
             },
             |parameters| Ok(json!({"entry": parameters["entry_id"], "value": "10.5"})),
@@ -574,5 +604,83 @@ fn v08c1_c2_c3_hop_deadline_and_rate_limits_are_independent() {
     assert_eq!(
         fixture.execute(&mut gateway, &second, None, true),
         Err(ErrorCode::EnvRateLimited)
+    );
+}
+
+#[test]
+fn w5_rejects_request_digest_separation_and_forged_instance_verifying_key() {
+    let fixture = Fixture::new();
+    let mut substituted = fixture.node("org-b", "13", 2, "100", 5, None);
+    substituted.digest_input.parameters = json!({"entry_id": "attacker-controlled"});
+    assert_eq!(
+        fixture.execute(
+            &mut LightweightGateway::new("org-b"),
+            &substituted,
+            None,
+            false,
+        ),
+        Err(ErrorCode::CapOperationDigestMismatch)
+    );
+
+    let forged_key = key(99);
+    let mut forged = fixture.node("org-b", "14", 2, "100", 5, None);
+    forged.envelope = seal_and_sign_envelope(
+        forged.envelope.clone(),
+        &serde_json::to_vec(&forged.request).unwrap(),
+        &fixture.encryption_keys["org-b"].public_key,
+        &forged_key,
+        "sender-key",
+    )
+    .unwrap();
+    forged.wire = a2a_transport::encode_envelope(&forged.envelope).unwrap();
+    assert_eq!(
+        fixture.execute_with_sender(
+            &mut LightweightGateway::new("org-b"),
+            &forged,
+            None,
+            false,
+            &forged_key,
+        ),
+        Err(ErrorCode::IdOwnershipChainInvalid)
+    );
+}
+
+#[test]
+fn w5_rejects_dangerous_or_side_effecting_lightweight_downgrade() {
+    let fixture = Fixture::new();
+    let mut dangerous = fixture.node("org-b", "15", 2, "100", 5, None);
+    dangerous.grant.risk_class = RiskClass::B;
+    dangerous.grant.issuer_signature = sign_excluding(
+        &dangerous.grant,
+        &["issuer_signature"],
+        &fixture.org_keys["org-b"],
+        "org-b-root",
+    );
+    assert_eq!(
+        fixture.execute(
+            &mut LightweightGateway::new("org-b"),
+            &dangerous,
+            None,
+            false,
+        ),
+        Err(ErrorCode::PolicyRiskEscalationDenied)
+    );
+
+    let mut side_effecting = fixture.node("org-b", "16", 2, "100", 5, None);
+    side_effecting.grant.side_effect = SideEffect::Reversible;
+    side_effecting.grant.issuer_signature = sign_excluding(
+        &side_effecting.grant,
+        &["issuer_signature"],
+        &fixture.org_keys["org-b"],
+        "org-b-root",
+    );
+    assert_eq!(
+        fixture.execute(
+            &mut LightweightGateway::new("org-b"),
+            &side_effecting,
+            None,
+            false,
+        ),
+        Err(ErrorCode::PolicyRiskEscalationDenied)
     );
 }
