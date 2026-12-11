@@ -1,0 +1,578 @@
+use a2a_crypto::{hpke_generate_keypair, operation_digest, sha256_jcs, sign_jcs, HpkeKeyPair};
+use a2a_identity_policy::{public_key_bytes, signature_value, verify_record, Keyring};
+use a2a_protocol::{
+    Action, CapabilityGrant, DecimalString, DecisionRequest, EncryptedPayload, EndpointRef,
+    Envelope, ErrorCode, HarnessRecord, Hop, HpkeEncryption, IdentityChain, InstanceLease,
+    NormalizedConstraints, OidcSubject, OperationDigestInput, OwnerAttestation, OwnerSignerType,
+    PrincipalRecord, RateLimit, RevocationEpoch, RevocationEpochPair, RiskClass, SideEffect,
+    Signature, SubjectStatus, TaskState, TraceBudget, DIGEST_DOMAIN, SPEC_VERSION,
+};
+use a2a_runtime::{
+    envelope_hash, DelegationParent, LightweightExecution, LightweightGateway, LightweightOutcome,
+    OwnershipContext,
+};
+use a2a_transport::seal_and_sign_envelope;
+use ed25519_dalek::SigningKey;
+use serde::Serialize;
+use serde_json::json;
+use std::collections::BTreeMap;
+
+const NOW: &str = "2026-12-11T10:00:00Z";
+const ISSUED: &str = "2026-12-11T09:55:00Z";
+const EXPIRES: &str = "2026-12-11T10:05:00Z";
+const DEADLINE: &str = "2026-12-11T10:04:00Z";
+const NETWORK: &str = "019b8a10-0000-7000-8000-000000000001";
+const CONSTITUTION: &str = "sha256:constitution";
+const TASK: &str = "019b8a10-0000-7000-8000-000000000101";
+const TRACE: &str = "019b8a10-0000-7000-8000-000000000201";
+const RESOURCE: &str = "a2a://org-b.example/ledger/entry-1";
+
+fn key(seed: u8) -> SigningKey {
+    SigningKey::from_bytes(&[seed; 32])
+}
+
+fn empty_signature(key_id: &str) -> Signature {
+    Signature {
+        key_id: key_id.into(),
+        algorithm: "Ed25519".into(),
+        value: String::new(),
+    }
+}
+
+fn sign_excluding<T: Serialize>(
+    record: &T,
+    excluded: &[&str],
+    key: &SigningKey,
+    id: &str,
+) -> Signature {
+    let mut value = serde_json::to_value(record).unwrap();
+    for field in excluded {
+        value.as_object_mut().unwrap().remove(*field);
+    }
+    signature_value(id, sign_jcs(key, &value).unwrap())
+}
+
+struct Node {
+    grant: CapabilityGrant,
+    digest_input: OperationDigestInput,
+    envelope: Envelope,
+    wire: Vec<u8>,
+    request: DecisionRequest,
+}
+
+struct Fixture {
+    org_keys: BTreeMap<String, SigningKey>,
+    encryption_keys: BTreeMap<String, HpkeKeyPair>,
+    sender_key: SigningKey,
+    human_key: SigningKey,
+    keyring: Keyring,
+    principal: PrincipalRecord,
+    harness: HarnessRecord,
+    lease: InstanceLease,
+}
+
+impl Fixture {
+    fn new() -> Self {
+        let org_keys: BTreeMap<String, SigningKey> = BTreeMap::from([
+            ("org-a".into(), key(1)),
+            ("org-b".into(), key(2)),
+            ("org-c".into(), key(3)),
+        ]);
+        let encryption_keys: BTreeMap<String, HpkeKeyPair> = BTreeMap::from([
+            ("org-a".into(), hpke_generate_keypair()),
+            ("org-b".into(), hpke_generate_keypair()),
+            ("org-c".into(), hpke_generate_keypair()),
+        ]);
+        let sender_key = key(20);
+        let human_key = key(10);
+        let mut keyring = Keyring::default();
+        for (org, signing_key) in &org_keys {
+            keyring.insert_org_key(org, &format!("{org}-root"), signing_key.verifying_key());
+        }
+        keyring.insert_human_key("human-a", "org-a", human_key.verifying_key());
+        let mut principal = PrincipalRecord {
+            record_type: "PrincipalRecord".into(),
+            principal_id: "human-a".into(),
+            principal_type: "human".into(),
+            org_id: "org-a".into(),
+            authn: OidcSubject {
+                issuer: "https://oidc.org-a.example".into(),
+                subject: "subject-human-a".into(),
+            },
+            status: SubjectStatus::Active,
+            valid_from: ISSUED.into(),
+            org_attestation: empty_signature("org-a-root"),
+        };
+        principal.org_attestation = sign_excluding(
+            &principal,
+            &["org_attestation"],
+            &org_keys["org-a"],
+            "org-a-root",
+        );
+        let mut harness = HarnessRecord {
+            record_type: "HarnessRecord".into(),
+            harness_id: "harness-a".into(),
+            owner_principal_id: "human-a".into(),
+            org_id: "org-a".into(),
+            signing_keys: vec![public_key_bytes(
+                "sender-key",
+                sender_key.verifying_key().to_bytes(),
+            )],
+            encryption_keys: vec![],
+            key_epoch: 1,
+            valid_from: ISSUED.into(),
+            owner_attestation: OwnerAttestation {
+                signer_type: OwnerSignerType::Human,
+                signer_id: "human-a".into(),
+                oidc_issuer: None,
+                oidc_subject: None,
+                statement_hash: String::new(),
+                signature: empty_signature("human-a"),
+            },
+            record_signature: None,
+        };
+        let mut harness_value = serde_json::to_value(&harness).unwrap();
+        for field in ["owner_attestation", "record_signature"] {
+            harness_value.as_object_mut().unwrap().remove(field);
+        }
+        harness.owner_attestation.statement_hash = sha256_jcs(&harness_value).unwrap();
+        harness.owner_attestation.signature = sign_excluding(
+            &harness.owner_attestation,
+            &["signature"],
+            &human_key,
+            "human-a",
+        );
+        let instance_key = key(30);
+        let mut lease = InstanceLease {
+            record_type: "InstanceLease".into(),
+            instance_id: "instance-a".into(),
+            harness_id: "harness-a".into(),
+            device_public_key_hash: "sha256:device-a".into(),
+            instance_public_key: public_key_bytes(
+                "instance-key",
+                instance_key.verifying_key().to_bytes(),
+            ),
+            issued_at: ISSUED.into(),
+            expires_at: EXPIRES.into(),
+            lease_epoch: 1,
+            harness_signature: empty_signature("sender-key"),
+        };
+        lease.harness_signature =
+            sign_excluding(&lease, &["harness_signature"], &sender_key, "sender-key");
+        Self {
+            org_keys,
+            encryption_keys,
+            sender_key,
+            human_key,
+            keyring,
+            principal,
+            harness,
+            lease,
+        }
+    }
+
+    fn sender(&self) -> IdentityChain {
+        IdentityChain {
+            org_id: "org-a".into(),
+            principal_id: "human-a".into(),
+            harness_id: "harness-a".into(),
+            instance_id: "instance-a".into(),
+            key_epoch: 1,
+        }
+    }
+
+    fn endpoint(org: &str) -> EndpointRef {
+        EndpointRef {
+            org_id: org.into(),
+            harness_id: format!("harness-{org}"),
+            instance_id: format!("instance-{org}"),
+        }
+    }
+
+    fn constraints(depth: u8, cost: &str, rate: u32) -> NormalizedConstraints {
+        NormalizedConstraints {
+            max_cost: DecimalString::new(cost).unwrap(),
+            currency: None,
+            max_effect_count: 1,
+            rate_limit: RateLimit {
+                count: rate,
+                window_seconds: 60,
+            },
+            data_scope: "ledger:entries".into(),
+            regions: vec!["us-east".into()],
+            max_delegation_depth: depth,
+        }
+    }
+
+    fn trace_budget(&self) -> TraceBudget {
+        let mut budget = TraceBudget {
+            budget_hash: "sha256:budget".into(),
+            max_cost: DecimalString::new("100").unwrap(),
+            currency: None,
+            max_effect_count: 1,
+            max_affected_upper_bound: 1,
+            impact_scope: "ledger:entries".into(),
+            root_signature: empty_signature("human-a"),
+        };
+        budget.root_signature =
+            sign_excluding(&budget, &["root_signature"], &self.human_key, "human-a");
+        budget
+    }
+
+    fn node(
+        &self,
+        org: &str,
+        message_suffix: &str,
+        depth: u8,
+        cost: &str,
+        rate: u32,
+        parent: Option<(&Envelope, &str, &CapabilityGrant)>,
+    ) -> Node {
+        let message_id = format!("019b8a10-0000-7000-8000-{message_suffix:0>12}");
+        let recipient = Self::endpoint(org);
+        let mut digest_input = OperationDigestInput {
+            digest_domain: DIGEST_DOMAIN.into(),
+            normalization_version: "postgres-ledger/v1.0.0".into(),
+            network_id: NETWORK.into(),
+            constitution_hash: CONSTITUTION.into(),
+            trace_id: TRACE.into(),
+            task_id: TASK.into(),
+            caller: self.sender(),
+            resource_org_id: org.into(),
+            executor: recipient.clone(),
+            resource: RESOURCE.into(),
+            operation: Action::Read,
+            parameters: json!({"entry_id": "entry-1"}),
+            risk_class: RiskClass::A,
+            side_effect: SideEffect::None,
+            normalized_constraints: Self::constraints(depth, cost, rate),
+            compensation_plan: None,
+        };
+        digest_input.normalized_constraints = Self::constraints(depth, cost, rate);
+        let digest = operation_digest(&digest_input).unwrap();
+        let mut grant = CapabilityGrant {
+            record_type: "CapabilityGrant".into(),
+            spec_version: SPEC_VERSION.into(),
+            capability_id: format!("cap-{message_suffix}"),
+            network_id: NETWORK.into(),
+            constitution_hash: CONSTITUTION.into(),
+            issuer: recipient.clone(),
+            audience: recipient.clone(),
+            subject: self.sender(),
+            resource: RESOURCE.into(),
+            operation: Action::Read,
+            risk_class: RiskClass::A,
+            side_effect: SideEffect::None,
+            constraints: Self::constraints(depth, cost, rate),
+            task_id: TASK.into(),
+            trace_budget_hash: "sha256:budget".into(),
+            operation_digest: digest,
+            approval_refs: vec![],
+            dual_control_group_id: None,
+            revocation_epochs: RevocationEpochPair {
+                caller_org: RevocationEpoch {
+                    org_id: "org-a".into(),
+                    epoch: 1,
+                },
+                resource_org: RevocationEpoch {
+                    org_id: org.into(),
+                    epoch: 1,
+                },
+            },
+            revocation_proofs: vec![],
+            execution_fence: None,
+            single_use: false,
+            nonce: format!("grant-{message_suffix}"),
+            not_before: ISSUED.into(),
+            expires_at: EXPIRES.into(),
+            parent_capability_id: parent.map(|(_, _, grant)| grant.capability_id.clone()),
+            issuer_signature: empty_signature(&format!("{org}-root")),
+        };
+        grant.issuer_signature = sign_excluding(
+            &grant,
+            &["issuer_signature"],
+            &self.org_keys[org],
+            &format!("{org}-root"),
+        );
+        let request = DecisionRequest {
+            record_type: "DecisionRequest".into(),
+            network_id: NETWORK.into(),
+            task_id: TASK.into(),
+            trace_id: TRACE.into(),
+            requester: self.sender(),
+            resource_org_id: org.into(),
+            resource: RESOURCE.into(),
+            operation: Action::Read,
+            parameters: digest_input.parameters.clone(),
+            trace_budget: self.trace_budget(),
+            impact_checkpoint: None,
+            parent_capability_id: grant.parent_capability_id.clone(),
+        };
+        let mut envelope = Envelope {
+            spec_version: SPEC_VERSION.into(),
+            network_id: NETWORK.into(),
+            constitution_hash: CONSTITUTION.into(),
+            message_id,
+            message_type: "task.offer".into(),
+            trace_id: TRACE.into(),
+            causation_id: parent.map(|(envelope, _, _)| envelope.message_id.clone()),
+            parent_envelope_hash: parent.map(|(_, hash, _)| hash.to_string()),
+            sender: self.sender(),
+            recipient,
+            issued_at: ISSUED.into(),
+            expires_at: EXPIRES.into(),
+            deadline: DEADLINE.into(),
+            nonce: format!("nonce-{message_suffix}"),
+            idempotency_key: format!("idem-{message_suffix}"),
+            hop: Hop {
+                remaining: if parent.is_some() { 3 } else { 4 },
+                path_hash: vec![],
+            },
+            capability_id: Some(grant.capability_id.clone()),
+            payload: EncryptedPayload {
+                media_type: String::new(),
+                encryption: HpkeEncryption {
+                    algorithm: String::new(),
+                    suite: String::new(),
+                    recipient_key_id: format!("{org}-encryption"),
+                    encapsulated_key: String::new(),
+                    aad_hash: String::new(),
+                },
+                ciphertext: String::new(),
+                plaintext_hash: String::new(),
+            },
+            critical_extensions: vec![],
+            signature: empty_signature("sender-key"),
+        };
+        envelope = seal_and_sign_envelope(
+            envelope,
+            &serde_json::to_vec(&request).unwrap(),
+            &self.encryption_keys[org].public_key,
+            &self.sender_key,
+            "sender-key",
+        )
+        .unwrap();
+        let wire = a2a_transport::encode_envelope(&envelope).unwrap();
+        Node {
+            grant,
+            digest_input,
+            envelope,
+            wire,
+            request,
+        }
+    }
+
+    fn resign(&self, node: &mut Node) {
+        node.envelope = seal_and_sign_envelope(
+            node.envelope.clone(),
+            &serde_json::to_vec(&node.request).unwrap(),
+            &self.encryption_keys[&node.envelope.recipient.org_id].public_key,
+            &self.sender_key,
+            "sender-key",
+        )
+        .unwrap();
+        node.wire = a2a_transport::encode_envelope(&node.envelope).unwrap();
+    }
+
+    fn execute(
+        &self,
+        gateway: &mut LightweightGateway,
+        node: &Node,
+        parent: Option<DelegationParent<'_>>,
+        callback: bool,
+    ) -> Result<LightweightOutcome, ErrorCode> {
+        let org = &node.envelope.recipient.org_id;
+        let actor = IdentityChain {
+            org_id: org.clone(),
+            principal_id: format!("human-{org}"),
+            harness_id: format!("harness-{org}"),
+            instance_id: format!("instance-{org}"),
+            key_epoch: 1,
+        };
+        gateway.execute(
+            LightweightExecution {
+                wire: &node.wire,
+                sender_verifying_key: &self.sender_key.verifying_key(),
+                recipient_private_key: &self.encryption_keys[org].private_key,
+                keyring: &self.keyring,
+                ownership: OwnershipContext {
+                    principal: &self.principal,
+                    harness: &self.harness,
+                    lease: &self.lease,
+                },
+                resource_signing_key: &self.org_keys[org],
+                resource_key_id: &format!("{org}-root"),
+                actor,
+                grant: &node.grant,
+                digest_input: &node.digest_input,
+                parent,
+                explicitly_allowed_callback: callback,
+                now: NOW,
+            },
+            |parameters| Ok(json!({"entry": parameters["entry_id"], "value": "10.5"})),
+        )
+    }
+}
+
+#[test]
+fn p01_two_org_read_returns_signed_receipt_and_core_audit() {
+    let fixture = Fixture::new();
+    let root = fixture.node("org-b", "1", 2, "100", 5, None);
+    let mut gateway = LightweightGateway::new("org-b");
+    let outcome = fixture.execute(&mut gateway, &root, None, false).unwrap();
+    assert_eq!(outcome.receipt.task_state, TaskState::Succeeded);
+    assert!(outcome.receipt.effect.is_none());
+    assert_eq!(outcome.result["value"], "10.5");
+    assert_eq!(
+        outcome
+            .audit_events
+            .iter()
+            .map(|event| event.event_name.as_str())
+            .collect::<Vec<_>>(),
+        vec!["cap.grant_issued", "policy.decision_recorded"]
+    );
+    verify_record(
+        &outcome.receipt,
+        &outcome.receipt.signature,
+        &["signature"],
+        &fixture.org_keys["org-b"].verifying_key(),
+    )
+    .unwrap();
+    for event in &outcome.audit_events {
+        verify_record(
+            event,
+            &event.signature,
+            &["signature"],
+            &fixture.org_keys["org-b"].verifying_key(),
+        )
+        .unwrap();
+    }
+}
+
+#[test]
+fn p04_bounded_delegation_succeeds_and_v11b_rejects_budget_escalation() {
+    let fixture = Fixture::new();
+    let root = fixture.node("org-b", "2", 2, "100", 5, None);
+    let root_hash = envelope_hash(&root.envelope).unwrap();
+    let child = fixture.node(
+        "org-c",
+        "3",
+        1,
+        "50",
+        4,
+        Some((&root.envelope, &root_hash, &root.grant)),
+    );
+    let mut gateway_c = LightweightGateway::new("org-c");
+    let outcome = fixture
+        .execute(
+            &mut gateway_c,
+            &child,
+            Some(DelegationParent {
+                envelope: &root.envelope,
+                envelope_hash: &root_hash,
+                grant: &root.grant,
+            }),
+            false,
+        )
+        .unwrap();
+    assert_eq!(outcome.receipt.task_state, TaskState::Succeeded);
+
+    let escalated = fixture.node(
+        "org-c",
+        "4",
+        1,
+        "150",
+        4,
+        Some((&root.envelope, &root_hash, &root.grant)),
+    );
+    assert_eq!(
+        fixture.execute(
+            &mut LightweightGateway::new("org-c"),
+            &escalated,
+            Some(DelegationParent {
+                envelope: &root.envelope,
+                envelope_hash: &root_hash,
+                grant: &root.grant,
+            }),
+            false,
+        ),
+        Err(ErrorCode::CapAttenuationViolation)
+    );
+}
+
+#[test]
+fn v08b_loop_is_rejected_and_p05_explicit_callback_is_allowed() {
+    let fixture = Fixture::new();
+    let first = fixture.node("org-b", "5", 2, "100", 5, None);
+    let second = fixture.node("org-b", "6", 2, "100", 5, None);
+    let mut gateway = LightweightGateway::new("org-b");
+    fixture.execute(&mut gateway, &first, None, false).unwrap();
+    assert_eq!(
+        fixture.execute(&mut gateway, &second, None, false),
+        Err(ErrorCode::EnvLoopDetected)
+    );
+
+    let outcome = fixture.execute(&mut gateway, &second, None, true).unwrap();
+    assert_eq!(outcome.receipt.task_state, TaskState::Succeeded);
+}
+
+#[test]
+fn v11a_forged_or_missing_parent_is_rejected() {
+    let fixture = Fixture::new();
+    let root = fixture.node("org-b", "7", 2, "100", 5, None);
+    let root_hash = envelope_hash(&root.envelope).unwrap();
+    let child = fixture.node(
+        "org-c",
+        "8",
+        1,
+        "50",
+        4,
+        Some((&root.envelope, &root_hash, &root.grant)),
+    );
+    assert_eq!(
+        fixture.execute(&mut LightweightGateway::new("org-c"), &child, None, false),
+        Err(ErrorCode::EnvCausationChainInvalid)
+    );
+    assert_eq!(
+        fixture.execute(
+            &mut LightweightGateway::new("org-c"),
+            &child,
+            Some(DelegationParent {
+                envelope: &root.envelope,
+                envelope_hash: "sha256:forged-parent",
+                grant: &root.grant,
+            }),
+            false,
+        ),
+        Err(ErrorCode::EnvCausationChainInvalid)
+    );
+}
+
+#[test]
+fn v08c1_c2_c3_hop_deadline_and_rate_limits_are_independent() {
+    let fixture = Fixture::new();
+    let mut no_hops = fixture.node("org-b", "9", 2, "100", 5, None);
+    no_hops.envelope.hop.remaining = 0;
+    fixture.resign(&mut no_hops);
+    assert_eq!(
+        fixture.execute(&mut LightweightGateway::new("org-b"), &no_hops, None, false),
+        Err(ErrorCode::EnvHopLimitExceeded)
+    );
+
+    let mut expired = fixture.node("org-b", "10", 2, "100", 5, None);
+    expired.envelope.deadline = NOW.into();
+    fixture.resign(&mut expired);
+    assert_eq!(
+        fixture.execute(&mut LightweightGateway::new("org-b"), &expired, None, false),
+        Err(ErrorCode::EnvDeadlineExceeded)
+    );
+
+    let first = fixture.node("org-b", "11", 2, "100", 1, None);
+    let second = fixture.node("org-b", "12", 2, "100", 1, None);
+    let mut gateway = LightweightGateway::new("org-b");
+    fixture.execute(&mut gateway, &first, None, false).unwrap();
+    assert_eq!(
+        fixture.execute(&mut gateway, &second, None, true),
+        Err(ErrorCode::EnvRateLimited)
+    );
+}

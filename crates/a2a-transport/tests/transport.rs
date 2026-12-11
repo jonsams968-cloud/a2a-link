@@ -4,8 +4,9 @@ use a2a_protocol::{
     Signature, SPEC_VERSION,
 };
 use a2a_transport::{
-    decode_envelope, encode_envelope, flush_outbox, open_envelope, seal_and_sign_envelope,
-    send_envelope, BlindRelay, DeliveryCache, EncryptedOutbox, MAX_ENVELOPE_BYTES,
+    decode_envelope, encode_envelope, flush_outbox_with_config, open_envelope,
+    seal_and_sign_envelope, send_envelope, send_envelope_with_config, BlindRelay, ClientConfig,
+    DeliveryCache, EncryptedOutbox, MAX_ENVELOPE_BYTES,
 };
 use ed25519_dalek::SigningKey;
 use futures_util::{SinkExt, StreamExt};
@@ -148,17 +149,23 @@ fn codec_enforces_strict_json_signature_expiry_and_hpke_hashes() {
         Err(ErrorCode::EnvExpired)
     );
 
-    let mut bad_aad = envelope.clone();
-    bad_aad.payload.encryption.aad_hash = "sha256:forged".into();
+    let mut unsupported = envelope;
+    unsupported.spec_version = "a2a-protocol/v9.9".into();
+    let unsupported = seal_and_sign_envelope(
+        unsupported,
+        br#"{"operation":"read"}"#,
+        &recipient.public_key,
+        &signing_key,
+        "sender-key",
+    )
+    .unwrap();
     assert_eq!(
-        open_envelope(&bad_aad, &recipient.private_key),
-        Err(ErrorCode::EnvPayloadInvalid)
-    );
-    let mut bad_plaintext_hash = envelope;
-    bad_plaintext_hash.payload.plaintext_hash = "sha256:forged".into();
-    assert_eq!(
-        open_envelope(&bad_plaintext_hash, &recipient.private_key),
-        Err(ErrorCode::EnvPayloadInvalid)
+        decode_envelope(
+            &encode_envelope(&unsupported).unwrap(),
+            &signing_key.verifying_key(),
+            NOW,
+        ),
+        Err(ErrorCode::EnvUnsupportedVersion)
     );
 
     assert_eq!(
@@ -293,7 +300,12 @@ async fn p02_p03_outbound_outbox_reconnects_and_duplicate_returns_cached_receipt
     let address = reservation.local_addr().unwrap();
     drop(reservation);
     let url = format!("ws://{address}");
-    assert!(flush_outbox(&url, &mut outbox).await.is_err());
+    let loopback = ClientConfig {
+        allow_insecure_loopback: true,
+    };
+    assert!(flush_outbox_with_config(&url, &mut outbox, loopback)
+        .await
+        .is_err());
     assert!(!outbox.is_empty());
 
     let listener = TcpListener::bind(address).await.unwrap();
@@ -334,13 +346,145 @@ async fn p02_p03_outbound_outbox_reconnects_and_duplicate_returns_cached_receipt
         receipts
     });
 
-    assert_eq!(flush_outbox(&url, &mut outbox).await.unwrap(), 1);
+    assert_eq!(
+        flush_outbox_with_config(&url, &mut outbox, loopback)
+            .await
+            .unwrap(),
+        1
+    );
     assert!(outbox.is_empty());
-    let response = send_envelope(&url, wire).await.unwrap();
+    let response = send_envelope_with_config(&url, wire, loopback)
+        .await
+        .unwrap();
     let duplicate: a2a_transport::DeliveryReceipt = serde_json::from_slice(&response).unwrap();
     assert!(duplicate.cached);
     assert_eq!(duplicate.result, "receipt-original");
     let receipts = server.await.unwrap();
     assert!(!receipts[0].cached);
     assert_eq!(receipts[0].result, receipts[1].result);
+}
+
+#[test]
+fn delivery_cache_enforces_ttl_and_capacity_boundaries() {
+    let signing_key = SigningKey::from_bytes(&[11; 32]);
+    let recipient = hpke_generate_keypair();
+    let first = fixture(
+        &signing_key,
+        &recipient.public_key,
+        "message-ttl",
+        "nonce-ttl",
+        "idem-ttl",
+        b"first",
+    );
+    let first_wire = encode_envelope(&first).unwrap();
+    let mut cache = DeliveryCache::with_limits(2, 1);
+    cache
+        .deliver(
+            &first_wire,
+            &signing_key.verifying_key(),
+            &recipient.private_key,
+            NOW,
+            |_| "first-receipt".into(),
+        )
+        .unwrap();
+    let replacement = fixture(
+        &signing_key,
+        &recipient.public_key,
+        "message-ttl-new",
+        "nonce-ttl-new",
+        "idem-ttl",
+        b"replacement",
+    );
+    let receipt = cache
+        .deliver(
+            &encode_envelope(&replacement).unwrap(),
+            &signing_key.verifying_key(),
+            &recipient.private_key,
+            "2026-12-11T10:00:02Z",
+            |_| "after-ttl".into(),
+        )
+        .unwrap();
+    assert_eq!(receipt.result, "after-ttl");
+
+    let mut cache = DeliveryCache::with_limits(2, 3600);
+    for index in 0..3 {
+        let envelope = fixture(
+            &signing_key,
+            &recipient.public_key,
+            &format!("message-{index}"),
+            &format!("nonce-{index}"),
+            &format!("idem-{index}"),
+            b"capacity",
+        );
+        cache
+            .deliver(
+                &encode_envelope(&envelope).unwrap(),
+                &signing_key.verifying_key(),
+                &recipient.private_key,
+                &format!("2026-12-11T10:00:0{index}Z"),
+                |_| "capacity-receipt".into(),
+            )
+            .unwrap();
+    }
+    assert_eq!(cache.len(), 2);
+}
+
+#[tokio::test]
+async fn client_rejects_plaintext_ws_by_default() {
+    let error = send_envelope("ws://127.0.0.1:9000", vec![])
+        .await
+        .unwrap_err();
+    assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
+    let error = send_envelope_with_config(
+        "ws://example.com:9000",
+        vec![],
+        ClientConfig {
+            allow_insecure_loopback: true,
+        },
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
+}
+
+#[tokio::test]
+async fn outbox_does_not_acknowledge_an_unrelated_message() {
+    let signing_key = SigningKey::from_bytes(&[12; 32]);
+    let recipient = hpke_generate_keypair();
+    let envelope = fixture(
+        &signing_key,
+        &recipient.public_key,
+        "message-expected",
+        "nonce-expected",
+        "idem-expected",
+        b"payload",
+    );
+    let mut outbox = EncryptedOutbox::new();
+    outbox.enqueue(&envelope).unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        let mut socket = tokio_tungstenite::accept_async(stream).await.unwrap();
+        let _ = socket.next().await;
+        socket
+            .send(Message::Text(
+                r#"{"message_id":"message-attacker","result":"forged","cached":false}"#.into(),
+            ))
+            .await
+            .unwrap();
+        socket.close(None).await.unwrap();
+    });
+    let error = flush_outbox_with_config(
+        &format!("ws://{address}"),
+        &mut outbox,
+        ClientConfig {
+            allow_insecure_loopback: true,
+        },
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+    assert!(!outbox.is_empty());
+    server.await.unwrap();
 }

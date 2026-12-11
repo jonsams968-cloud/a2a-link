@@ -1,5 +1,6 @@
 use crate::{
-    Action, DecimalString, EndpointRef, IdentityChain, NormalizedConstraints, RiskClass, SideEffect,
+    Action, DecimalString, DispatchState, EffectState, EndpointRef, IdentityChain,
+    NormalizedConstraints, ReconciliationState, RiskClass, SideEffect, StructuredError, TaskState,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -519,4 +520,57 @@ pub struct AuthnContext {
 pub enum ApprovalDecision {
     Approve,
     Deny,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EffectSnapshot {
+    pub effect_id: String,
+    pub effect_idempotency_key: String,
+    pub state: EffectState,
+    pub dispatch_state: DispatchState,
+    pub fencing_token: Option<u64>,
+    pub external_reference: Option<String>,
+    pub attempt: u32,
+    pub compensation_of_effect_id: Option<String>,
+    pub committed_at: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TaskReceipt {
+    pub record_type: String,
+    pub receipt_id: String,
+    pub network_id: String,
+    pub task_id: String,
+    pub sequence: u64,
+    pub previous_receipt_hash: Option<String>,
+    pub task_state: TaskState,
+    pub actor: IdentityChain,
+    pub occurred_at: String,
+    pub result_hash: Option<String>,
+    pub error: Option<StructuredError>,
+    pub effect: Option<EffectSnapshot>,
+    pub reconciliation_state: ReconciliationState,
+    pub evidence_hashes: Vec<String>,
+    pub counter_signature: Option<Value>,
+    pub signature: Signature,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AuditEvent {
+    pub record_type: String,
+    pub catalog_version: String,
+    pub event_id: String,
+    pub network_id: String,
+    pub trace_id: String,
+    pub task_id: Option<String>,
+    pub event_name: String,
+    pub actor: IdentityChain,
+    pub occurred_at: String,
+    pub event_payload_hash: String,
+    pub previous_event_hash: Option<String>,
+    pub retention_class: String,
+    pub signature: Signature,
 }
