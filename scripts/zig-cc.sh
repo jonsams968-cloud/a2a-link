@@ -15,4 +15,4 @@ for arg in "$@"; do
     *) args+=("$arg") ;;
   esac
 done
-exec "$ZIG" cc "${args[@]}"
+exec "$ZIG" cc -fno-sanitize=undefined "${args[@]}"
