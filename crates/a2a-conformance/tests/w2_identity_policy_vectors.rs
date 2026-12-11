@@ -122,12 +122,8 @@ impl TestFixture {
             genesis_signatures: vec![],
         };
         let mut keyring = Keyring::from_genesis(&genesis).unwrap();
-        keyring
-            .human_keys
-            .insert("human-a".into(), human_a_key.verifying_key());
-        keyring
-            .human_keys
-            .insert("human-b".into(), human_b_key.verifying_key());
+        keyring.insert_human_key("human-a", "org-a", human_a_key.verifying_key());
+        keyring.insert_human_key("human-b", "org-b", human_b_key.verifying_key());
 
         Self {
             org_a_key,
@@ -325,8 +321,16 @@ impl TestFixture {
             proof_id: format!("proof-{issuer_org_id}-{epoch}"),
             network_id: NET_ID.into(),
             issuer_org_id: issuer_org_id.into(),
-            subject_type: RevocationSubjectType::Principal,
-            subject_id: "human-a".into(),
+            subject_type: if issuer_org_id == "org-a" {
+                RevocationSubjectType::Principal
+            } else {
+                RevocationSubjectType::Organization
+            },
+            subject_id: if issuer_org_id == "org-a" {
+                "human-a".into()
+            } else {
+                issuer_org_id.into()
+            },
             status,
             revocation_epoch: epoch,
             as_of: ISSUED.into(),
@@ -596,6 +600,103 @@ fn v01_ownership_chain_accepts_valid_and_rejects_forgery_and_cross_org_keys() {
             "2026-12-11T06:00:00Z"
         ),
         Err(ErrorCode::IdInstanceLeaseExpired)
+    );
+}
+
+#[test]
+fn w2_review_rejects_missing_broker_oidc_binding() {
+    let f = TestFixture::new();
+    let principal = f.principal_a();
+    let lease = f.lease_a();
+    let mut harness = f.harness_a(OwnerSignerType::OrganizationIdentityBroker);
+    harness.owner_attestation.oidc_issuer = None;
+    harness.owner_attestation.signature = sign_excluding(
+        &harness.owner_attestation,
+        &["signature"],
+        &f.org_a_key,
+        "org-a-root-1",
+    );
+    assert_eq!(
+        verify_ownership_chain(&principal, &harness, &lease, &f.keyring, NOW),
+        Err(ErrorCode::IdOwnershipChainInvalid)
+    );
+}
+
+#[test]
+fn w2_review_binds_revocation_proof_to_challenge_and_subject() {
+    let f = TestFixture::new();
+    let proof = f.revocation_proof(
+        "org-a",
+        &f.org_a_key,
+        "org-a-root-1",
+        1,
+        SubjectStatus::Active,
+    );
+    assert!(verify_revocation_proof(
+        &proof,
+        NET_ID,
+        NOW,
+        "nonce-1234567890",
+        "human-a",
+        RevocationSubjectType::Principal,
+        &f.keyring,
+    )
+    .is_ok());
+    assert_eq!(
+        verify_revocation_proof(
+            &proof,
+            NET_ID,
+            NOW,
+            "different-challenge",
+            "human-a",
+            RevocationSubjectType::Principal,
+            &f.keyring,
+        ),
+        Err(ErrorCode::IdRevocationStateStale)
+    );
+    assert_eq!(
+        verify_revocation_proof(
+            &proof,
+            NET_ID,
+            NOW,
+            "nonce-1234567890",
+            "human-b",
+            RevocationSubjectType::Principal,
+            &f.keyring,
+        ),
+        Err(ErrorCode::IdRevocationStateStale)
+    );
+}
+
+#[test]
+fn w2_review_rejects_same_org_approvers_forging_cross_org_approval() {
+    let mut f = TestFixture::new();
+    f.keyring
+        .insert_human_key("human-b", "org-a", f.human_b_key.verifying_key());
+    let (request, digest_input, grant, mut approvals) = f.dangerous_bundle();
+    approvals[1].human_signature = sign_excluding(
+        &approvals[1],
+        &["human_signature"],
+        &f.human_b_key,
+        "human-b",
+    );
+    assert_eq!(
+        evaluate_policy(
+            PolicyEvaluation {
+                request: &request,
+                digest_input: &digest_input,
+                grant: &grant,
+                approvals: &approvals,
+                expected_revocation_challenge: "nonce-1234567890",
+                resource_policy_hash: "sha256:org-b-policy-v7".into(),
+                decided_at: NOW.into(),
+            },
+            NOW,
+            &f.keyring,
+            &f.org_b_key,
+            "org-b-root-1",
+        ),
+        Err(ErrorCode::IdCrossOrgAuthorityDenied)
     );
 }
 
@@ -897,6 +998,7 @@ fn p01_a_class_lightweight_path_and_pollution_rejection() {
             digest_input: &digest_input,
             grant: &grant,
             approvals: &[],
+            expected_revocation_challenge: "nonce-1234567890",
             resource_policy_hash: "sha256:org-b-policy-v7".into(),
             decided_at: NOW.into(),
         },
@@ -919,6 +1021,7 @@ fn p01_a_class_lightweight_path_and_pollution_rejection() {
                 digest_input: &digest_input,
                 grant: &grant,
                 approvals: &[],
+                expected_revocation_challenge: "nonce-1234567890",
                 resource_policy_hash: "sha256:org-b-policy-v7".into(),
                 decided_at: NOW.into(),
             },
@@ -944,6 +1047,7 @@ fn v25_v04_v06_v12_dangerous_path_dual_approval_and_negative_gates() {
             digest_input: &digest_input,
             grant: &grant,
             approvals: &approvals,
+            expected_revocation_challenge: "nonce-1234567890",
             resource_policy_hash: "sha256:org-b-policy-v7".into(),
             decided_at: NOW.into(),
         },
@@ -964,6 +1068,7 @@ fn v25_v04_v06_v12_dangerous_path_dual_approval_and_negative_gates() {
                 digest_input: &digest_input,
                 grant: &grant,
                 approvals: &approvals[..1],
+                expected_revocation_challenge: "nonce-1234567890",
                 resource_policy_hash: "sha256:org-b-policy-v7".into(),
                 decided_at: NOW.into(),
             },
@@ -985,6 +1090,7 @@ fn v25_v04_v06_v12_dangerous_path_dual_approval_and_negative_gates() {
                 digest_input: &tampered_input,
                 grant: &grant,
                 approvals: &approvals,
+                expected_revocation_challenge: "nonce-1234567890",
                 resource_policy_hash: "sha256:org-b-policy-v7".into(),
                 decided_at: NOW.into(),
             },
@@ -1012,6 +1118,7 @@ fn v25_v04_v06_v12_dangerous_path_dual_approval_and_negative_gates() {
                 digest_input: &digest_input,
                 grant: &grant,
                 approvals: &toctou_approvals,
+                expected_revocation_challenge: "nonce-1234567890",
                 resource_policy_hash: "sha256:org-b-policy-v7".into(),
                 decided_at: NOW.into(),
             },
@@ -1035,6 +1142,7 @@ fn v25_v04_v06_v12_dangerous_path_dual_approval_and_negative_gates() {
                 digest_input: &digest_input,
                 grant: &grant,
                 approvals: &no_mfa,
+                expected_revocation_challenge: "nonce-1234567890",
                 resource_policy_hash: "sha256:org-b-policy-v7".into(),
                 decided_at: NOW.into(),
             },
@@ -1068,6 +1176,7 @@ fn v25_v04_v06_v12_dangerous_path_dual_approval_and_negative_gates() {
                 digest_input: &digest_input,
                 grant: &stale_epoch_grant,
                 approvals: &approvals,
+                expected_revocation_challenge: "nonce-1234567890",
                 resource_policy_hash: "sha256:org-b-policy-v7".into(),
                 decided_at: NOW.into(),
             },
@@ -1101,6 +1210,7 @@ fn v25_v04_v06_v12_dangerous_path_dual_approval_and_negative_gates() {
                 digest_input: &digest_input,
                 grant: &revoked_grant,
                 approvals: &approvals,
+                expected_revocation_challenge: "nonce-1234567890",
                 resource_policy_hash: "sha256:org-b-policy-v7".into(),
                 decided_at: NOW.into(),
             },
@@ -1128,6 +1238,7 @@ fn v25_v04_v06_v12_dangerous_path_dual_approval_and_negative_gates() {
                 digest_input: &digest_input,
                 grant: &missing_proof,
                 approvals: &approvals,
+                expected_revocation_challenge: "nonce-1234567890",
                 resource_policy_hash: "sha256:org-b-policy-v7".into(),
                 decided_at: NOW.into(),
             },
@@ -1149,6 +1260,7 @@ fn v25_v04_v06_v12_dangerous_path_dual_approval_and_negative_gates() {
                 digest_input: &digest_input,
                 grant: &grant,
                 approvals: &approvals,
+                expected_revocation_challenge: "nonce-1234567890",
                 resource_policy_hash: "sha256:org-b-policy-v7".into(),
                 decided_at: NOW.into(),
             },
@@ -1176,6 +1288,7 @@ fn v25_v04_v06_v12_dangerous_path_dual_approval_and_negative_gates() {
                 digest_input: &digest_input,
                 grant: &unfenced,
                 approvals: &approvals,
+                expected_revocation_challenge: "nonce-1234567890",
                 resource_policy_hash: "sha256:org-b-policy-v7".into(),
                 decided_at: NOW.into(),
             },
@@ -1271,7 +1384,15 @@ fn v08b_v11a_v14a_envelope_domain_causality_and_loop_checks() {
     );
     expired_proof.expires_at = ISSUED.into();
     assert_eq!(
-        verify_revocation_proof(&expired_proof, NET_ID, NOW, &f.keyring),
+        verify_revocation_proof(
+            &expired_proof,
+            NET_ID,
+            NOW,
+            "nonce-1234567890",
+            "human-a",
+            RevocationSubjectType::Principal,
+            &f.keyring,
+        ),
         Err(ErrorCode::IdRevocationStateStale)
     );
 }
