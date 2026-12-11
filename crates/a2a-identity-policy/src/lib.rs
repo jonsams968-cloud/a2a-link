@@ -1,6 +1,17 @@
 #![forbid(unsafe_code)]
 
+mod capability;
+mod identity;
+mod policy;
+mod support;
+
 use a2a_protocol::{RiskClass, SideEffect};
+pub use capability::*;
+pub use identity::*;
+pub use policy::{evaluate_policy, PolicyEvaluation};
+pub use support::{
+    public_key_bytes, signature_value, verifying_key, verifying_key_from_bytes, Keyring,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ExecutionProfile {

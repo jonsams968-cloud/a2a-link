@@ -1,5 +1,8 @@
 use a2a_conformance::{ERROR_CATALOG, GOLDEN_V21A, TEST_VECTORS};
-use a2a_crypto::{jcs_bytes, normalize_nfc, operation_digest, operation_digest_from_value};
+use a2a_crypto::{
+    jcs_bytes, normalize_nfc, operation_digest, operation_digest_from_slice,
+    operation_digest_from_value,
+};
 use a2a_protocol::{DecimalString, ErrorCode, OperationDigestInput};
 use serde_json::{json, Value};
 
@@ -59,7 +62,7 @@ fn v21d_normalizes_only_decimal_strings_and_rejects_json_decimal_numbers() {
     assert_eq!(DecimalString::normalize("1.10").unwrap(), "1.1");
     assert_eq!(DecimalString::normalize("-0.00").unwrap(), "0");
     assert!(DecimalString::normalize("1e0").is_err());
-    assert!(DecimalString::new("1.10").is_err());
+    assert_eq!(DecimalString::new("1.10").unwrap().as_str(), "1.1");
 
     let mut numeric = golden()["operation_digest_input"].clone();
     numeric["normalized_constraints"]["max_cost"] = json!(1.10);
@@ -153,6 +156,45 @@ fn v21h_rejects_wildcards_and_display_name_operations() {
     let mut display_name = golden()["operation_digest_input"].clone();
     display_name["operation"] = json!("Commit ledger entry");
     assert_digest_input_invalid(display_name);
+}
+
+#[test]
+fn strict_json_entry_rejects_nested_duplicate_keys() {
+    let golden = golden();
+    let canonical = golden["jcs_utf8"].as_str().unwrap();
+    let duplicate = canonical.replacen(
+        "\"entry_id\":\"entry-001\"",
+        "\"entry_id\":\"first\",\"entry_id\":\"entry-001\"",
+        1,
+    );
+    assert_eq!(
+        operation_digest_from_slice(duplicate.as_bytes())
+            .unwrap_err()
+            .code(),
+        ErrorCode::PolicyDigestInputInvalid
+    );
+    assert!(operation_digest_from_slice(canonical.as_bytes()).is_ok());
+}
+
+#[test]
+fn digest_runtime_enforces_schema_boundaries() {
+    let cases = [
+        (|input: &mut OperationDigestInput| input.resource = "https://example.com/resource".into())
+            as fn(&mut OperationDigestInput),
+        |input| input.caller.key_epoch = 0,
+        |input| input.normalized_constraints.max_effect_count = 0,
+        |input| input.normalized_constraints.max_delegation_depth = 3,
+        |input| input.normalized_constraints.rate_limit.count = 0,
+        |input| input.normalized_constraints.rate_limit.window_seconds = 0,
+    ];
+    for invalidate in cases {
+        let mut candidate = input();
+        invalidate(&mut candidate);
+        assert_eq!(
+            operation_digest(&candidate).unwrap_err().code(),
+            ErrorCode::PolicyDigestInputInvalid
+        );
+    }
 }
 
 #[test]

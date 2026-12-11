@@ -1,7 +1,8 @@
 #![forbid(unsafe_code)]
 
 use a2a_protocol::{
-    DigestValidationError, EndpointRef, ErrorCode, IdentityChain, OperationDigestInput,
+    parse_strict_ijson, DigestValidationError, EndpointRef, ErrorCode, IdentityChain,
+    OperationDigestInput,
 };
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
@@ -13,6 +14,7 @@ use rand_core::OsRng;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use unicode_normalization::UnicodeNormalization;
+use zeroize::ZeroizeOnDrop;
 
 pub const HPKE_INFO: &[u8] = b"a2a-link/v0.2";
 pub const HPKE_AAD_DOMAIN: &str = "a2a-hpke-aad/v0.2";
@@ -39,6 +41,13 @@ pub enum CryptoError {
 
 pub fn jcs_bytes<T: Serialize>(value: &T) -> Result<Vec<u8>, CryptoError> {
     Ok(serde_jcs::to_vec(value)?)
+}
+
+pub fn sha256_jcs<T: Serialize>(value: &T) -> Result<String, CryptoError> {
+    Ok(format!(
+        "sha256:{}",
+        URL_SAFE_NO_PAD.encode(Sha256::digest(jcs_bytes(value)?))
+    ))
 }
 
 pub fn operation_digest(input: &OperationDigestInput) -> Result<String, CryptoError> {
@@ -70,6 +79,12 @@ pub fn operation_digest_from_value(value: serde_json::Value) -> Result<String, C
     operation_digest(&input)
 }
 
+pub fn operation_digest_from_slice(bytes: &[u8]) -> Result<String, CryptoError> {
+    let value =
+        parse_strict_ijson(bytes).map_err(|error| CryptoError::DigestInput(error.to_string()))?;
+    operation_digest_from_value(value)
+}
+
 pub fn normalize_nfc(value: &str) -> String {
     value.nfc().collect()
 }
@@ -95,7 +110,7 @@ pub fn hpke_aad_bytes(aad: &HpkeAad) -> Result<Vec<u8>, CryptoError> {
     jcs_bytes(aad)
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(ZeroizeOnDrop)]
 pub struct HpkeKeyPair {
     pub private_key: Vec<u8>,
     pub public_key: Vec<u8>,
