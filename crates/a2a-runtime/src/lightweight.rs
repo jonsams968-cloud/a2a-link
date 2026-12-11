@@ -1,7 +1,8 @@
 use a2a_crypto::{operation_digest, sha256_jcs, sign_jcs};
 use a2a_identity_policy::{
     detect_loop, evaluate_policy, signature_value, validate_causal_child, validate_delegation,
-    validate_envelope_domain, verify_ownership_chain, Keyring, PolicyEvaluation,
+    validate_envelope_domain, verify_ownership_chain, verify_record, verifying_key, Keyring,
+    PolicyEvaluation,
 };
 use a2a_protocol::{
     Action, AuditEvent, CapabilityGrant, Decision, DecisionRequest, Envelope, ErrorCode,
@@ -10,7 +11,7 @@ use a2a_protocol::{
 };
 use a2a_transport::{decode_envelope, open_envelope, BlindRelay};
 use ed25519_dalek::{SigningKey, VerifyingKey};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 use time::{format_description::well_known::Rfc3339, Duration, OffsetDateTime};
@@ -31,6 +32,31 @@ pub struct OwnershipContext<'a> {
     pub lease: &'a InstanceLease,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CallbackRule {
+    pub org_id: String,
+    pub harness_id: String,
+    pub resource_operation: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SignedResourcePolicy {
+    pub org_id: String,
+    pub policy_hash: String,
+    pub allowed_callbacks: Vec<CallbackRule>,
+    pub signature: a2a_protocol::Signature,
+}
+
+impl SignedResourcePolicy {
+    fn allows(&self, edge: &CausalEdge) -> bool {
+        self.allowed_callbacks.iter().any(|rule| {
+            rule.org_id == edge.0 && rule.harness_id == edge.1 && rule.resource_operation == edge.2
+        })
+    }
+}
+
 pub struct LightweightExecution<'a> {
     pub wire: &'a [u8],
     pub sender_verifying_key: &'a VerifyingKey,
@@ -43,7 +69,7 @@ pub struct LightweightExecution<'a> {
     pub grant: &'a CapabilityGrant,
     pub digest_input: &'a OperationDigestInput,
     pub parent: Option<DelegationParent<'a>>,
-    pub explicitly_allowed_callback: bool,
+    pub resource_policy: &'a SignedResourcePolicy,
     pub now: &'a str,
 }
 
@@ -82,6 +108,24 @@ impl LightweightGateway {
     where
         F: FnOnce(Value) -> Result<Value, ErrorCode>,
     {
+        if execution.resource_policy.org_id != self.org_id {
+            return Err(ErrorCode::PolicyDenied);
+        }
+        verify_record(
+            execution.resource_policy,
+            &execution.resource_policy.signature,
+            &["signature"],
+            execution.keyring.organization_key_for(
+                &execution.resource_policy.org_id,
+                &execution.resource_policy.signature.key_id,
+            )?,
+        )?;
+        if execution.grant.risk_class != RiskClass::A
+            || execution.grant.side_effect != SideEffect::None
+            || execution.grant.operation != Action::Read
+        {
+            return Err(ErrorCode::PolicyRiskEscalationDenied);
+        }
         let relayed = BlindRelay.route(execution.wire)?;
         if relayed.destination_org_id != self.org_id {
             return Err(ErrorCode::EnvNetworkMismatch);
@@ -105,7 +149,9 @@ impl LightweightGateway {
             execution.keyring,
             execution.now,
         )?;
-        if envelope.sender.principal_id != execution.ownership.principal.principal_id
+        if verifying_key(&execution.ownership.lease.instance_public_key)?
+            != *execution.sender_verifying_key
+            || envelope.sender.principal_id != execution.ownership.principal.principal_id
             || envelope.sender.harness_id != execution.ownership.harness.harness_id
             || envelope.sender.instance_id != execution.ownership.lease.instance_id
         {
@@ -113,7 +159,10 @@ impl LightweightGateway {
         }
         validate_attribution(&envelope, &request, &execution)?;
         validate_parent(&envelope, execution.grant, execution.parent)?;
-        self.validate_loop(&envelope, &request, execution.explicitly_allowed_callback)?;
+        let callback_allowed = execution
+            .resource_policy
+            .allows(&causal_edge(&envelope, &request));
+        self.validate_loop(&envelope, &request, callback_allowed)?;
 
         let decision = evaluate_policy(
             PolicyEvaluation {
@@ -122,7 +171,7 @@ impl LightweightGateway {
                 grant: execution.grant,
                 approvals: &[],
                 expected_revocation_challenge: "",
-                resource_policy_hash: "sha256:lightweight-policy-v1".into(),
+                resource_policy_hash: execution.resource_policy.policy_hash.clone(),
                 decided_at: execution.now.into(),
             },
             execution.now,
@@ -130,12 +179,6 @@ impl LightweightGateway {
             execution.resource_signing_key,
             execution.resource_key_id,
         )?;
-        if execution.grant.risk_class != RiskClass::A
-            || execution.grant.side_effect != SideEffect::None
-            || execution.grant.operation != Action::Read
-        {
-            return Err(ErrorCode::PolicyRiskEscalationDenied);
-        }
         self.check_rate_limit(&envelope, execution.grant, execution.now)?;
         self.record_loop(&envelope, &request);
         let result = read_handler(request.parameters.clone())?;

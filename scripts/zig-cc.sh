@@ -8,8 +8,11 @@ if [[ ! -x "$ZIG" ]]; then
 fi
 args=()
 for arg in "$@"; do
-  if [[ "$arg" != "-Wl,--fix-cortex-a53-843419" ]]; then
-    args+=("$arg")
-  fi
+  case "$arg" in
+    -Wl,--fix-cortex-a53-843419) ;;
+    --target=aarch64-unknown-linux-gnu) args+=("--target=aarch64-linux-gnu") ;;
+    --target=aarch64-unknown-linux-musl) args+=("--target=aarch64-linux-musl") ;;
+    *) args+=("$arg") ;;
+  esac
 done
-exec "$ZIG" cc "${args[@]}"
+exec "$ZIG" cc -fno-sanitize=undefined "${args[@]}"

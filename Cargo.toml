@@ -22,6 +22,7 @@ license = "Apache-2.0"
 a2a-protocol = { path = "crates/a2a-protocol" }
 a2a-crypto = { path = "crates/a2a-crypto" }
 a2a-adapter = { path = "crates/a2a-adapter" }
+a2a-adapter-postgres = { path = "crates/a2a-adapter-postgres" }
 a2a-identity-policy = { path = "crates/a2a-identity-policy" }
 a2a-transport = { path = "crates/a2a-transport" }
 async-trait = "0.1"
@@ -36,9 +37,10 @@ serde = { version = "1", features = ["derive"] }
 serde_jcs = "0.1"
 serde_json = "1"
 sha2 = "0.10"
+sqlx = { version = "0.8", default-features = false, features = ["macros", "migrate", "postgres", "runtime-tokio-rustls"] }
 thiserror = "2"
 time = { version = "0.3", features = ["parsing", "formatting"] }
-tokio = { version = "1", features = ["macros", "net", "rt-multi-thread"] }
+tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "sync"] }
 tokio-tungstenite = "0.28"
 unicode-normalization = "0.1"
 url = "2"

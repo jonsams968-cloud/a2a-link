@@ -36,6 +36,16 @@ pub fn evaluate_policy(
         resource_policy_hash,
         decided_at,
     } = evaluation;
+    if request.parameters != digest_input.parameters
+        || request.operation != digest_input.operation
+        || request.resource != digest_input.resource
+        || request.task_id != digest_input.task_id
+        || request.trace_id != digest_input.trace_id
+        || request.resource_org_id != digest_input.resource_org_id
+        || request.network_id != digest_input.network_id
+    {
+        return Err(ErrorCode::CapOperationDigestMismatch);
+    }
     let digest = operation_digest(digest_input).map_err(|_| ErrorCode::PolicyDigestInputInvalid)?;
     if grant.operation_digest != digest
         || grant.task_id != request.task_id

@@ -9,3 +9,5 @@ license.workspace = true
 a2a-protocol.workspace = true
 a2a-adapter.workspace = true
 async-trait.workspace = true
+sqlx.workspace = true
+tokio.workspace = true
