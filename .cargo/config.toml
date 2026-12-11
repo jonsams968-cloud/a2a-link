@@ -7,3 +7,7 @@ linker = "scripts/zig-cc.sh"
 [target.aarch64-unknown-linux-musl]
 linker = "scripts/rust-lld.sh"
 rustflags = ["-C", "linker-flavor=ld.lld"]
+
+[env]
+CC = { value = "scripts/zig-cc.sh", relative = true }
+HOST_CC = { value = "scripts/zig-cc.sh", relative = true }

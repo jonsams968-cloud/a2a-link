@@ -1,7 +1,8 @@
 #![forbid(unsafe_code)]
 
-use a2a_protocol::SideEffect;
+use a2a_protocol::{EffectSnapshot, ErrorCode, SideEffect};
 use async_trait::async_trait;
+use std::fmt;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FenceMode {
@@ -19,32 +20,102 @@ pub struct AdapterCapabilities {
     pub side_effect: SideEffect,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum EffectQuery {
-    Committed,
+    Committed(EffectSnapshot),
     NotCommitted,
     Unknown,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct AdapterError(pub String);
+pub struct AdapterError {
+    pub code: ErrorCode,
+    pub message: String,
+}
+
+impl AdapterError {
+    pub fn new(code: ErrorCode, message: impl Into<String>) -> Self {
+        Self {
+            code,
+            message: message.into(),
+        }
+    }
+}
+
+impl fmt::Display for AdapterError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(formatter, "{:?}: {}", self.code, self.message)
+    }
+}
+
+impl std::error::Error for AdapterError {}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PrepareRequest {
+    pub resource_org_id: String,
+    pub task_id: String,
+    pub effect_id: String,
+    pub effect_idempotency_key: String,
+    pub capability_id: String,
+    pub approval_ids: Vec<String>,
+    pub fencing_token: u64,
+    pub payload: Vec<u8>,
+    pub occurred_at: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CommitRequest {
+    pub resource_org_id: String,
+    pub effect_id: String,
+    pub effect_idempotency_key: String,
+    pub fencing_token: u64,
+    pub occurred_at: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CompensateRequest {
+    pub resource_org_id: String,
+    pub task_id: String,
+    pub effect_id: String,
+    pub effect_idempotency_key: String,
+    pub compensation_of_effect_id: String,
+    pub fencing_token: u64,
+    pub payload: Vec<u8>,
+    pub occurred_at: String,
+}
 
 #[async_trait]
 pub trait DangerousAdapter: Send + Sync {
     fn capabilities(&self) -> AdapterCapabilities;
-    async fn prepare(&self, effect_id: &str, fencing_token: u64) -> Result<(), AdapterError>;
-    async fn commit(
+
+    fn fence_mode(&self) -> FenceMode {
+        self.capabilities().fence_mode
+    }
+
+    fn supports_authoritative_query(&self) -> bool {
+        self.capabilities().supports_authoritative_query
+    }
+
+    async fn prepare(&self, request: &PrepareRequest) -> Result<EffectSnapshot, AdapterError>;
+    async fn commit(&self, request: &CommitRequest) -> Result<EffectSnapshot, AdapterError>;
+    async fn query_effect(
         &self,
-        effect_id: &str,
-        idempotency_key: &str,
-        fencing_token: u64,
-        payload: &[u8],
-    ) -> Result<String, AdapterError>;
-    async fn query(&self, idempotency_key: &str) -> Result<EffectQuery, AdapterError>;
-    async fn compensate(
-        &self,
-        effect_id: &str,
-        idempotency_key: &str,
-        fencing_token: u64,
-    ) -> Result<String, AdapterError>;
+        resource_org_id: &str,
+        effect_idempotency_key: &str,
+    ) -> Result<EffectQuery, AdapterError>;
+    async fn compensate(&self, request: &CompensateRequest)
+        -> Result<EffectSnapshot, AdapterError>;
+    async fn advance_fence(&self, resource_org_id: &str) -> Result<u64, AdapterError>;
+}
+
+pub fn ensure_automatic_commit_supported(
+    capabilities: AdapterCapabilities,
+) -> Result<(), AdapterError> {
+    if capabilities.fence_mode == FenceMode::None || !capabilities.supports_authoritative_query {
+        return Err(AdapterError::new(
+            ErrorCode::CapActionDenied,
+            "automatic dangerous commit requires native fencing and authoritative query",
+        ));
+    }
+    Ok(())
 }

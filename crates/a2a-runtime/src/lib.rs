@@ -1,6 +1,9 @@
 #![forbid(unsafe_code)]
 
+mod dangerous;
 mod lightweight;
+
+pub use dangerous::{CompensationExecution, DangerousExecution, DangerousRuntime};
 
 pub use lightweight::{
     envelope_hash, lightweight_operation_digest, CallbackRule, DelegationParent,

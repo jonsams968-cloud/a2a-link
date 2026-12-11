@@ -1,0 +1,539 @@
+use a2a_adapter::{DangerousAdapter, EffectQuery};
+use a2a_adapter_postgres::LinearMemoryLedgerAdapter;
+use a2a_crypto::{operation_digest, sign_jcs};
+use a2a_identity_policy::{signature_value, verify_record, Keyring};
+use a2a_protocol::{
+    Action, ApprovalDecision, ApprovalRecord, Approver, ApproverRole, AuthnContext,
+    CapabilityGrant, CheckpointLease, CheckpointState, CompensationKind, CompensationPlan,
+    DecimalString, DecisionRequest, EffectState, EndpointRef, ErrorCode, ExecutionFence, FenceMode,
+    IdentityChain, ImpactCheckpoint, NormalizedConstraints, OperationDigestInput, RateLimit,
+    RevocationEpoch, RevocationEpochPair, RevocationProof, RevocationSubjectType, RiskClass,
+    SideEffect, Signature, SubjectStatus, TaskState, TraceBudget, Usage, DIGEST_DOMAIN,
+    SPEC_VERSION,
+};
+use a2a_runtime::{CompensationExecution, DangerousExecution, DangerousRuntime};
+use ed25519_dalek::SigningKey;
+use serde::Serialize;
+use serde_json::json;
+
+const NETWORK: &str = "019b8a10-0000-7000-8000-000000000001";
+const CONSTITUTION: &str = "sha256:constitution";
+const NOW: &str = "2026-12-11T10:00:00Z";
+const ISSUED: &str = "2026-12-11T09:55:00Z";
+const EXPIRES: &str = "2026-12-11T10:05:00Z";
+const CHALLENGE: &str = "nonce-1234567890";
+
+fn key(seed: u8) -> SigningKey {
+    SigningKey::from_bytes(&[seed; 32])
+}
+
+fn empty_signature(key_id: &str) -> Signature {
+    Signature {
+        key_id: key_id.into(),
+        algorithm: "Ed25519".into(),
+        value: String::new(),
+    }
+}
+
+fn sign_excluding<T: Serialize>(
+    record: &T,
+    excluded: &[&str],
+    key: &SigningKey,
+    key_id: &str,
+) -> Signature {
+    let mut value = serde_json::to_value(record).unwrap();
+    for field in excluded {
+        value.as_object_mut().unwrap().remove(*field);
+    }
+    signature_value(key_id, sign_jcs(key, &value).unwrap())
+}
+
+struct Bundle {
+    request: DecisionRequest,
+    digest: OperationDigestInput,
+    grant: CapabilityGrant,
+    approvals: Vec<ApprovalRecord>,
+    effect_id: String,
+    effect_key: String,
+}
+
+struct Fixture {
+    org_a: SigningKey,
+    org_b: SigningKey,
+    human_a: SigningKey,
+    human_b: SigningKey,
+    keyring: Keyring,
+}
+
+impl Fixture {
+    fn new() -> Self {
+        let org_a = key(1);
+        let org_b = key(2);
+        let human_a = key(10);
+        let human_b = key(11);
+        let mut keyring = Keyring::default();
+        keyring.insert_org_key("org-a", "org-a-root", org_a.verifying_key());
+        keyring.insert_org_key("org-b", "org-b-root", org_b.verifying_key());
+        keyring.insert_human_key("human-a", "org-a", human_a.verifying_key());
+        keyring.insert_human_key("human-b", "org-b", human_b.verifying_key());
+        Self {
+            org_a,
+            org_b,
+            human_a,
+            human_b,
+            keyring,
+        }
+    }
+
+    fn caller(&self) -> IdentityChain {
+        IdentityChain {
+            org_id: "org-a".into(),
+            principal_id: "human-a".into(),
+            harness_id: "harness-a".into(),
+            instance_id: "instance-a".into(),
+            key_epoch: 1,
+        }
+    }
+
+    fn endpoint() -> EndpointRef {
+        EndpointRef {
+            org_id: "org-b".into(),
+            harness_id: "harness-b".into(),
+            instance_id: "instance-b".into(),
+        }
+    }
+
+    fn constraints(&self, max_cost: &str) -> NormalizedConstraints {
+        NormalizedConstraints {
+            max_cost: DecimalString::new(max_cost).unwrap(),
+            currency: None,
+            max_effect_count: 2,
+            rate_limit: RateLimit {
+                count: 5,
+                window_seconds: 60,
+            },
+            data_scope: "ledger:entries".into(),
+            regions: vec!["us-east".into()],
+            max_delegation_depth: 1,
+        }
+    }
+
+    fn bundle(&self, task_id: &str, amount: &str) -> Bundle {
+        let resource = "a2a://org-b.example/ledger/entry-1";
+        let trace_id = format!("trace-{task_id}");
+        let digest = OperationDigestInput {
+            digest_domain: DIGEST_DOMAIN.into(),
+            normalization_version: "postgres-ledger/v1.0.0".into(),
+            network_id: NETWORK.into(),
+            constitution_hash: CONSTITUTION.into(),
+            trace_id: trace_id.clone(),
+            task_id: task_id.into(),
+            caller: self.caller(),
+            resource_org_id: "org-b".into(),
+            executor: Self::endpoint(),
+            resource: resource.into(),
+            operation: Action::Commit,
+            parameters: json!({"entry_id": "entry-1", "amount": amount}),
+            risk_class: RiskClass::C,
+            side_effect: SideEffect::Compensatable,
+            normalized_constraints: self.constraints("50"),
+            compensation_plan: Some(CompensationPlan {
+                plan_id: "plan-1".into(),
+                prepare_action: Some(Action::Prepare),
+                commit_action: Action::Commit,
+                compensate_action: Some(Action::Compensate),
+                compensation_kind: CompensationKind::Automatic,
+                compensation_deadline: Some("2026-12-11T11:00:00Z".into()),
+                irreversibility_notice: Some("dual approval required".into()),
+            }),
+        };
+        let digest_hash = operation_digest(&digest).unwrap();
+        let epochs = RevocationEpochPair {
+            caller_org: RevocationEpoch {
+                org_id: "org-a".into(),
+                epoch: 1,
+            },
+            resource_org: RevocationEpoch {
+                org_id: "org-b".into(),
+                epoch: 1,
+            },
+        };
+        let proof = |org: &str, signing_key: &SigningKey| {
+            let mut proof = RevocationProof {
+                record_type: "RevocationProof".into(),
+                proof_id: format!("proof-{org}-{task_id}"),
+                network_id: NETWORK.into(),
+                issuer_org_id: org.into(),
+                subject_type: if org == "org-a" {
+                    RevocationSubjectType::Principal
+                } else {
+                    RevocationSubjectType::Organization
+                },
+                subject_id: if org == "org-a" { "human-a" } else { org }.into(),
+                status: SubjectStatus::Active,
+                revocation_epoch: 1,
+                as_of: ISSUED.into(),
+                expires_at: EXPIRES.into(),
+                nonce: CHALLENGE.into(),
+                signature: empty_signature(&format!("{org}-root")),
+            };
+            proof.signature =
+                sign_excluding(&proof, &["signature"], signing_key, &format!("{org}-root"));
+            proof
+        };
+        let mut grant = CapabilityGrant {
+            record_type: "CapabilityGrant".into(),
+            spec_version: SPEC_VERSION.into(),
+            capability_id: format!("cap-{task_id}"),
+            network_id: NETWORK.into(),
+            constitution_hash: CONSTITUTION.into(),
+            issuer: Self::endpoint(),
+            audience: Self::endpoint(),
+            subject: self.caller(),
+            resource: resource.into(),
+            operation: Action::Commit,
+            risk_class: RiskClass::C,
+            side_effect: SideEffect::Compensatable,
+            constraints: self.constraints("50"),
+            task_id: task_id.into(),
+            trace_budget_hash: "sha256:budget".into(),
+            operation_digest: digest_hash.clone(),
+            approval_refs: vec![
+                format!("approval-a-{task_id}"),
+                format!("approval-b-{task_id}"),
+            ],
+            dual_control_group_id: Some("dual-control".into()),
+            revocation_epochs: epochs.clone(),
+            revocation_proofs: vec![proof("org-a", &self.org_a), proof("org-b", &self.org_b)],
+            execution_fence: Some(ExecutionFence {
+                resource_org_id: "org-b".into(),
+                resource: resource.into(),
+                fencing_token: 1,
+                fence_mode: FenceMode::NativeConditionalWrite,
+            }),
+            single_use: true,
+            nonce: format!("grant-nonce-{task_id}"),
+            not_before: ISSUED.into(),
+            expires_at: EXPIRES.into(),
+            parent_capability_id: None,
+            issuer_signature: empty_signature("org-b-root"),
+        };
+        grant.issuer_signature =
+            sign_excluding(&grant, &["issuer_signature"], &self.org_b, "org-b-root");
+        let approval = |id: &str,
+                        human: &str,
+                        org: &str,
+                        role: ApproverRole,
+                        policy_hash: &str,
+                        signing_key: &SigningKey| {
+            let mut approval = ApprovalRecord {
+                record_type: "ApprovalRecord".into(),
+                approval_id: id.into(),
+                network_id: NETWORK.into(),
+                task_id: task_id.into(),
+                approver: Approver {
+                    principal_id: human.into(),
+                    org_id: org.into(),
+                    role,
+                    authn_context: AuthnContext {
+                        issuer: format!("https://oidc.{org}.example"),
+                        subject: format!("subject-{human}"),
+                        amr: vec!["pwd".into(), "mfa".into()],
+                        assertion_hash: "sha256:assertion".into(),
+                    },
+                },
+                decision: ApprovalDecision::Approve,
+                operation_digest: digest_hash.clone(),
+                policy_hash: policy_hash.into(),
+                trace_budget_hash: "sha256:budget".into(),
+                risk_class: RiskClass::C,
+                dual_control_group_id: "dual-control".into(),
+                revocation_epochs: epochs.clone(),
+                constraints: self.constraints("50"),
+                issued_at: ISSUED.into(),
+                expires_at: EXPIRES.into(),
+                single_use_nonce: format!("nonce-{id}"),
+                human_signature: empty_signature(human),
+            };
+            approval.human_signature =
+                sign_excluding(&approval, &["human_signature"], signing_key, human);
+            approval
+        };
+        let approvals = vec![
+            approval(
+                &format!("approval-a-{task_id}"),
+                "human-a",
+                "org-a",
+                ApproverRole::ResponsibleOwner,
+                "sha256:org-a-policy",
+                &self.human_a,
+            ),
+            approval(
+                &format!("approval-b-{task_id}"),
+                "human-b",
+                "org-b",
+                ApproverRole::ResourceOwner,
+                "sha256:org-b-policy",
+                &self.human_b,
+            ),
+        ];
+        let mut budget = TraceBudget {
+            budget_hash: "sha256:budget".into(),
+            max_cost: DecimalString::new("50").unwrap(),
+            currency: None,
+            max_effect_count: 2,
+            max_affected_upper_bound: 2,
+            impact_scope: "org-b:ledger".into(),
+            root_signature: empty_signature("human-a"),
+        };
+        budget.root_signature =
+            sign_excluding(&budget, &["root_signature"], &self.human_a, "human-a");
+        let mut checkpoint = ImpactCheckpoint {
+            record_type: "ImpactCheckpoint".into(),
+            checkpoint_id: format!("checkpoint-{task_id}"),
+            network_id: NETWORK.into(),
+            resource_org_id: "org-b".into(),
+            trace_id: trace_id.clone(),
+            sequence: 1,
+            usage_before: Usage {
+                cost: DecimalString::new("0").unwrap(),
+                effect_count: 0,
+                affected_upper_bound: 0,
+            },
+            requested_delta: Usage {
+                cost: DecimalString::new(amount).unwrap(),
+                effect_count: 1,
+                affected_upper_bound: 1,
+            },
+            state: CheckpointState::Reserved,
+            lease: CheckpointLease {
+                reserved_at: ISSUED.into(),
+                expires_at: EXPIRES.into(),
+            },
+            checkpoint_signature: empty_signature("org-b-root"),
+        };
+        checkpoint.checkpoint_signature = sign_excluding(
+            &checkpoint,
+            &["checkpoint_signature"],
+            &self.org_b,
+            "org-b-root",
+        );
+        let request = DecisionRequest {
+            record_type: "DecisionRequest".into(),
+            network_id: NETWORK.into(),
+            task_id: task_id.into(),
+            trace_id,
+            requester: self.caller(),
+            resource_org_id: "org-b".into(),
+            resource: resource.into(),
+            operation: Action::Commit,
+            parameters: digest.parameters.clone(),
+            trace_budget: budget,
+            impact_checkpoint: Some(checkpoint),
+            parent_capability_id: None,
+        };
+        Bundle {
+            request,
+            digest,
+            grant,
+            approvals,
+            effect_id: format!("effect-{task_id}"),
+            effect_key: format!("idem-{task_id}"),
+        }
+    }
+
+    fn actor(&self) -> IdentityChain {
+        IdentityChain {
+            org_id: "org-b".into(),
+            principal_id: "human-b".into(),
+            harness_id: "harness-b".into(),
+            instance_id: "instance-b".into(),
+            key_epoch: 1,
+        }
+    }
+
+    fn execution<'a>(&'a self, bundle: &'a Bundle) -> DangerousExecution<'a> {
+        DangerousExecution {
+            request: &bundle.request,
+            digest_input: &bundle.digest,
+            grant: &bundle.grant,
+            approvals: &bundle.approvals,
+            keyring: &self.keyring,
+            resource_signing_key: &self.org_b,
+            resource_key_id: "org-b-root",
+            actor: self.actor(),
+            expected_revocation_challenge: CHALLENGE,
+            resource_policy_hash: "sha256:org-b-policy",
+            effect_id: &bundle.effect_id,
+            effect_idempotency_key: &bundle.effect_key,
+            fencing_token: 1,
+            now: NOW,
+        }
+    }
+
+    fn compensation<'a>(
+        &'a self,
+        bundle: &'a Bundle,
+        effect_id: &'a str,
+        key: &'a str,
+        payload: serde_json::Value,
+    ) -> CompensationExecution<'a> {
+        CompensationExecution {
+            network_id: NETWORK,
+            resource_org_id: "org-b",
+            task_id: &bundle.request.task_id,
+            effect_id,
+            effect_idempotency_key: key,
+            compensation_of_effect_id: &bundle.effect_id,
+            fencing_token: 1,
+            payload,
+            actor: self.actor(),
+            resource_signing_key: &self.org_b,
+            resource_key_id: "org-b-root",
+            now: NOW,
+        }
+    }
+}
+
+#[tokio::test]
+async fn v25_and_v04d_commit_dual_boundaries_replay_and_approval_consumption() {
+    let fixture = Fixture::new();
+    let bundle = fixture.bundle("task-a", "10.5");
+    let mut runtime = DangerousRuntime::new(LinearMemoryLedgerAdapter::new());
+    let receipt = runtime.execute(fixture.execution(&bundle)).await.unwrap();
+    assert_eq!(receipt.task_state, TaskState::Succeeded);
+    assert_eq!(
+        receipt.effect.as_ref().unwrap().state,
+        EffectState::Committed
+    );
+    verify_record(
+        &receipt,
+        &receipt.signature,
+        &["signature"],
+        &fixture.org_b.verifying_key(),
+    )
+    .unwrap();
+    let replay = runtime.execute(fixture.execution(&bundle)).await.unwrap();
+    assert_eq!(receipt, replay);
+    assert!(matches!(
+        runtime
+            .adapter()
+            .query_effect("org-b", &bundle.effect_key)
+            .await
+            .unwrap(),
+        EffectQuery::Committed(_)
+    ));
+
+    let mut other = fixture.bundle("task-other", "1");
+    other.approvals = bundle.approvals.clone();
+    assert_eq!(
+        runtime
+            .execute(fixture.execution(&other))
+            .await
+            .unwrap_err(),
+        ErrorCode::ApprovalAlreadyConsumed
+    );
+}
+
+#[tokio::test]
+async fn v25n_v05a_v05b_reject_single_approval_digest_tamper_and_budget_overflow() {
+    let fixture = Fixture::new();
+    let mut single = fixture.bundle("task-single", "1");
+    single.approvals.pop();
+    let mut runtime = DangerousRuntime::new(LinearMemoryLedgerAdapter::new());
+    assert_eq!(
+        runtime
+            .execute(fixture.execution(&single))
+            .await
+            .unwrap_err(),
+        ErrorCode::ApprovalDualControlRequired
+    );
+
+    let mut tampered = fixture.bundle("task-tampered", "1");
+    tampered.approvals[0].operation_digest = "sha256:forged-display".into();
+    tampered.approvals[0].human_signature = sign_excluding(
+        &tampered.approvals[0],
+        &["human_signature"],
+        &fixture.human_a,
+        "human-a",
+    );
+    assert_eq!(
+        runtime
+            .execute(fixture.execution(&tampered))
+            .await
+            .unwrap_err(),
+        ErrorCode::ApprovalDigestMismatch
+    );
+
+    let over_budget = fixture.bundle("task-budget", "100");
+    assert_eq!(
+        runtime
+            .execute(fixture.execution(&over_budget))
+            .await
+            .unwrap_err(),
+        ErrorCode::CapBudgetExceeded
+    );
+}
+
+#[tokio::test]
+async fn v09_compensation_is_independently_idempotent_and_failure_requires_manual_action() {
+    let fixture = Fixture::new();
+    let bundle = fixture.bundle("task-compensation", "10.5");
+    let mut runtime = DangerousRuntime::new(LinearMemoryLedgerAdapter::new());
+    runtime.execute(fixture.execution(&bundle)).await.unwrap();
+    let compensation = fixture.compensation(
+        &bundle,
+        "compensation-1",
+        "compensation-key-1",
+        json!({"reason": "cancelled"}),
+    );
+    let receipt = runtime.compensate(compensation).await.unwrap();
+    assert_eq!(receipt.task_state, TaskState::Compensated);
+    assert_eq!(
+        receipt.effect.as_ref().unwrap().compensation_of_effect_id,
+        Some(bundle.effect_id.clone())
+    );
+    let replay = runtime
+        .compensate(fixture.compensation(
+            &bundle,
+            "compensation-1",
+            "compensation-key-1",
+            json!({"reason": "cancelled"}),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(receipt, replay);
+    assert_eq!(
+        runtime
+            .compensate(fixture.compensation(
+                &bundle,
+                "compensation-1",
+                "compensation-key-1",
+                json!({"reason": "different-payload"}),
+            ))
+            .await
+            .unwrap_err(),
+        ErrorCode::RcptDuplicateEffect
+    );
+
+    runtime.adapter().set_fail_compensation(true);
+    assert_eq!(
+        runtime
+            .compensate(fixture.compensation(
+                &bundle,
+                "compensation-2",
+                "compensation-key-2",
+                json!({"reason": "unrecoverable"}),
+            ))
+            .await
+            .unwrap_err(),
+        ErrorCode::RcptCompensationFailed
+    );
+    assert_eq!(
+        runtime
+            .last_receipt(&bundle.request.task_id)
+            .unwrap()
+            .task_state,
+        TaskState::ManualRequired
+    );
+}
