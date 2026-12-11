@@ -1,0 +1,11 @@
+[package]
+name = "a2a-adapter-postgres"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+a2a-protocol.workspace = true
+a2a-adapter.workspace = true
+async-trait.workspace = true

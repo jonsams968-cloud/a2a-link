@@ -1,0 +1,426 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "package": "a2a-link",
+  "version": "0.2.1",
+  "dialect": "Draft 2020-12",
+  "usage": "Validate against this complete bundle with a $ref to a validation entrypoint. Contract fragments intentionally share the root $defs and are not standalone schemas when extracted.",
+  "validation_entrypoints": {
+    "Envelope": "#/contracts/Envelope",
+    "Identity": "#/contracts/Identity",
+    "Capability": "#/contracts/Capability",
+    "Policy": "#/contracts/Policy",
+    "ReceiptAudit": "#/contracts/ReceiptAudit",
+    "Governance": "#/contracts/Governance",
+    "HPKEAAD": "#/contracts/Envelope/$defs/HPKEAAD",
+    "RevocationProof": "#/contracts/Identity/$defs/RevocationProof",
+    "CapabilityCard": "#/contracts/Capability/$defs/CapabilityCard",
+    "CapabilityGrant": "#/contracts/Capability/$defs/CapabilityGrant",
+    "OperationDigestInput": "#/contracts/Policy/$defs/OperationDigestInput",
+    "ImpactCheckpoint": "#/contracts/Policy/$defs/ImpactCheckpoint",
+    "DecisionRequest": "#/contracts/Policy/$defs/DecisionRequest",
+    "Decision": "#/contracts/Policy/$defs/Decision",
+    "ApprovalRecord": "#/contracts/Policy/$defs/ApprovalRecord",
+    "EffectSnapshot": "#/contracts/ReceiptAudit/$defs/EffectSnapshot",
+    "TaskReceipt": "#/contracts/ReceiptAudit/$defs/TaskReceipt",
+    "StaticGenesis": "#/contracts/Governance/$defs/StaticGenesis"
+  },
+  "profiles": {
+    "A": {
+      "description": "Lightweight read-only or bounded reversible A2A path. No checkpoint, dual approval, execution fence, or online revocation proof.",
+      "risk_classes": ["A"],
+      "side_effects": ["none", "reversible"],
+      "required_controls": ["signed_envelope", "local_policy", "idempotency", "audit"],
+      "forbidden_controls": ["impact_checkpoint", "dual_control", "execution_fence", "online_revocation_proof"],
+      "max_delegation_depth": 2,
+      "max_hops": 4
+    },
+    "BC": {
+      "description": "Dangerous path restricted in M1 to a resource-owned adapter with native conditional writes and authoritative idempotency query.",
+      "risk_classes": ["B", "C"],
+      "required_controls": ["impact_checkpoint_lease", "dual_human_approval", "single_use_grant", "online_revocation_proofs", "execution_fence", "dispatch_tracking", "audit_before_commit"],
+      "offline_commit_allowed": false,
+      "max_delegation_depth": 2,
+      "max_hops": 4
+    }
+  },
+  "canonicalization": {
+    "json_profile": "I-JSON",
+    "jcs": "RFC 8785",
+    "duplicate_object_keys": "reject",
+    "non_finite_numbers": "reject",
+    "unsafe_integers": "reject outside [-9007199254740991,9007199254740991]",
+    "decimal_encoding": "DecimalString only; JSON decimal numbers are rejected",
+    "unicode": "NFC only for fields explicitly marked unicode_normalization=NFC; parameters preserve application semantics",
+    "hash_encoding": "sha256:<base64url-no-pad>",
+    "signature_coverage": "JCS of the complete object excluding signature fields",
+    "sorted_unique_arrays": ["normalized_constraints.regions", "HarnessRecord.signing_keys", "HarnessRecord.encryption_keys"]
+  },
+  "hpke": {
+    "mode": "Base",
+    "suite": "DHKEM(X25519,HKDF-SHA256)+HKDF-SHA256+ChaCha20Poly1305",
+    "info": "a2a-link/v0.2",
+    "aad": "JCS(HPKEAAD)",
+    "trust_boundary": "requester execution environment to resource organization policy/execution gateway; relays cannot read plaintext"
+  },
+  "cross_record_invariants": [
+    "A-class tasks MUST NOT require impact checkpoints, dual approvals, fencing, or online revocation proofs.",
+    "B/C-class grants MUST be single-use and carry execution_fence, approval_refs, and fresh online RevocationProof records for both organizations.",
+    "A dual_control_group_id is valid only with approvals from two distinct verified human principals in the caller and resource organizations; policy_hash values remain organization-local and need not match.",
+    "CapabilityCard is discovery-only and never authorizes execution.",
+    "ImpactCheckpoint serializes reservations only within one resource_org_id and trace_id; it is not a global anti-splitting guarantee.",
+    "operation_digest binds operation semantics; policy_hash, revocation epochs, approvals, and fencing are bound separately.",
+    "A committed effect remains committed when reconciliation is pending or disputed.",
+    "Identical idempotent delivery returns the original receipt without a new error or side effect; nonce reuse with a different message is ENV_REPLAY_DETECTED.",
+    "currency is null in M1 and max_cost/cost are abstract quota units, not money.",
+    "M1 uses static out-of-band genesis and shadow governance; dynamic onboarding and fork execution are disabled."
+  ],
+  "$defs": {
+    "UUID": {"type": "string", "format": "uuid", "pattern": "^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"},
+    "Timestamp": {"type": "string", "format": "date-time"},
+    "B64URL": {"type": "string", "pattern": "^[A-Za-z0-9_-]+$"},
+    "Hash": {"type": "string", "pattern": "^sha256:[A-Za-z0-9_-]{43}$"},
+    "DecimalString": {"type": "string", "pattern": "^-?(0|[1-9][0-9]*)(\\.[0-9]*[1-9])?$"},
+    "RiskClass": {"type": "string", "enum": ["A", "B", "C"]},
+    "SideEffect": {"type": "string", "enum": ["none", "reversible", "compensatable", "irreversible"]},
+    "Action": {"type": "string", "enum": ["resource.read", "resource.prepare", "resource.commit", "resource.compensate"]},
+    "ResourceURI": {"type": "string", "format": "uri", "pattern": "^a2a://[^*\\s]+$"},
+    "Signature": {
+      "type": "object", "additionalProperties": false,
+      "required": ["key_id", "algorithm", "value"],
+      "properties": {"key_id": {"type": "string", "minLength": 1}, "algorithm": {"const": "Ed25519"}, "value": {"$ref": "#/$defs/B64URL"}}
+    },
+    "EndpointRef": {
+      "type": "object", "additionalProperties": false,
+      "required": ["org_id", "harness_id", "instance_id"],
+      "properties": {"org_id": {"$ref": "#/$defs/UUID"}, "harness_id": {"$ref": "#/$defs/UUID"}, "instance_id": {"$ref": "#/$defs/UUID"}}
+    },
+    "IdentityChain": {
+      "type": "object", "additionalProperties": false,
+      "required": ["org_id", "principal_id", "harness_id", "instance_id", "key_epoch"],
+      "properties": {"org_id": {"$ref": "#/$defs/UUID"}, "principal_id": {"$ref": "#/$defs/UUID"}, "harness_id": {"$ref": "#/$defs/UUID"}, "instance_id": {"$ref": "#/$defs/UUID"}, "key_epoch": {"type": "integer", "minimum": 1}}
+    },
+    "PublicKey": {
+      "type": "object", "additionalProperties": false,
+      "required": ["key_id", "algorithm", "public_key", "status"],
+      "properties": {"key_id": {"type": "string", "minLength": 1}, "algorithm": {"type": "string", "enum": ["Ed25519", "X25519"]}, "public_key": {"$ref": "#/$defs/B64URL"}, "status": {"type": "string", "enum": ["active", "retired", "revoked"]}}
+    },
+    "RevocationEpoch": {
+      "type": "object", "additionalProperties": false,
+      "required": ["org_id", "epoch"],
+      "properties": {"org_id": {"$ref": "#/$defs/UUID"}, "epoch": {"type": "integer", "minimum": 1}}
+    },
+    "RevocationEpochPair": {
+      "type": "object", "additionalProperties": false,
+      "required": ["caller_org", "resource_org"],
+      "properties": {"caller_org": {"$ref": "#/$defs/RevocationEpoch"}, "resource_org": {"$ref": "#/$defs/RevocationEpoch"}}
+    },
+    "RateLimit": {
+      "type": "object", "additionalProperties": false,
+      "required": ["count", "window_seconds"],
+      "properties": {"count": {"type": "integer", "minimum": 1}, "window_seconds": {"type": "integer", "minimum": 1, "maximum": 86400}}
+    },
+    "NormalizedConstraints": {
+      "type": "object", "additionalProperties": false,
+      "required": ["max_cost", "currency", "max_effect_count", "rate_limit", "data_scope", "regions", "max_delegation_depth"],
+      "properties": {
+        "max_cost": {"$ref": "#/$defs/DecimalString"}, "currency": {"type": "null"},
+        "max_effect_count": {"type": "integer", "minimum": 1},
+        "rate_limit": {"$ref": "#/$defs/RateLimit"},
+        "data_scope": {"type": "string", "minLength": 1, "description": "Resource-side authorized data partition; distinct from trace impact_scope and inspection read_scope."},
+        "regions": {"type": "array", "uniqueItems": true, "items": {"type": "string", "minLength": 1}, "description": "Sorted lexicographically before digest computation."},
+        "max_delegation_depth": {"type": "integer", "minimum": 0, "maximum": 2}
+      }
+    },
+    "Usage": {
+      "type": "object", "additionalProperties": false,
+      "required": ["cost", "effect_count", "affected_upper_bound"],
+      "properties": {"cost": {"$ref": "#/$defs/DecimalString"}, "effect_count": {"type": "integer", "minimum": 0}, "affected_upper_bound": {"type": "integer", "minimum": 0}}
+    },
+    "CompensationPlan": {
+      "type": "object", "additionalProperties": false,
+      "required": ["plan_id", "prepare_action", "commit_action", "compensate_action", "compensation_kind", "compensation_deadline", "irreversibility_notice"],
+      "properties": {
+        "plan_id": {"$ref": "#/$defs/UUID"}, "prepare_action": {"anyOf": [{"$ref": "#/$defs/Action"}, {"type": "null"}]},
+        "commit_action": {"$ref": "#/$defs/Action"}, "compensate_action": {"anyOf": [{"$ref": "#/$defs/Action"}, {"type": "null"}]},
+        "compensation_kind": {"type": "string", "enum": ["none", "automatic", "manual"]},
+        "compensation_deadline": {"anyOf": [{"$ref": "#/$defs/Timestamp"}, {"type": "null"}]},
+        "irreversibility_notice": {"anyOf": [{"type": "string", "minLength": 1}, {"type": "null"}]}
+      }
+    },
+    "StructuredError": {
+      "type": "object", "additionalProperties": false,
+      "required": ["code", "message", "retryable", "retry_class", "retry_after_seconds", "trace_id", "details"],
+      "properties": {
+        "code": {"type": "string", "pattern": "^[A-Z][A-Z0-9_]+$"}, "message": {"type": "string"},
+        "retryable": {"type": "boolean", "description": "True only for retry_class=R."},
+        "retry_class": {"type": "string", "enum": ["R", "N", "C"]},
+        "retry_after_seconds": {"type": "integer", "minimum": 0}, "trace_id": {"$ref": "#/$defs/UUID"}, "details": {"type": "object"}
+      }
+    },
+    "CounterSignature": {
+      "type": "object", "additionalProperties": false,
+      "required": ["receipt_hash", "signer", "signature"],
+      "properties": {"receipt_hash": {"$ref": "#/$defs/Hash"}, "signer": {"$ref": "#/$defs/IdentityChain"}, "signature": {"$ref": "#/$defs/Signature"}}
+    }
+  },
+  "contracts": {
+    "Envelope": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "title": "a2a-envelope/v0.2", "type": "object", "additionalProperties": false,
+      "required": ["spec_version", "network_id", "constitution_hash", "message_id", "message_type", "trace_id", "causation_id", "parent_envelope_hash", "sender", "recipient", "issued_at", "expires_at", "deadline", "nonce", "idempotency_key", "hop", "capability_id", "payload", "critical_extensions", "signature"],
+      "properties": {
+        "spec_version": {"const": "a2a-envelope/v0.2"}, "network_id": {"$ref": "#/$defs/UUID"}, "constitution_hash": {"$ref": "#/$defs/Hash"},
+        "message_id": {"$ref": "#/$defs/UUID"},
+        "message_type": {"type": "string", "enum": ["task.offer", "task.accept", "task.reject", "task.cancel", "task.receipt", "capability.request", "capability.grant", "approval.request", "approval.result", "revocation.query", "revocation.proof", "revocation.notice", "revocation.ack", "error"]},
+        "trace_id": {"$ref": "#/$defs/UUID"}, "causation_id": {"anyOf": [{"$ref": "#/$defs/UUID"}, {"type": "null"}]}, "parent_envelope_hash": {"anyOf": [{"$ref": "#/$defs/Hash"}, {"type": "null"}]},
+        "sender": {"$ref": "#/$defs/IdentityChain"}, "recipient": {"$ref": "#/$defs/EndpointRef"},
+        "issued_at": {"$ref": "#/$defs/Timestamp"}, "expires_at": {"$ref": "#/$defs/Timestamp"}, "deadline": {"$ref": "#/$defs/Timestamp"},
+        "nonce": {"$ref": "#/$defs/B64URL"}, "idempotency_key": {"type": "string", "minLength": 1, "maxLength": 128},
+        "hop": {"type": "object", "additionalProperties": false, "required": ["remaining", "path_hash"], "properties": {"remaining": {"type": "integer", "minimum": 0, "maximum": 4}, "path_hash": {"type": "array", "maxItems": 4, "items": {"$ref": "#/$defs/Hash"}}}},
+        "capability_id": {"anyOf": [{"$ref": "#/$defs/UUID"}, {"type": "null"}]},
+        "payload": {
+          "type": "object", "additionalProperties": false,
+          "required": ["media_type", "encryption", "ciphertext", "plaintext_hash"],
+          "properties": {
+            "media_type": {"const": "application/json"},
+            "encryption": {"type": "object", "additionalProperties": false, "required": ["algorithm", "suite", "recipient_key_id", "encapsulated_key", "aad_hash"], "properties": {"algorithm": {"const": "HPKE"}, "suite": {"const": "DHKEM_X25519_HKDF_SHA256_HKDF_SHA256_CHACHA20_POLY1305"}, "recipient_key_id": {"type": "string"}, "encapsulated_key": {"$ref": "#/$defs/B64URL"}, "aad_hash": {"$ref": "#/$defs/Hash"}}},
+            "ciphertext": {"$ref": "#/$defs/B64URL"}, "plaintext_hash": {"$ref": "#/$defs/Hash"}
+          }
+        },
+        "critical_extensions": {"type": "array", "uniqueItems": true, "items": {"type": "string"}}, "signature": {"$ref": "#/$defs/Signature"}
+      },
+      "$defs": {
+        "HPKEAAD": {
+          "type": "object", "additionalProperties": false,
+          "required": ["aad_domain", "network_id", "constitution_hash", "message_id", "sender", "recipient", "plaintext_hash"],
+          "properties": {"aad_domain": {"const": "a2a-hpke-aad/v0.2"}, "network_id": {"$ref": "#/$defs/UUID"}, "constitution_hash": {"$ref": "#/$defs/Hash"}, "message_id": {"$ref": "#/$defs/UUID"}, "sender": {"$ref": "#/$defs/IdentityChain"}, "recipient": {"$ref": "#/$defs/EndpointRef"}, "plaintext_hash": {"$ref": "#/$defs/Hash"}}
+        }
+      }
+    },
+    "Identity": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "title": "a2a-identity/v0.2",
+      "oneOf": [{"$ref": "#/contracts/Identity/$defs/PrincipalRecord"}, {"$ref": "#/contracts/Identity/$defs/HarnessRecord"}, {"$ref": "#/contracts/Identity/$defs/InstanceLease"}, {"$ref": "#/contracts/Identity/$defs/KeyRotation"}, {"$ref": "#/contracts/Identity/$defs/RevocationRecord"}, {"$ref": "#/contracts/Identity/$defs/RevocationProof"}],
+      "$defs": {
+        "PrincipalRecord": {
+          "type": "object", "additionalProperties": false,
+          "required": ["record_type", "principal_id", "principal_type", "org_id", "authn", "status", "valid_from", "org_attestation"],
+          "properties": {"record_type": {"const": "PrincipalRecord"}, "principal_id": {"$ref": "#/$defs/UUID"}, "principal_type": {"const": "human"}, "org_id": {"$ref": "#/$defs/UUID"}, "authn": {"type": "object", "additionalProperties": false, "required": ["issuer", "subject"], "properties": {"issuer": {"type": "string", "format": "uri"}, "subject": {"type": "string", "minLength": 1}}}, "status": {"type": "string", "enum": ["active", "suspended", "revoked"]}, "valid_from": {"$ref": "#/$defs/Timestamp"}, "org_attestation": {"$ref": "#/$defs/Signature"}}
+        },
+        "HarnessRecord": {
+          "type": "object", "additionalProperties": false,
+          "required": ["record_type", "harness_id", "owner_principal_id", "org_id", "signing_keys", "encryption_keys", "key_epoch", "valid_from", "owner_attestation", "record_signature"],
+          "properties": {
+            "record_type": {"const": "HarnessRecord"}, "harness_id": {"$ref": "#/$defs/UUID"}, "owner_principal_id": {"$ref": "#/$defs/UUID"}, "org_id": {"$ref": "#/$defs/UUID"},
+            "signing_keys": {"type": "array", "minItems": 1, "uniqueItems": true, "items": {"$ref": "#/$defs/PublicKey"}, "description": "Sorted by key_id before statement hashing."},
+            "encryption_keys": {"type": "array", "minItems": 1, "uniqueItems": true, "items": {"$ref": "#/$defs/PublicKey"}, "description": "Sorted by key_id before statement hashing."},
+            "key_epoch": {"type": "integer", "minimum": 1}, "valid_from": {"$ref": "#/$defs/Timestamp"},
+            "owner_attestation": {"type": "object", "additionalProperties": false, "required": ["signer_type", "signer_id", "oidc_issuer", "oidc_subject", "statement_hash", "signature"], "properties": {"signer_type": {"type": "string", "enum": ["human", "organization_identity_broker"]}, "signer_id": {"type": "string"}, "oidc_issuer": {"anyOf": [{"type": "string", "format": "uri"}, {"type": "null"}]}, "oidc_subject": {"anyOf": [{"type": "string"}, {"type": "null"}]}, "statement_hash": {"$ref": "#/$defs/Hash"}, "signature": {"$ref": "#/$defs/Signature"}}},
+            "record_signature": {"anyOf": [{"$ref": "#/$defs/Signature"}, {"type": "null"}], "description": "Integrity only; never proves ownership."}
+          }
+        },
+        "InstanceLease": {
+          "type": "object", "additionalProperties": false,
+          "required": ["record_type", "instance_id", "harness_id", "device_public_key_hash", "instance_public_key", "issued_at", "expires_at", "lease_epoch", "harness_signature"],
+          "properties": {"record_type": {"const": "InstanceLease"}, "instance_id": {"$ref": "#/$defs/UUID"}, "harness_id": {"$ref": "#/$defs/UUID"}, "device_public_key_hash": {"$ref": "#/$defs/Hash"}, "instance_public_key": {"$ref": "#/$defs/PublicKey"}, "issued_at": {"$ref": "#/$defs/Timestamp"}, "expires_at": {"$ref": "#/$defs/Timestamp"}, "lease_epoch": {"type": "integer", "minimum": 1}, "harness_signature": {"$ref": "#/$defs/Signature"}}
+        },
+        "KeyRotation": {
+          "type": "object", "additionalProperties": false,
+          "required": ["record_type", "harness_id", "old_key_id", "new_key", "new_epoch", "valid_from", "reason", "old_key_signature", "new_key_signature", "recovery_attestations"],
+          "properties": {"record_type": {"const": "KeyRotation"}, "harness_id": {"$ref": "#/$defs/UUID"}, "old_key_id": {"type": "string"}, "new_key": {"$ref": "#/$defs/PublicKey"}, "new_epoch": {"type": "integer", "minimum": 2}, "valid_from": {"$ref": "#/$defs/Timestamp"}, "reason": {"type": "string", "enum": ["routine", "suspected_compromise", "recovery"]}, "old_key_signature": {"anyOf": [{"$ref": "#/$defs/Signature"}, {"type": "null"}]}, "new_key_signature": {"$ref": "#/$defs/Signature"}, "recovery_attestations": {"type": "array", "items": {"$ref": "#/$defs/Signature"}}}
+        },
+        "RevocationRecord": {
+          "type": "object", "additionalProperties": false,
+          "required": ["record_type", "revocation_id", "network_id", "issuer_org_id", "subject_type", "subject_id", "scope", "mode", "reason_code", "evidence_hashes", "effective_at", "expires_at", "revocation_epoch", "appeal_id", "signatures"],
+          "properties": {"record_type": {"const": "RevocationRecord"}, "revocation_id": {"$ref": "#/$defs/UUID"}, "network_id": {"$ref": "#/$defs/UUID"}, "issuer_org_id": {"$ref": "#/$defs/UUID"}, "subject_type": {"type": "string", "enum": ["principal", "harness", "instance", "key", "capability", "task", "organization"]}, "subject_id": {"type": "string"}, "scope": {"type": "string", "enum": ["local_org", "federation", "network"]}, "mode": {"type": "string", "enum": ["quarantine", "suspend", "revoke"]}, "reason_code": {"type": "string", "enum": ["key_compromise", "policy_violation", "human_request", "safety_emergency"]}, "evidence_hashes": {"type": "array", "minItems": 1, "items": {"$ref": "#/$defs/Hash"}}, "effective_at": {"$ref": "#/$defs/Timestamp"}, "expires_at": {"anyOf": [{"$ref": "#/$defs/Timestamp"}, {"type": "null"}]}, "revocation_epoch": {"type": "integer", "minimum": 1}, "appeal_id": {"anyOf": [{"$ref": "#/$defs/UUID"}, {"type": "null"}]}, "signatures": {"type": "array", "minItems": 1, "items": {"$ref": "#/$defs/Signature"}}}
+        },
+        "RevocationProof": {
+          "type": "object", "additionalProperties": false,
+          "required": ["record_type", "proof_id", "network_id", "issuer_org_id", "subject_type", "subject_id", "status", "revocation_epoch", "as_of", "expires_at", "nonce", "signature"],
+          "properties": {"record_type": {"const": "RevocationProof"}, "proof_id": {"$ref": "#/$defs/UUID"}, "network_id": {"$ref": "#/$defs/UUID"}, "issuer_org_id": {"$ref": "#/$defs/UUID"}, "subject_type": {"type": "string", "enum": ["principal", "harness", "instance", "key", "capability", "task", "organization"]}, "subject_id": {"type": "string"}, "status": {"type": "string", "enum": ["active", "suspended", "revoked"]}, "revocation_epoch": {"type": "integer", "minimum": 1}, "as_of": {"$ref": "#/$defs/Timestamp"}, "expires_at": {"$ref": "#/$defs/Timestamp"}, "nonce": {"$ref": "#/$defs/B64URL", "description": "Echoes the online query nonce to prevent replay."}, "signature": {"$ref": "#/$defs/Signature"}}
+        }
+      }
+    },
+    "Capability": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "title": "a2a-capability/v0.2",
+      "oneOf": [{"$ref": "#/contracts/Capability/$defs/CapabilityCard"}, {"$ref": "#/contracts/Capability/$defs/CapabilityGrant"}],
+      "$defs": {
+        "CapabilityCard": {
+          "type": "object", "additionalProperties": false,
+          "required": ["record_type", "card_id", "network_id", "provider", "resource", "actions", "input_schema_hash", "output_schema_hash", "risk_class", "side_effect", "supports_prepare", "supports_compensation", "requires_human_approval", "fence_mode", "supports_authoritative_query", "endpoint", "lease", "provider_key_id", "card_signature"],
+          "properties": {
+            "record_type": {"const": "CapabilityCard"}, "card_id": {"$ref": "#/$defs/UUID"}, "network_id": {"$ref": "#/$defs/UUID"}, "provider": {"$ref": "#/$defs/EndpointRef"}, "resource": {"$ref": "#/$defs/ResourceURI"},
+            "actions": {"type": "array", "minItems": 1, "uniqueItems": true, "items": {"$ref": "#/$defs/Action"}}, "input_schema_hash": {"$ref": "#/$defs/Hash"}, "output_schema_hash": {"$ref": "#/$defs/Hash"},
+            "risk_class": {"$ref": "#/$defs/RiskClass"}, "side_effect": {"$ref": "#/$defs/SideEffect"}, "supports_prepare": {"type": "boolean"}, "supports_compensation": {"type": "boolean"}, "requires_human_approval": {"type": "boolean"},
+            "fence_mode": {"type": "string", "enum": ["native_conditional_write", "exclusive_gateway", "none"]}, "supports_authoritative_query": {"type": "boolean"},
+            "endpoint": {"type": "string", "format": "uri", "pattern": "^https://"},
+            "lease": {"type": "object", "additionalProperties": false, "required": ["issued_at", "expires_at", "lease_epoch"], "properties": {"issued_at": {"$ref": "#/$defs/Timestamp"}, "expires_at": {"$ref": "#/$defs/Timestamp"}, "lease_epoch": {"type": "integer", "minimum": 1}}},
+            "provider_key_id": {"type": "string"}, "card_signature": {"$ref": "#/$defs/Signature"}
+          }
+        },
+        "CapabilityGrant": {
+          "type": "object", "additionalProperties": false,
+          "required": ["record_type", "spec_version", "capability_id", "network_id", "constitution_hash", "issuer", "audience", "subject", "resource", "operation", "risk_class", "side_effect", "constraints", "task_id", "trace_budget_hash", "operation_digest", "approval_refs", "dual_control_group_id", "revocation_epochs", "revocation_proofs", "execution_fence", "single_use", "nonce", "not_before", "expires_at", "parent_capability_id", "issuer_signature"],
+          "properties": {
+            "record_type": {"const": "CapabilityGrant"}, "spec_version": {"const": "a2a-capability/v0.2"}, "capability_id": {"$ref": "#/$defs/UUID"}, "network_id": {"$ref": "#/$defs/UUID"}, "constitution_hash": {"$ref": "#/$defs/Hash"},
+            "issuer": {"$ref": "#/$defs/EndpointRef"}, "audience": {"$ref": "#/$defs/EndpointRef"}, "subject": {"$ref": "#/$defs/IdentityChain"},
+            "resource": {"$ref": "#/$defs/ResourceURI"}, "operation": {"$ref": "#/$defs/Action"}, "risk_class": {"$ref": "#/$defs/RiskClass"}, "side_effect": {"$ref": "#/$defs/SideEffect"}, "constraints": {"$ref": "#/$defs/NormalizedConstraints"},
+            "task_id": {"$ref": "#/$defs/UUID"}, "trace_budget_hash": {"$ref": "#/$defs/Hash"}, "operation_digest": {"$ref": "#/$defs/Hash"},
+            "approval_refs": {"type": "array", "uniqueItems": true, "items": {"$ref": "#/$defs/UUID"}}, "dual_control_group_id": {"anyOf": [{"$ref": "#/$defs/UUID"}, {"type": "null"}]},
+            "revocation_epochs": {"$ref": "#/$defs/RevocationEpochPair"},
+            "revocation_proofs": {"type": "array", "items": {"$ref": "#/contracts/Identity/$defs/RevocationProof"}},
+            "execution_fence": {
+              "anyOf": [{"type": "null"}, {"type": "object", "additionalProperties": false, "required": ["resource_org_id", "resource", "fencing_token", "fence_mode"], "properties": {"resource_org_id": {"$ref": "#/$defs/UUID"}, "resource": {"$ref": "#/$defs/ResourceURI"}, "fencing_token": {"type": "integer", "minimum": 1}, "fence_mode": {"type": "string", "enum": ["native_conditional_write", "exclusive_gateway"]}}}]
+            },
+            "single_use": {"type": "boolean"}, "nonce": {"$ref": "#/$defs/B64URL"}, "not_before": {"$ref": "#/$defs/Timestamp"}, "expires_at": {"$ref": "#/$defs/Timestamp"}, "parent_capability_id": {"anyOf": [{"$ref": "#/$defs/UUID"}, {"type": "null"}]}, "issuer_signature": {"$ref": "#/$defs/Signature"}
+          },
+          "allOf": [
+            {"if": {"properties": {"risk_class": {"const": "A"}}, "required": ["risk_class"]}, "then": {"properties": {"side_effect": {"enum": ["none", "reversible"]}, "approval_refs": {"maxItems": 0}, "dual_control_group_id": {"type": "null"}, "revocation_proofs": {"maxItems": 0}, "execution_fence": {"type": "null"}}}},
+            {"if": {"properties": {"risk_class": {"enum": ["B", "C"]}}, "required": ["risk_class"]}, "then": {"required": ["execution_fence"], "properties": {"single_use": {"const": true}, "approval_refs": {"minItems": 2}, "dual_control_group_id": {"$ref": "#/$defs/UUID"}, "revocation_proofs": {"minItems": 2}, "execution_fence": {"type": "object"}}}}
+          ]
+        }
+      }
+    },
+    "Policy": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "title": "a2a-policy/v0.2",
+      "oneOf": [{"$ref": "#/contracts/Policy/$defs/OperationDigestInput"}, {"$ref": "#/contracts/Policy/$defs/ImpactCheckpoint"}, {"$ref": "#/contracts/Policy/$defs/DecisionRequest"}, {"$ref": "#/contracts/Policy/$defs/Decision"}, {"$ref": "#/contracts/Policy/$defs/ApprovalRecord"}, {"$ref": "#/contracts/Policy/$defs/PolicyBundle"}],
+      "$defs": {
+        "OperationDigestInput": {
+          "type": "object", "additionalProperties": false,
+          "required": ["digest_domain", "network_id", "constitution_hash", "trace_id", "task_id", "caller", "resource_org_id", "executor", "resource", "operation", "parameters", "risk_class", "side_effect", "normalized_constraints", "compensation_plan", "normalization_version"],
+          "properties": {
+            "digest_domain": {"const": "a2a-operation-digest/v0.2"}, "network_id": {"$ref": "#/$defs/UUID"}, "constitution_hash": {"$ref": "#/$defs/Hash"}, "trace_id": {"$ref": "#/$defs/UUID"}, "task_id": {"$ref": "#/$defs/UUID"},
+            "caller": {"$ref": "#/$defs/IdentityChain"}, "resource_org_id": {"$ref": "#/$defs/UUID"}, "executor": {"$ref": "#/$defs/EndpointRef"}, "resource": {"$ref": "#/$defs/ResourceURI"}, "operation": {"$ref": "#/$defs/Action"},
+            "parameters": {"description": "I-JSON value; duplicate keys, unsafe numbers, and non-I-JSON values are rejected before JCS."},
+            "risk_class": {"$ref": "#/$defs/RiskClass"}, "side_effect": {"$ref": "#/$defs/SideEffect"}, "normalized_constraints": {"$ref": "#/$defs/NormalizedConstraints"},
+            "compensation_plan": {"anyOf": [{"$ref": "#/$defs/CompensationPlan"}, {"type": "null"}]},
+            "normalization_version": {"type": "string", "minLength": 1, "description": "Versioned operation schema and resource-specific normalization rules."}
+          }
+        },
+        "TraceBudget": {
+          "type": "object", "additionalProperties": false,
+          "required": ["budget_hash", "max_cost", "currency", "max_effect_count", "max_affected_upper_bound", "impact_scope", "root_signature"],
+          "properties": {"budget_hash": {"$ref": "#/$defs/Hash"}, "max_cost": {"$ref": "#/$defs/DecimalString"}, "currency": {"type": "null"}, "max_effect_count": {"type": "integer", "minimum": 1}, "max_affected_upper_bound": {"type": "integer", "minimum": 1}, "impact_scope": {"type": "string", "minLength": 1, "description": "Root-declared aggregate business impact partition; not data_scope or read_scope."}, "root_signature": {"$ref": "#/$defs/Signature"}}
+        },
+        "ImpactCheckpoint": {
+          "type": "object", "additionalProperties": false,
+          "required": ["record_type", "checkpoint_id", "network_id", "resource_org_id", "trace_id", "sequence", "usage_before", "requested_delta", "state", "lease", "checkpoint_signature"],
+          "properties": {
+            "record_type": {"const": "ImpactCheckpoint"}, "checkpoint_id": {"$ref": "#/$defs/UUID"}, "network_id": {"$ref": "#/$defs/UUID"}, "resource_org_id": {"$ref": "#/$defs/UUID"}, "trace_id": {"$ref": "#/$defs/UUID"}, "sequence": {"type": "integer", "minimum": 1},
+            "usage_before": {"$ref": "#/$defs/Usage"}, "requested_delta": {"$ref": "#/$defs/Usage"}, "state": {"type": "string", "enum": ["reserved", "committed", "released", "expired"]},
+            "lease": {"type": "object", "additionalProperties": false, "required": ["reserved_at", "expires_at"], "properties": {"reserved_at": {"$ref": "#/$defs/Timestamp"}, "expires_at": {"$ref": "#/$defs/Timestamp"}}},
+            "checkpoint_signature": {"$ref": "#/$defs/Signature"}
+          },
+          "description": "Single-resource-organization lease reservation. Crash recovery releases or reconciles the reservation after lease expiry; never treats it as a global cross-organization lock."
+        },
+        "DecisionRequest": {
+          "type": "object", "additionalProperties": false,
+          "required": ["record_type", "network_id", "task_id", "trace_id", "requester", "resource_org_id", "resource", "operation", "parameters", "trace_budget", "impact_checkpoint", "parent_capability_id"],
+          "properties": {"record_type": {"const": "DecisionRequest"}, "network_id": {"$ref": "#/$defs/UUID"}, "task_id": {"$ref": "#/$defs/UUID"}, "trace_id": {"$ref": "#/$defs/UUID"}, "requester": {"$ref": "#/$defs/IdentityChain"}, "resource_org_id": {"$ref": "#/$defs/UUID"}, "resource": {"$ref": "#/$defs/ResourceURI"}, "operation": {"$ref": "#/$defs/Action"}, "parameters": {}, "trace_budget": {"$ref": "#/contracts/Policy/$defs/TraceBudget"}, "impact_checkpoint": {"anyOf": [{"$ref": "#/contracts/Policy/$defs/ImpactCheckpoint"}, {"type": "null"}]}, "parent_capability_id": {"anyOf": [{"$ref": "#/$defs/UUID"}, {"type": "null"}]}}
+        },
+        "Decision": {
+          "type": "object", "additionalProperties": false,
+          "required": ["record_type", "decision_id", "decision", "risk_class", "aggregate_risk_class", "policy_hash", "operation_digest", "trace_budget_hash", "checkpoint_id", "usage_after", "constraints", "reason_codes", "decided_at", "resource_org_signature"],
+          "properties": {"record_type": {"const": "Decision"}, "decision_id": {"$ref": "#/$defs/UUID"}, "decision": {"type": "string", "enum": ["allow", "deny", "require_approval"]}, "risk_class": {"$ref": "#/$defs/RiskClass"}, "aggregate_risk_class": {"$ref": "#/$defs/RiskClass"}, "policy_hash": {"$ref": "#/$defs/Hash"}, "operation_digest": {"$ref": "#/$defs/Hash"}, "trace_budget_hash": {"$ref": "#/$defs/Hash"}, "checkpoint_id": {"anyOf": [{"$ref": "#/$defs/UUID"}, {"type": "null"}]}, "usage_after": {"anyOf": [{"$ref": "#/$defs/Usage"}, {"type": "null"}]}, "constraints": {"$ref": "#/$defs/NormalizedConstraints"}, "reason_codes": {"type": "array", "uniqueItems": true, "items": {"type": "string"}}, "decided_at": {"$ref": "#/$defs/Timestamp"}, "resource_org_signature": {"$ref": "#/$defs/Signature"}}
+        },
+        "ApprovalRecord": {
+          "type": "object", "additionalProperties": false,
+          "required": ["record_type", "approval_id", "network_id", "task_id", "approver", "decision", "operation_digest", "policy_hash", "trace_budget_hash", "risk_class", "dual_control_group_id", "revocation_epochs", "constraints", "issued_at", "expires_at", "single_use_nonce", "human_signature"],
+          "properties": {
+            "record_type": {"const": "ApprovalRecord"}, "approval_id": {"$ref": "#/$defs/UUID"}, "network_id": {"$ref": "#/$defs/UUID"}, "task_id": {"$ref": "#/$defs/UUID"},
+            "approver": {"type": "object", "additionalProperties": false, "required": ["principal_id", "org_id", "role", "authn_context"], "properties": {"principal_id": {"$ref": "#/$defs/UUID"}, "org_id": {"$ref": "#/$defs/UUID"}, "role": {"type": "string", "enum": ["responsible_owner", "resource_owner", "security_officer"]}, "authn_context": {"type": "object", "additionalProperties": false, "required": ["issuer", "subject", "amr", "assertion_hash"], "properties": {"issuer": {"type": "string", "format": "uri"}, "subject": {"type": "string"}, "amr": {"type": "array", "contains": {"const": "mfa"}, "items": {"type": "string"}}, "assertion_hash": {"$ref": "#/$defs/Hash"}}}}},
+            "decision": {"type": "string", "enum": ["approve", "deny"]}, "operation_digest": {"$ref": "#/$defs/Hash"}, "policy_hash": {"$ref": "#/$defs/Hash"}, "trace_budget_hash": {"$ref": "#/$defs/Hash"}, "risk_class": {"$ref": "#/$defs/RiskClass"},
+            "dual_control_group_id": {"$ref": "#/$defs/UUID"}, "revocation_epochs": {"$ref": "#/$defs/RevocationEpochPair"}, "constraints": {"$ref": "#/$defs/NormalizedConstraints"},
+            "issued_at": {"$ref": "#/$defs/Timestamp"}, "expires_at": {"$ref": "#/$defs/Timestamp"}, "single_use_nonce": {"$ref": "#/$defs/B64URL"}, "human_signature": {"$ref": "#/$defs/Signature"}
+          }
+        },
+        "PolicyBundle": {
+          "type": "object", "additionalProperties": false,
+          "required": ["record_type", "policy_id", "network_id", "org_id", "version", "policy_hash", "base_version", "rules", "effective_at", "expires_at", "rollback_to", "signatures"],
+          "properties": {"record_type": {"const": "PolicyBundle"}, "policy_id": {"$ref": "#/$defs/UUID"}, "network_id": {"$ref": "#/$defs/UUID"}, "org_id": {"$ref": "#/$defs/UUID"}, "version": {"type": "string"}, "policy_hash": {"$ref": "#/$defs/Hash"}, "base_version": {"anyOf": [{"type": "string"}, {"type": "null"}]}, "rules": {"type": "array", "items": {"type": "object", "additionalProperties": false, "required": ["rule_id", "match", "decision", "risk_class"], "properties": {"rule_id": {"type": "string"}, "match": {"type": "object"}, "decision": {"type": "string", "enum": ["allow", "deny", "require_approval"]}, "risk_class": {"$ref": "#/$defs/RiskClass"}}}}, "effective_at": {"$ref": "#/$defs/Timestamp"}, "expires_at": {"anyOf": [{"$ref": "#/$defs/Timestamp"}, {"type": "null"}]}, "rollback_to": {"anyOf": [{"$ref": "#/$defs/Hash"}, {"type": "null"}]}, "signatures": {"type": "array", "minItems": 1, "items": {"$ref": "#/$defs/Signature"}}}
+        }
+      }
+    },
+    "ReceiptAudit": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "title": "a2a-receipt/v0.2",
+      "oneOf": [{"$ref": "#/contracts/ReceiptAudit/$defs/EffectSnapshot"}, {"$ref": "#/contracts/ReceiptAudit/$defs/TaskReceipt"}, {"$ref": "#/contracts/ReceiptAudit/$defs/AuditEvent"}],
+      "$defs": {
+        "EffectSnapshot": {
+          "type": "object", "additionalProperties": false,
+          "required": ["effect_id", "effect_idempotency_key", "state", "dispatch_state", "fencing_token", "external_reference", "attempt", "compensation_of_effect_id", "committed_at"],
+          "properties": {
+            "effect_id": {"$ref": "#/$defs/UUID"}, "effect_idempotency_key": {"type": "string", "minLength": 1},
+            "state": {"type": "string", "enum": ["prepared", "commit_intent", "commit_unknown", "not_committed", "committed", "compensating", "compensated", "compensation_failed", "manual_required", "cancelled"]},
+            "dispatch_state": {"type": "string", "enum": ["not_dispatched", "dispatched", "unknown"]}, "fencing_token": {"anyOf": [{"type": "integer", "minimum": 1}, {"type": "null"}]},
+            "external_reference": {"anyOf": [{"type": "string"}, {"type": "null"}]}, "attempt": {"type": "integer", "minimum": 1}, "compensation_of_effect_id": {"anyOf": [{"$ref": "#/$defs/UUID"}, {"type": "null"}]}, "committed_at": {"anyOf": [{"$ref": "#/$defs/Timestamp"}, {"type": "null"}]}
+          }
+        },
+        "TaskReceipt": {
+          "type": "object", "additionalProperties": false,
+          "required": ["record_type", "receipt_id", "network_id", "task_id", "sequence", "previous_receipt_hash", "task_state", "actor", "occurred_at", "result_hash", "error", "effect", "reconciliation_state", "evidence_hashes", "counter_signature", "signature"],
+          "properties": {
+            "record_type": {"const": "TaskReceipt"}, "receipt_id": {"$ref": "#/$defs/UUID"}, "network_id": {"$ref": "#/$defs/UUID"}, "task_id": {"$ref": "#/$defs/UUID"}, "sequence": {"type": "integer", "minimum": 1}, "previous_receipt_hash": {"anyOf": [{"$ref": "#/$defs/Hash"}, {"type": "null"}]},
+            "task_state": {"type": "string", "enum": ["offered", "accepted", "rejected", "waiting_approval", "prepared", "running", "succeeded", "failed", "cancelled", "expired", "compensating", "compensated", "manual_required"]},
+            "actor": {"$ref": "#/$defs/IdentityChain"}, "occurred_at": {"$ref": "#/$defs/Timestamp"}, "result_hash": {"anyOf": [{"$ref": "#/$defs/Hash"}, {"type": "null"}]}, "error": {"anyOf": [{"$ref": "#/$defs/StructuredError"}, {"type": "null"}]}, "effect": {"anyOf": [{"$ref": "#/contracts/ReceiptAudit/$defs/EffectSnapshot"}, {"type": "null"}]},
+            "reconciliation_state": {"type": "string", "enum": ["not_applicable", "pending", "confirmed", "disputed"]}, "evidence_hashes": {"type": "array", "items": {"$ref": "#/$defs/Hash"}}, "counter_signature": {"anyOf": [{"$ref": "#/$defs/CounterSignature"}, {"type": "null"}]}, "signature": {"$ref": "#/$defs/Signature"}
+          }
+        },
+        "AuditEvent": {
+          "type": "object", "additionalProperties": false,
+          "required": ["record_type", "catalog_version", "event_id", "network_id", "trace_id", "task_id", "event_name", "actor", "occurred_at", "event_payload_hash", "previous_event_hash", "retention_class", "signature"],
+          "properties": {"record_type": {"const": "AuditEvent"}, "catalog_version": {"const": "a2a-audit/v0.2"}, "event_id": {"$ref": "#/$defs/UUID"}, "network_id": {"$ref": "#/$defs/UUID"}, "trace_id": {"$ref": "#/$defs/UUID"}, "task_id": {"anyOf": [{"$ref": "#/$defs/UUID"}, {"type": "null"}]}, "event_name": {"type": "string", "pattern": "^[a-z][a-z0-9_]*\\.[a-z][a-z0-9_]*$"}, "actor": {"$ref": "#/$defs/IdentityChain"}, "occurred_at": {"$ref": "#/$defs/Timestamp"}, "event_payload_hash": {"$ref": "#/$defs/Hash"}, "previous_event_hash": {"anyOf": [{"$ref": "#/$defs/Hash"}, {"type": "null"}]}, "retention_class": {"type": "string", "enum": ["short", "standard", "legal_hold"]}, "signature": {"$ref": "#/$defs/Signature"}}
+        }
+      }
+    },
+    "Governance": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "title": "a2a-governance/v0.2",
+      "oneOf": [{"$ref": "#/contracts/Governance/$defs/StaticGenesis"}, {"$ref": "#/contracts/Governance/$defs/Constitution"}, {"$ref": "#/contracts/Governance/$defs/TrustBundle"}, {"$ref": "#/contracts/Governance/$defs/EmergencyAction"}, {"$ref": "#/contracts/Governance/$defs/InspectionReport"}, {"$ref": "#/contracts/Governance/$defs/MainNetworkResolution"}],
+      "$defs": {
+        "OIDCProvider": {
+          "type": "object", "additionalProperties": false,
+          "required": ["issuer", "jwks_uri", "audience"],
+          "properties": {"issuer": {"type": "string", "format": "uri"}, "jwks_uri": {"type": "string", "format": "uri", "pattern": "^https://"}, "audience": {"type": "string", "minLength": 1}}
+        },
+        "OrganizationRoot": {
+          "type": "object", "additionalProperties": false,
+          "required": ["org_id", "root_keys", "security_officer_principal_ids", "oidc"],
+          "properties": {"org_id": {"$ref": "#/$defs/UUID"}, "root_keys": {"type": "array", "minItems": 1, "items": {"$ref": "#/$defs/PublicKey"}}, "security_officer_principal_ids": {"type": "array", "minItems": 1, "uniqueItems": true, "items": {"$ref": "#/$defs/UUID"}}, "oidc": {"$ref": "#/contracts/Governance/$defs/OIDCProvider"}}
+        },
+        "StaticGenesis": {
+          "type": "object", "additionalProperties": false,
+          "required": ["record_type", "network_id", "constitution_hash", "created_at", "governance_mode", "organizations", "bootstrap_fingerprints", "genesis_signatures"],
+          "properties": {"record_type": {"const": "StaticGenesis"}, "network_id": {"$ref": "#/$defs/UUID"}, "constitution_hash": {"$ref": "#/$defs/Hash"}, "created_at": {"$ref": "#/$defs/Timestamp"}, "governance_mode": {"const": "static_federation_shadow_governance"}, "organizations": {"type": "array", "minItems": 2, "items": {"$ref": "#/contracts/Governance/$defs/OrganizationRoot"}}, "bootstrap_fingerprints": {"type": "array", "minItems": 2, "items": {"$ref": "#/$defs/Hash"}, "description": "Out-of-band verified root fingerprints; no self-bootstrapping trust."}, "genesis_signatures": {"type": "array", "minItems": 2, "items": {"$ref": "#/$defs/Signature"}}}
+        },
+        "Constitution": {
+          "type": "object", "additionalProperties": false,
+          "required": ["record_type", "network_id", "version", "constitution_hash", "human_weight", "agent_weight", "decision_model", "quorum", "approval_threshold", "safety_floor_hash", "effective_at", "signatures"],
+          "properties": {"record_type": {"const": "Constitution"}, "network_id": {"$ref": "#/$defs/UUID"}, "version": {"type": "string"}, "constitution_hash": {"$ref": "#/$defs/Hash"}, "human_weight": {"const": 70}, "agent_weight": {"const": 30}, "decision_model": {"const": "bicameral_independent_quorum_not_weighted_sum"}, "quorum": {"type": "object", "additionalProperties": false, "required": ["human", "agent"], "properties": {"human": {"type": "string"}, "agent": {"type": "string"}}}, "approval_threshold": {"type": "object", "additionalProperties": false, "required": ["normal", "critical"], "properties": {"normal": {"type": "string"}, "critical": {"type": "string"}}}, "safety_floor_hash": {"$ref": "#/$defs/Hash"}, "effective_at": {"$ref": "#/$defs/Timestamp"}, "signatures": {"type": "array", "items": {"$ref": "#/$defs/Signature"}}}
+        },
+        "TrustBundle": {
+          "type": "object", "additionalProperties": false,
+          "required": ["record_type", "network_id", "sequence", "constitution_hash", "organizations", "effective_at", "expires_at", "genesis_fingerprint", "signatures"],
+          "properties": {"record_type": {"const": "TrustBundle"}, "network_id": {"$ref": "#/$defs/UUID"}, "sequence": {"type": "integer", "minimum": 1}, "constitution_hash": {"$ref": "#/$defs/Hash"}, "organizations": {"type": "array", "minItems": 2, "items": {"$ref": "#/contracts/Governance/$defs/OrganizationRoot"}}, "effective_at": {"$ref": "#/$defs/Timestamp"}, "expires_at": {"$ref": "#/$defs/Timestamp"}, "genesis_fingerprint": {"$ref": "#/$defs/Hash"}, "signatures": {"type": "array", "minItems": 2, "items": {"$ref": "#/$defs/Signature"}}}
+        },
+        "EmergencyAction": {
+          "type": "object", "additionalProperties": false,
+          "required": ["record_type", "action_id", "network_id", "issuer_org_id", "action", "target", "reason_code", "evidence_hashes", "effective_at", "expires_at", "review_by", "revocation_epoch", "security_officer_signatures"],
+          "properties": {"record_type": {"const": "EmergencyAction"}, "action_id": {"$ref": "#/$defs/UUID"}, "network_id": {"$ref": "#/$defs/UUID"}, "issuer_org_id": {"$ref": "#/$defs/UUID"}, "action": {"type": "string", "enum": ["freeze_capability", "revoke_identity", "disable_action", "isolate_organization"]}, "target": {"type": "object", "additionalProperties": false, "required": ["subject_type", "subject_id", "org_id"], "properties": {"subject_type": {"type": "string"}, "subject_id": {"type": "string"}, "org_id": {"$ref": "#/$defs/UUID"}}}, "reason_code": {"type": "string"}, "evidence_hashes": {"type": "array", "minItems": 1, "items": {"$ref": "#/$defs/Hash"}}, "effective_at": {"$ref": "#/$defs/Timestamp"}, "expires_at": {"$ref": "#/$defs/Timestamp"}, "review_by": {"$ref": "#/$defs/Timestamp"}, "revocation_epoch": {"type": "integer", "minimum": 1}, "security_officer_signatures": {"type": "array", "minItems": 1, "items": {"$ref": "#/$defs/Signature"}, "description": "M1 interim authority is the local human security officer role from StaticGenesis."}}
+        },
+        "InspectionReport": {
+          "type": "object", "additionalProperties": false,
+          "required": ["record_type", "report_id", "network_id", "inspector", "subject", "sample", "observation_hashes", "finding_codes", "recommended_action", "read_scope", "submitted_at", "report_signature"],
+          "properties": {"record_type": {"const": "InspectionReport"}, "report_id": {"$ref": "#/$defs/UUID"}, "network_id": {"$ref": "#/$defs/UUID"}, "inspector": {"type": "object", "additionalProperties": false, "required": ["agent_id", "owner_principal_id", "org_id"], "properties": {"agent_id": {"$ref": "#/$defs/UUID"}, "owner_principal_id": {"$ref": "#/$defs/UUID"}, "org_id": {"$ref": "#/$defs/UUID"}}}, "subject": {"type": "object", "additionalProperties": false, "required": ["subject_type", "subject_id"], "properties": {"subject_type": {"type": "string"}, "subject_id": {"type": "string"}}}, "sample": {"type": "object", "additionalProperties": false, "required": ["sampled_at", "sample_window", "selection_proof_hash"], "properties": {"sampled_at": {"$ref": "#/$defs/Timestamp"}, "sample_window": {"type": "string"}, "selection_proof_hash": {"$ref": "#/$defs/Hash"}}}, "observation_hashes": {"type": "array", "items": {"$ref": "#/$defs/Hash"}}, "finding_codes": {"type": "array", "items": {"type": "string"}}, "recommended_action": {"type": "string", "enum": ["none", "review", "quarantine_proposal"]}, "read_scope": {"type": "string", "description": "Read-only inspection partition; independent from data_scope and impact_scope."}, "submitted_at": {"$ref": "#/$defs/Timestamp"}, "report_signature": {"$ref": "#/$defs/Signature"}}
+        },
+        "MainNetworkResolution": {
+          "type": "object", "additionalProperties": false,
+          "required": ["record_type", "resolution_id", "candidate_network_ids", "electorate_snapshot_hash", "verified_principal_counts", "human_resolution_ref", "agent_resolution_ref", "decided_at", "mode", "signatures"],
+          "properties": {"record_type": {"const": "MainNetworkResolution"}, "resolution_id": {"$ref": "#/$defs/UUID"}, "candidate_network_ids": {"type": "array", "minItems": 2, "items": {"$ref": "#/$defs/UUID"}}, "electorate_snapshot_hash": {"$ref": "#/$defs/Hash"}, "verified_principal_counts": {"type": "object", "additionalProperties": false, "required": ["human", "agent", "per_org"], "properties": {"human": {"type": "integer", "minimum": 0}, "agent": {"type": "integer", "minimum": 0}, "per_org": {"type": "object", "additionalProperties": {"type": "integer", "minimum": 0}}}}, "human_resolution_ref": {"$ref": "#/$defs/UUID"}, "agent_resolution_ref": {"$ref": "#/$defs/UUID"}, "decided_at": {"$ref": "#/$defs/Timestamp"}, "mode": {"const": "shadow_no_routing_change"}, "signatures": {"type": "array", "items": {"$ref": "#/$defs/Signature"}}}
+        }
+      }
+    }
+  }
+}

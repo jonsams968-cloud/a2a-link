@@ -1,0 +1,71 @@
+{
+  "package": "a2a-link",
+  "version": "0.2.0",
+  "vector_id": "V-21a",
+  "description": "RFC 8785 JCS and SHA-256 golden vector for the 16-field OperationDigestInput. All object keys and string values in this fixture are ASCII, so Python sort_keys order is identical to RFC 8785 ordering for this fixture.",
+  "algorithm": {
+    "canonicalization": "RFC 8785 JSON Canonicalization Scheme",
+    "digest": "SHA-256(JCS_UTF8_BYTES)",
+    "encoding": "sha256:<base64url-no-pad>"
+  },
+  "operation_digest_input": {
+    "digest_domain": "a2a-operation-digest/v0.2",
+    "network_id": "00000000-0000-7000-8000-000000000001",
+    "constitution_hash": "sha256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+    "trace_id": "00000000-0000-7000-8000-000000000002",
+    "task_id": "00000000-0000-7000-8000-000000000003",
+    "caller": {
+      "org_id": "00000000-0000-7000-8000-000000000004",
+      "principal_id": "00000000-0000-7000-8000-000000000005",
+      "harness_id": "00000000-0000-7000-8000-000000000006",
+      "instance_id": "00000000-0000-7000-8000-000000000007",
+      "key_epoch": 1
+    },
+    "resource_org_id": "00000000-0000-7000-8000-000000000008",
+    "executor": {
+      "org_id": "00000000-0000-7000-8000-000000000008",
+      "harness_id": "00000000-0000-7000-8000-000000000009",
+      "instance_id": "00000000-0000-7000-8000-000000000010"
+    },
+    "resource": "a2a://org-b.example/ledger/entry-001",
+    "operation": "resource.commit",
+    "parameters": {
+      "action": "append",
+      "entry_id": "entry-001",
+      "value": "25"
+    },
+    "risk_class": "C",
+    "side_effect": "irreversible",
+    "normalized_constraints": {
+      "max_cost": "25",
+      "currency": null,
+      "max_effect_count": 1,
+      "rate_limit": {
+        "count": 1,
+        "window_seconds": 60
+      },
+      "data_scope": "ledger:demo",
+      "regions": ["eu-west", "us-east"],
+      "max_delegation_depth": 0
+    },
+    "compensation_plan": {
+      "plan_id": "00000000-0000-7000-8000-000000000011",
+      "prepare_action": "resource.prepare",
+      "commit_action": "resource.commit",
+      "compensate_action": null,
+      "compensation_kind": "manual",
+      "compensation_deadline": null,
+      "irreversibility_notice": "Permanent demo ledger append"
+    },
+    "normalization_version": "postgres-ledger/v1.0.0"
+  },
+  "jcs_utf8": "{\"caller\":{\"harness_id\":\"00000000-0000-7000-8000-000000000006\",\"instance_id\":\"00000000-0000-7000-8000-000000000007\",\"key_epoch\":1,\"org_id\":\"00000000-0000-7000-8000-000000000004\",\"principal_id\":\"00000000-0000-7000-8000-000000000005\"},\"compensation_plan\":{\"commit_action\":\"resource.commit\",\"compensate_action\":null,\"compensation_deadline\":null,\"compensation_kind\":\"manual\",\"irreversibility_notice\":\"Permanent demo ledger append\",\"plan_id\":\"00000000-0000-7000-8000-000000000011\",\"prepare_action\":\"resource.prepare\"},\"constitution_hash\":\"sha256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\",\"digest_domain\":\"a2a-operation-digest/v0.2\",\"executor\":{\"harness_id\":\"00000000-0000-7000-8000-000000000009\",\"instance_id\":\"00000000-0000-7000-8000-000000000010\",\"org_id\":\"00000000-0000-7000-8000-000000000008\"},\"network_id\":\"00000000-0000-7000-8000-000000000001\",\"normalization_version\":\"postgres-ledger/v1.0.0\",\"normalized_constraints\":{\"currency\":null,\"data_scope\":\"ledger:demo\",\"max_cost\":\"25\",\"max_delegation_depth\":0,\"max_effect_count\":1,\"rate_limit\":{\"count\":1,\"window_seconds\":60},\"regions\":[\"eu-west\",\"us-east\"]},\"operation\":\"resource.commit\",\"parameters\":{\"action\":\"append\",\"entry_id\":\"entry-001\",\"value\":\"25\"},\"resource\":\"a2a://org-b.example/ledger/entry-001\",\"resource_org_id\":\"00000000-0000-7000-8000-000000000008\",\"risk_class\":\"C\",\"side_effect\":\"irreversible\",\"task_id\":\"00000000-0000-7000-8000-000000000003\",\"trace_id\":\"00000000-0000-7000-8000-000000000002\"}",
+  "jcs_byte_length": 1457,
+  "sha256_hex": "921f4a1cc99388f4fea91c710bdc5d9df85d59b9e38091b637ef6112955774fb",
+  "operation_digest": "sha256:kh9KHMmTiPT-qRxxC9xdnfhdWbnjgJG2N-9hEpVXdPs",
+  "expected": {
+    "effect_created": false,
+    "side_effect_count": 0,
+    "audit_event": "digest.computed"
+  }
+}

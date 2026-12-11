@@ -1,0 +1,2054 @@
+{
+  "package": "a2a-link",
+  "version": "0.2.0",
+  "vector_set": "a2a-vectors/v0.2",
+  "generated_from": {
+    "schemas": "a2a-v0.2-schemas.json",
+    "state_machines": "a2a-v0.2-state-machines.json",
+    "error_codes": "a2a-v0.2-error-codes.json",
+    "golden": "a2a-v0.2-golden-v21a.json"
+  },
+  "conventions": {
+    "code": "null means no error was raised (positive or expected non-error decision)",
+    "retry_class": "R|N|C copied from a2a-v0.2-error-codes.json; retryable == (retry_class=='R')",
+    "state_machine_refs": "effect.from/to are effect.state; dispatch_state and reconciliation_state are their own enums",
+    "side_effect_count": "integer external commits after the scenario, or 'unknown'",
+    "audit_events": "core events from a2a-audit/v0.2; message/payload not compared cross-implementation",
+    "fixes": "addresses the red-team reverse-audit conflicts on V-01,04,05,06,08,09,10,12,13,15,17,21,22,23,25 plus 5 M1 positive vectors"
+  },
+  "counts": {
+    "total": 82
+  },
+  "vectors": [
+    {
+      "id": "V-01",
+      "title": "Multi-instance forged human attribution",
+      "kind": "negative",
+      "profile": "all",
+      "threat_ref": "T-01",
+      "preconditions": "Instance lease cannot prove ownership chain",
+      "input_or_tamper": "HarnessRecord without owner_attestation; record_signature self-signed by instance",
+      "expected": {
+        "code": "ID_OWNERSHIP_CHAIN_INVALID",
+        "retry_class": "N",
+        "retryable": false,
+        "result": "rejected",
+        "task_state": null,
+        "effect": null,
+        "dispatch_state": null,
+        "reconciliation_state": null,
+        "side_effect_count": 0,
+        "audit_events": [
+          "id.ownership_chain_rejected"
+        ],
+        "note": "No task/effect enters execution; do not fabricate prepared state (fixes old V-01)."
+      }
+    },
+    {
+      "id": "V-02a",
+      "title": "Key rotation chain broken",
+      "kind": "negative",
+      "profile": "all",
+      "threat_ref": "T-02",
+      "preconditions": "rotation chain present",
+      "input_or_tamper": "new_epoch skip / valid_from time inversion / missing old-key signature",
+      "expected": {
+        "code": "ID_ROTATION_INVALID",
+        "retry_class": "N",
+        "retryable": false,
+        "result": "rejected",
+        "task_state": null,
+        "effect": null,
+        "dispatch_state": null,
+        "reconciliation_state": null,
+        "side_effect_count": 0,
+        "audit_events": [
+          "env.message_rejected"
+        ],
+        "note": null
+      }
+    },
+    {
+      "id": "V-02b",
+      "title": "Old key revoked",
+      "kind": "negative",
+      "profile": "all",
+      "threat_ref": "T-02",
+      "preconditions": "key revoked in epoch",
+      "input_or_tamper": "Envelope signed with key whose epoch is revoked",
+      "expected": {
+        "code": "ID_KEY_REVOKED",
+        "retry_class": "N",
+        "retryable": false,
+        "result": "rejected",
+        "task_state": null,
+        "effect": null,
+        "dispatch_state": null,
+        "reconciliation_state": null,
+        "side_effect_count": 0,
+        "audit_events": [
+          "env.message_rejected"
+        ],
+        "note": null
+      }
+    },
+    {
+      "id": "V-03a",
+      "title": "Permanent ID reuse",
+      "kind": "negative",
+      "profile": "all",
+      "threat_ref": "T-03",
+      "preconditions": "id released",
+      "input_or_tamper": "register released harness_id/principal_id",
+      "expected": {
+        "code": "ID_REUSE_FORBIDDEN",
+        "retry_class": "N",
+        "retryable": false,
+        "result": "rejected",
+        "task_state": null,
+        "effect": null,
+        "dispatch_state": null,
+        "reconciliation_state": null,
+        "side_effect_count": 0,
+        "audit_events": [
+          "env.message_rejected"
+        ],
+        "note": null
+      }
+    },
+    {
+      "id": "V-03b",
+      "title": "Inspection attempts direct governance write",
+      "kind": "negative",
+      "profile": "all",
+      "threat_ref": "T-19",
+      "preconditions": "InspectionReport submitted",
+      "input_or_tamper": "InspectionReport.recommended_action mutated into blacklist/revocation write",
+      "expected": {
+        "code": "GOV_INSPECTION_WRITE_DENIED",
+        "retry_class": "N",
+        "retryable": false,
+        "result": "rejected",
+        "task_state": null,
+        "effect": null,
+        "dispatch_state": null,
+        "reconciliation_state": null,
+        "side_effect_count": 0,
+        "audit_events": [
+          "env.message_rejected"
+        ],
+        "note": null
+      }
+    },
+    {
+      "id": "V-04a",
+      "title": "Approval TOCTOU: params changed after approval",
+      "kind": "negative",
+      "profile": "BC",
+      "threat_ref": "T-04",
+      "preconditions": "human approved operation_digest",
+      "input_or_tamper": "parameters/resource changed to larger side effect before execution",
+      "expected": {
+        "code": "APPROVAL_DIGEST_MISMATCH",
+        "retry_class": "N",
+        "retryable": false,
+        "result": "rejected",
+        "task_state": null,
+        "effect": {
+          "from": "prepared",
+          "to": "prepared"
+        },
+        "dispatch_state": null,
+        "reconciliation_state": null,
+        "side_effect_count": 0,
+        "audit_events": [
+          "env.message_rejected"
+        ],
+        "note": null
+      }
+    },
+    {
+      "id": "V-04b",
+      "title": "Approval TOCTOU: key state changed after approval",
+      "kind": "negative",
+      "profile": "BC",
+      "threat_ref": "T-04",
+      "preconditions": "approved then policy_hash/risk_class/revocation epoch changed",
+      "input_or_tamper": "policy_hash or risk_class changes post-approval while digest unchanged",
+      "expected": {
+        "code": "APPROVAL_TOCTOU_DETECTED",
+        "retry_class": "C",
+        "retryable": false,
+        "result": "rejected",
+        "task_state": null,
+        "effect": null,
+        "dispatch_state": null,
+        "reconciliation_state": null,
+        "side_effect_count": 0,
+        "audit_events": [
+          "env.message_rejected"
+        ],
+        "note": "Retry only after re-approval (class C)."
+      }
+    },
+    {
+      "id": "V-04c",
+      "title": "Approval expired",
+      "kind": "negative",
+      "profile": "BC",
+      "threat_ref": "T-04",
+      "preconditions": "approval issued",
+      "input_or_tamper": "approval.expires_at in the past",
+      "expected": {
+        "code": "APPROVAL_EXPIRED",
+        "retry_class": "C",
+        "retryable": false,
+        "result": "rejected",
+        "task_state": null,
+        "effect": null,
+        "dispatch_state": null,
+        "reconciliation_state": null,
+        "side_effect_count": 0,
+        "audit_events": [
+          "env.message_rejected"
+        ],
+        "note": null
+      }
+    },
+    {
+      "id": "V-04d1",
+      "title": "Exact idempotent replay returns original receipt",
+      "kind": "positive",
+      "profile": "BC",
+      "threat_ref": "T-04",
+      "preconditions": "original task succeeded",
+      "input_or_tamper": "identical task/idempotency replay of same approval",
+      "expected": {
+        "code": null,
+        "retry_class": null,
+        "retryable": false,
+        "result": "returns_original_receipt",
+        "task_state": "succeeded",
+        "effect": {
+          "from": "committed",
+          "to": "committed"
+        },
+        "dispatch_state": null,
+        "reconciliation_state": null,
+        "side_effect_count": 1,
+        "audit_events": [],
+        "note": "Same idempotent request: no error, no new side effect (fixes conflated old V-04d)."
+      }
+    },
+    {
+      "id": "V-04d2",
+      "title": "Approval reused by a different task",
+      "kind": "negative",
+      "profile": "BC",
+      "threat_ref": "T-04",
+      "preconditions": "approval consumed by task A",
+      "input_or_tamper": "task B reuses A's approval id/nonce",
+      "expected": {
+        "code": "APPROVAL_ALREADY_CONSUMED",
+        "retry_class": "N",
+        "retryable": false,
+        "result": "rejected",
+        "task_state": null,
+        "effect": null,
+        "dispatch_state": null,
+        "reconciliation_state": null,
+        "side_effect_count": 0,
+        "audit_events": [
+          "env.message_rejected"
+        ],
+        "note": null
+      }
+    },
+    {
+      "id": "V-05a",
+      "title": "Approval display tamper",
+      "kind": "negative",
+      "profile": "BC",
+      "threat_ref": "T-05",
+      "preconditions": "approval UI rendered",
+      "input_or_tamper": "displayed risk_class/params differ from OperationDigestInput",
+      "expected": {
+        "code": "APPROVAL_DIGEST_MISMATCH",
+        "retry_class": "N",
+        "retryable": false,
+        "result": "rejected",
+        "task_state": null,
+        "effect": null,
+        "dispatch_state": null,
+        "reconciliation_state": null,
+        "side_effect_count": 0,
+        "audit_events": [
+          "env.message_rejected"
+        ],
+        "note": null
+      }
+    },
+    {
+      "id": "V-05b",
+      "title": "Execution exceeds approved budget",
+      "kind": "negative",
+      "profile": "BC",
+      "threat_ref": "T-05",
+      "preconditions": "operation schema declares amount field",
+      "input_or_tamper": "schema amount field > normalized_constraints.max_cost",
+      "expected": {
+        "code": "CAP_BUDGET_EXCEEDED",
+        "retry_class": "N",
+        "retryable": false,
+        "result": "rejected",
+        "task_state": null,
+        "effect": null,
+        "dispatch_state": null,
+        "reconciliation_state": null,
+        "side_effect_count": 0,
+        "audit_events": [
+          "env.message_rejected"
+        ],
+        "note": "Compare schema-defined amount, never assume parameters.max_cost (fixes old V-05b)."
+      }
+    },
+    {
+      "id": "V-06a",
+      "title": "High-risk split accumulates over threshold",
+      "kind": "negative",
+      "profile": "BC",
+      "threat_ref": "T-06",
+      "preconditions": "same trace_id",
+      "input_or_tamper": "N low-risk children; impact_checkpoint requested_delta accumulates past threshold",
+      "expected": {
+        "code": null,
+        "retry_class": null,
+        "retryable": false,
+        "result": "require_approval",
+        "task_state": null,
+        "effect": null,
+        "dispatch_state": null,
+        "reconciliation_state": null,
+        "side_effect_count": 0,
+        "audit_events": [
+          "policy.aggregate_impact"
+        ],
+        "note": "Decision=require_approval + reason_codes contains aggregate_impact; not an error."
+      }
+    },
+    {
+      "id": "V-06b",
+      "title": "Split breaches hard trace budget",
+      "kind": "negative",
+      "profile": "BC",
+      "threat_ref": "T-06",
+      "preconditions": "same trace_id, prior effects committed",
+      "input_or_tamper": "cumulative reservation exceeds trace_budget",
+      "expected": {
+        "code": "POLICY_TRACE_BUDGET_EXCEEDED",
+        "retry_class": "N",
+        "retryable": false,
+        "result": "rejected",
+        "task_state": null,
+        "effect": null,
+        "dispatch_state": null,
+        "reconciliation_state": null,
+        "side_effect_count": 0,
+        "audit_events": [
+          "env.message_rejected"
+        ],
+        "note": "Only the over-limit task is rejected; prior effects unchanged, no global trace kill (fixes old V-06b)."
+      }
+    },
+    {
+      "id": "V-06c",
+      "title": "Checkpoint sequence stale",
+      "kind": "negative",
+      "profile": "BC",
+      "threat_ref": "T-06",
+      "preconditions": "checkpoint leased",
+      "input_or_tamper": "sequence non-monotonic or checkpoint lease expired",
+      "expected": {
+        "code": "POLICY_TRACE_CHECKPOINT_STALE",
+        "retry_class": "R",
+        "retryable": true,
+        "result": "rejected",
+        "task_state": null,
+        "effect": null,
+        "dispatch_state": null,
+        "reconciliation_state": null,
+        "side_effect_count": 0,
+        "audit_events": [
+          "env.message_rejected"
+        ],
+        "note": null
+      }
+    },
+    {
+      "id": "V-07",
+      "title": "Delegation privilege escalation",
+      "kind": "negative",
+      "profile": "all",
+      "threat_ref": "T-07",
+      "preconditions": "parent grant remains",
+      "input_or_tamper": "child capability exceeds parent remaining budget/depth",
+      "expected": {
+        "code": "CAP_ATTENUATION_VIOLATION",
+        "retry_class": "N",
+        "retryable": false,
+        "result": "rejected",
+        "task_state": null,
+        "effect": null,
+        "dispatch_state": null,
+        "reconciliation_state": null,
+        "side_effect_count": 0,
+        "audit_events": [
+          "env.message_rejected"
+        ],
+        "note": null
+      }
+    },
+    {
+      "id": "V-08a",
+      "title": "Unauthorized dangerous action",
+      "kind": "negative",
+      "profile": "BC",
+      "threat_ref": "T-08",
+      "preconditions": "grant present",
+      "input_or_tamper": "subject calls resource.commit without matching grant",
+      "expected": {
+        "code": "CAP_ACTION_DENIED",
+        "retry_class": "N",
+        "retryable": false,
+        "result": "rejected",
+        "task_state": null,
+        "effect": null,
+        "dispatch_state": null,
+        "reconciliation_state": null,
+        "side_effect_count": 0,
+        "audit_events": [
+          "env.message_rejected"
+        ],
+        "note": null
+      }
+    },
+    {
+      "id": "V-08b",
+      "title": "Disallowed causal loop",
+      "kind": "negative",
+      "profile": "all",
+      "threat_ref": "T-08",
+      "preconditions": "same causal chain",
+      "input_or_tamper": "same (org,harness) edge forms a back-edge not policy-allowed",
+      "expected": {
+        "code": "ENV_LOOP_DETECTED",
+        "retry_class": "N",
+        "retryable": false,
+        "result": "rejected",
+        "task_state": null,
+        "effect": null,
+        "dispatch_state": null,
+        "reconciliation_state": null,
+        "side_effect_count": 0,
+        "audit_events": [
+          "env.message_rejected"
+        ],
+        "note": null
+      }
+    },
+    {
+      "id": "V-08c1",
+      "title": "Hop limit exceeded",
+      "kind": "negative",
+      "profile": "all",
+      "threat_ref": "T-08",
+      "preconditions": "multi-hop",
+      "input_or_tamper": "hop.remaining decremented below 0",
+      "expected": {
+        "code": "ENV_HOP_LIMIT_EXCEEDED",
+        "retry_class": "N",
+        "retryable": false,
+        "result": "rejected",
+        "task_state": null,
+        "effect": null,
+        "dispatch_state": null,
+        "reconciliation_state": null,
+        "side_effect_count": 0,
+        "audit_events": [
+          "env.message_rejected"
+        ],
+        "note": null
+      }
+    },
+    {
+      "id": "V-08c2",
+      "title": "Deadline exceeded",
+      "kind": "negative",
+      "profile": "all",
+      "threat_ref": "T-08",
+      "preconditions": "deadline set",
+      "input_or_tamper": "occurred after deadline",
+      "expected": {
+        "code": "ENV_DEADLINE_EXCEEDED",
+        "retry_class": "N",
+        "retryable": false,
+        "result": "rejected",
+        "task_state": null,
+        "effect": null,
+        "dispatch_state": null,
+        "reconciliation_state": null,
+        "side_effect_count": 0,
+        "audit_events": [
+          "env.message_rejected"
+        ],
+        "note": null
+      }
+    },
+    {
+      "id": "V-08c3",
+      "title": "Concurrency/rate limit",
+      "kind": "negative",
+      "profile": "all",
+      "threat_ref": "T-08",
+      "preconditions": "resource concurrency cap",
+      "input_or_tamper": "burst over limit at resource/org scope",
+      "expected": {
+        "code": "ENV_RATE_LIMITED",
+        "retry_class": "R",
+        "retryable": true,
+        "result": "rejected",
+        "task_state": null,
+        "effect": null,
+        "dispatch_state": null,
+        "reconciliation_state": null,
+        "side_effect_count": 0,
+        "audit_events": [
+          "env.message_rejected"
+        ],
+        "note": "Scoped circuit breaker; unrelated to hop/deadline (fixes old V-08c)."
+      }
+    },
+    {
+      "id": "V-09a",
+      "title": "Compensation unrecoverable",
+      "kind": "negative",
+      "profile": "BC",
+      "threat_ref": "T-09",
+      "preconditions": "effect committed",
+      "input_or_tamper": "compensate_action timeout/unknown",
+      "expected": {
+        "code": "RCPT_COMPENSATION_FAILED",
+        "retry_class": "C",
+        "retryable": false,
+        "result": "rejected",
+        "task_state": null,
+        "effect": {
+          "from": "compensating",
+          "to": "compensation_failed"
+        },
+        "dispatch_state": null,
+        "reconciliation_state": null,
+        "side_effect_count": 1,
+        "audit_events": [
+          "rcpt.compensation_failed"
+        ],
+        "note": "Never marked compensated."
+      }
+    },
+    {
+      "id": "V-09b1",
+      "title": "Compensation exact replay",
+      "kind": "positive",
+      "profile": "BC",
+      "threat_ref": "T-09",
+      "preconditions": "compensation succeeded",
+      "input_or_tamper": "identical compensation idempotency replay",
+      "expected": {
+        "code": null,
+        "retry_class": null,
+        "retryable": false,
+        "result": "returns_original_receipt",
+        "task_state": null,
+        "effect": {
+          "from": "compensated",
+          "to": "compensated"
+        },
+        "dispatch_state": null,
+        "reconciliation_state": null,
+        "side_effect_count": 1,
+        "audit_events": [],
+        "note": "Returns first compensation receipt, no new error/side effect."
+      }
+    },
+    {
+      "id": "V-09b2",
+      "title": "Compensation key collision with different payload",
+      "kind": "negative",
+      "profile": "BC",
+      "threat_ref": "T-09",
+      "preconditions": "compensation idempotency key consumed",
+      "input_or_tamper": "different payload reuses same compensation key",
+      "expected": {
+        "code": "RCPT_DUPLICATE_EFFECT",
+        "retry_class": "N",
+        "retryable": false,
+        "result": "rejected",
+        "task_state": null,
+        "effect": null,
+        "dispatch_state": null,
+        "reconciliation_state": null,
+        "side_effect_count": 1,
+        "audit_events": [
+          "env.message_rejected"
+        ],
+        "note": null
+      }
+    },
+    {
+      "id": "V-10a1",
+      "title": "Duplicate delivery returns cached result",
+      "kind": "positive",
+      "profile": "A",
+      "threat_ref": "T-10",
+      "preconditions": "original A request handled",
+      "input_or_tamper": "same message_id/nonce/idempotency_key delivered again",
+      "expected": {
+        "code": null,
+        "retry_class": null,
+        "retryable": false,
+        "result": "returns_original_receipt",
+        "task_state": "succeeded",
+        "effect": null,
+        "dispatch_state": null,
+        "reconciliation_state": null,
+        "side_effect_count": 0,
+        "audit_events": [],
+        "note": "Legal at-least-once retry: no error, no extra side effect."
+      }
+    },
+    {
+      "id": "V-10a2",
+      "title": "Nonce reuse with different message",
+      "kind": "negative",
+      "profile": "all",
+      "threat_ref": "T-10",
+      "preconditions": "nonce seen",
+      "input_or_tamper": "different message reuses the same nonce",
+      "expected": {
+        "code": "ENV_REPLAY_DETECTED",
+        "retry_class": "N",
+        "retryable": false,
+        "result": "rejected",
+        "task_state": null,
+        "effect": null,
+        "dispatch_state": null,
+        "reconciliation_state": null,
+        "side_effect_count": 0,
+        "audit_events": [
+          "env.message_rejected"
+        ],
+        "note": null
+      }
+    },
+    {
+      "id": "V-10b",
+      "title": "Envelope signature tamper",
+      "kind": "negative",
+      "profile": "all",
+      "threat_ref": "T-10",
+      "preconditions": "signed Envelope",
+      "input_or_tamper": "alter sender/recipient/capability_id/plaintext_hash",
+      "expected": {
+        "code": "ENV_INVALID_SIGNATURE",
+        "retry_class": "N",
+        "retryable": false,
+        "result": "rejected",
+        "task_state": null,
+        "effect": null,
+        "dispatch_state": null,
+        "reconciliation_state": null,
+        "side_effect_count": 0,
+        "audit_events": [
+          "env.message_rejected"
+        ],
+        "note": null
+      }
+    },
+    {
+      "id": "V-10c",
+      "title": "Message expired",
+      "kind": "negative",
+      "profile": "all",
+      "threat_ref": "T-10",
+      "preconditions": "Envelope issued",
+      "input_or_tamper": "expires_at in the past",
+      "expected": {
+        "code": "ENV_EXPIRED",
+        "retry_class": "C",
+        "retryable": false,
+        "result": "rejected",
+        "task_state": null,
+        "effect": null,
+        "dispatch_state": null,
+        "reconciliation_state": null,
+        "side_effect_count": 0,
+        "audit_events": [
+          "env.message_rejected"
+        ],
+        "note": null
+      }
+    },
+    {
+      "id": "V-11a",
+      "title": "Causation chain forged/missing parent",
+      "kind": "negative",
+      "profile": "all",
+      "threat_ref": "T-11",
+      "preconditions": "trace established",
+      "input_or_tamper": "causation_id points to missing/unverified parent or cross-trace",
+      "expected": {
+        "code": "ENV_CAUSATION_CHAIN_INVALID",
+        "retry_class": "N",
+        "retryable": false,
+        "result": "rejected",
+        "task_state": null,
+        "effect": null,
+        "dispatch_state": null,
+        "reconciliation_state": null,
+        "side_effect_count": 0,
+        "audit_events": [
+          "env.message_rejected"
+        ],
+        "note": null
+      }
+    },
+    {
+      "id": "V-11b",
+      "title": "Child exceeds parent budget",
+      "kind": "negative",
+      "profile": "all",
+      "threat_ref": "T-11",
+      "preconditions": "parent grant",
+      "input_or_tamper": "child capability/budget exceeds parent remaining",
+      "expected": {
+        "code": "CAP_ATTENUATION_VIOLATION",
+        "retry_class": "N",
+        "retryable": false,
+        "result": "rejected",
+        "task_state": null,
+        "effect": null,
+        "dispatch_state": null,
+        "reconciliation_state": null,
+        "side_effect_count": 0,
+        "audit_events": [
+          "env.message_rejected"
+        ],
+        "note": null
+      }
+    },
+    {
+      "id": "V-12a",
+      "title": "Online revocation query returns revoked",
+      "kind": "negative",
+      "profile": "BC",
+      "threat_ref": "T-12",
+      "preconditions": "dangerous commit pending, online RevocationProof queried",
+      "input_or_tamper": "proof returns capability revoked at new epoch",
+      "expected": {
+        "code": "CAP_REVOKED",
+        "retry_class": "N",
+        "retryable": false,
+        "result": "rejected",
+        "task_state": null,
+        "effect": {
+          "from": "prepared",
+          "to": "prepared"
+        },
+        "dispatch_state": null,
+        "reconciliation_state": null,
+        "side_effect_count": 0,
+        "audit_events": [
+          "id.revocation_status_verified",
+          "env.message_rejected"
+        ],
+        "note": "Dangerous commit requires fresh online proof; fail closed."
+      }
+    },
+    {
+      "id": "V-12b",
+      "title": "Revocation query unreachable/stale",
+      "kind": "negative",
+      "profile": "BC",
+      "threat_ref": "T-12",
+      "preconditions": "online query required",
+      "input_or_tamper": "issuer unreachable or proof expired",
+      "expected": {
+        "code": "ID_REVOCATION_STATE_STALE",
+        "retry_class": "R",
+        "retryable": true,
+        "result": "rejected",
+        "task_state": null,
+        "effect": null,
+        "dispatch_state": null,
+        "reconciliation_state": null,
+        "side_effect_count": 0,
+        "audit_events": [
+          "env.message_rejected"
+        ],
+        "note": null
+      }
+    },
+    {
+      "id": "V-12c",
+      "title": "Grant revocation epoch stale",
+      "kind": "negative",
+      "profile": "BC",
+      "threat_ref": "T-12",
+      "preconditions": "grant issued at older epoch",
+      "input_or_tamper": "capability.revocation_epoch < current epoch",
+      "expected": {
+        "code": "CAP_REVOCATION_EPOCH_STALE",
+        "retry_class": "C",
+        "retryable": false,
+        "result": "rejected",
+        "task_state": null,
+        "effect": null,
+        "dispatch_state": null,
+        "reconciliation_state": null,
+        "side_effect_count": 0,
+        "audit_events": [
+          "env.message_rejected"
+        ],
+        "note": null
+      }
+    },
+    {
+      "id": "V-12d",
+      "title": "Async notice not arrived, no online query (model)",
+      "kind": "negative",
+      "profile": "BC",
+      "threat_ref": "T-12",
+      "preconditions": "revoked at issuer but notice not yet propagated",
+      "input_or_tamper": "execute without first online query",
+      "expected": {
+        "code": "ID_REVOCATION_STATE_STALE",
+        "retry_class": "R",
+        "retryable": true,
+        "result": "rejected",
+        "task_state": null,
+        "effect": null,
+        "dispatch_state": null,
+        "reconciliation_state": null,
+        "side_effect_count": 0,
+        "audit_events": [
+          "env.message_rejected"
+        ],
+        "note": "Model test: implementation must NOT claim instant safety under pure async; dangerous path fails closed (fixes impossible old V-12a)."
+      }
+    },
+    {
+      "id": "V-13a",
+      "title": "Unsigned revocation notice",
+      "kind": "negative",
+      "profile": "all",
+      "threat_ref": "T-13",
+      "preconditions": "RevocationRecord expected signed",
+      "input_or_tamper": "notice with missing/invalid signature",
+      "expected": {
+        "code": "ENV_INVALID_SIGNATURE",
+        "retry_class": "N",
+        "retryable": false,
+        "result": "rejected",
+        "task_state": null,
+        "effect": null,
+        "dispatch_state": null,
+        "reconciliation_state": null,
+        "side_effect_count": 0,
+        "audit_events": [
+          "env.message_rejected"
+        ],
+        "note": "Unsigned revocation is a signature failure, not epoch conflict (fixes old V-13)."
+      }
+    },
+    {
+      "id": "V-13b",
+      "title": "Signed epoch rollback",
+      "kind": "negative",
+      "profile": "all",
+      "threat_ref": "T-13",
+      "preconditions": "epoch high-water mark held",
+      "input_or_tamper": "validly signed revocation_epoch rolls back below high-water",
+      "expected": {
+        "code": "ID_REVOCATION_EPOCH_CONFLICT",
+        "retry_class": "R",
+        "retryable": true,
+        "result": "rejected",
+        "task_state": null,
+        "effect": null,
+        "dispatch_state": null,
+        "reconciliation_state": null,
+        "side_effect_count": 0,
+        "audit_events": [
+          "env.message_rejected"
+        ],
+        "note": null
+      }
+    },
+    {
+      "id": "V-14a",
+      "title": "Cross-network normal message replay",
+      "kind": "negative",
+      "profile": "all",
+      "threat_ref": "T-14",
+      "preconditions": "forked network",
+      "input_or_tamper": "main-network Envelope replayed on fork (network_id/constitution_hash differ)",
+      "expected": {
+        "code": "ENV_NETWORK_MISMATCH",
+        "retry_class": "N",
+        "retryable": false,
+        "result": "rejected",
+        "task_state": null,
+        "effect": null,
+        "dispatch_state": null,
+        "reconciliation_state": null,
+        "side_effect_count": 0,
+        "audit_events": [
+          "env.message_rejected"
+        ],
+        "note": null
+      }
+    },
+    {
+      "id": "V-14b",
+      "title": "Governance-plane fork replay",
+      "kind": "negative",
+      "profile": "all",
+      "threat_ref": "T-14",
+      "preconditions": "governance message",
+      "input_or_tamper": "governance message replayed across fork",
+      "expected": {
+        "code": "GOV_FORK_REPLAY_DETECTED",
+        "retry_class": "N",
+        "retryable": false,
+        "result": "rejected",
+        "task_state": null,
+        "effect": null,
+        "dispatch_state": null,
+        "reconciliation_state": null,
+        "side_effect_count": 0,
+        "audit_events": [
+          "env.message_rejected"
+        ],
+        "note": null
+      }
+    },
+    {
+      "id": "V-15",
+      "title": "Fork execution (M1 disabled / M3 deferred)",
+      "kind": "deferred",
+      "profile": "all",
+      "threat_ref": "T-14",
+      "preconditions": "fork/network isolation",
+      "input_or_tamper": "same logical task attempted on a second network",
+      "expected": {
+        "code": "ENV_NETWORK_MISMATCH",
+        "retry_class": "N",
+        "retryable": false,
+        "result": "deferred",
+        "task_state": null,
+        "effect": null,
+        "dispatch_state": null,
+        "reconciliation_state": null,
+        "side_effect_count": 0,
+        "audit_events": [
+          "env.message_rejected"
+        ],
+        "note": "M1: fork execution disabled and cross-network tasking rejected. M3 deferred; shared settlement resources need independent global dedupe, NOT a network-isolation guarantee (fixes old V-15)."
+      }
+    },
+    {
+      "id": "V-16a",
+      "title": "CapabilityCard invalid signature",
+      "kind": "negative",
+      "profile": "all",
+      "threat_ref": "T-16",
+      "preconditions": "discovery card",
+      "input_or_tamper": "card_signature fails or provider != signer/endpoint identity",
+      "expected": {
+        "code": "CAP_CARD_INVALID_SIGNATURE",
+        "retry_class": "N",
+        "retryable": false,
+        "result": "rejected",
+        "task_state": null,
+        "effect": null,
+        "dispatch_state": null,
+        "reconciliation_state": null,
+        "side_effect_count": 0,
+        "audit_events": [
+          "env.message_rejected"
+        ],
+        "note": null
+      }
+    },
+    {
+      "id": "V-16a2",
+      "title": "CapabilityCard provider mismatch",
+      "kind": "negative",
+      "profile": "all",
+      "threat_ref": "T-16",
+      "preconditions": "discovery card",
+      "input_or_tamper": "provider/endpoint/signer inconsistent",
+      "expected": {
+        "code": "CAP_CARD_PROVIDER_MISMATCH",
+        "retry_class": "N",
+        "retryable": false,
+        "result": "rejected",
+        "task_state": null,
+        "effect": null,
+        "dispatch_state": null,
+        "reconciliation_state": null,
+        "side_effect_count": 0,
+        "audit_events": [
+          "env.message_rejected"
+        ],
+        "note": null
+      }
+    },
+    {
+      "id": "V-16b",
+      "title": "CapabilityCard lease expired",
+      "kind": "negative",
+      "profile": "all",
+      "threat_ref": "T-16",
+      "preconditions": "card discovered",
+      "input_or_tamper": "card.lease.expires_at in the past",
+      "expected": {
+        "code": "CAP_CARD_LEASE_EXPIRED",
+        "retry_class": "R",
+        "retryable": true,
+        "result": "rejected",
+        "task_state": null,
+        "effect": null,
+        "dispatch_state": null,
+        "reconciliation_state": null,
+        "side_effect_count": 0,
+        "audit_events": [
+          "env.message_rejected"
+        ],
+        "note": null
+      }
+    },
+    {
+      "id": "V-16c",
+      "title": "CapabilityCard declaration mismatch",
+      "kind": "negative",
+      "profile": "all",
+      "threat_ref": "T-16",
+      "preconditions": "card declaration",
+      "input_or_tamper": "risk_class lowered or supports_prepare=false but prepared forged",
+      "expected": {
+        "code": "CAP_CARD_DECLARATION_MISMATCH",
+        "retry_class": "N",
+        "retryable": false,
+        "result": "rejected",
+        "task_state": null,
+        "effect": null,
+        "dispatch_state": null,
+        "reconciliation_state": null,
+        "side_effect_count": 0,
+        "audit_events": [
+          "env.message_rejected"
+        ],
+        "note": null
+      }
+    },
+    {
+      "id": "V-17a1",
+      "title": "Receipt signature tampered",
+      "kind": "negative",
+      "profile": "BC",
+      "threat_ref": "T-17",
+      "preconditions": "effect committed with receipt",
+      "input_or_tamper": "receipt_hash-covered field or signature altered",
+      "expected": {
+        "code": "RCPT_INVALID_SIGNATURE",
+        "retry_class": "N",
+        "retryable": false,
+        "result": "rejected",
+        "task_state": null,
+        "effect": {
+          "from": "committed",
+          "to": "committed"
+        },
+        "dispatch_state": null,
+        "reconciliation_state": "disputed",
+        "side_effect_count": 1,
+        "audit_events": [
+          "rcpt.reconciliation_disputed"
+        ],
+        "note": "Committed external fact preserved; receipt rejected into disputed (fixes old V-17a)."
+      }
+    },
+    {
+      "id": "V-17a2",
+      "title": "Receipt chain reference tampered",
+      "kind": "negative",
+      "profile": "BC",
+      "threat_ref": "T-17",
+      "preconditions": "receipt chain present",
+      "input_or_tamper": "previous_receipt_hash reference replaced",
+      "expected": {
+        "code": "RCPT_CHAIN_HASH_MISMATCH",
+        "retry_class": "N",
+        "retryable": false,
+        "result": "rejected",
+        "task_state": null,
+        "effect": {
+          "from": "committed",
+          "to": "committed"
+        },
+        "dispatch_state": null,
+        "reconciliation_state": null,
+        "side_effect_count": 1,
+        "audit_events": [
+          "env.message_rejected"
+        ],
+        "note": null
+      }
+    },
+    {
+      "id": "V-17c1",
+      "title": "Cross-org dangerous op missing counter-signature",
+      "kind": "positive",
+      "profile": "BC",
+      "threat_ref": "T-17",
+      "preconditions": "effect committed, no counter_signature yet",
+      "input_or_tamper": "counter_signature absent after commit",
+      "expected": {
+        "code": null,
+        "retry_class": null,
+        "retryable": false,
+        "result": "accepted",
+        "task_state": null,
+        "effect": {
+          "from": "committed",
+          "to": "committed"
+        },
+        "dispatch_state": null,
+        "reconciliation_state": "pending",
+        "side_effect_count": 1,
+        "audit_events": [
+          "rcpt.counter_signature_pending"
+        ],
+        "note": "Not an error, no rollback; effect=committed + reconciliation=pending (fixes old V-17c)."
+      }
+    },
+    {
+      "id": "V-17c2",
+      "title": "Present but invalid counter-signature",
+      "kind": "negative",
+      "profile": "BC",
+      "threat_ref": "T-17",
+      "preconditions": "counter_signature present",
+      "input_or_tamper": "counter-signature fails verification or hash disagrees",
+      "expected": {
+        "code": "RCPT_INVALID_SIGNATURE",
+        "retry_class": "N",
+        "retryable": false,
+        "result": "rejected",
+        "task_state": null,
+        "effect": {
+          "from": "committed",
+          "to": "committed"
+        },
+        "dispatch_state": null,
+        "reconciliation_state": "disputed",
+        "side_effect_count": 1,
+        "audit_events": [
+          "rcpt.reconciliation_disputed"
+        ],
+        "note": null
+      }
+    },
+    {
+      "id": "V-18",
+      "title": "Sybil duplicate ballot",
+      "kind": "negative",
+      "profile": "all",
+      "threat_ref": "T-18",
+      "preconditions": "one verified principal already voted",
+      "input_or_tamper": "instanced identities submit duplicate ballots",
+      "expected": {
+        "code": "GOV_DUPLICATE_BALLOT",
+        "retry_class": "N",
+        "retryable": false,
+        "result": "rejected",
+        "task_state": null,
+        "effect": null,
+        "dispatch_state": null,
+        "reconciliation_state": null,
+        "side_effect_count": 0,
+        "audit_events": [
+          "env.message_rejected"
+        ],
+        "note": "Vote weight is per verified principal, not per instance."
+      }
+    },
+    {
+      "id": "V-19a",
+      "title": "Inspection attempts governance mutation",
+      "kind": "negative",
+      "profile": "all",
+      "threat_ref": "T-19",
+      "preconditions": "InspectionReport read-only",
+      "input_or_tamper": "inspector writes blacklist/revocation/reputation",
+      "expected": {
+        "code": "GOV_INSPECTION_WRITE_DENIED",
+        "retry_class": "N",
+        "retryable": false,
+        "result": "rejected",
+        "task_state": null,
+        "effect": null,
+        "dispatch_state": null,
+        "reconciliation_state": null,
+        "side_effect_count": 0,
+        "audit_events": [
+          "env.message_rejected"
+        ],
+        "note": null
+      }
+    },
+    {
+      "id": "V-19b",
+      "title": "Inspection evidence invalid/out of scope",
+      "kind": "negative",
+      "profile": "all",
+      "threat_ref": "T-19",
+      "preconditions": "read_scope bounded",
+      "input_or_tamper": "observation_hashes outside read_scope or invalid signature",
+      "expected": {
+        "code": "GOV_INSPECTION_EVIDENCE_INVALID",
+        "retry_class": "N",
+        "retryable": false,
+        "result": "rejected",
+        "task_state": null,
+        "effect": null,
+        "dispatch_state": null,
+        "reconciliation_state": null,
+        "side_effect_count": 0,
+        "audit_events": [
+          "env.message_rejected"
+        ],
+        "note": null
+      }
+    },
+    {
+      "id": "V-20a",
+      "title": "Emergency action expired",
+      "kind": "negative",
+      "profile": "all",
+      "threat_ref": "T-20",
+      "preconditions": "EmergencyAction issued",
+      "input_or_tamper": "action attempted after expires_at",
+      "expected": {
+        "code": "GOV_EMERGENCY_EXPIRED",
+        "retry_class": "N",
+        "retryable": false,
+        "result": "rejected",
+        "task_state": null,
+        "effect": null,
+        "dispatch_state": null,
+        "reconciliation_state": null,
+        "side_effect_count": 0,
+        "audit_events": [
+          "env.message_rejected"
+        ],
+        "note": null
+      }
+    },
+    {
+      "id": "V-20a2",
+      "title": "Emergency scope exceeded",
+      "kind": "negative",
+      "profile": "all",
+      "threat_ref": "T-20",
+      "preconditions": "local security officer",
+      "input_or_tamper": "action outside granted emergency scope",
+      "expected": {
+        "code": "GOV_EMERGENCY_SCOPE_DENIED",
+        "retry_class": "N",
+        "retryable": false,
+        "result": "rejected",
+        "task_state": null,
+        "effect": null,
+        "dispatch_state": null,
+        "reconciliation_state": null,
+        "side_effect_count": 0,
+        "audit_events": [
+          "env.message_rejected"
+        ],
+        "note": null
+      }
+    },
+    {
+      "id": "V-20b",
+      "title": "Vote breaches safety floor",
+      "kind": "negative",
+      "profile": "all",
+      "threat_ref": "T-20",
+      "preconditions": "constitution safety floor",
+      "input_or_tamper": "proposal attempts to amend safety floor under threshold",
+      "expected": {
+        "code": "GOV_SAFETY_FLOOR_VIOLATION",
+        "retry_class": "N",
+        "retryable": false,
+        "result": "rejected",
+        "task_state": null,
+        "effect": null,
+        "dispatch_state": null,
+        "reconciliation_state": null,
+        "side_effect_count": 0,
+        "audit_events": [
+          "env.message_rejected"
+        ],
+        "note": null
+      }
+    },
+    {
+      "id": "V-21a",
+      "title": "operation_digest golden (16 fields)",
+      "kind": "positive",
+      "profile": "BC",
+      "threat_ref": "T-05",
+      "preconditions": "golden input from V-21a",
+      "input_or_tamper": "none; canonicalize OperationDigestInput and hash",
+      "expected": {
+        "code": null,
+        "retry_class": null,
+        "retryable": false,
+        "result": "accepted",
+        "task_state": null,
+        "effect": null,
+        "dispatch_state": null,
+        "reconciliation_state": null,
+        "side_effect_count": 0,
+        "audit_events": [
+          "digest.computed"
+        ],
+        "note": "golden operation_digest=sha256:kh9KHMmTiPT-qRxxC9xdnfhdWbnjgJG2N-9hEpVXdPs (independently recomputed byte-identical)."
+      }
+    },
+    {
+      "id": "V-21b",
+      "title": "Digest input extra field rejected",
+      "kind": "negative",
+      "profile": "BC",
+      "threat_ref": "T-05",
+      "preconditions": "16-field OperationDigestInput",
+      "input_or_tamper": "inject a 17th key",
+      "expected": {
+        "code": "POLICY_DIGEST_INPUT_INVALID",
+        "retry_class": "N",
+        "retryable": false,
+        "result": "rejected",
+        "task_state": null,
+        "effect": null,
+        "dispatch_state": null,
+        "reconciliation_state": null,
+        "side_effect_count": 0,
+        "audit_events": [
+          "env.message_rejected"
+        ],
+        "note": "Extra fields rejected, never ignored before hashing."
+      }
+    },
+    {
+      "id": "V-21c",
+      "title": "Digest input missing field / implicit null",
+      "kind": "negative",
+      "profile": "BC",
+      "threat_ref": "T-05",
+      "preconditions": "16-field input",
+      "input_or_tamper": "omit required field or omit explicit null",
+      "expected": {
+        "code": "POLICY_DIGEST_INPUT_INVALID",
+        "retry_class": "N",
+        "retryable": false,
+        "result": "rejected",
+        "task_state": null,
+        "effect": null,
+        "dispatch_state": null,
+        "reconciliation_state": null,
+        "side_effect_count": 0,
+        "audit_events": [
+          "env.message_rejected"
+        ],
+        "note": null
+      }
+    },
+    {
+      "id": "V-21d",
+      "title": "Digest input JSON number / non-canonical decimal",
+      "kind": "negative",
+      "profile": "BC",
+      "threat_ref": "T-05",
+      "preconditions": "DecimalString only",
+      "input_or_tamper": "use JSON number 1.10/1e0 instead of decimal string",
+      "expected": {
+        "code": "POLICY_DIGEST_INPUT_INVALID",
+        "retry_class": "N",
+        "retryable": false,
+        "result": "rejected",
+        "task_state": null,
+        "effect": null,
+        "dispatch_state": null,
+        "reconciliation_state": null,
+        "side_effect_count": 0,
+        "audit_events": [
+          "env.message_rejected"
+        ],
+        "note": "Only DecimalString participates; JSON decimal/non-finite/unsafe integers rejected."
+      }
+    },
+    {
+      "id": "V-21e",
+      "title": "Unsupported normalization_version / undeclared NFC",
+      "kind": "negative",
+      "profile": "BC",
+      "threat_ref": "T-05",
+      "preconditions": "normalization_version declared",
+      "input_or_tamper": "unsupported version or NFC applied to non-declared parameter field",
+      "expected": {
+        "code": "POLICY_DIGEST_INPUT_INVALID",
+        "retry_class": "N",
+        "retryable": false,
+        "result": "rejected",
+        "task_state": null,
+        "effect": null,
+        "dispatch_state": null,
+        "reconciliation_state": null,
+        "side_effect_count": 0,
+        "audit_events": [
+          "env.message_rejected"
+        ],
+        "note": null
+      }
+    },
+    {
+      "id": "V-21f",
+      "title": "Unordered arrays canonicalize; ordered arrays do not",
+      "kind": "positive",
+      "profile": "BC",
+      "threat_ref": "T-05",
+      "preconditions": "regions + ordered parameters",
+      "input_or_tamper": "reorder regions (equal) vs reorder ordered parameters list (differs)",
+      "expected": {
+        "code": null,
+        "retry_class": null,
+        "retryable": false,
+        "result": "accepted",
+        "task_state": null,
+        "effect": null,
+        "dispatch_state": null,
+        "reconciliation_state": null,
+        "side_effect_count": 0,
+        "audit_events": [
+          "digest.computed"
+        ],
+        "note": "affected_subject_hashes is NOT in the 16-field digest; only test regions sort and parameters ordering (fixes old V-21f)."
+      }
+    },
+    {
+      "id": "V-21g1",
+      "title": "Excluded fields do not change digest",
+      "kind": "positive",
+      "profile": "BC",
+      "threat_ref": "T-05",
+      "preconditions": "digest computed",
+      "input_or_tamper": "change message_id/nonce/capability_id/approval_id/policy_hash/revocation_epoch/timestamps/signature",
+      "expected": {
+        "code": null,
+        "retry_class": null,
+        "retryable": false,
+        "result": "accepted",
+        "task_state": null,
+        "effect": null,
+        "dispatch_state": null,
+        "reconciliation_state": null,
+        "side_effect_count": 0,
+        "audit_events": [
+          "digest.computed"
+        ],
+        "note": "operation_digest unchanged; these are bound by Envelope/Grant/ApprovalRecord separately."
+      }
+    },
+    {
+      "id": "V-21g2",
+      "title": "Digest unchanged still requires re-auth on policy change",
+      "kind": "negative",
+      "profile": "BC",
+      "threat_ref": "T-05",
+      "preconditions": "digest unchanged but policy_hash changed after approval",
+      "input_or_tamper": "submit after policy_hash change",
+      "expected": {
+        "code": "APPROVAL_TOCTOU_DETECTED",
+        "retry_class": "C",
+        "retryable": false,
+        "result": "rejected",
+        "task_state": null,
+        "effect": null,
+        "dispatch_state": null,
+        "reconciliation_state": null,
+        "side_effect_count": 0,
+        "audit_events": [
+          "env.message_rejected"
+        ],
+        "note": "Digest invariance != submittable; policy/epoch/time changes trigger re-review/re-auth/expiry (fixes old V-21g)."
+      }
+    },
+    {
+      "id": "V-21h",
+      "title": "Wildcard resource / display-name operation",
+      "kind": "negative",
+      "profile": "BC",
+      "threat_ref": "T-05",
+      "preconditions": "concrete resource URI and Action",
+      "input_or_tamper": "resource contains '*' or operation uses display name",
+      "expected": {
+        "code": "POLICY_DIGEST_INPUT_INVALID",
+        "retry_class": "N",
+        "retryable": false,
+        "result": "rejected",
+        "task_state": null,
+        "effect": null,
+        "dispatch_state": null,
+        "reconciliation_state": null,
+        "side_effect_count": 0,
+        "audit_events": [
+          "env.message_rejected"
+        ],
+        "note": null
+      }
+    },
+    {
+      "id": "V-22a",
+      "title": "Stale fence, not dispatched",
+      "kind": "negative",
+      "profile": "BC",
+      "threat_ref": "T-07",
+      "preconditions": "commit_intent, dispatch_state=not_dispatched",
+      "input_or_tamper": "present stale fencing_token at adapter boundary",
+      "expected": {
+        "code": "RCPT_FENCING_TOKEN_STALE",
+        "retry_class": "C",
+        "retryable": false,
+        "result": "rejected",
+        "task_state": null,
+        "effect": {
+          "from": "commit_intent",
+          "to": "not_committed"
+        },
+        "dispatch_state": "not_dispatched",
+        "reconciliation_state": null,
+        "side_effect_count": 0,
+        "audit_events": [
+          "rcpt.fencing_rejected",
+          "eff.not_committed"
+        ],
+        "note": "dispatch_state fixed before assertion; not_dispatched proves zero side effect (fixes old V-22a deadlock)."
+      }
+    },
+    {
+      "id": "V-22b",
+      "title": "Stale fence, dispatched/unknown",
+      "kind": "negative",
+      "profile": "BC",
+      "threat_ref": "T-07",
+      "preconditions": "commit_intent, dispatch_state in (dispatched,unknown)",
+      "input_or_tamper": "stale fencing_token after external dispatch",
+      "expected": {
+        "code": "RCPT_FENCING_TOKEN_STALE",
+        "retry_class": "C",
+        "retryable": false,
+        "result": "rejected",
+        "task_state": null,
+        "effect": {
+          "from": "commit_intent",
+          "to": "commit_unknown"
+        },
+        "dispatch_state": "unknown",
+        "reconciliation_state": null,
+        "side_effect_count": "unknown",
+        "audit_events": [
+          "rcpt.fencing_rejected",
+          "eff.commit_unknown"
+        ],
+        "note": "Cannot assert 0 once dispatched; new attempt needs new task/approval/grant (fixes old V-22b)."
+      }
+    },
+    {
+      "id": "V-22c",
+      "title": "Epoch and fencing token not mutually derivable",
+      "kind": "negative",
+      "profile": "BC",
+      "threat_ref": "T-07",
+      "preconditions": "grant carries both epoch and fence",
+      "input_or_tamper": "change revision epoch without token (or vice versa)",
+      "expected": {
+        "code": "CAP_REVOCATION_EPOCH_STALE",
+        "retry_class": "C",
+        "retryable": false,
+        "result": "rejected",
+        "task_state": null,
+        "effect": {
+          "from": "prepared",
+          "to": "prepared"
+        },
+        "dispatch_state": null,
+        "reconciliation_state": null,
+        "side_effect_count": 0,
+        "audit_events": [
+          "env.message_rejected"
+        ],
+        "note": null
+      }
+    },
+    {
+      "id": "V-22d",
+      "title": "Adapter cannot fence -> manual only",
+      "kind": "negative",
+      "profile": "BC",
+      "threat_ref": "T-07",
+      "preconditions": "adapter fence_mode=none",
+      "input_or_tamper": "attempt automatic dangerous commit on non-fencing adapter",
+      "expected": {
+        "code": "RCPT_MANUAL_INTERVENTION_REQUIRED",
+        "retry_class": "C",
+        "retryable": false,
+        "result": "rejected",
+        "task_state": null,
+        "effect": null,
+        "dispatch_state": null,
+        "reconciliation_state": null,
+        "side_effect_count": 0,
+        "audit_events": [
+          "env.message_rejected"
+        ],
+        "note": null
+      }
+    },
+    {
+      "id": "V-23a",
+      "title": "Commit result uncertain -> commit_unknown",
+      "kind": "recovery",
+      "profile": "BC",
+      "threat_ref": "T-09",
+      "preconditions": "commit_intent, dispatch_state=dispatched",
+      "input_or_tamper": "connection drops before result",
+      "expected": {
+        "code": "RCPT_EFFECT_UNKNOWN",
+        "retry_class": "R",
+        "retryable": true,
+        "result": "rejected",
+        "task_state": null,
+        "effect": {
+          "from": "commit_intent",
+          "to": "commit_unknown"
+        },
+        "dispatch_state": "dispatched",
+        "reconciliation_state": null,
+        "side_effect_count": "unknown",
+        "audit_events": [
+          "eff.commit_unknown"
+        ],
+        "note": null
+      }
+    },
+    {
+      "id": "V-23b",
+      "title": "Authoritative proof committed",
+      "kind": "recovery",
+      "profile": "BC",
+      "threat_ref": "T-09",
+      "preconditions": "commit_unknown",
+      "input_or_tamper": "query/callback proves committed for same idempotency key",
+      "expected": {
+        "code": null,
+        "retry_class": null,
+        "retryable": false,
+        "result": "accepted",
+        "task_state": null,
+        "effect": {
+          "from": "commit_unknown",
+          "to": "committed"
+        },
+        "dispatch_state": null,
+        "reconciliation_state": null,
+        "side_effect_count": 1,
+        "audit_events": [
+          "eff.recovered_committed"
+        ],
+        "note": null
+      }
+    },
+    {
+      "id": "V-23c",
+      "title": "Authoritative proof not committed",
+      "kind": "recovery",
+      "profile": "BC",
+      "threat_ref": "T-09",
+      "preconditions": "commit_unknown, adapter supports authoritative query",
+      "input_or_tamper": "linearizable query proves no commit",
+      "expected": {
+        "code": null,
+        "retry_class": null,
+        "retryable": false,
+        "result": "accepted",
+        "task_state": null,
+        "effect": {
+          "from": "commit_unknown",
+          "to": "not_committed"
+        },
+        "dispatch_state": null,
+        "reconciliation_state": null,
+        "side_effect_count": 0,
+        "audit_events": [
+          "eff.recovered_not_committed"
+        ],
+        "note": null
+      }
+    },
+    {
+      "id": "V-23c2",
+      "title": "No authoritative query capability -> manual",
+      "kind": "recovery",
+      "profile": "BC",
+      "threat_ref": "T-09",
+      "preconditions": "commit_unknown, adapter lacks authoritative query",
+      "input_or_tamper": "cannot prove committed or not",
+      "expected": {
+        "code": "RCPT_MANUAL_INTERVENTION_REQUIRED",
+        "retry_class": "C",
+        "retryable": false,
+        "result": "rejected",
+        "task_state": null,
+        "effect": {
+          "from": "commit_unknown",
+          "to": "manual_required"
+        },
+        "dispatch_state": null,
+        "reconciliation_state": null,
+        "side_effect_count": "unknown",
+        "audit_events": [
+          "eff.manual_required"
+        ],
+        "note": "V-23c is not a universal passing edge; only authoritative-query adapters may use it (fixes old V-23c)."
+      }
+    },
+    {
+      "id": "V-23d",
+      "title": "Transient query failure -> keep unknown",
+      "kind": "recovery",
+      "profile": "BC",
+      "threat_ref": "T-09",
+      "preconditions": "commit_unknown",
+      "input_or_tamper": "query temporarily fails",
+      "expected": {
+        "code": "RCPT_EFFECT_UNKNOWN",
+        "retry_class": "R",
+        "retryable": true,
+        "result": "rejected",
+        "task_state": null,
+        "effect": {
+          "from": "commit_unknown",
+          "to": "commit_unknown"
+        },
+        "dispatch_state": null,
+        "reconciliation_state": null,
+        "side_effect_count": "unknown",
+        "audit_events": [
+          "eff.query_retry"
+        ],
+        "note": "Bounded exponential backoff with persisted recovery deadline; never treated as failure."
+      }
+    },
+    {
+      "id": "V-23e",
+      "title": "Recovery deadline / conflicting evidence",
+      "kind": "recovery",
+      "profile": "BC",
+      "threat_ref": "T-09",
+      "preconditions": "commit_unknown",
+      "input_or_tamper": "deadline exceeded or evidence conflicts",
+      "expected": {
+        "code": "RCPT_MANUAL_INTERVENTION_REQUIRED",
+        "retry_class": "C",
+        "retryable": false,
+        "result": "rejected",
+        "task_state": null,
+        "effect": {
+          "from": "commit_unknown",
+          "to": "manual_required"
+        },
+        "dispatch_state": null,
+        "reconciliation_state": null,
+        "side_effect_count": "unknown",
+        "audit_events": [
+          "eff.manual_required"
+        ],
+        "note": null
+      }
+    },
+    {
+      "id": "V-23f",
+      "title": "Illegal: unknown -> commit_intent replay",
+      "kind": "negative",
+      "profile": "BC",
+      "threat_ref": "T-09",
+      "preconditions": "commit_unknown",
+      "input_or_tamper": "re-submit commit for the same effect",
+      "expected": {
+        "code": "RCPT_INVALID_STATE_TRANSITION",
+        "retry_class": "N",
+        "retryable": false,
+        "result": "rejected",
+        "task_state": null,
+        "effect": {
+          "from": "commit_unknown",
+          "to": "commit_intent"
+        },
+        "dispatch_state": null,
+        "reconciliation_state": null,
+        "side_effect_count": "unknown",
+        "audit_events": [],
+        "note": null
+      }
+    },
+    {
+      "id": "V-23g",
+      "title": "Illegal: unknown -> compensating",
+      "kind": "negative",
+      "profile": "BC",
+      "threat_ref": "T-09",
+      "preconditions": "commit_unknown",
+      "input_or_tamper": "compensate before proving original committed",
+      "expected": {
+        "code": "RCPT_INVALID_STATE_TRANSITION",
+        "retry_class": "N",
+        "retryable": false,
+        "result": "rejected",
+        "task_state": null,
+        "effect": {
+          "from": "commit_unknown",
+          "to": "compensating"
+        },
+        "dispatch_state": null,
+        "reconciliation_state": null,
+        "side_effect_count": "unknown",
+        "audit_events": [],
+        "note": null
+      }
+    },
+    {
+      "id": "V-23h",
+      "title": "Illegal: terminal -> commit_intent",
+      "kind": "negative",
+      "profile": "BC",
+      "threat_ref": "T-09",
+      "preconditions": "terminal effect (committed/compensated/not_committed/cancelled)",
+      "input_or_tamper": "replay commit",
+      "expected": {
+        "code": "RCPT_INVALID_STATE_TRANSITION",
+        "retry_class": "N",
+        "retryable": false,
+        "result": "rejected",
+        "task_state": null,
+        "effect": {
+          "from": "committed",
+          "to": "commit_intent"
+        },
+        "dispatch_state": null,
+        "reconciliation_state": null,
+        "side_effect_count": 1,
+        "audit_events": [],
+        "note": null
+      }
+    },
+    {
+      "id": "V-25",
+      "title": "Cross-org dual-human dangerous op full chain",
+      "kind": "positive",
+      "profile": "BC",
+      "threat_ref": "T-04",
+      "preconditions": "Org A caller + Org B resource; both human approvals (dual_control_group_id); online proofs; execution_fence",
+      "input_or_tamper": "two distinct verified humans approve same operation_digest; A/B policy_hash are org-local and need NOT match",
+      "expected": {
+        "code": null,
+        "retry_class": null,
+        "retryable": false,
+        "result": "accepted",
+        "task_state": "succeeded",
+        "effect": {
+          "from": "commit_intent",
+          "to": "committed"
+        },
+        "dispatch_state": "dispatched",
+        "reconciliation_state": "pending",
+        "side_effect_count": 1,
+        "audit_events": [
+          "auth.dual_approved",
+          "digest.computed",
+          "cap.grant_issued",
+          "eff.commit_intent",
+          "eff.committed",
+          "rcpt.counter_signature_pending"
+        ],
+        "note": "Full path prepared->commit_intent->committed (final commit step shown). Assert operation_digest equality only; each ApprovalRecord binds its own organization policy_hash (fixes old V-25)."
+      }
+    },
+    {
+      "id": "V-25N",
+      "title": "Only one approval -> dual-control required",
+      "kind": "negative",
+      "profile": "BC",
+      "threat_ref": "T-04",
+      "preconditions": "dual_control_group_id set",
+      "input_or_tamper": "only one human approved",
+      "expected": {
+        "code": "APPROVAL_DUAL_CONTROL_REQUIRED",
+        "retry_class": "C",
+        "retryable": false,
+        "result": "rejected",
+        "task_state": null,
+        "effect": null,
+        "dispatch_state": null,
+        "reconciliation_state": null,
+        "side_effect_count": 0,
+        "audit_events": [
+          "auth.dual_pending"
+        ],
+        "note": null
+      }
+    },
+    {
+      "id": "P-01",
+      "title": "Two-org A-class read-only",
+      "kind": "positive",
+      "profile": "A",
+      "threat_ref": "",
+      "preconditions": "two orgs, static genesis, A grant (no checkpoint/approval/fence)",
+      "input_or_tamper": "Org A reads Org B resource under signed envelope + local policy",
+      "expected": {
+        "code": null,
+        "retry_class": null,
+        "retryable": false,
+        "result": "accepted",
+        "task_state": "succeeded",
+        "effect": null,
+        "dispatch_state": null,
+        "reconciliation_state": null,
+        "side_effect_count": 0,
+        "audit_events": [
+          "policy.decision_recorded",
+          "cap.grant_issued"
+        ],
+        "note": "Core A2A capability-interconnection acceptance; no dangerous controls."
+      }
+    },
+    {
+      "id": "P-02",
+      "title": "Outbound WSS relay offline reconnect",
+      "kind": "positive",
+      "profile": "A",
+      "threat_ref": "",
+      "preconditions": "device offline via outbound WSS only, encrypted outbox",
+      "input_or_tamper": "device buffers then reconnects and replays A request",
+      "expected": {
+        "code": null,
+        "retry_class": null,
+        "retryable": false,
+        "result": "accepted",
+        "task_state": "succeeded",
+        "effect": null,
+        "dispatch_state": null,
+        "reconciliation_state": null,
+        "side_effect_count": 0,
+        "audit_events": [
+          "policy.decision_recorded"
+        ],
+        "note": "No inbound device listener/P2P in M1; reconnect uses encrypted outbox."
+      }
+    },
+    {
+      "id": "P-03",
+      "title": "Duplicate delivery returns original receipt",
+      "kind": "positive",
+      "profile": "A",
+      "threat_ref": "",
+      "preconditions": "first delivery succeeded",
+      "input_or_tamper": "second identical delivery after reconnect",
+      "expected": {
+        "code": null,
+        "retry_class": null,
+        "retryable": false,
+        "result": "returns_original_receipt",
+        "task_state": "succeeded",
+        "effect": null,
+        "dispatch_state": null,
+        "reconciliation_state": null,
+        "side_effect_count": 0,
+        "audit_events": [],
+        "note": "Idempotent replay adds zero side effects; returns cached result."
+      }
+    },
+    {
+      "id": "P-04",
+      "title": "Bounded A->B->C delegation",
+      "kind": "positive",
+      "profile": "A",
+      "threat_ref": "",
+      "preconditions": "max_delegation_depth=2, max_hops=4, budget attenuates per hop",
+      "input_or_tamper": "A delegates read to B which delegates to C within depth and budget",
+      "expected": {
+        "code": null,
+        "retry_class": null,
+        "retryable": false,
+        "result": "accepted",
+        "task_state": "succeeded",
+        "effect": null,
+        "dispatch_state": null,
+        "reconciliation_state": null,
+        "side_effect_count": 0,
+        "audit_events": [
+          "policy.decision_recorded",
+          "cap.grant_issued"
+        ],
+        "note": "Each hop shrinks budget; depth 2 allowed."
+      }
+    },
+    {
+      "id": "P-05",
+      "title": "Explicitly allowed A->B->A callback",
+      "kind": "positive",
+      "profile": "A",
+      "threat_ref": "",
+      "preconditions": "resource policy explicitly allows callback edge",
+      "input_or_tamper": "A->B then B->A callback within hop/deadline/trace budget",
+      "expected": {
+        "code": null,
+        "retry_class": null,
+        "retryable": false,
+        "result": "accepted",
+        "task_state": "succeeded",
+        "effect": null,
+        "dispatch_state": null,
+        "reconciliation_state": null,
+        "side_effect_count": 0,
+        "audit_events": [
+          "policy.decision_recorded"
+        ],
+        "note": "Loop detector must NOT fire when the callback edge is policy-allowed and within limits."
+      }
+    }
+  ]
+}

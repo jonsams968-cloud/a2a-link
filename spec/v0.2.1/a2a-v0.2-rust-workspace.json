@@ -1,0 +1,114 @@
+{
+  "package": "a2a-link-rust-workspace-design",
+  "version": "0.2.1",
+  "status": "design_only_no_repository_created",
+  "edition": "2021",
+  "design_goals": [
+    "One reference implementation and one lightweight conformance verifier, not two full SDKs.",
+    "Keep cryptography, protocol validation, policy, transport, and external effects behind separate crate boundaries.",
+    "A-class calls avoid checkpoint, approval, fencing, and resource-effect code entirely.",
+    "Only the PostgreSQL reference adapter may automatically commit B/C effects in M1."
+  ],
+  "crates": [
+    {
+      "name": "a2a-protocol",
+      "kind": "library",
+      "owns": ["Serde contract types", "Draft 2020-12 schema validation", "I-JSON admission", "RFC 8785 digest input", "Structured errors", "Generated state-machine types"],
+      "depends_on": ["serde", "serde_json", "jsonschema", "serde-jcs", "uuid", "time", "thiserror", "base64", "sha2", "url"],
+      "must_not_depend_on": ["tokio", "axum", "sqlx", "OIDC providers", "adapter implementations"]
+    },
+    {
+      "name": "a2a-crypto",
+      "kind": "library",
+      "owns": ["Ed25519 signing and verification", "HPKE seal/open with AAD", "Key separation", "Secret zeroization"],
+      "depends_on": ["ed25519-dalek", "hpke", "x25519-dalek", "chacha20poly1305", "hkdf", "sha2", "rand_core", "secrecy", "zeroize"],
+      "security_gate": "Select maintained compatible crate versions at implementation time; do not hand-roll HPKE or JCS. Verify the exact HPKE suite and serde-jcs output against the frozen golden vector before other work."
+    },
+    {
+      "name": "a2a-identity-policy",
+      "kind": "library",
+      "owns": ["Static genesis verification", "OIDC/JWKS validation", "Ownership and lease chain", "Online revocation proof cache", "A/BC path decision", "Single-organization checkpoint reservation", "Dual-control validation"],
+      "depends_on": ["a2a-protocol", "a2a-crypto", "jsonwebtoken", "reqwest", "url"],
+      "trust_rule": "Static genesis is the only M1 bootstrap root. OIDC attests humans; it never authorizes resource effects by itself."
+    },
+    {
+      "name": "a2a-adapter",
+      "kind": "library",
+      "owns": ["Dangerous adapter trait", "Prepare/commit/query/compensate request and result types", "Fence and authoritative-query capability declarations"],
+      "depends_on": ["a2a-protocol", "async-trait"],
+      "must_not_depend_on": ["a2a-runtime", "a2a-adapter-postgres"]
+    },
+    {
+      "name": "a2a-runtime",
+      "kind": "library",
+      "owns": ["Task and effect orchestration", "Independent state-machine guards", "Idempotency records", "Dispatch-state recording", "Approval/grant consumption", "Recovery scheduler", "Reconciliation state"],
+      "depends_on": ["a2a-protocol", "a2a-identity-policy", "a2a-adapter", "sqlx", "tokio", "async-trait", "tracing"],
+      "transaction_boundary": "PostgreSQL transaction locks effect/idempotency, approval/grant, checkpoint, and fence rows; writes commit_intent and audit intent atomically. External dispatch is always a separate recorded step."
+    },
+    {
+      "name": "a2a-transport",
+      "kind": "library",
+      "owns": ["Outbound device WSS", "Organization relay forwarding", "HPKE Envelope codec", "Encrypted outbox", "Reconnect and cached-result replay"],
+      "depends_on": ["a2a-protocol", "a2a-crypto", "tokio", "tokio-tungstenite", "rustls", "axum", "tower"],
+      "restriction": "No inbound device listener, P2P, NAT traversal, or relay plaintext access in M1."
+    },
+    {
+      "name": "a2a-adapter-postgres",
+      "kind": "library",
+      "owns": ["The single B/C reference resource adapter", "Native conditional-write fence", "Effect idempotency", "Authoritative effect query", "Prepare/commit/query/compensate operations"],
+      "depends_on": ["a2a-protocol", "a2a-adapter", "sqlx", "async-trait"],
+      "adapter_contract": {
+        "fence_mode": "native_conditional_write",
+        "supports_authoritative_query": true,
+        "supports_prepare": true,
+        "supports_compensation": true,
+        "required_guarantees": [
+          "All resource writes are owned by this adapter; no out-of-band writer is allowed in the test deployment.",
+          "A UNIQUE(resource_org_id,effect_idempotency_key) record is the authoritative effect ledger.",
+          "commit succeeds only with UPDATE/INSERT guarded by the current fencing token and idempotency key in one PostgreSQL transaction.",
+          "query returns committed, not_committed, or unknown from authoritative resource state; absence is not assumed before the transaction visibility boundary is established.",
+          "compensation uses a new effect ID, idempotency key, approval, grant, and fence."
+        ],
+        "out_of_scope": ["Real payments", "Public publishing", "Third-party deletion APIs", "Adapters with fence_mode=none", "Unsupported automatic recovery"]
+      }
+    },
+    {
+      "name": "a2a-node",
+      "kind": "binary",
+      "owns": ["Gateway API", "Relay binary", "Approval CLI", "Two-organization demo configuration", "Operational metrics"],
+      "depends_on": ["a2a-runtime", "a2a-transport", "a2a-adapter-postgres", "axum", "clap", "tracing", "tracing-opentelemetry", "prometheus"],
+      "minimum_metrics": ["approval_wait_seconds", "revocation_query_latency_seconds", "commit_unknown_gauge", "manual_required_gauge", "counter_signature_pending_gauge", "adapter_side_effect_total"]
+    },
+    {
+      "name": "a2a-conformance",
+      "kind": "library_and_binary",
+      "owns": ["Schema corpus", "Golden JCS/digest verification", "State-machine model tests", "Positive A-path and negative B/C vectors", "Independent vector validator"],
+      "depends_on": ["a2a-protocol", "a2a-crypto", "a2a-runtime", "serde_json", "proptest", "test-case"],
+      "required_tests": ["golden_v21a", "A_path_N_hop_loop_and_callback", "outbound_reconnect", "exact_replay_returns_original_receipt", "online_revocation_required", "fence_dispatch_branches", "commit_unknown_recovery", "dual_org_policy_hashes_need_not_match"]
+    }
+  ],
+  "dependency_direction": [
+    "a2a-protocol <- a2a-crypto",
+    "a2a-protocol + a2a-crypto <- a2a-identity-policy",
+    "a2a-protocol <- a2a-adapter",
+    "a2a-protocol + a2a-identity-policy + a2a-adapter <- a2a-runtime",
+    "a2a-protocol + a2a-crypto <- a2a-transport",
+    "a2a-protocol + a2a-adapter <- a2a-adapter-postgres",
+    "runtime + transport + adapter <- a2a-node",
+    "all public contracts <- a2a-conformance"
+  ],
+  "implementation_order": [
+    "W1: protocol schemas, I-JSON, JCS golden vector, HPKE vector, static genesis",
+    "W2: identity/OIDC and A-path policy",
+    "W3-W4: two-organization A-path, outbound relay, reconnect, N-hop callback",
+    "W5: dual approval and PostgreSQL reference dangerous adapter",
+    "W6: online revocation, fencing, dispatch branches, commit_unknown recovery",
+    "W7-W8: conformance corpus, failure drills, security review, schedule buffer"
+  ],
+  "pre_implementation_verification": [
+    "Confirm exact maintained crate versions and Rust MSRV when the repository is created; this design intentionally does not invent locked versions.",
+    "Run an HPKE cross-library known-answer test and the supplied V-21a JCS test before selecting dependencies.",
+    "Use rustls and audited maintained cryptographic libraries; private keys are separated by process/system keystore where supported.",
+    "No rustup installation, global package change, repository mutation, or network installation is authorized by this design file."
+  ]
+}

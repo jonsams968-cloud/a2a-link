@@ -1,0 +1,10 @@
+[package]
+name = "a2a-transport"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+a2a-protocol.workspace = true
+a2a-crypto.workspace = true

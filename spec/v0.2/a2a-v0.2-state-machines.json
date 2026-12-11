@@ -1,0 +1,77 @@
+{
+  "package": "a2a-link",
+  "version": "0.2.0",
+  "invariants": [
+    "task.state and effect.state are independent; no task state is inferred solely from receipt delivery or counter-signature state.",
+    "Only effect.state=committed records an external commit. A pending or disputed reconciliation never rewrites that fact.",
+    "An idempotent replay returns the existing receipt without a state transition or a new side effect.",
+    "A stale fencing token with dispatch_state=not_dispatched closes as not_committed; dispatched or unknown dispatch enters commit_unknown.",
+    "A new execution attempt uses a new task, approvals, capability, and effect; terminal effects are never reopened.",
+    "RCPT_INVALID_STATE_TRANSITION identifies the state_machine field in error.details without exposing sensitive data."
+  ],
+  "task_state_machine": {
+    "name": "task.state",
+    "initial": "offered",
+    "states": ["offered", "accepted", "rejected", "waiting_approval", "prepared", "running", "succeeded", "failed", "cancelled", "expired", "compensating", "compensated", "manual_required"],
+    "terminal_states": ["rejected", "cancelled", "expired", "compensated"],
+    "transitions": [
+      {"from": "offered", "to": ["accepted", "rejected", "cancelled", "expired"], "guard": "Envelope, identity, and local admission validation"},
+      {"from": "accepted", "to": ["waiting_approval", "prepared", "running", "cancelled", "expired"], "guard": "A path enters running; B/C path enters waiting_approval or prepared"},
+      {"from": "waiting_approval", "to": ["prepared", "rejected", "cancelled", "expired"], "guard": "Dual approvals complete, denied, cancelled, or expired"},
+      {"from": "prepared", "to": ["running", "failed", "cancelled", "expired"], "guard": "Resource prepare complete; execution may begin"},
+      {"from": "running", "to": ["waiting_approval", "succeeded", "failed", "cancelled", "expired", "manual_required"], "guard": "Business execution result or recovery escalation"},
+      {"from": "succeeded", "to": ["compensating", "manual_required"], "guard": "Compensation requested or reconciliation/recovery requires human review; effect remains committed"},
+      {"from": "failed", "to": ["compensating", "manual_required"], "guard": "Only committed effects may enter compensation"},
+      {"from": "compensating", "to": ["compensated", "manual_required", "failed"], "guard": "Compensation result; failed preserves any committed effect fact"},
+      {"from": "manual_required", "to": ["succeeded", "failed", "cancelled", "compensated"], "guard": "Signed human resolution with evidence; does not fabricate an automatic execution receipt"}
+    ]
+  },
+  "effect_state_machine": {
+    "name": "effect.state",
+    "initial": "prepared",
+    "states": ["prepared", "commit_intent", "commit_unknown", "not_committed", "committed", "compensating", "compensated", "compensation_failed", "manual_required", "cancelled"],
+    "terminal_states": ["not_committed", "compensated", "cancelled"],
+    "dispatch_states": ["not_dispatched", "dispatched", "unknown"],
+    "transitions": [
+      {"from": "prepared", "to": "commit_intent", "guard": "Authorization transaction commits atomically; dispatch_state=not_dispatched", "audit_event": "eff.commit_intent"},
+      {"from": "prepared", "to": "cancelled", "guard": "Cancelled before authorization transaction; no external dispatch", "audit_event": "eff.not_committed"},
+      {"from": "commit_intent", "to": "committed", "guard": "Authoritative commit success with the same effect idempotency key", "audit_event": "eff.committed"},
+      {"from": "commit_intent", "to": "not_committed", "guard": "Stale fence/cancellation AND dispatch_state=not_dispatched; adapter proves no external request was sent", "audit_event": "eff.not_committed"},
+      {"from": "commit_intent", "to": "commit_unknown", "guard": "Timeout/uncertain result AND dispatch_state in [dispatched,unknown]", "audit_event": "eff.commit_unknown"},
+      {"from": "commit_unknown", "to": "commit_unknown", "guard": "Transient query failure; bounded exponential backoff and persistent recovery deadline", "audit_event": "eff.query_retry"},
+      {"from": "commit_unknown", "to": "committed", "guard": "Authoritative query or validated callback proves commit for the same idempotency key", "audit_event": "eff.recovered_committed"},
+      {"from": "commit_unknown", "to": "not_committed", "guard": "Authoritative linearizable query proves no commit; adapters without this capability cannot use this edge", "audit_event": "eff.recovered_not_committed"},
+      {"from": "commit_unknown", "to": "manual_required", "guard": "Recovery deadline, conflicting evidence, or no authoritative query", "audit_event": "eff.manual_required"},
+      {"from": "committed", "to": "compensating", "guard": "New compensation effect, capability, approval, fence, and idempotency key", "audit_event": "eff.compensating"},
+      {"from": "compensating", "to": "compensating", "guard": "Safe retry/query of the same compensation idempotency key", "audit_event": "eff.compensation_retry"},
+      {"from": "compensating", "to": "compensated", "guard": "Authoritative compensation success", "audit_event": "eff.compensated"},
+      {"from": "compensating", "to": "compensation_failed", "guard": "Definitive compensation failure", "audit_event": "rcpt.compensation_failed"},
+      {"from": "compensating", "to": "manual_required", "guard": "Unknown, unrecoverable, or timed-out compensation", "audit_event": "eff.manual_required"},
+      {"from": "compensation_failed", "to": ["compensating", "manual_required"], "guard": "Same compensation idempotency key or human escalation"},
+      {"from": "manual_required", "to": ["committed", "not_committed", "compensated"], "guard": "Signed human reconciliation records observed fact only"}
+    ],
+    "forbidden_transitions": [
+      {"from": "*", "to": "commit_intent", "unless_from": "prepared", "code": "RCPT_INVALID_STATE_TRANSITION", "reason": "No effect may be reopened or authorization consumed twice"},
+      {"from": "commit_unknown", "to": "compensating", "code": "RCPT_INVALID_STATE_TRANSITION", "reason": "Original effect must first be proven committed"},
+      {"from": "commit_unknown", "to": "commit_intent", "code": "RCPT_INVALID_STATE_TRANSITION", "reason": "Unknown commit must never be blindly retried"},
+      {"from": ["not_committed", "compensated", "cancelled"], "to": "*", "code": "RCPT_INVALID_STATE_TRANSITION", "reason": "Terminal effects are immutable; create a new attempt instead"},
+      {"from": "committed", "to": "not_committed", "code": "RCPT_INVALID_STATE_TRANSITION", "reason": "A committed external fact cannot be erased except by signed human correction evidence"}
+    ]
+  },
+  "reconciliation_state_machine": {
+    "name": "reconciliation_state",
+    "scope": "Independent TaskReceipt field; not a task or effect state",
+    "states": ["not_applicable", "pending", "confirmed", "disputed"],
+    "transitions": [
+      {"from": "not_applicable", "to": "pending", "guard": "A local receipt becomes relevant to cross-organization reconciliation"},
+      {"from": "pending", "to": "confirmed", "guard": "Valid counter_signature over the exact receipt_hash", "audit_event": "rcpt.counter_signed"},
+      {"from": "pending", "to": "disputed", "guard": "Present counter-signature fails verification or hashes disagree", "code": "RCPT_INVALID_SIGNATURE", "audit_event": "rcpt.reconciliation_disputed"},
+      {"from": "disputed", "to": ["pending", "confirmed"], "guard": "Signed human resolution or a subsequently valid proof; preserve dispute history"}
+    ],
+    "rules": [
+      "Missing counter-signature yields pending plus rcpt.counter_signature_pending, not an error and not a rollback.",
+      "An invalid counter-signature yields disputed plus RCPT_INVALID_SIGNATURE; committed effect state is unchanged.",
+      "Reconciliation state never authorizes compensation by itself."
+    ]
+  }
+}
