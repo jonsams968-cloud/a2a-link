@@ -1,17 +1,17 @@
 #![forbid(unsafe_code)]
 
+mod client;
+mod codec;
+mod delivery;
+mod outbox;
+mod relay;
+
 pub use a2a_crypto::HPKE_INFO;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum DeliveryDisposition {
-    Deliver,
-    ReturnCachedReceipt,
-    RejectReplay,
-}
-
-pub fn classify_delivery(same_message: bool, same_payload: bool) -> DeliveryDisposition {
-    match (same_message, same_payload) {
-        (true, true) => DeliveryDisposition::ReturnCachedReceipt,
-        _ => DeliveryDisposition::RejectReplay,
-    }
-}
+pub use client::{flush_outbox, send_envelope};
+pub use codec::{
+    decode_envelope, encode_envelope, open_envelope, seal_and_sign_envelope, HPKE_SUITE,
+    MAX_ENVELOPE_BYTES,
+};
+pub use delivery::{DeliveryCache, DeliveryReceipt};
+pub use outbox::{EncryptedOutbox, StoredEnvelope};
+pub use relay::{BlindRelay, RelayPacket};
