@@ -82,8 +82,14 @@ name = "a2a-runtime"
 version = "0.2.1"
 dependencies = [
  "a2a-adapter",
+ "a2a-crypto",
  "a2a-identity-policy",
  "a2a-protocol",
+ "a2a-transport",
+ "ed25519-dalek",
+ "serde",
+ "serde_json",
+ "time",
 ]
 
 [[package]]

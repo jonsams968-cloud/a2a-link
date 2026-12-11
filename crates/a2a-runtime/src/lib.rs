@@ -1,5 +1,12 @@
 #![forbid(unsafe_code)]
 
+mod lightweight;
+
+pub use lightweight::{
+    envelope_hash, lightweight_operation_digest, DelegationParent, LightweightExecution,
+    LightweightGateway, LightweightOutcome, OwnershipContext,
+};
+
 use a2a_adapter::{AdapterCapabilities, FenceMode};
 use a2a_identity_policy::{execution_profile, ExecutionProfile};
 use a2a_protocol::{DispatchState, EffectState, ErrorCode, RiskClass, SideEffect};

@@ -23,6 +23,7 @@ a2a-protocol = { path = "crates/a2a-protocol" }
 a2a-crypto = { path = "crates/a2a-crypto" }
 a2a-adapter = { path = "crates/a2a-adapter" }
 a2a-identity-policy = { path = "crates/a2a-identity-policy" }
+a2a-transport = { path = "crates/a2a-transport" }
 async-trait = "0.1"
 base64 = "0.22"
 bigdecimal = "0.4"

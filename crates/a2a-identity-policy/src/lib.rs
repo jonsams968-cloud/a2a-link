@@ -10,7 +10,8 @@ pub use capability::*;
 pub use identity::*;
 pub use policy::{evaluate_policy, PolicyEvaluation};
 pub use support::{
-    public_key_bytes, signature_value, verifying_key, verifying_key_from_bytes, Keyring,
+    public_key_bytes, signature_value, verify_record, verifying_key, verifying_key_from_bytes,
+    Keyring,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
