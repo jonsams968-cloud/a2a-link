@@ -1,11 +1,15 @@
 #![forbid(unsafe_code)]
 
+mod agent_card;
 mod error;
 mod json;
 mod records;
 mod state;
 mod types;
 
+pub use agent_card::{
+    A2aAgentCapabilities, A2aAgentCard, A2aAgentSkill, A2aLinkExtension, DISCOVERY_ONLY_NOTICE,
+};
 pub use error::{ErrorCode, RetryClass, StructuredError};
 pub use json::{parse_strict_ijson, StrictJsonError};
 pub use records::*;
