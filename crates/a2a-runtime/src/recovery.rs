@@ -177,6 +177,66 @@ fn manual_outcome(current: &EffectSnapshot) -> RecoveryOutcome {
     }
 }
 
+/// Cold-start recovery fallback.
+///
+/// When the process restarts and the local `effect` record is gone but the
+/// `effect_id` / idempotency key are known, the authoritative adapter query is
+/// the only trustworthy source of truth. We never guess a terminal state:
+/// a conclusive `Committed` / `NotCommitted` answer is adopted, while an
+/// inconclusive answer, an unreachable adapter, an unsupported authoritative
+/// query, or an expired recovery deadline all fail closed to
+/// `ManualRequired`.
+pub async fn recover_missing_effect<A: DangerousAdapter>(
+    adapter: &A,
+    effect_id: &str,
+    effect_idempotency_key: &str,
+    resource_org_id: &str,
+    now: &str,
+    recovery_deadline: &str,
+) -> Result<RecoveryOutcome, ErrorCode> {
+    let now = OffsetDateTime::parse(now, &Rfc3339).map_err(|_| ErrorCode::EnvPayloadInvalid)?;
+    let deadline = OffsetDateTime::parse(recovery_deadline, &Rfc3339)
+        .map_err(|_| ErrorCode::EnvPayloadInvalid)?;
+    let synthesize = |state: EffectState, dispatch: DispatchState| EffectSnapshot {
+        effect_id: effect_id.into(),
+        effect_idempotency_key: effect_idempotency_key.into(),
+        state,
+        dispatch_state: dispatch,
+        fencing_token: None,
+        external_reference: None,
+        attempt: 1,
+        compensation_of_effect_id: None,
+        committed_at: None,
+    };
+    if now >= deadline || !adapter.supports_authoritative_query() {
+        return Ok(RecoveryOutcome {
+            effect: synthesize(EffectState::ManualRequired, DispatchState::Unknown),
+            code: Some(ErrorCode::RcptManualInterventionRequired),
+            audit_event: "eff.manual_required".into(),
+        });
+    }
+    match adapter
+        .query_effect(resource_org_id, effect_idempotency_key)
+        .await
+    {
+        Ok(EffectQuery::Committed(proof)) => Ok(RecoveryOutcome {
+            effect: proof,
+            code: None,
+            audit_event: "eff.recovered_committed".into(),
+        }),
+        Ok(EffectQuery::NotCommitted) => Ok(RecoveryOutcome {
+            effect: synthesize(EffectState::NotCommitted, DispatchState::NotDispatched),
+            code: None,
+            audit_event: "eff.recovered_not_committed".into(),
+        }),
+        Ok(EffectQuery::Unknown) | Err(_) => Ok(RecoveryOutcome {
+            effect: synthesize(EffectState::ManualRequired, DispatchState::Unknown),
+            code: Some(ErrorCode::RcptManualInterventionRequired),
+            audit_event: "eff.manual_required".into(),
+        }),
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReconciliationOutcome {
     pub state: ReconciliationState,
