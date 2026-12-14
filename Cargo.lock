@@ -67,6 +67,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "a2a-mcp"
+version = "0.2.1"
+dependencies = [
+ "a2a-runtime",
+ "serde_json",
+ "time",
+]
+
+[[package]]
 name = "a2a-node"
 version = "0.2.1"
 dependencies = [
@@ -80,6 +89,7 @@ dependencies = [
  "ed25519-dalek",
  "serde",
  "serde_json",
+ "time",
  "tokio",
 ]
 

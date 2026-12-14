@@ -100,6 +100,16 @@ impl LightweightGateway {
         }
     }
 
+    /// Resume the signed audit hash chain from a previously persisted log.
+    ///
+    /// `previous_event_hash` is the JCS hash of the last stored event and
+    /// `event_sequence` its sequence number, so new events continue the same
+    /// chain instead of starting a fresh one.
+    pub fn resume_audit_chain(&mut self, previous_event_hash: Option<String>, event_sequence: u64) {
+        self.previous_event_hash = previous_event_hash;
+        self.event_sequence = event_sequence;
+    }
+
     pub fn execute<F>(
         &mut self,
         execution: LightweightExecution<'_>,

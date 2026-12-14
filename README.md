@@ -36,7 +36,8 @@ harness A ── a2a-node ─┐                      ┌─ a2a-node ── har
 | `a2a-adapter-postgres` | reference adapter: PostgreSQL conditional-write fencing + linear memory mirror |
 | `a2a-runtime` | A-class lightweight gateway + B/C dangerous runtime, recovery, reconciliation |
 | `a2a-transport` | strict I-JSON codec, outbound WSS transport, blind relay, encrypted outbox |
-| `a2a-node` | runnable node and `--self-check` dual-org demo |
+| `a2a-node` | runnable node, `--self-check` demo, and L0 `init/find/call/audit` CLI |
+| `a2a-mcp` | thin stdio MCP server exposing `a2a_find` / `a2a_call` / `a2a_audit` |
 | `a2a-conformance` | 82-vector conformance matrix and digest/identity vectors |
 
 ## Quick start
@@ -58,6 +59,52 @@ docker compose up -d postgres
 export A2A_TEST_DATABASE_URL=postgres://a2a:a2a-local-only@127.0.0.1:5432/a2a_link
 cargo test -p a2a-adapter-postgres
 ```
+
+## L0 in three minutes
+
+L0 is the local, OIDC-free, PostgreSQL-free mode: one host, one agent, A-class
+`resource.read` only. Keys are generated locally; private keys are written with
+`0600` permissions under `~/.a2a-link` (override with `--state-dir` or
+`A2A_STATE_DIR`).
+
+```bash
+cargo build -p a2a-node
+
+# 1) Create an identity, keys, signed records and a discovery card.
+cargo run -p a2a-node -- init --org org-a --principal alice --harness harness-a
+
+# 2) Verify and inspect the registered capability (JSON or A2A Agent Card view).
+cargo run -p a2a-node -- find --format a2a-agent-card
+
+# 3) Read through the real lightweight gateway (signed receipt + audit events).
+cargo run -p a2a-node -- call \
+  --capability cap-org-a-harness-a \
+  --operation resource.read \
+  --resource a2a://org-a.local \
+  --params '{"entry_id":"e1"}'
+
+# 4) Verify every audit signature and the previous_event_hash chain.
+cargo run -p a2a-node -- audit --verify
+```
+
+`find` exports discovery only: the A2A Agent Card carries
+`x-a2a-link.discoveryOnly = true` and cannot authorize execution. Any B/C
+operation is refused by `call`; those require the L1 dual-human approval path.
+
+### MCP server
+
+`a2a-mcp` speaks newline-framed JSON-RPC 2.0 over stdio and exposes
+`a2a_find`, `a2a_call` (A-class only) and `a2a_audit`:
+
+```json
+{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}
+{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"a2a_find","arguments":{"format":"a2a-agent-card"}}}
+{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"a2a_call","arguments":{"capability":"cap-org-a-harness-a","resource":"a2a://org-a.local"}}}
+{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"a2a_audit","arguments":{"verify":true}}}
+```
+
+Point it at a state directory with `a2a-mcp --state-dir ~/.a2a-link` (or the
+`A2A_STATE_DIR` environment variable) and wire it into any MCP client.
 
 ## Documentation
 

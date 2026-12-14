@@ -1,0 +1,988 @@
+//! Minimal L0 (local, single-host) engine: key bootstrap, discovery cards,
+//! A-class read calls through the real [`LightweightGateway`], and an
+//! append-only signed audit log.
+//!
+//! L0 is intentionally free of OIDC and PostgreSQL. It only ever executes
+//! A-class read operations; any B/C request is refused and must use the L1
+//! dual-human approval path.
+
+use crate::{LightweightExecution, LightweightGateway, SignedResourcePolicy};
+use a2a_crypto::{
+    ed25519_generate_keypair, hpke_generate_keypair, operation_digest, sha256_jcs, sign_jcs,
+};
+use a2a_identity_policy::{public_key_bytes, signature_value, verify_record, Keyring};
+use a2a_protocol::{
+    A2aAgentCard, Action, AuditEvent, CapabilityCard, CapabilityGrant, CapabilityLease,
+    DecimalString, DecisionRequest, EncryptedPayload, EndpointRef, Envelope, FenceMode,
+    HarnessRecord, Hop, HpkeEncryption, IdentityChain, InstanceLease, NormalizedConstraints,
+    OidcSubject, OperationDigestInput, OwnerAttestation, OwnerSignerType, PrincipalRecord,
+    PublicKey, RateLimit, RevocationEpoch, RevocationEpochPair, RiskClass, SideEffect, Signature,
+    SubjectStatus, TaskReceipt, TraceBudget, DIGEST_DOMAIN, SPEC_PACKAGE_VERSION, SPEC_VERSION,
+};
+use a2a_transport::{encode_envelope, seal_and_sign_envelope};
+use ed25519_dalek::SigningKey;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::fmt;
+use std::fs;
+use std::path::{Path, PathBuf};
+use time::{format_description::well_known::Rfc3339, Duration, OffsetDateTime};
+
+pub const DEFAULT_NETWORK_ID: &str = "a2a-l0-local";
+pub const DEFAULT_CONSTITUTION_HASH: &str = "sha256:a2a-link-l0";
+const KEY_LEN: usize = 32;
+
+#[derive(Debug)]
+pub enum L0Error {
+    Io(std::io::Error),
+    Json(serde_json::Error),
+    Protocol(a2a_protocol::ErrorCode),
+    State(String),
+    /// B/C (or otherwise unsupported) operation: L0 fails closed.
+    Unsupported(String),
+}
+
+impl fmt::Display for L0Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Io(error) => write!(f, "io error: {error}"),
+            Self::Json(error) => write!(f, "json error: {error}"),
+            Self::Protocol(code) => write!(f, "protocol error: {code:?}"),
+            Self::State(message) => write!(f, "{message}"),
+            Self::Unsupported(message) => write!(f, "{message}"),
+        }
+    }
+}
+
+impl std::error::Error for L0Error {}
+
+impl From<std::io::Error> for L0Error {
+    fn from(error: std::io::Error) -> Self {
+        Self::Io(error)
+    }
+}
+
+impl From<serde_json::Error> for L0Error {
+    fn from(error: serde_json::Error) -> Self {
+        Self::Json(error)
+    }
+}
+
+impl From<a2a_protocol::ErrorCode> for L0Error {
+    fn from(code: a2a_protocol::ErrorCode) -> Self {
+        Self::Protocol(code)
+    }
+}
+
+pub type L0Result<T> = Result<T, L0Error>;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct L0Config {
+    pub version: String,
+    pub network_id: String,
+    pub constitution_hash: String,
+    pub org_id: String,
+    pub principal_id: String,
+    pub harness_id: String,
+    pub instance_id: String,
+    pub org_key_id: String,
+    pub human_key_id: String,
+    pub instance_key_id: String,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum L0CardFormat {
+    Json,
+    A2aAgentCard,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct L0InitSummary {
+    pub org_id: String,
+    pub principal_id: String,
+    pub harness_id: String,
+    pub capability_id: String,
+    pub state_dir: PathBuf,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct L0CallSummary {
+    pub capability_id: String,
+    pub operation: String,
+    pub resource: String,
+    pub task_id: String,
+    pub receipt: TaskReceipt,
+    pub result: Value,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct L0AuditSummary {
+    pub events: usize,
+    pub last_event_hash: Option<String>,
+    pub verified: bool,
+}
+
+/// Resolve the default state directory: `A2A_STATE_DIR`, else `~/.a2a-link`.
+pub fn default_state_dir() -> PathBuf {
+    if let Some(dir) = std::env::var_os("A2A_STATE_DIR") {
+        return PathBuf::from(dir);
+    }
+    let home = std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("."));
+    home.join(".a2a-link")
+}
+
+fn key_path(dir: &Path, name: &str) -> PathBuf {
+    dir.join("keys").join(format!("{name}.key"))
+}
+
+fn encryption_public_path(dir: &Path) -> PathBuf {
+    dir.join("keys").join("encryption.pub")
+}
+
+fn config_path(dir: &Path) -> PathBuf {
+    dir.join("config.json")
+}
+
+fn cards_path(dir: &Path) -> PathBuf {
+    dir.join("cards.json")
+}
+
+fn principal_path(dir: &Path) -> PathBuf {
+    dir.join("principal.json")
+}
+
+fn harness_path(dir: &Path) -> PathBuf {
+    dir.join("harness.json")
+}
+
+fn receipts_path(dir: &Path) -> PathBuf {
+    dir.join("receipts.jsonl")
+}
+
+fn audit_path(dir: &Path) -> PathBuf {
+    dir.join("audit.jsonl")
+}
+
+fn sign_excluding<T: Serialize>(
+    record: &T,
+    excluded: &[&str],
+    key: &SigningKey,
+    key_id: &str,
+) -> L0Result<Signature> {
+    let mut value = serde_json::to_value(record)?;
+    for field in excluded {
+        value
+            .as_object_mut()
+            .ok_or_else(|| L0Error::State("record is not an object".into()))?
+            .remove(*field);
+    }
+    let signature =
+        sign_jcs(key, &value).map_err(|_| a2a_protocol::ErrorCode::EnvInvalidSignature)?;
+    Ok(signature_value(key_id, signature))
+}
+
+fn empty_signature(key_id: &str) -> Signature {
+    Signature {
+        key_id: key_id.into(),
+        algorithm: "Ed25519".into(),
+        value: String::new(),
+    }
+}
+
+fn hex_encode(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        out.push_str(&format!("{byte:02x}"));
+    }
+    out
+}
+
+fn hex_decode(value: &str) -> L0Result<Vec<u8>> {
+    if value.len() % 2 != 0 {
+        return Err(L0Error::State("invalid key encoding".into()));
+    }
+    let mut bytes = Vec::with_capacity(value.len() / 2);
+    let chars: Vec<char> = value.chars().collect();
+    for pair in chars.chunks(2) {
+        let high = pair[0]
+            .to_digit(16)
+            .ok_or_else(|| L0Error::State("invalid key encoding".into()))?;
+        let low = pair[1]
+            .to_digit(16)
+            .ok_or_else(|| L0Error::State("invalid key encoding".into()))?;
+        bytes.push(((high << 4) | low) as u8);
+    }
+    Ok(bytes)
+}
+
+fn write_private(path: &Path, bytes: &[u8]) -> L0Result<()> {
+    fs::write(path, hex_encode(bytes))?;
+    restrict(path)
+}
+
+#[cfg(unix)]
+fn restrict(path: &Path) -> L0Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let permissions = fs::Permissions::from_mode(0o600);
+    fs::set_permissions(path, permissions)?;
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn restrict(_path: &Path) -> L0Result<()> {
+    Ok(())
+}
+
+#[cfg(unix)]
+fn restrict_dir(path: &Path) -> L0Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let permissions = fs::Permissions::from_mode(0o700);
+    fs::set_permissions(path, permissions)?;
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn restrict_dir(_path: &Path) -> L0Result<()> {
+    Ok(())
+}
+
+fn read_signing_key(path: &Path) -> L0Result<SigningKey> {
+    let encoded = fs::read_to_string(path)?;
+    let bytes = hex_decode(encoded.trim())?;
+    let seed: [u8; KEY_LEN] = bytes
+        .try_into()
+        .map_err(|_| L0Error::State(format!("invalid key length in {}", path.display())))?;
+    Ok(SigningKey::from_bytes(&seed))
+}
+
+fn load_json<T: for<'de> Deserialize<'de>>(path: &Path) -> L0Result<T> {
+    let bytes = fs::read(path)?;
+    Ok(serde_json::from_slice(&bytes)?)
+}
+
+fn write_json<T: Serialize>(path: &Path, value: &T) -> L0Result<()> {
+    let bytes = serde_json::to_vec_pretty(value)?;
+    fs::write(path, bytes)?;
+    Ok(())
+}
+
+struct LoadedState {
+    config: L0Config,
+    principal: PrincipalRecord,
+    harness: HarnessRecord,
+    cards: Vec<CapabilityCard>,
+    org_key: SigningKey,
+    human_key: SigningKey,
+    instance_key: SigningKey,
+    encryption_public: Vec<u8>,
+    encryption_private: Vec<u8>,
+}
+
+impl LoadedState {
+    fn keyring(&self) -> Keyring {
+        let mut keyring = Keyring::default();
+        keyring.insert_org_key(
+            &self.config.org_id,
+            &self.config.org_key_id,
+            self.org_key.verifying_key(),
+        );
+        keyring.insert_human_key(
+            &self.config.principal_id,
+            &self.config.org_id,
+            self.human_key.verifying_key(),
+        );
+        keyring
+    }
+
+    fn identity(&self) -> IdentityChain {
+        IdentityChain {
+            org_id: self.config.org_id.clone(),
+            principal_id: self.config.principal_id.clone(),
+            harness_id: self.config.harness_id.clone(),
+            instance_id: self.config.instance_id.clone(),
+            key_epoch: 1,
+        }
+    }
+
+    fn endpoint(&self) -> EndpointRef {
+        EndpointRef {
+            org_id: self.config.org_id.clone(),
+            harness_id: self.config.harness_id.clone(),
+            instance_id: self.config.instance_id.clone(),
+        }
+    }
+}
+
+fn load_state(dir: &Path) -> L0Result<LoadedState> {
+    if !config_path(dir).exists() {
+        return Err(L0Error::State(format!(
+            "no L0 state at {}; run `a2a-node --state-dir {} init --org <org> --principal <principal> --harness <harness>` first",
+            dir.display(),
+            dir.display()
+        )));
+    }
+    let config: L0Config = load_json(&config_path(dir))?;
+    let principal: PrincipalRecord = load_json(&principal_path(dir))?;
+    let harness: HarnessRecord = load_json(&harness_path(dir))?;
+    let cards: Vec<CapabilityCard> = load_json(&cards_path(dir))?;
+    let org_key = read_signing_key(&key_path(dir, "org"))?;
+    let human_key = read_signing_key(&key_path(dir, "human"))?;
+    let instance_key = read_signing_key(&key_path(dir, "instance"))?;
+    let encryption_public = hex_decode(fs::read_to_string(encryption_public_path(dir))?.trim())?;
+    let encryption_private = hex_decode(fs::read_to_string(key_path(dir, "encryption"))?.trim())?;
+    Ok(LoadedState {
+        config,
+        principal,
+        harness,
+        cards,
+        org_key,
+        human_key,
+        instance_key,
+        encryption_public,
+        encryption_private,
+    })
+}
+
+/// Initialize a local L0 identity: Ed25519 keys, signed principal / harness
+/// records, a discovery-only capability card and the L0 config.
+pub fn init(
+    dir: &Path,
+    org: &str,
+    principal: &str,
+    harness: &str,
+    now: &str,
+) -> L0Result<L0InitSummary> {
+    validate_identifier("org", org)?;
+    validate_identifier("principal", principal)?;
+    validate_identifier("harness", harness)?;
+    if config_path(dir).exists() {
+        return Err(L0Error::State(format!(
+            "{} is already initialized",
+            dir.display()
+        )));
+    }
+    fs::create_dir_all(dir.join("keys"))?;
+    restrict_dir(dir)?;
+    restrict_dir(&dir.join("keys"))?;
+
+    let (org_key, _) = ed25519_generate_keypair();
+    let (human_key, _) = ed25519_generate_keypair();
+    let (instance_key, _) = ed25519_generate_keypair();
+    let encryption = hpke_generate_keypair();
+
+    write_private(&key_path(dir, "org"), &org_key.to_bytes())?;
+    write_private(&key_path(dir, "human"), &human_key.to_bytes())?;
+    write_private(&key_path(dir, "instance"), &instance_key.to_bytes())?;
+    write_private(&key_path(dir, "encryption"), &encryption.private_key)?;
+    fs::write(
+        encryption_public_path(dir),
+        hex_encode(&encryption.public_key),
+    )?;
+
+    let org_key_id = format!("{org}-root");
+    let human_key_id = format!("{principal}-key");
+    let instance_key_id = format!("{harness}-instance");
+    let instance_id = format!("instance-{harness}");
+    let config = L0Config {
+        version: SPEC_PACKAGE_VERSION.into(),
+        network_id: DEFAULT_NETWORK_ID.into(),
+        constitution_hash: DEFAULT_CONSTITUTION_HASH.into(),
+        org_id: org.into(),
+        principal_id: principal.into(),
+        harness_id: harness.into(),
+        instance_id: instance_id.clone(),
+        org_key_id: org_key_id.clone(),
+        human_key_id: human_key_id.clone(),
+        instance_key_id: instance_key_id.clone(),
+        created_at: now.into(),
+    };
+
+    let mut principal_record = PrincipalRecord {
+        record_type: "PrincipalRecord".into(),
+        principal_id: principal.into(),
+        principal_type: "human".into(),
+        org_id: org.into(),
+        authn: OidcSubject {
+            issuer: "local://a2a-link-l0".into(),
+            subject: principal.into(),
+        },
+        status: SubjectStatus::Active,
+        valid_from: now.into(),
+        org_attestation: empty_signature(&org_key_id),
+    };
+    principal_record.org_attestation = sign_excluding(
+        &principal_record,
+        &["org_attestation"],
+        &org_key,
+        &org_key_id,
+    )?;
+
+    let mut harness_record = HarnessRecord {
+        record_type: "HarnessRecord".into(),
+        harness_id: harness.into(),
+        owner_principal_id: principal.into(),
+        org_id: org.into(),
+        signing_keys: vec![public_key_bytes(
+            &instance_key_id,
+            instance_key.verifying_key().to_bytes(),
+        )],
+        encryption_keys: vec![PublicKey {
+            key_id: format!("{org}-encryption"),
+            algorithm: "X25519".into(),
+            public_key: a2a_crypto_base64(&encryption.public_key),
+            status: a2a_protocol::KeyStatus::Active,
+        }],
+        key_epoch: 1,
+        valid_from: now.into(),
+        owner_attestation: OwnerAttestation {
+            signer_type: OwnerSignerType::Human,
+            signer_id: principal.into(),
+            oidc_issuer: None,
+            oidc_subject: None,
+            statement_hash: String::new(),
+            signature: empty_signature(&human_key_id),
+        },
+        record_signature: None,
+    };
+    let mut harness_value = serde_json::to_value(&harness_record)?;
+    for field in ["owner_attestation", "record_signature"] {
+        harness_value
+            .as_object_mut()
+            .ok_or_else(|| L0Error::State("harness is not an object".into()))?
+            .remove(field);
+    }
+    harness_record.owner_attestation.statement_hash =
+        sha256_jcs(&harness_value).map_err(|_| a2a_protocol::ErrorCode::EnvPayloadInvalid)?;
+    harness_record.owner_attestation.signature = sign_excluding(
+        &harness_record.owner_attestation,
+        &["signature"],
+        &human_key,
+        &human_key_id,
+    )?;
+
+    let card_id = format!("cap-{org}-{harness}");
+    let expires_at = offset(now, 24 * 60 * 60)?;
+    let mut card = CapabilityCard {
+        record_type: "CapabilityCard".into(),
+        card_id: card_id.clone(),
+        network_id: config.network_id.clone(),
+        provider: EndpointRef {
+            org_id: org.into(),
+            harness_id: harness.into(),
+            instance_id: instance_id.clone(),
+        },
+        resource: format!("a2a://{org}.local"),
+        actions: vec![Action::Read],
+        input_schema_hash: "sha256:l0-input".into(),
+        output_schema_hash: "sha256:l0-output".into(),
+        risk_class: RiskClass::A,
+        side_effect: SideEffect::None,
+        supports_prepare: false,
+        supports_compensation: false,
+        requires_human_approval: false,
+        fence_mode: FenceMode::None,
+        supports_authoritative_query: false,
+        endpoint: format!("a2a://{org}.local"),
+        lease: CapabilityLease {
+            issued_at: now.into(),
+            expires_at,
+            lease_epoch: 1,
+        },
+        provider_key_id: org_key_id.clone(),
+        card_signature: empty_signature(&org_key_id),
+    };
+    card.card_signature = sign_excluding(&card, &["card_signature"], &org_key, &org_key_id)?;
+
+    write_json(&config_path(dir), &config)?;
+    write_json(&principal_path(dir), &principal_record)?;
+    write_json(&harness_path(dir), &harness_record)?;
+    write_json(&cards_path(dir), &vec![card])?;
+    fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(receipts_path(dir))?;
+    fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(audit_path(dir))?;
+
+    Ok(L0InitSummary {
+        org_id: org.into(),
+        principal_id: principal.into(),
+        harness_id: harness.into(),
+        capability_id: card_id,
+        state_dir: dir.to_path_buf(),
+    })
+}
+
+fn validate_identifier(label: &str, value: &str) -> L0Result<()> {
+    let valid = !value.is_empty()
+        && value.len() <= 64
+        && value
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_' | '.'));
+    if valid {
+        Ok(())
+    } else {
+        Err(L0Error::State(format!(
+            "invalid {label} `{value}`: use 1-64 chars of [A-Za-z0-9._-]"
+        )))
+    }
+}
+
+fn a2a_crypto_base64(bytes: &[u8]) -> String {
+    // Ed25519/X25519 public keys are short; a tiny URL-safe base64 encoder
+    // keeps the L0 crate free of extra dependencies.
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    let mut out = String::new();
+    for chunk in bytes.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = chunk.get(1).copied().unwrap_or(0) as u32;
+        let b2 = chunk.get(2).copied().unwrap_or(0) as u32;
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(ALPHABET[((n >> 18) & 0x3f) as usize] as char);
+        out.push(ALPHABET[((n >> 12) & 0x3f) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(ALPHABET[((n >> 6) & 0x3f) as usize] as char);
+        }
+        if chunk.len() > 2 {
+            out.push(ALPHABET[(n & 0x3f) as usize] as char);
+        }
+    }
+    out
+}
+
+fn offset(now: &str, seconds: i64) -> L0Result<String> {
+    let parsed = OffsetDateTime::parse(now, &Rfc3339)
+        .map_err(|_| L0Error::State(format!("invalid RFC3339 time `{now}`")))?;
+    (parsed + Duration::seconds(seconds))
+        .format(&Rfc3339)
+        .map_err(|_| L0Error::State("failed to format time".into()))
+}
+
+/// Verify and render the locally registered discovery cards.
+pub fn find(dir: &Path, format: L0CardFormat) -> L0Result<String> {
+    let state = load_state(dir)?;
+    let org_verifying = state.org_key.verifying_key();
+    for card in &state.cards {
+        verify_record(
+            card,
+            &card.card_signature,
+            &["card_signature"],
+            &org_verifying,
+        )?;
+    }
+    let value = match format {
+        L0CardFormat::Json => serde_json::to_value(&state.cards)?,
+        L0CardFormat::A2aAgentCard => {
+            let views: Vec<A2aAgentCard> = state
+                .cards
+                .iter()
+                .map(A2aAgentCard::from_capability_card)
+                .collect();
+            if views.len() == 1 {
+                serde_json::to_value(&views[0])?
+            } else {
+                serde_json::to_value(views)?
+            }
+        }
+    };
+    Ok(serde_json::to_string_pretty(&value)?)
+}
+
+fn parse_action(operation: &str) -> L0Result<Action> {
+    match operation {
+        "resource.read" => Ok(Action::Read),
+        "resource.prepare" => Ok(Action::Prepare),
+        "resource.commit" => Ok(Action::Commit),
+        "resource.compensate" => Ok(Action::Compensate),
+        other => Err(L0Error::State(format!(
+            "unknown operation `{other}`; expected resource.read"
+        ))),
+    }
+}
+
+/// Execute an A-class read through the real [`LightweightGateway`].
+///
+/// B/C risk, side effects, or any operation other than `resource.read` are
+/// refused before an envelope is built.
+pub fn call(
+    dir: &Path,
+    capability: &str,
+    operation: &str,
+    resource: &str,
+    params: &str,
+    now: &str,
+) -> L0Result<L0CallSummary> {
+    let state = load_state(dir)?;
+    let org_verifying = state.org_key.verifying_key();
+    let action = parse_action(operation)?;
+    let card = state
+        .cards
+        .iter()
+        .find(|card| card.card_id == capability)
+        .ok_or_else(|| {
+            L0Error::State(format!(
+                "capability `{capability}` not found; run `find` to list registered cards"
+            ))
+        })?;
+    verify_record(
+        card,
+        &card.card_signature,
+        &["card_signature"],
+        &org_verifying,
+    )?;
+    if action != Action::Read
+        || card.risk_class != RiskClass::A
+        || card.side_effect != SideEffect::None
+        || card.requires_human_approval
+        || !card.actions.contains(&action)
+    {
+        return Err(L0Error::Unsupported(format!(
+            "refusing `{operation}` on `{capability}`: L0 only executes A-class `resource.read`. \
+             B/C or side-effecting operations require the L1 dual-human approval path and a \
+             CapabilityGrant; discovery cards never authorize execution."
+        )));
+    }
+    if resource != card.resource {
+        return Err(L0Error::State(format!(
+            "resource `{resource}` is outside capability `{capability}` (bound to `{}`)",
+            card.resource
+        )));
+    }
+    let parameters: Value = if params.trim().is_empty() {
+        json!({})
+    } else {
+        serde_json::from_str(params)
+            .map_err(|error| L0Error::State(format!("invalid --params JSON: {error}")))?
+    };
+    if !parameters.is_object() {
+        return Err(L0Error::State("--params must be a JSON object".into()));
+    }
+
+    let not_before = offset(now, -60)?;
+    let expires_at = offset(now, 300)?;
+    let unique = unique_suffix(now);
+    let task_id = format!("task-l0-{unique}");
+    let trace_id = format!("trace-l0-{unique}");
+    let identity = state.identity();
+    let endpoint = state.endpoint();
+    let constraints = NormalizedConstraints {
+        max_cost: DecimalString::new("10")
+            .map_err(|_| L0Error::State("failed to build default constraints".into()))?,
+        currency: None,
+        max_effect_count: 1,
+        rate_limit: RateLimit {
+            count: 100,
+            window_seconds: 60,
+        },
+        data_scope: card.resource.clone(),
+        regions: vec!["local".into()],
+        max_delegation_depth: 0,
+    };
+    let digest_input = OperationDigestInput {
+        digest_domain: DIGEST_DOMAIN.into(),
+        normalization_version: "postgres-ledger/v1.0.0".into(),
+        network_id: state.config.network_id.clone(),
+        constitution_hash: state.config.constitution_hash.clone(),
+        trace_id: trace_id.clone(),
+        task_id: task_id.clone(),
+        caller: identity.clone(),
+        resource_org_id: state.config.org_id.clone(),
+        executor: endpoint.clone(),
+        resource: card.resource.clone(),
+        operation: Action::Read,
+        parameters: parameters.clone(),
+        risk_class: RiskClass::A,
+        side_effect: SideEffect::None,
+        normalized_constraints: constraints.clone(),
+        compensation_plan: None,
+    };
+    let digest = operation_digest(&digest_input)
+        .map_err(|_| a2a_protocol::ErrorCode::PolicyDigestInputInvalid)?;
+
+    let mut budget = TraceBudget {
+        budget_hash: "sha256:l0-budget".into(),
+        max_cost: DecimalString::new("10")
+            .map_err(|_| L0Error::State("failed to build trace budget".into()))?,
+        currency: None,
+        max_effect_count: 1,
+        max_affected_upper_bound: 1,
+        impact_scope: card.resource.clone(),
+        root_signature: empty_signature(&state.config.human_key_id),
+    };
+    budget.root_signature = sign_excluding(
+        &budget,
+        &["root_signature"],
+        &state.human_key,
+        &state.config.human_key_id,
+    )?;
+
+    let mut grant = CapabilityGrant {
+        record_type: "CapabilityGrant".into(),
+        spec_version: SPEC_VERSION.into(),
+        capability_id: format!("grant-{unique}"),
+        network_id: state.config.network_id.clone(),
+        constitution_hash: state.config.constitution_hash.clone(),
+        issuer: endpoint.clone(),
+        audience: endpoint.clone(),
+        subject: identity.clone(),
+        resource: card.resource.clone(),
+        operation: Action::Read,
+        risk_class: RiskClass::A,
+        side_effect: SideEffect::None,
+        constraints: constraints.clone(),
+        task_id: task_id.clone(),
+        trace_budget_hash: budget.budget_hash.clone(),
+        operation_digest: digest,
+        approval_refs: vec![],
+        dual_control_group_id: None,
+        revocation_epochs: RevocationEpochPair {
+            caller_org: RevocationEpoch {
+                org_id: state.config.org_id.clone(),
+                epoch: 1,
+            },
+            resource_org: RevocationEpoch {
+                org_id: state.config.org_id.clone(),
+                epoch: 1,
+            },
+        },
+        revocation_proofs: vec![],
+        execution_fence: None,
+        single_use: false,
+        nonce: format!("grant-nonce-{unique}"),
+        not_before: not_before.clone(),
+        expires_at: expires_at.clone(),
+        parent_capability_id: None,
+        issuer_signature: empty_signature(&state.config.org_key_id),
+    };
+    grant.issuer_signature = sign_excluding(
+        &grant,
+        &["issuer_signature"],
+        &state.org_key,
+        &state.config.org_key_id,
+    )?;
+
+    let request = DecisionRequest {
+        record_type: "DecisionRequest".into(),
+        network_id: state.config.network_id.clone(),
+        task_id: task_id.clone(),
+        trace_id: trace_id.clone(),
+        requester: identity.clone(),
+        resource_org_id: state.config.org_id.clone(),
+        resource: card.resource.clone(),
+        operation: Action::Read,
+        parameters: parameters.clone(),
+        trace_budget: budget,
+        impact_checkpoint: None,
+        parent_capability_id: None,
+    };
+
+    let mut lease = InstanceLease {
+        record_type: "InstanceLease".into(),
+        instance_id: state.config.instance_id.clone(),
+        harness_id: state.config.harness_id.clone(),
+        device_public_key_hash: format!("sha256:{}", state.config.instance_id),
+        instance_public_key: public_key_bytes(
+            &state.config.instance_key_id,
+            state.instance_key.verifying_key().to_bytes(),
+        ),
+        issued_at: not_before.clone(),
+        expires_at: expires_at.clone(),
+        lease_epoch: 1,
+        harness_signature: empty_signature(&state.config.instance_key_id),
+    };
+    lease.harness_signature = sign_excluding(
+        &lease,
+        &["harness_signature"],
+        &state.instance_key,
+        &state.config.instance_key_id,
+    )?;
+
+    let message_id = format!("message-l0-{unique}");
+    let mut envelope = Envelope {
+        spec_version: SPEC_VERSION.into(),
+        network_id: state.config.network_id.clone(),
+        constitution_hash: state.config.constitution_hash.clone(),
+        message_id: message_id.clone(),
+        message_type: "task.offer".into(),
+        trace_id: trace_id.clone(),
+        causation_id: None,
+        parent_envelope_hash: None,
+        sender: identity.clone(),
+        recipient: endpoint.clone(),
+        issued_at: not_before.clone(),
+        expires_at: expires_at.clone(),
+        deadline: offset(now, 240)?,
+        nonce: format!("nonce-{unique}"),
+        idempotency_key: format!("idem-{unique}"),
+        hop: Hop {
+            remaining: 4,
+            path_hash: vec![],
+        },
+        capability_id: Some(grant.capability_id.clone()),
+        payload: EncryptedPayload {
+            media_type: String::new(),
+            encryption: HpkeEncryption {
+                algorithm: String::new(),
+                suite: String::new(),
+                recipient_key_id: format!("{}-encryption", state.config.org_id),
+                encapsulated_key: String::new(),
+                aad_hash: String::new(),
+            },
+            ciphertext: String::new(),
+            plaintext_hash: String::new(),
+        },
+        critical_extensions: vec![],
+        signature: empty_signature(&state.config.instance_key_id),
+    };
+    envelope = seal_and_sign_envelope(
+        envelope,
+        &serde_json::to_vec(&request)?,
+        &state.encryption_public,
+        &state.instance_key,
+        &state.config.instance_key_id,
+    )?;
+    let wire = encode_envelope(&envelope)?;
+
+    let mut resource_policy = SignedResourcePolicy {
+        org_id: state.config.org_id.clone(),
+        policy_hash: "sha256:l0-policy".into(),
+        allowed_callbacks: vec![],
+        signature: empty_signature(&state.config.org_key_id),
+    };
+    resource_policy.signature = sign_excluding(
+        &resource_policy,
+        &["signature"],
+        &state.org_key,
+        &state.config.org_key_id,
+    )?;
+
+    let keyring = state.keyring();
+    let previous = audit_resume(dir)?;
+    let mut gateway = LightweightGateway::new(state.config.org_id.clone());
+    if let Some((hash, sequence)) = previous {
+        gateway.resume_audit_chain(Some(hash), sequence);
+    }
+    let outcome = gateway.execute(
+        LightweightExecution {
+            wire: &wire,
+            sender_verifying_key: &state.instance_key.verifying_key(),
+            recipient_private_key: &state.encryption_private,
+            keyring: &keyring,
+            ownership: crate::OwnershipContext {
+                principal: &state.principal,
+                harness: &state.harness,
+                lease: &lease,
+            },
+            resource_signing_key: &state.org_key,
+            resource_key_id: &state.config.org_key_id,
+            actor: identity,
+            grant: &grant,
+            digest_input: &digest_input,
+            parent: None,
+            resource_policy: &resource_policy,
+            now,
+        },
+        |parameters| {
+            Ok(json!({
+                "status": "ok",
+                "capability": capability,
+                "operation": "resource.read",
+                "resource": resource,
+                "parameters": parameters,
+            }))
+        },
+    )?;
+
+    append_line(&receipts_path(dir), &serde_json::to_vec(&outcome.receipt)?)?;
+    for event in &outcome.audit_events {
+        append_line(&audit_path(dir), &serde_json::to_vec(event)?)?;
+    }
+
+    Ok(L0CallSummary {
+        capability_id: capability.into(),
+        operation: operation.into(),
+        resource: resource.into(),
+        task_id,
+        receipt: outcome.receipt,
+        result: outcome.result,
+    })
+}
+
+fn unique_suffix(now: &str) -> String {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_nanos())
+        .unwrap_or_default();
+    let stamp: String = now
+        .chars()
+        .filter(|ch| ch.is_ascii_alphanumeric())
+        .collect();
+    format!("{stamp}-{nanos:x}")
+}
+
+fn append_line(path: &Path, bytes: &[u8]) -> L0Result<()> {
+    use std::io::Write;
+    let mut file = fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)?;
+    file.write_all(bytes)?;
+    file.write_all(b"\n")?;
+    Ok(())
+}
+
+fn read_events(dir: &Path) -> L0Result<Vec<AuditEvent>> {
+    let text = fs::read_to_string(audit_path(dir)).unwrap_or_default();
+    let mut events = Vec::new();
+    for line in text.lines().filter(|line| !line.trim().is_empty()) {
+        events.push(serde_json::from_str(line)?);
+    }
+    Ok(events)
+}
+
+/// Show the local audit log and, with `verify`, validate every Ed25519
+/// signature plus the `previous_event_hash` chain (tamper is detectable).
+pub fn audit(dir: &Path, verify: bool) -> L0Result<(L0AuditSummary, Vec<AuditEvent>)> {
+    let state = load_state(dir)?;
+    let org_verifying = state.org_key.verifying_key();
+    let events = read_events(dir)?;
+    let mut previous: Option<String> = None;
+    for (index, event) in events.iter().enumerate() {
+        if event.previous_event_hash != previous {
+            return Err(L0Error::State(format!(
+                "audit chain broken at event {index}: previous_event_hash does not match"
+            )));
+        }
+        if verify {
+            verify_record(event, &event.signature, &["signature"], &org_verifying)?;
+        }
+        previous = Some(sha256_jcs(event).map_err(|_| a2a_protocol::ErrorCode::AuditWriteFailed)?);
+    }
+    Ok((
+        L0AuditSummary {
+            events: events.len(),
+            last_event_hash: previous,
+            verified: verify,
+        },
+        events,
+    ))
+}
+
+/// Initialize the audit chain state for a call, resuming from an existing log.
+fn audit_resume(dir: &Path) -> L0Result<Option<(String, u64)>> {
+    let events = read_events(dir)?;
+    let last = events.last().map(|event| {
+        sha256_jcs(event)
+            .map(|hash| (hash, events.len() as u64))
+            .map_err(|_| L0Error::Protocol(a2a_protocol::ErrorCode::AuditWriteFailed))
+    });
+    match last {
+        Some(result) => Ok(Some(result?)),
+        None => Ok(None),
+    }
+}
