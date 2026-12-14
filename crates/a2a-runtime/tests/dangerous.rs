@@ -899,3 +899,71 @@ async fn recover_pending_unknowns_sweeps_to_authoritative_terminal() {
         EffectState::Committed
     );
 }
+
+#[tokio::test]
+async fn chaos_commit_interrupt_then_cold_start_recovery_converges() {
+    let fixture = Fixture::new();
+    let bundle = fixture.bundle("task-cold", "10.5");
+    let inner = std::sync::Arc::new(LinearMemoryLedgerAdapter::new());
+    let mut interrupted = DangerousRuntime::new(SharedTimeoutCommitAdapter {
+        inner: inner.clone(),
+    });
+    let oracle = FixtureOracle(&fixture);
+    let mut guard = PrecommitRevocationGuard::default();
+    assert_eq!(
+        interrupted
+            .execute_with_revocation(fixture.execution(&bundle), &mut guard, &oracle)
+            .await
+            .unwrap_err(),
+        ErrorCode::RcptEffectUnknown
+    );
+
+    // Simulate the commit having landed on the resource side before the crash.
+    inner
+        .inject_effect_state(
+            "org-b",
+            &bundle.effect_key,
+            EffectState::Committed,
+            DispatchState::Dispatched,
+        )
+        .await;
+
+    // A fresh process has no local effect record; recovery falls back to the
+    // authoritative adapter query and converges to committed.
+    let mut restarted = DangerousRuntime::new(SharedTimeoutCommitAdapter {
+        inner: inner.clone(),
+    });
+    assert!(restarted.effect(&bundle.effect_key).is_none());
+    let recovered = restarted
+        .recover(
+            &bundle.effect_id,
+            &bundle.effect_key,
+            "org-b",
+            NOW,
+            "2026-12-11T11:00:00Z",
+        )
+        .await
+        .unwrap();
+    assert_eq!(recovered.effect.state, EffectState::Committed);
+    assert_eq!(recovered.code, None);
+    assert_eq!(
+        restarted.effect(&bundle.effect_key).unwrap().state,
+        EffectState::Committed
+    );
+
+    // Without an authoritative answer the restarted process fails closed.
+    let blank_inner = std::sync::Arc::new(LinearMemoryLedgerAdapter::new());
+    let mut unknown = DangerousRuntime::new(SharedTimeoutCommitAdapter { inner: blank_inner });
+    let manual = unknown
+        .recover(
+            &bundle.effect_id,
+            "idem-absent",
+            "org-b",
+            NOW,
+            "2026-12-11T11:00:00Z",
+        )
+        .await
+        .unwrap();
+    assert_eq!(manual.effect.state, EffectState::ManualRequired);
+    assert_eq!(manual.code, Some(ErrorCode::RcptManualInterventionRequired));
+}
