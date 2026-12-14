@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 
 mod dangerous;
+mod l0;
 mod lightweight;
 mod recovery;
 
@@ -11,6 +12,11 @@ pub use recovery::{
 };
 
 pub use dangerous::{CompensationExecution, DangerousExecution, DangerousRuntime};
+
+pub use l0::{
+    audit, call, default_state_dir, find, init, L0AuditSummary, L0CallSummary, L0CardFormat,
+    L0Config, L0Error, L0InitSummary, L0Result,
+};
 
 pub use lightweight::{
     envelope_hash, lightweight_operation_digest, CallbackRule, DelegationParent,

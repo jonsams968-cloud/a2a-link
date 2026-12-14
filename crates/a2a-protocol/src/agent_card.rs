@@ -6,9 +6,7 @@
 //! the exact operation digest. Every export carries `discovery_only = true` and
 //! an explicit notice so downstream agents cannot mistake it for a grant.
 
-use crate::{
-    Action, CapabilityCard, EndpointRef, RiskClass, SideEffect, SPEC_PACKAGE_VERSION,
-};
+use crate::{Action, CapabilityCard, EndpointRef, RiskClass, SideEffect, SPEC_PACKAGE_VERSION};
 use serde::{Deserialize, Serialize};
 
 /// The A2A Agent Card discovery contract, with an `x-a2a-link` extension.
