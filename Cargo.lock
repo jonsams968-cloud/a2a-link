@@ -76,6 +76,7 @@ dependencies = [
  "a2a-protocol",
  "a2a-runtime",
  "a2a-transport",
+ "async-trait",
  "ed25519-dalek",
  "serde",
  "serde_json",
