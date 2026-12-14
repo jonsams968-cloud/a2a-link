@@ -13,8 +13,8 @@ This document tracks the frozen vertical-slice delivery plan for **A2A-Link** (R
 | **M1 W4** | `a2a-runtime` A-class lightweight cross-org orchestration (`P-01`/`P-04`/`P-05`/`V-08b/c`/`V-11a/b`, signed receipts, hash audit chain) | **Merged on `main`** | PR #3 |
 | **M1 W5** | `a2a-adapter`, `a2a-adapter-postgres` (real PostgreSQL conditional write, unique idempotency, linearized reference adapter), B/C dual-approval two-boundary commit/compensation | **Merged on `main`** | PR #4 |
 | **M1 W6** | Online dual-org revocation query enforced on every dangerous commit, dispatch-aware fence exits, authoritative `commit_unknown` recovery, decoupled `reconciliation_state`, runnable dual-org `a2a-node` + compose template | **Merged on `main`** | PR #5 (`1e39b7f`) |
-| **M1 W7** | PR #5 residual closure (cold-start recovery fallback, batch recovery sweep, reconciliation persistence, compose hardening), 82/82 conformance matrix, M1 chaos drills, GitHub Actions CI (six gates + PostgreSQL integration), README + onboarding/IR runbooks | **Ready for Review** | PR #6 |
-| **M1 W8 (L0)** | `a2a-mcp` MCP server bridge + minimal `a2a init/find/call/audit` CLI, `CapabilityCard ↔ A2A Agent Card` mapping, progressive L0/L1/L2 packaging | **Planned** | PR #7 |
+| **M1 W7** | PR #5 residual closure (cold-start recovery fallback, batch recovery sweep, reconciliation persistence, compose hardening), 82/82 conformance matrix, M1 chaos drills, GitHub Actions CI (six gates + PostgreSQL integration), README + onboarding/IR runbooks | **Merged on `main`** | PR #6 (`f850612`) |
+| **M1 W8 (L0)** | `CapabilityCard ↔ A2A Agent Card` discovery mapping, `a2a-node` L0 `init/find/call/audit` CLI, thin `a2a-mcp` stdio MCP server, README/ROADMAP updates | **Ready for Review** | PR #7 |
 
 ---
 
@@ -73,9 +73,16 @@ This document tracks the frozen vertical-slice delivery plan for **A2A-Link** (R
   - Operational docs: root `README.md`, `docs/ONBOARDING.md` (static genesis +
     OIDC/JWKS), `docs/INCIDENT_RESPONSE.md` (key compromise / revocation /
     `manual_required` triage).
-- **W8 (PR #7)** — planned:
-  - L0 `a2a-mcp` MCP server bridge + minimal `a2a init/find/call/audit` CLI and
-    `CapabilityCard ↔ A2A Agent Card` compatibility mapping.
+- **W8 (PR #7)** — delivered:
+  - `CapabilityCard ↔ A2A Agent Card` discovery mapping in `a2a-protocol`, with
+    `x-a2a-link.discoveryOnly = true` and an explicit "not an execution grant"
+    notice.
+  - `a2a-node` L0 CLI: `init`, `find`, `call` (A-class only, real
+    `LightweightGateway` receipts + audit chain), `audit --verify`, and
+    `--version`; private keys stored `0600` in `~/.a2a-link` (configurable).
+  - `a2a-mcp` thin stdio JSON-RPC MCP server exposing `a2a_find`, `a2a_call`
+    (B/C fail-closed) and `a2a_audit`, with end-to-end tests.
+  - README L0 quick start and MCP usage examples.
 - **Planned Owners**: joint closure **皮卡** + **小秋** + **飞书Ai机器人**, final
   acceptance sign-off by **美术指导** → **迪克**.
 
