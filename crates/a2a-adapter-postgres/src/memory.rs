@@ -37,6 +37,24 @@ impl LinearMemoryLedgerAdapter {
     pub fn set_fail_compensation(&self, fail: bool) {
         self.fail_compensation.store(fail, Ordering::SeqCst);
     }
+
+    pub async fn inject_effect_state(
+        &self,
+        resource_org_id: &str,
+        effect_idempotency_key: &str,
+        effect_state: EffectState,
+        dispatch_state: DispatchState,
+    ) {
+        let mut state = self.state.lock().await;
+        let key = (
+            resource_org_id.to_string(),
+            effect_idempotency_key.to_string(),
+        );
+        if let Some(effect) = state.effects.get_mut(&key) {
+            effect.snapshot.state = effect_state;
+            effect.snapshot.dispatch_state = dispatch_state;
+        }
+    }
 }
 
 #[async_trait]
@@ -123,11 +141,21 @@ impl DangerousAdapter for LinearMemoryLedgerAdapter {
 
     async fn commit(&self, request: &CommitRequest) -> Result<EffectSnapshot, AdapterError> {
         let mut state = self.state.lock().await;
-        require_fence(&state, &request.resource_org_id, request.fencing_token)?;
         let key = (
             request.resource_org_id.clone(),
             request.effect_idempotency_key.clone(),
         );
+        if state
+            .effects
+            .get(&key)
+            .is_some_and(|effect| effect.snapshot.state != EffectState::CommitIntent)
+        {
+            return Err(AdapterError::new(
+                ErrorCode::RcptInvalidStateTransition,
+                "only commit_intent may enter ordinary commit",
+            ));
+        }
+        require_fence(&state, &request.resource_org_id, request.fencing_token)?;
         let effect = state.effects.get_mut(&key).ok_or_else(|| {
             AdapterError::new(ErrorCode::RcptEffectUnknown, "effect not prepared")
         })?;
@@ -159,7 +187,15 @@ impl DangerousAdapter for LinearMemoryLedgerAdapter {
             Some(effect) if effect.snapshot.state == EffectState::Committed => {
                 EffectQuery::Committed(effect.snapshot.clone())
             }
-            Some(_) => EffectQuery::NotCommitted,
+            Some(effect)
+                if matches!(
+                    effect.snapshot.state,
+                    EffectState::NotCommitted | EffectState::Cancelled
+                ) =>
+            {
+                EffectQuery::NotCommitted
+            }
+            Some(_) => EffectQuery::Unknown,
             None => EffectQuery::Unknown,
         })
     }

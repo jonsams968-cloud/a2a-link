@@ -60,8 +60,12 @@ mod tests {
             occurred_at: prepare.occurred_at.clone(),
         };
         let first = adapter.commit(&commit).await.unwrap();
-        let replay = adapter.commit(&commit).await.unwrap();
-        assert_eq!(first, replay);
+        assert_eq!(first.state, a2a_protocol::EffectState::Committed);
+        let replay = adapter.commit(&commit).await.unwrap_err();
+        assert_eq!(
+            replay.code,
+            a2a_protocol::ErrorCode::RcptInvalidStateTransition
+        );
         assert!(matches!(
             adapter
                 .query_effect(&org, &prepare.effect_idempotency_key)

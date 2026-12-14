@@ -1,0 +1,279 @@
+use a2a_adapter::{effect_after_commit_failure, DangerousAdapter, EffectQuery};
+use a2a_crypto::{sha256_jcs, sign_jcs};
+use a2a_identity_policy::{signature_value, verify_record, verify_revocation_proof, Keyring};
+use a2a_protocol::{
+    CapabilityGrant, CounterSignature, DispatchState, EffectSnapshot, EffectState, ErrorCode,
+    ReconciliationState, RevocationProof, RevocationSubjectType, SubjectStatus, TaskReceipt,
+};
+use async_trait::async_trait;
+use ed25519_dalek::{SigningKey, VerifyingKey};
+use std::collections::BTreeSet;
+use time::{format_description::well_known::Rfc3339, OffsetDateTime};
+
+#[async_trait]
+pub trait OnlineRevocationOracle: Send + Sync {
+    async fn query_revocation_proof(
+        &self,
+        issuer_org_id: &str,
+        subject_id: &str,
+        subject_type: RevocationSubjectType,
+        challenge: &str,
+    ) -> Result<RevocationProof, ErrorCode>;
+}
+
+#[derive(Debug, Default)]
+pub struct PrecommitRevocationGuard {
+    consumed_challenges: BTreeSet<String>,
+}
+
+impl PrecommitRevocationGuard {
+    pub async fn authorize<O: OnlineRevocationOracle>(
+        &mut self,
+        grant: &CapabilityGrant,
+        oracle: &O,
+        expected_challenge: &str,
+        now: &str,
+        keyring: &Keyring,
+    ) -> Result<(), ErrorCode> {
+        if expected_challenge.is_empty() || self.consumed_challenges.contains(expected_challenge) {
+            return Err(ErrorCode::IdRevocationStateStale);
+        }
+        let expectations = [
+            (
+                grant.revocation_epochs.caller_org.org_id.as_str(),
+                grant.subject.principal_id.as_str(),
+                RevocationSubjectType::Principal,
+                grant.revocation_epochs.caller_org.epoch,
+                ErrorCode::IdSubjectRevoked,
+            ),
+            (
+                grant.revocation_epochs.resource_org.org_id.as_str(),
+                grant.revocation_epochs.resource_org.org_id.as_str(),
+                RevocationSubjectType::Organization,
+                grant.revocation_epochs.resource_org.epoch,
+                ErrorCode::IdSubjectRevoked,
+            ),
+            (
+                grant.revocation_epochs.resource_org.org_id.as_str(),
+                grant.capability_id.as_str(),
+                RevocationSubjectType::Capability,
+                grant.revocation_epochs.resource_org.epoch,
+                ErrorCode::CapRevoked,
+            ),
+        ];
+        for (org, subject, subject_type, epoch, revoked_code) in expectations {
+            let proof = oracle
+                .query_revocation_proof(org, subject, subject_type, expected_challenge)
+                .await?;
+            verify_revocation_proof(
+                &proof,
+                &grant.network_id,
+                now,
+                expected_challenge,
+                subject,
+                subject_type,
+                keyring,
+            )?;
+            if proof.issuer_org_id != org
+                || proof.revocation_epoch != epoch
+                || proof.status != SubjectStatus::Active
+            {
+                return Err(if proof.status == SubjectStatus::Active {
+                    ErrorCode::CapRevocationEpochStale
+                } else {
+                    revoked_code
+                });
+            }
+        }
+        self.consumed_challenges.insert(expected_challenge.into());
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RecoveryOutcome {
+    pub effect: EffectSnapshot,
+    pub code: Option<ErrorCode>,
+    pub audit_event: String,
+}
+
+pub fn commit_failure_outcome(effect: &EffectSnapshot, error: ErrorCode) -> RecoveryOutcome {
+    let effect = effect_after_commit_failure(effect, error);
+    let audit_event = match effect.state {
+        EffectState::NotCommitted => "eff.not_committed",
+        EffectState::CommitUnknown => "eff.commit_unknown",
+        _ => "env.message_rejected",
+    };
+    RecoveryOutcome {
+        effect,
+        code: Some(error),
+        audit_event: audit_event.into(),
+    }
+}
+
+pub async fn recover_commit_unknown<A: DangerousAdapter>(
+    adapter: &A,
+    current: &EffectSnapshot,
+    resource_org_id: &str,
+    now: &str,
+    recovery_deadline: &str,
+) -> Result<RecoveryOutcome, ErrorCode> {
+    if current.state != EffectState::CommitUnknown {
+        return Err(ErrorCode::RcptInvalidStateTransition);
+    }
+    let now = OffsetDateTime::parse(now, &Rfc3339).map_err(|_| ErrorCode::EnvPayloadInvalid)?;
+    let deadline = OffsetDateTime::parse(recovery_deadline, &Rfc3339)
+        .map_err(|_| ErrorCode::EnvPayloadInvalid)?;
+    if now >= deadline || !adapter.supports_authoritative_query() {
+        return Ok(manual_outcome(current));
+    }
+    match adapter
+        .query_effect(resource_org_id, &current.effect_idempotency_key)
+        .await
+    {
+        Ok(EffectQuery::Committed(proof)) => {
+            if proof.effect_id != current.effect_id
+                || proof.effect_idempotency_key != current.effect_idempotency_key
+                || proof.fencing_token != current.fencing_token
+            {
+                return Ok(manual_outcome(current));
+            }
+            Ok(RecoveryOutcome {
+                effect: proof,
+                code: None,
+                audit_event: "eff.recovered_committed".into(),
+            })
+        }
+        Ok(EffectQuery::NotCommitted) => {
+            let mut effect = current.clone();
+            effect.state = EffectState::NotCommitted;
+            effect.dispatch_state = DispatchState::NotDispatched;
+            Ok(RecoveryOutcome {
+                effect,
+                code: None,
+                audit_event: "eff.recovered_not_committed".into(),
+            })
+        }
+        Ok(EffectQuery::Unknown) => Ok(RecoveryOutcome {
+            effect: current.clone(),
+            code: Some(ErrorCode::RcptEffectUnknown),
+            audit_event: "eff.query_retry".into(),
+        }),
+        Err(_) => Ok(RecoveryOutcome {
+            effect: current.clone(),
+            code: Some(ErrorCode::RcptEffectUnknown),
+            audit_event: "eff.query_retry".into(),
+        }),
+    }
+}
+
+fn manual_outcome(current: &EffectSnapshot) -> RecoveryOutcome {
+    let mut effect = current.clone();
+    effect.state = EffectState::ManualRequired;
+    RecoveryOutcome {
+        effect,
+        code: Some(ErrorCode::RcptManualInterventionRequired),
+        audit_event: "eff.manual_required".into(),
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReconciliationOutcome {
+    pub state: ReconciliationState,
+    pub audit_event: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReconciliationError {
+    pub code: ErrorCode,
+    pub outcome: ReconciliationOutcome,
+}
+
+fn disputed(code: ErrorCode) -> ReconciliationError {
+    ReconciliationError {
+        code,
+        outcome: ReconciliationOutcome {
+            state: ReconciliationState::Disputed,
+            audit_event: "rcpt.reconciliation_disputed".into(),
+        },
+    }
+}
+
+pub fn unsigned_receipt_hash(receipt: &TaskReceipt) -> Result<String, ErrorCode> {
+    let mut value = serde_json::to_value(receipt).map_err(|_| ErrorCode::EnvPayloadInvalid)?;
+    let object = value.as_object_mut().ok_or(ErrorCode::EnvPayloadInvalid)?;
+    object.remove("signature");
+    object.remove("counter_signature");
+    sha256_jcs(&value).map_err(|_| ErrorCode::EnvPayloadInvalid)
+}
+
+pub fn counter_sign_receipt(
+    receipt: &TaskReceipt,
+    counterparty: a2a_protocol::IdentityChain,
+    signing_key: &SigningKey,
+    key_id: &str,
+) -> Result<CounterSignature, ErrorCode> {
+    if counterparty == receipt.actor {
+        return Err(ErrorCode::RcptInvalidSignature);
+    }
+    let mut counter = CounterSignature {
+        receipt_hash: unsigned_receipt_hash(receipt)?,
+        signer: counterparty,
+        signature: a2a_protocol::Signature {
+            key_id: key_id.into(),
+            algorithm: "Ed25519".into(),
+            value: String::new(),
+        },
+    };
+    let mut value = serde_json::to_value(&counter).map_err(|_| ErrorCode::EnvPayloadInvalid)?;
+    value
+        .as_object_mut()
+        .and_then(|object| object.remove("signature"))
+        .ok_or(ErrorCode::EnvPayloadInvalid)?;
+    let signature = sign_jcs(signing_key, &value).map_err(|_| ErrorCode::RcptInvalidSignature)?;
+    counter.signature = signature_value(key_id, signature);
+    Ok(counter)
+}
+
+pub fn reconcile_receipt(
+    receipt: &TaskReceipt,
+    expected_previous_receipt_hash: Option<&str>,
+    actor_verifying_key: &VerifyingKey,
+    counterparty_verifying_key: &VerifyingKey,
+) -> Result<ReconciliationOutcome, ReconciliationError> {
+    if receipt.previous_receipt_hash.as_deref() != expected_previous_receipt_hash {
+        return Err(disputed(ErrorCode::RcptChainHashMismatch));
+    }
+    verify_record(
+        receipt,
+        &receipt.signature,
+        &["signature", "counter_signature"],
+        actor_verifying_key,
+    )
+    .map_err(|_| disputed(ErrorCode::RcptInvalidSignature))?;
+    let Some(counter) = &receipt.counter_signature else {
+        return Ok(ReconciliationOutcome {
+            state: ReconciliationState::Pending,
+            audit_event: "rcpt.counter_signature_pending".into(),
+        });
+    };
+    if counter.signer == receipt.actor || actor_verifying_key == counterparty_verifying_key {
+        return Err(disputed(ErrorCode::RcptInvalidSignature));
+    }
+    if counter.receipt_hash
+        != unsigned_receipt_hash(receipt).map_err(|_| disputed(ErrorCode::RcptChainHashMismatch))?
+    {
+        return Err(disputed(ErrorCode::RcptChainHashMismatch));
+    }
+    verify_record(
+        counter,
+        &counter.signature,
+        &["signature"],
+        counterparty_verifying_key,
+    )
+    .map_err(|_| disputed(ErrorCode::RcptInvalidSignature))?;
+    Ok(ReconciliationOutcome {
+        state: ReconciliationState::Confirmed,
+        audit_event: "rcpt.counter_signed".into(),
+    })
+}

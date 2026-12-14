@@ -2,6 +2,13 @@
 
 mod dangerous;
 mod lightweight;
+mod recovery;
+
+pub use recovery::{
+    commit_failure_outcome, counter_sign_receipt, reconcile_receipt, recover_commit_unknown,
+    unsigned_receipt_hash, OnlineRevocationOracle, PrecommitRevocationGuard, ReconciliationError,
+    ReconciliationOutcome, RecoveryOutcome,
+};
 
 pub use dangerous::{CompensationExecution, DangerousExecution, DangerousRuntime};
 

@@ -161,6 +161,22 @@ impl DangerousAdapter for PostgresLedgerAdapter {
 
     async fn commit(&self, request: &CommitRequest) -> Result<EffectSnapshot, AdapterError> {
         let mut transaction = self.pool.begin().await.map_err(db_error)?;
+        let existing = find_effect_for_update(
+            &mut transaction,
+            &request.resource_org_id,
+            &request.effect_idempotency_key,
+        )
+        .await?
+        .ok_or_else(|| AdapterError::new(ErrorCode::RcptEffectUnknown, "effect not prepared"))?;
+        if existing.state != "commit_intent" {
+            return Err(AdapterError::new(
+                ErrorCode::RcptInvalidStateTransition,
+                "only commit_intent may enter ordinary commit",
+            ));
+        }
+        if existing.effect_id != request.effect_id {
+            return Err(duplicate_effect());
+        }
         require_fence(
             &mut transaction,
             &request.resource_org_id,
@@ -168,7 +184,7 @@ impl DangerousAdapter for PostgresLedgerAdapter {
         )
         .await?;
         let updated = sqlx::query(
-            "UPDATE a2a_effects SET state = 'committed', dispatch_state = 'dispatched', external_reference = $4, committed_at = $5 WHERE resource_org_id = $1 AND effect_idempotency_key = $2 AND fencing_token = $3 AND effect_id = $6 AND state IN ('commit_intent', 'commit_unknown')",
+            "UPDATE a2a_effects SET state = 'committed', dispatch_state = 'dispatched', external_reference = $4, committed_at = $5 WHERE resource_org_id = $1 AND effect_idempotency_key = $2 AND fencing_token = $3 AND effect_id = $6 AND state = 'commit_intent'",
         )
         .bind(&request.resource_org_id)
         .bind(&request.effect_idempotency_key)
@@ -214,7 +230,10 @@ impl DangerousAdapter for PostgresLedgerAdapter {
             .map_err(db_error)?;
         Ok(match row {
             Some(row) if row.state == "committed" => EffectQuery::Committed(row.snapshot()?),
-            Some(_) => EffectQuery::NotCommitted,
+            Some(row) if matches!(row.state.as_str(), "not_committed" | "cancelled") => {
+                EffectQuery::NotCommitted
+            }
+            Some(_) => EffectQuery::Unknown,
             None => EffectQuery::Unknown,
         })
     }

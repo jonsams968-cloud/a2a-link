@@ -8,10 +8,14 @@ use a2a_protocol::{
     DecimalString, DecisionRequest, EffectState, EndpointRef, ErrorCode, ExecutionFence, FenceMode,
     IdentityChain, ImpactCheckpoint, NormalizedConstraints, OperationDigestInput, RateLimit,
     RevocationEpoch, RevocationEpochPair, RevocationProof, RevocationSubjectType, RiskClass,
-    SideEffect, Signature, SubjectStatus, TaskState, TraceBudget, Usage, DIGEST_DOMAIN,
-    SPEC_VERSION,
+    SideEffect, Signature, SubjectStatus, TaskReceipt, TaskState, TraceBudget, Usage,
+    DIGEST_DOMAIN, SPEC_VERSION,
 };
-use a2a_runtime::{CompensationExecution, DangerousExecution, DangerousRuntime};
+use a2a_runtime::{
+    CompensationExecution, DangerousExecution, DangerousRuntime, OnlineRevocationOracle,
+    PrecommitRevocationGuard,
+};
+use async_trait::async_trait;
 use ed25519_dalek::SigningKey;
 use serde::Serialize;
 use serde_json::json;
@@ -395,12 +399,66 @@ impl Fixture {
     }
 }
 
+struct FixtureOracle<'a>(&'a Fixture);
+
+#[async_trait]
+impl OnlineRevocationOracle for FixtureOracle<'_> {
+    async fn query_revocation_proof(
+        &self,
+        issuer_org_id: &str,
+        subject_id: &str,
+        subject_type: RevocationSubjectType,
+        challenge: &str,
+    ) -> Result<RevocationProof, ErrorCode> {
+        let signing_key = if issuer_org_id == "org-a" {
+            &self.0.org_a
+        } else {
+            &self.0.org_b
+        };
+        let mut proof = RevocationProof {
+            record_type: "RevocationProof".into(),
+            proof_id: format!("online-{issuer_org_id}-{subject_id}"),
+            network_id: NETWORK.into(),
+            issuer_org_id: issuer_org_id.into(),
+            subject_type,
+            subject_id: subject_id.into(),
+            status: SubjectStatus::Active,
+            revocation_epoch: 1,
+            as_of: ISSUED.into(),
+            expires_at: EXPIRES.into(),
+            nonce: challenge.into(),
+            signature: empty_signature(&format!("{issuer_org_id}-root")),
+        };
+        proof.signature = sign_excluding(
+            &proof,
+            &["signature"],
+            signing_key,
+            &format!("{issuer_org_id}-root"),
+        );
+        Ok(proof)
+    }
+}
+
+async fn execute_bundle(
+    runtime: &mut DangerousRuntime<LinearMemoryLedgerAdapter>,
+    fixture: &Fixture,
+    bundle: &Bundle,
+) -> Result<TaskReceipt, ErrorCode> {
+    let oracle = FixtureOracle(fixture);
+    let mut guard = PrecommitRevocationGuard::default();
+    runtime
+        .execute_with_revocation(fixture.execution(bundle), &mut guard, &oracle)
+        .await
+}
+
 #[tokio::test]
 async fn v25_and_v04d_commit_dual_boundaries_replay_and_approval_consumption() {
     let fixture = Fixture::new();
     let bundle = fixture.bundle("task-a", "10.5");
     let mut runtime = DangerousRuntime::new(LinearMemoryLedgerAdapter::new());
-    let receipt = runtime.execute(fixture.execution(&bundle)).await.unwrap();
+    let receipt = execute_bundle(&mut runtime, &fixture, &bundle)
+        .await
+        .unwrap();
     assert_eq!(receipt.task_state, TaskState::Succeeded);
     assert_eq!(
         receipt.effect.as_ref().unwrap().state,
@@ -409,11 +467,13 @@ async fn v25_and_v04d_commit_dual_boundaries_replay_and_approval_consumption() {
     verify_record(
         &receipt,
         &receipt.signature,
-        &["signature"],
+        &["signature", "counter_signature"],
         &fixture.org_b.verifying_key(),
     )
     .unwrap();
-    let replay = runtime.execute(fixture.execution(&bundle)).await.unwrap();
+    let replay = execute_bundle(&mut runtime, &fixture, &bundle)
+        .await
+        .unwrap();
     assert_eq!(receipt, replay);
     assert!(matches!(
         runtime
@@ -427,8 +487,7 @@ async fn v25_and_v04d_commit_dual_boundaries_replay_and_approval_consumption() {
     let mut other = fixture.bundle("task-other", "1");
     other.approvals = bundle.approvals.clone();
     assert_eq!(
-        runtime
-            .execute(fixture.execution(&other))
+        execute_bundle(&mut runtime, &fixture, &other)
             .await
             .unwrap_err(),
         ErrorCode::ApprovalAlreadyConsumed
@@ -442,8 +501,7 @@ async fn v25n_v05a_v05b_reject_single_approval_digest_tamper_and_budget_overflow
     single.approvals.pop();
     let mut runtime = DangerousRuntime::new(LinearMemoryLedgerAdapter::new());
     assert_eq!(
-        runtime
-            .execute(fixture.execution(&single))
+        execute_bundle(&mut runtime, &fixture, &single)
             .await
             .unwrap_err(),
         ErrorCode::ApprovalDualControlRequired
@@ -458,8 +516,7 @@ async fn v25n_v05a_v05b_reject_single_approval_digest_tamper_and_budget_overflow
         "human-a",
     );
     assert_eq!(
-        runtime
-            .execute(fixture.execution(&tampered))
+        execute_bundle(&mut runtime, &fixture, &tampered)
             .await
             .unwrap_err(),
         ErrorCode::ApprovalDigestMismatch
@@ -467,8 +524,7 @@ async fn v25n_v05a_v05b_reject_single_approval_digest_tamper_and_budget_overflow
 
     let over_budget = fixture.bundle("task-budget", "100");
     assert_eq!(
-        runtime
-            .execute(fixture.execution(&over_budget))
+        execute_bundle(&mut runtime, &fixture, &over_budget)
             .await
             .unwrap_err(),
         ErrorCode::CapBudgetExceeded
@@ -480,7 +536,9 @@ async fn v09_compensation_is_independently_idempotent_and_failure_requires_manua
     let fixture = Fixture::new();
     let bundle = fixture.bundle("task-compensation", "10.5");
     let mut runtime = DangerousRuntime::new(LinearMemoryLedgerAdapter::new());
-    runtime.execute(fixture.execution(&bundle)).await.unwrap();
+    execute_bundle(&mut runtime, &fixture, &bundle)
+        .await
+        .unwrap();
     let compensation = fixture.compensation(
         &bundle,
         "compensation-1",
@@ -535,5 +593,170 @@ async fn v09_compensation_is_independently_idempotent_and_failure_requires_manua
             .unwrap()
             .task_state,
         TaskState::ManualRequired
+    );
+}
+
+#[tokio::test]
+async fn v23g_commit_unknown_cannot_be_compensated_and_online_revocation_fails_closed() {
+    struct FailingOracle<'a> {
+        fixture: &'a Fixture,
+        unreachable: bool,
+        capability_revoked: bool,
+    }
+
+    #[async_trait]
+    impl OnlineRevocationOracle for FailingOracle<'_> {
+        async fn query_revocation_proof(
+            &self,
+            issuer_org_id: &str,
+            subject_id: &str,
+            subject_type: RevocationSubjectType,
+            challenge: &str,
+        ) -> Result<RevocationProof, ErrorCode> {
+            if self.unreachable {
+                return Err(ErrorCode::IdRevocationStateStale);
+            }
+            let signing_key = if issuer_org_id == "org-a" {
+                &self.fixture.org_a
+            } else {
+                &self.fixture.org_b
+            };
+            let revoked =
+                self.capability_revoked && subject_type == RevocationSubjectType::Capability;
+            let mut proof = RevocationProof {
+                record_type: "RevocationProof".into(),
+                proof_id: format!("online-{issuer_org_id}-{subject_id}"),
+                network_id: NETWORK.into(),
+                issuer_org_id: issuer_org_id.into(),
+                subject_type,
+                subject_id: subject_id.into(),
+                status: if revoked {
+                    SubjectStatus::Revoked
+                } else {
+                    SubjectStatus::Active
+                },
+                revocation_epoch: if revoked { 2 } else { 1 },
+                as_of: ISSUED.into(),
+                expires_at: EXPIRES.into(),
+                nonce: challenge.into(),
+                signature: empty_signature(&format!("{issuer_org_id}-root")),
+            };
+            proof.signature = sign_excluding(
+                &proof,
+                &["signature"],
+                signing_key,
+                &format!("{issuer_org_id}-root"),
+            );
+            Ok(proof)
+        }
+    }
+
+    let fixture = Fixture::new();
+    let bundle = fixture.bundle("task-revocation-block", "10.5");
+    let mut runtime = DangerousRuntime::new(LinearMemoryLedgerAdapter::new());
+
+    // V-12b: unreachable online revocation oracle fails closed with 0 side effects.
+    let mut guard = PrecommitRevocationGuard::default();
+    let unreachable = FailingOracle {
+        fixture: &fixture,
+        unreachable: true,
+        capability_revoked: false,
+    };
+    assert_eq!(
+        runtime
+            .execute_with_revocation(fixture.execution(&bundle), &mut guard, &unreachable)
+            .await
+            .unwrap_err(),
+        ErrorCode::IdRevocationStateStale
+    );
+
+    // V-12a: online revocation oracle reports capability revoked at new epoch -> CAP_REVOKED.
+    let revoked_cap = FailingOracle {
+        fixture: &fixture,
+        unreachable: false,
+        capability_revoked: true,
+    };
+    assert_eq!(
+        runtime
+            .execute_with_revocation(fixture.execution(&bundle), &mut guard, &revoked_cap)
+            .await
+            .unwrap_err(),
+        ErrorCode::CapRevoked
+    );
+
+    // V-23g: commit timeout leaves effect in CommitUnknown -> compensate must fail with RCPT_INVALID_STATE_TRANSITION.
+    struct TimeoutOnCommitAdapter(LinearMemoryLedgerAdapter);
+
+    #[async_trait]
+    impl a2a_adapter::DangerousAdapter for TimeoutOnCommitAdapter {
+        fn capabilities(&self) -> a2a_adapter::AdapterCapabilities {
+            self.0.capabilities()
+        }
+
+        async fn prepare(
+            &self,
+            request: &a2a_adapter::PrepareRequest,
+        ) -> Result<a2a_protocol::EffectSnapshot, a2a_adapter::AdapterError> {
+            let mut prepared = self.0.prepare(request).await?;
+            prepared.dispatch_state = a2a_protocol::DispatchState::Dispatched;
+            Ok(prepared)
+        }
+
+        async fn commit(
+            &self,
+            _request: &a2a_adapter::CommitRequest,
+        ) -> Result<a2a_protocol::EffectSnapshot, a2a_adapter::AdapterError> {
+            Err(a2a_adapter::AdapterError::new(
+                ErrorCode::RcptEffectUnknown,
+                "commit response timed out",
+            ))
+        }
+
+        async fn query_effect(
+            &self,
+            resource_org_id: &str,
+            effect_idempotency_key: &str,
+        ) -> Result<a2a_adapter::EffectQuery, a2a_adapter::AdapterError> {
+            self.0
+                .query_effect(resource_org_id, effect_idempotency_key)
+                .await
+        }
+
+        async fn compensate(
+            &self,
+            request: &a2a_adapter::CompensateRequest,
+        ) -> Result<a2a_protocol::EffectSnapshot, a2a_adapter::AdapterError> {
+            self.0.compensate(request).await
+        }
+
+        async fn advance_fence(
+            &self,
+            resource_org_id: &str,
+        ) -> Result<u64, a2a_adapter::AdapterError> {
+            self.0.advance_fence(resource_org_id).await
+        }
+    }
+
+    let unknown_bundle = fixture.bundle("task-v23g", "10.5");
+    let mut unknown_runtime =
+        DangerousRuntime::new(TimeoutOnCommitAdapter(LinearMemoryLedgerAdapter::new()));
+    let mut guard2 = PrecommitRevocationGuard::default();
+    let ok_oracle = FixtureOracle(&fixture);
+    let commit_err = unknown_runtime
+        .execute_with_revocation(fixture.execution(&unknown_bundle), &mut guard2, &ok_oracle)
+        .await
+        .unwrap_err();
+    assert_eq!(commit_err, ErrorCode::RcptEffectUnknown);
+    assert_eq!(
+        unknown_runtime
+            .compensate(fixture.compensation(
+                &unknown_bundle,
+                "comp-v23g",
+                "comp-key-v23g",
+                json!({"reason": "premature"}),
+            ))
+            .await
+            .unwrap_err(),
+        ErrorCode::RcptInvalidStateTransition
     );
 }
