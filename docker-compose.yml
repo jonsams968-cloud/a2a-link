@@ -33,6 +33,13 @@ services:
     environment:
       A2A_ORG_ID: org-a
       A2A_TEST_DATABASE_URL: postgres://${A2A_PG_USER:-a2a}:${A2A_PG_PASSWORD:-a2a-local-only}@postgres:5432/${A2A_PG_DB:-a2a_link}
+      # Native (non-cross) build inside the container so the repo's aarch64
+      # cross linker / Zig wrapper is not used. Override A2A_CARGO_TARGET on an
+      # aarch64 host (e.g. aarch64-unknown-linux-gnu).
+      CARGO_BUILD_TARGET: ${A2A_CARGO_TARGET:-x86_64-unknown-linux-gnu}
+      CC: ${A2A_CARGO_TARGET_CC:-cc}
+      CXX: ${A2A_CARGO_TARGET_CXX:-c++}
+      HOST_CC: ${A2A_CARGO_TARGET_CC:-cc}
     command: cargo run -p a2a-node -- --self-check
     depends_on:
       postgres:
@@ -48,6 +55,11 @@ services:
     environment:
       A2A_ORG_ID: org-b
       A2A_TEST_DATABASE_URL: postgres://${A2A_PG_USER:-a2a}:${A2A_PG_PASSWORD:-a2a-local-only}@postgres:5432/${A2A_PG_DB:-a2a_link}
+      # See node-org-a: native build, no aarch64 Zig cross toolchain.
+      CARGO_BUILD_TARGET: ${A2A_CARGO_TARGET:-x86_64-unknown-linux-gnu}
+      CC: ${A2A_CARGO_TARGET_CC:-cc}
+      CXX: ${A2A_CARGO_TARGET_CXX:-c++}
+      HOST_CC: ${A2A_CARGO_TARGET_CC:-cc}
     command: cargo run -p a2a-node -- --self-check
     depends_on:
       postgres:

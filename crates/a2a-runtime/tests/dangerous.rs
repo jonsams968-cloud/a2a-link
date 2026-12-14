@@ -826,7 +826,12 @@ async fn reconciliation_persistence_updates_state_without_rewriting_effect() {
     let updated = runtime
         .apply_reconciliation(&bundle.effect_key, &confirmed)
         .unwrap();
-    assert_eq!(updated.reconciliation_state, ReconciliationState::Confirmed);
+    // The signed receipt is immutable: reconciliation lives in a side map.
+    assert_eq!(updated.reconciliation_state, ReconciliationState::Pending);
+    assert_eq!(
+        runtime.reconciliation_state(&bundle.effect_key),
+        Some(ReconciliationState::Confirmed)
+    );
     assert_eq!(
         updated.effect.as_ref().unwrap().state,
         EffectState::Committed
@@ -836,13 +841,18 @@ async fn reconciliation_persistence_updates_state_without_rewriting_effect() {
         runtime.effect(&bundle.effect_key).unwrap().state,
         EffectState::Committed
     );
-    assert_eq!(
-        runtime
-            .last_receipt(&bundle.request.task_id)
-            .unwrap()
-            .reconciliation_state,
-        ReconciliationState::Confirmed
-    );
+    let stored = runtime
+        .last_receipt(&bundle.request.task_id)
+        .expect("stored receipt");
+    assert_eq!(stored.reconciliation_state, ReconciliationState::Pending);
+    // Mutating the receipt in place would invalidate this Ed25519 signature.
+    verify_record(
+        stored,
+        &stored.signature,
+        &["signature", "counter_signature"],
+        &fixture.org_b.verifying_key(),
+    )
+    .expect("receipt signature must survive reconciliation persistence");
 
     // Confirmed is terminal in the reconciliation state machine.
     let regression = ReconciliationOutcome {

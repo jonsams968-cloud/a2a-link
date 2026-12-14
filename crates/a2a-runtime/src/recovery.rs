@@ -219,11 +219,27 @@ pub async fn recover_missing_effect<A: DangerousAdapter>(
         .query_effect(resource_org_id, effect_idempotency_key)
         .await
     {
-        Ok(EffectQuery::Committed(proof)) => Ok(RecoveryOutcome {
-            effect: proof,
-            code: None,
-            audit_event: "eff.recovered_committed".into(),
-        }),
+        Ok(EffectQuery::Committed(proof)) => {
+            // The authoritative proof must belong to the effect we asked about
+            // and must actually be terminal-committed. A mismatched or
+            // non-terminal proof is untrustworthy, so fail closed instead of
+            // adopting it (mirrors `recover_commit_unknown`).
+            if proof.effect_id != effect_id
+                || proof.effect_idempotency_key != effect_idempotency_key
+                || proof.state != EffectState::Committed
+            {
+                return Ok(RecoveryOutcome {
+                    effect: synthesize(EffectState::ManualRequired, DispatchState::Unknown),
+                    code: Some(ErrorCode::RcptManualInterventionRequired),
+                    audit_event: "eff.manual_required".into(),
+                });
+            }
+            Ok(RecoveryOutcome {
+                effect: proof,
+                code: None,
+                audit_event: "eff.recovered_committed".into(),
+            })
+        }
         Ok(EffectQuery::NotCommitted) => Ok(RecoveryOutcome {
             effect: synthesize(EffectState::NotCommitted, DispatchState::NotDispatched),
             code: None,

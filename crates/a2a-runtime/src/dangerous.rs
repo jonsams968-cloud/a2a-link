@@ -71,6 +71,7 @@ pub struct DangerousRuntime<A> {
     consumed_approvals: BTreeMap<String, String>,
     last_receipt_by_task: BTreeMap<String, TaskReceipt>,
     effects: BTreeMap<String, EffectSnapshot>,
+    reconciliation_states: BTreeMap<String, ReconciliationState>,
 }
 
 impl<A: DangerousAdapter> DangerousRuntime<A> {
@@ -82,6 +83,7 @@ impl<A: DangerousAdapter> DangerousRuntime<A> {
             consumed_approvals: BTreeMap::new(),
             last_receipt_by_task: BTreeMap::new(),
             effects: BTreeMap::new(),
+            reconciliation_states: BTreeMap::new(),
         }
     }
 
@@ -95,6 +97,24 @@ impl<A: DangerousAdapter> DangerousRuntime<A> {
 
     pub fn effect(&self, effect_idempotency_key: &str) -> Option<&EffectSnapshot> {
         self.effects.get(effect_idempotency_key)
+    }
+
+    /// Read-only reconciliation verdict for an effect.
+    ///
+    /// Falls back to the receipt's original `Pending` annotation when no
+    /// reconciliation has been applied yet.
+    pub fn reconciliation_state(
+        &self,
+        effect_idempotency_key: &str,
+    ) -> Option<ReconciliationState> {
+        self.reconciliation_states
+            .get(effect_idempotency_key)
+            .copied()
+            .or_else(|| {
+                self.receipts
+                    .get(effect_idempotency_key)
+                    .map(|cached| cached.receipt.reconciliation_state)
+            })
     }
 
     /// Execute a dangerous operation, mandatorily preceded by the online
@@ -208,34 +228,36 @@ impl<A: DangerousAdapter> DangerousRuntime<A> {
         Ok(outcomes)
     }
 
-    /// Persist a reconciliation verdict onto the stored receipt.
+    /// Persist a reconciliation verdict alongside the stored receipt.
     ///
-    /// Only the `reconciliation_state` annotation is updated; the committed
-    /// `effect.state` (and every other receipt field) is left untouched, so a
-    /// reconciliation result can never roll back or rewrite the effect fact.
-    /// Transition validity follows the protocol reconciliation state machine.
+    /// The signed `TaskReceipt` is **never** mutated: its Ed25519 signature
+    /// covers `reconciliation_state`, so rewriting the receipt in place would
+    /// invalidate it. The verdict is kept in a separate map (queryable through
+    /// [`Self::reconciliation_state`]) and the committed effect fact is left
+    /// untouched, so reconciliation can neither roll back the effect nor break
+    /// receipt verification. Transition validity follows the protocol
+    /// reconciliation state machine.
     pub fn apply_reconciliation(
         &mut self,
         effect_idempotency_key: &str,
         outcome: &ReconciliationOutcome,
     ) -> Result<TaskReceipt, ErrorCode> {
-        let cached = self
+        let receipt = self
             .receipts
-            .get_mut(effect_idempotency_key)
+            .get(effect_idempotency_key)
+            .map(|cached| cached.receipt.clone())
             .ok_or(ErrorCode::RcptEffectUnknown)?;
-        let receipt = &mut cached.receipt;
-        let current = receipt.reconciliation_state;
+        let current = self
+            .reconciliation_states
+            .get(effect_idempotency_key)
+            .copied()
+            .unwrap_or(receipt.reconciliation_state);
         if current != outcome.state && !current.can_transition(outcome.state) {
             return Err(ErrorCode::RcptInvalidStateTransition);
         }
-        let effect_before = receipt.effect.clone();
-        receipt.reconciliation_state = outcome.state;
-        let updated = receipt.clone();
-        debug_assert_eq!(updated.effect, effect_before);
-        if let Some(last) = self.last_receipt_by_task.get_mut(&updated.task_id) {
-            last.reconciliation_state = outcome.state;
-        }
-        Ok(updated)
+        self.reconciliation_states
+            .insert(effect_idempotency_key.into(), outcome.state);
+        Ok(receipt)
     }
 
     async fn execute_authorized(

@@ -230,6 +230,84 @@ async fn cold_start_recovery_falls_back_to_authoritative_query() {
     assert_eq!(manual.code, Some(ErrorCode::RcptManualInterventionRequired));
 }
 
+#[tokio::test]
+async fn cold_start_recovery_rejects_mismatched_authoritative_proof() {
+    struct ForgedProofAdapter {
+        inner: LinearMemoryLedgerAdapter,
+        proof: EffectSnapshot,
+    }
+
+    #[async_trait]
+    impl DangerousAdapter for ForgedProofAdapter {
+        fn capabilities(&self) -> a2a_adapter::AdapterCapabilities {
+            self.inner.capabilities()
+        }
+
+        async fn prepare(
+            &self,
+            request: &PrepareRequest,
+        ) -> Result<EffectSnapshot, a2a_adapter::AdapterError> {
+            self.inner.prepare(request).await
+        }
+
+        async fn commit(
+            &self,
+            request: &CommitRequest,
+        ) -> Result<EffectSnapshot, a2a_adapter::AdapterError> {
+            self.inner.commit(request).await
+        }
+
+        async fn query_effect(
+            &self,
+            _resource_org_id: &str,
+            _effect_idempotency_key: &str,
+        ) -> Result<a2a_adapter::EffectQuery, a2a_adapter::AdapterError> {
+            Ok(a2a_adapter::EffectQuery::Committed(self.proof.clone()))
+        }
+
+        async fn compensate(
+            &self,
+            request: &a2a_adapter::CompensateRequest,
+        ) -> Result<EffectSnapshot, a2a_adapter::AdapterError> {
+            self.inner.compensate(request).await
+        }
+
+        async fn advance_fence(
+            &self,
+            resource_org_id: &str,
+        ) -> Result<u64, a2a_adapter::AdapterError> {
+            self.inner.advance_fence(resource_org_id).await
+        }
+    }
+
+    let base = effect(EffectState::Committed, DispatchState::Dispatched);
+
+    let mut wrong_effect_id = base.clone();
+    wrong_effect_id.effect_id = "effect-other".into();
+
+    let mut wrong_idempotency_key = base.clone();
+    wrong_idempotency_key.effect_idempotency_key = "idem-other".into();
+
+    let mut wrong_state = base.clone();
+    wrong_state.state = EffectState::NotCommitted;
+
+    for proof in [wrong_effect_id, wrong_idempotency_key, wrong_state] {
+        let adapter = ForgedProofAdapter {
+            inner: LinearMemoryLedgerAdapter::new(),
+            proof,
+        };
+        let outcome = recover_missing_effect(&adapter, "effect-1", "idem-1", "org-b", NOW, LATER)
+            .await
+            .unwrap();
+        assert_eq!(outcome.effect.state, EffectState::ManualRequired);
+        assert_eq!(
+            outcome.code,
+            Some(ErrorCode::RcptManualInterventionRequired)
+        );
+        assert_eq!(outcome.audit_event, "eff.manual_required");
+    }
+}
+
 struct Oracle {
     org_a: SigningKey,
     org_b: SigningKey,

@@ -19,11 +19,15 @@ jobs:
     env:
       # The workspace defaults to an aarch64-musl cross build for release
       # artifacts; CI runs the host GNU target so no Zig cross toolchain is
-      # required. An explicit CC keeps the repo's .cargo env from forcing the
-      # Zig wrapper for host builds.
+      # required. Both `CC` and `HOST_CC` are overridden here and per-target so
+      # cc-rs never falls back to the repo's Zig wrapper.
       CARGO_BUILD_TARGET: x86_64-unknown-linux-gnu
       CC: cc
       CXX: c++
+      HOST_CC: cc
+      CC_x86_64_unknown_linux_gnu: cc
+      CXX_x86_64_unknown_linux_gnu: c++
+      HOST_CC_x86_64_unknown_linux_gnu: cc
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -70,6 +74,10 @@ jobs:
       CARGO_BUILD_TARGET: x86_64-unknown-linux-gnu
       CC: cc
       CXX: c++
+      HOST_CC: cc
+      CC_x86_64_unknown_linux_gnu: cc
+      CXX_x86_64_unknown_linux_gnu: c++
+      HOST_CC_x86_64_unknown_linux_gnu: cc
       A2A_TEST_DATABASE_URL: postgres://a2a:a2a-local-only@127.0.0.1:5432/a2a_link
     steps:
       - uses: actions/checkout@v4
