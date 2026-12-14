@@ -889,6 +889,14 @@ fn v16_capability_card_verification_and_declarations() {
         Err(ErrorCode::CapCardInvalidSignature)
     );
 
+    // V-16a2: provider/endpoint/signer inconsistency is rejected.
+    let mut wrong_provider = card.clone();
+    wrong_provider.provider_key_id = "org-b-other".into();
+    assert_eq!(
+        verify_capability_card(&wrong_provider, NET_ID, NOW),
+        Err(ErrorCode::CapCardProviderMismatch)
+    );
+
     // V-16c: dangerous card without fencing or prepare consistency rejected.
     let mut bad_decl = card;
     bad_decl.fence_mode = FenceMode::None;
@@ -1130,6 +1138,34 @@ fn v25_v04_v06_v12_dangerous_path_dual_approval_and_negative_gates() {
         Err(ErrorCode::ApprovalToctouDetected)
     );
 
+    // V-04c: expired approval is rejected.
+    let mut expired_approvals = approvals.clone();
+    expired_approvals[0].expires_at = ISSUED.into();
+    expired_approvals[0].human_signature = sign_excluding(
+        &expired_approvals[0],
+        &["human_signature"],
+        &f.human_a_key,
+        "human-a",
+    );
+    assert_eq!(
+        evaluate_policy(
+            PolicyEvaluation {
+                request: &request,
+                digest_input: &digest_input,
+                grant: &grant,
+                approvals: &expired_approvals,
+                expected_revocation_challenge: "nonce-1234567890",
+                resource_policy_hash: "sha256:org-b-policy-v7".into(),
+                decided_at: NOW.into(),
+            },
+            NOW,
+            &f.keyring,
+            &f.org_b_key,
+            "org-b-root-1",
+        ),
+        Err(ErrorCode::ApprovalExpired)
+    );
+
     // MFA missing rejected with ApprovalMfaRequired.
     let mut no_mfa = approvals.clone();
     no_mfa[0].approver.authn_context.amr = vec!["pwd".into()];
@@ -1270,6 +1306,30 @@ fn v25_v04_v06_v12_dangerous_path_dual_approval_and_negative_gates() {
             "org-b-root-1",
         ),
         Err(ErrorCode::PolicyTraceBudgetExceeded)
+    );
+
+    // V-06c: non-reserved/stale checkpoint is rejected.
+    let mut stale_checkpoint_req = request.clone();
+    if let Some(checkpoint) = stale_checkpoint_req.impact_checkpoint.as_mut() {
+        checkpoint.state = CheckpointState::Released;
+    }
+    assert_eq!(
+        evaluate_policy(
+            PolicyEvaluation {
+                request: &stale_checkpoint_req,
+                digest_input: &digest_input,
+                grant: &grant,
+                approvals: &approvals,
+                expected_revocation_challenge: "nonce-1234567890",
+                resource_policy_hash: "sha256:org-b-policy-v7".into(),
+                decided_at: NOW.into(),
+            },
+            NOW,
+            &f.keyring,
+            &f.org_b_key,
+            "org-b-root-1",
+        ),
+        Err(ErrorCode::PolicyTraceCheckpointStale)
     );
 
     // V-08a: dangerous grant missing execution_fence rejected.

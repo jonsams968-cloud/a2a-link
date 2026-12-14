@@ -1,19 +1,22 @@
-use a2a_adapter::{DangerousAdapter, EffectQuery};
+use a2a_adapter::{
+    AdapterCapabilities, AdapterError, CommitRequest, CompensateRequest, DangerousAdapter,
+    EffectQuery, PrepareRequest,
+};
 use a2a_adapter_postgres::LinearMemoryLedgerAdapter;
 use a2a_crypto::{operation_digest, sign_jcs};
 use a2a_identity_policy::{signature_value, verify_record, Keyring};
 use a2a_protocol::{
     Action, ApprovalDecision, ApprovalRecord, Approver, ApproverRole, AuthnContext,
     CapabilityGrant, CheckpointLease, CheckpointState, CompensationKind, CompensationPlan,
-    DecimalString, DecisionRequest, EffectState, EndpointRef, ErrorCode, ExecutionFence, FenceMode,
-    IdentityChain, ImpactCheckpoint, NormalizedConstraints, OperationDigestInput, RateLimit,
-    RevocationEpoch, RevocationEpochPair, RevocationProof, RevocationSubjectType, RiskClass,
-    SideEffect, Signature, SubjectStatus, TaskReceipt, TaskState, TraceBudget, Usage,
-    DIGEST_DOMAIN, SPEC_VERSION,
+    DecimalString, DecisionRequest, DispatchState, EffectSnapshot, EffectState, EndpointRef,
+    ErrorCode, ExecutionFence, FenceMode, IdentityChain, ImpactCheckpoint, NormalizedConstraints,
+    OperationDigestInput, RateLimit, ReconciliationState, RevocationEpoch, RevocationEpochPair,
+    RevocationProof, RevocationSubjectType, RiskClass, SideEffect, Signature, SubjectStatus,
+    TaskReceipt, TaskState, TraceBudget, Usage, DIGEST_DOMAIN, SPEC_VERSION,
 };
 use a2a_runtime::{
     CompensationExecution, DangerousExecution, DangerousRuntime, OnlineRevocationOracle,
-    PrecommitRevocationGuard,
+    PrecommitRevocationGuard, ReconciliationOutcome,
 };
 use async_trait::async_trait;
 use ed25519_dalek::SigningKey;
@@ -759,4 +762,218 @@ async fn v23g_commit_unknown_cannot_be_compensated_and_online_revocation_fails_c
             .unwrap_err(),
         ErrorCode::RcptInvalidStateTransition
     );
+}
+
+struct SharedTimeoutCommitAdapter {
+    inner: std::sync::Arc<LinearMemoryLedgerAdapter>,
+}
+
+#[async_trait]
+impl DangerousAdapter for SharedTimeoutCommitAdapter {
+    fn capabilities(&self) -> AdapterCapabilities {
+        self.inner.capabilities()
+    }
+
+    async fn prepare(&self, request: &PrepareRequest) -> Result<EffectSnapshot, AdapterError> {
+        let mut prepared = self.inner.prepare(request).await?;
+        prepared.dispatch_state = DispatchState::Dispatched;
+        Ok(prepared)
+    }
+
+    async fn commit(&self, _request: &CommitRequest) -> Result<EffectSnapshot, AdapterError> {
+        Err(AdapterError::new(
+            ErrorCode::RcptEffectUnknown,
+            "commit response timed out",
+        ))
+    }
+
+    async fn query_effect(
+        &self,
+        resource_org_id: &str,
+        effect_idempotency_key: &str,
+    ) -> Result<EffectQuery, AdapterError> {
+        self.inner
+            .query_effect(resource_org_id, effect_idempotency_key)
+            .await
+    }
+
+    async fn compensate(
+        &self,
+        request: &CompensateRequest,
+    ) -> Result<EffectSnapshot, AdapterError> {
+        self.inner.compensate(request).await
+    }
+
+    async fn advance_fence(&self, resource_org_id: &str) -> Result<u64, AdapterError> {
+        self.inner.advance_fence(resource_org_id).await
+    }
+}
+
+#[tokio::test]
+async fn reconciliation_persistence_updates_state_without_rewriting_effect() {
+    let fixture = Fixture::new();
+    let bundle = fixture.bundle("task-recon", "10.5");
+    let mut runtime = DangerousRuntime::new(LinearMemoryLedgerAdapter::new());
+    let receipt = execute_bundle(&mut runtime, &fixture, &bundle)
+        .await
+        .unwrap();
+    assert_eq!(receipt.reconciliation_state, ReconciliationState::Pending);
+
+    let confirmed = ReconciliationOutcome {
+        state: ReconciliationState::Confirmed,
+        audit_event: "rcpt.counter_signed".into(),
+    };
+    let updated = runtime
+        .apply_reconciliation(&bundle.effect_key, &confirmed)
+        .unwrap();
+    // The signed receipt is immutable: reconciliation lives in a side map.
+    assert_eq!(updated.reconciliation_state, ReconciliationState::Pending);
+    assert_eq!(
+        runtime.reconciliation_state(&bundle.effect_key),
+        Some(ReconciliationState::Confirmed)
+    );
+    assert_eq!(
+        updated.effect.as_ref().unwrap().state,
+        EffectState::Committed
+    );
+    // The authoritative effect fact is untouched by reconciliation.
+    assert_eq!(
+        runtime.effect(&bundle.effect_key).unwrap().state,
+        EffectState::Committed
+    );
+    let stored = runtime
+        .last_receipt(&bundle.request.task_id)
+        .expect("stored receipt");
+    assert_eq!(stored.reconciliation_state, ReconciliationState::Pending);
+    // Mutating the receipt in place would invalidate this Ed25519 signature.
+    verify_record(
+        stored,
+        &stored.signature,
+        &["signature", "counter_signature"],
+        &fixture.org_b.verifying_key(),
+    )
+    .expect("receipt signature must survive reconciliation persistence");
+
+    // Confirmed is terminal in the reconciliation state machine.
+    let regression = ReconciliationOutcome {
+        state: ReconciliationState::Pending,
+        audit_event: "rcpt.counter_signature_pending".into(),
+    };
+    assert_eq!(
+        runtime
+            .apply_reconciliation(&bundle.effect_key, &regression)
+            .unwrap_err(),
+        ErrorCode::RcptInvalidStateTransition
+    );
+}
+
+#[tokio::test]
+async fn recover_pending_unknowns_sweeps_to_authoritative_terminal() {
+    let fixture = Fixture::new();
+    let bundle = fixture.bundle("task-sweep", "10.5");
+    let inner = std::sync::Arc::new(LinearMemoryLedgerAdapter::new());
+    let mut runtime = DangerousRuntime::new(SharedTimeoutCommitAdapter {
+        inner: inner.clone(),
+    });
+    let oracle = FixtureOracle(&fixture);
+    let mut guard = PrecommitRevocationGuard::default();
+    let commit_err = runtime
+        .execute_with_revocation(fixture.execution(&bundle), &mut guard, &oracle)
+        .await
+        .unwrap_err();
+    assert_eq!(commit_err, ErrorCode::RcptEffectUnknown);
+    assert_eq!(
+        runtime.effect(&bundle.effect_key).unwrap().state,
+        EffectState::CommitUnknown
+    );
+
+    // The authoritative source now reports the commit did land.
+    inner
+        .inject_effect_state(
+            "org-b",
+            &bundle.effect_key,
+            EffectState::Committed,
+            DispatchState::Dispatched,
+        )
+        .await;
+    let outcomes = runtime
+        .recover_pending_unknowns("org-b", NOW, "2026-12-11T11:00:00Z")
+        .await
+        .unwrap();
+    assert_eq!(outcomes.len(), 1);
+    assert_eq!(outcomes[0].0, bundle.effect_key);
+    assert_eq!(outcomes[0].1.effect.state, EffectState::Committed);
+    assert_eq!(outcomes[0].1.code, None);
+    assert_eq!(
+        runtime.effect(&bundle.effect_key).unwrap().state,
+        EffectState::Committed
+    );
+}
+
+#[tokio::test]
+async fn chaos_commit_interrupt_then_cold_start_recovery_converges() {
+    let fixture = Fixture::new();
+    let bundle = fixture.bundle("task-cold", "10.5");
+    let inner = std::sync::Arc::new(LinearMemoryLedgerAdapter::new());
+    let mut interrupted = DangerousRuntime::new(SharedTimeoutCommitAdapter {
+        inner: inner.clone(),
+    });
+    let oracle = FixtureOracle(&fixture);
+    let mut guard = PrecommitRevocationGuard::default();
+    assert_eq!(
+        interrupted
+            .execute_with_revocation(fixture.execution(&bundle), &mut guard, &oracle)
+            .await
+            .unwrap_err(),
+        ErrorCode::RcptEffectUnknown
+    );
+
+    // Simulate the commit having landed on the resource side before the crash.
+    inner
+        .inject_effect_state(
+            "org-b",
+            &bundle.effect_key,
+            EffectState::Committed,
+            DispatchState::Dispatched,
+        )
+        .await;
+
+    // A fresh process has no local effect record; recovery falls back to the
+    // authoritative adapter query and converges to committed.
+    let mut restarted = DangerousRuntime::new(SharedTimeoutCommitAdapter {
+        inner: inner.clone(),
+    });
+    assert!(restarted.effect(&bundle.effect_key).is_none());
+    let recovered = restarted
+        .recover(
+            &bundle.effect_id,
+            &bundle.effect_key,
+            "org-b",
+            NOW,
+            "2026-12-11T11:00:00Z",
+        )
+        .await
+        .unwrap();
+    assert_eq!(recovered.effect.state, EffectState::Committed);
+    assert_eq!(recovered.code, None);
+    assert_eq!(
+        restarted.effect(&bundle.effect_key).unwrap().state,
+        EffectState::Committed
+    );
+
+    // Without an authoritative answer the restarted process fails closed.
+    let blank_inner = std::sync::Arc::new(LinearMemoryLedgerAdapter::new());
+    let mut unknown = DangerousRuntime::new(SharedTimeoutCommitAdapter { inner: blank_inner });
+    let manual = unknown
+        .recover(
+            &bundle.effect_id,
+            "idem-absent",
+            "org-b",
+            NOW,
+            "2026-12-11T11:00:00Z",
+        )
+        .await
+        .unwrap();
+    assert_eq!(manual.effect.state, EffectState::ManualRequired);
+    assert_eq!(manual.code, Some(ErrorCode::RcptManualInterventionRequired));
 }

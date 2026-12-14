@@ -1,6 +1,6 @@
 use crate::recovery::{
-    commit_failure_outcome, recover_commit_unknown, OnlineRevocationOracle,
-    PrecommitRevocationGuard, RecoveryOutcome,
+    commit_failure_outcome, recover_commit_unknown, recover_missing_effect, OnlineRevocationOracle,
+    PrecommitRevocationGuard, ReconciliationOutcome, RecoveryOutcome,
 };
 use a2a_adapter::{
     ensure_automatic_commit_supported, CommitRequest, CompensateRequest, DangerousAdapter,
@@ -71,6 +71,7 @@ pub struct DangerousRuntime<A> {
     consumed_approvals: BTreeMap<String, String>,
     last_receipt_by_task: BTreeMap<String, TaskReceipt>,
     effects: BTreeMap<String, EffectSnapshot>,
+    reconciliation_states: BTreeMap<String, ReconciliationState>,
 }
 
 impl<A: DangerousAdapter> DangerousRuntime<A> {
@@ -82,6 +83,7 @@ impl<A: DangerousAdapter> DangerousRuntime<A> {
             consumed_approvals: BTreeMap::new(),
             last_receipt_by_task: BTreeMap::new(),
             effects: BTreeMap::new(),
+            reconciliation_states: BTreeMap::new(),
         }
     }
 
@@ -97,6 +99,32 @@ impl<A: DangerousAdapter> DangerousRuntime<A> {
         self.effects.get(effect_idempotency_key)
     }
 
+    /// Read-only reconciliation verdict for an effect.
+    ///
+    /// Falls back to the receipt's original `Pending` annotation when no
+    /// reconciliation has been applied yet.
+    pub fn reconciliation_state(
+        &self,
+        effect_idempotency_key: &str,
+    ) -> Option<ReconciliationState> {
+        self.reconciliation_states
+            .get(effect_idempotency_key)
+            .copied()
+            .or_else(|| {
+                self.receipts
+                    .get(effect_idempotency_key)
+                    .map(|cached| cached.receipt.reconciliation_state)
+            })
+    }
+
+    /// Execute a dangerous operation, mandatorily preceded by the online
+    /// pre-commit revocation query.
+    ///
+    /// Note on the idempotent replay fast path: if a receipt already exists for
+    /// this `effect_idempotency_key`, the effect is an established fact and we
+    /// return the cached receipt without re-running the online revocation
+    /// query. A fresh execution (no prior receipt) always goes through
+    /// [`PrecommitRevocationGuard::authorize`] + [`OnlineRevocationOracle`].
     pub async fn execute_with_revocation<O: OnlineRevocationOracle>(
         &mut self,
         execution: DangerousExecution<'_>,
@@ -118,29 +146,118 @@ impl<A: DangerousAdapter> DangerousRuntime<A> {
         self.execute_authorized(execution).await
     }
 
+    /// Recover a single effect by idempotency key.
+    ///
+    /// If the local effect record is still present it is resolved through
+    /// [`recover_commit_unknown`]. On a cold start (local record missing but the
+    /// `effect_id` known) we fall back to the authoritative
+    /// `adapter.query_effect` via [`recover_missing_effect`] and never infer a
+    /// terminal state locally.
     pub async fn recover(
         &mut self,
+        effect_id: &str,
         effect_idempotency_key: &str,
         resource_org_id: &str,
         now: &str,
         recovery_deadline: &str,
     ) -> Result<RecoveryOutcome, ErrorCode> {
-        let current = self
-            .effects
-            .get(effect_idempotency_key)
-            .ok_or(ErrorCode::RcptEffectUnknown)?
-            .clone();
-        let outcome = recover_commit_unknown(
-            &self.adapter,
-            &current,
-            resource_org_id,
-            now,
-            recovery_deadline,
-        )
-        .await?;
+        let outcome = match self.effects.get(effect_idempotency_key).cloned() {
+            Some(current) => {
+                recover_commit_unknown(
+                    &self.adapter,
+                    &current,
+                    resource_org_id,
+                    now,
+                    recovery_deadline,
+                )
+                .await?
+            }
+            None => {
+                recover_missing_effect(
+                    &self.adapter,
+                    effect_id,
+                    effect_idempotency_key,
+                    resource_org_id,
+                    now,
+                    recovery_deadline,
+                )
+                .await?
+            }
+        };
         self.effects
             .insert(effect_idempotency_key.into(), outcome.effect.clone());
         Ok(outcome)
+    }
+
+    /// Sweep every locally tracked `commit_unknown` effect through the
+    /// authoritative recovery path, updating local state in place.
+    ///
+    /// Returns the per-key outcomes in deterministic order. Callers keep the
+    /// `RcptEffectUnknown` retry and `ManualRequired` fail-closed outcomes
+    /// recorded so the effect is not silently resurrected.
+    pub async fn recover_pending_unknowns(
+        &mut self,
+        resource_org_id: &str,
+        now: &str,
+        recovery_deadline: &str,
+    ) -> Result<Vec<(String, RecoveryOutcome)>, ErrorCode> {
+        let pending: Vec<String> = self
+            .effects
+            .iter()
+            .filter(|(_, effect)| effect.state == EffectState::CommitUnknown)
+            .map(|(key, _)| key.clone())
+            .collect();
+        let mut outcomes = Vec::with_capacity(pending.len());
+        for key in pending {
+            let current = self
+                .effects
+                .get(&key)
+                .cloned()
+                .ok_or(ErrorCode::RcptEffectUnknown)?;
+            let outcome = recover_commit_unknown(
+                &self.adapter,
+                &current,
+                resource_org_id,
+                now,
+                recovery_deadline,
+            )
+            .await?;
+            self.effects.insert(key.clone(), outcome.effect.clone());
+            outcomes.push((key, outcome));
+        }
+        Ok(outcomes)
+    }
+
+    /// Persist a reconciliation verdict alongside the stored receipt.
+    ///
+    /// The signed `TaskReceipt` is **never** mutated: its Ed25519 signature
+    /// covers `reconciliation_state`, so rewriting the receipt in place would
+    /// invalidate it. The verdict is kept in a separate map (queryable through
+    /// [`Self::reconciliation_state`]) and the committed effect fact is left
+    /// untouched, so reconciliation can neither roll back the effect nor break
+    /// receipt verification. Transition validity follows the protocol
+    /// reconciliation state machine.
+    pub fn apply_reconciliation(
+        &mut self,
+        effect_idempotency_key: &str,
+        outcome: &ReconciliationOutcome,
+    ) -> Result<TaskReceipt, ErrorCode> {
+        let receipt = self
+            .receipts
+            .get(effect_idempotency_key)
+            .map(|cached| cached.receipt.clone())
+            .ok_or(ErrorCode::RcptEffectUnknown)?;
+        let current = self
+            .reconciliation_states
+            .get(effect_idempotency_key)
+            .copied()
+            .unwrap_or(receipt.reconciliation_state);
+        if current != outcome.state && !current.can_transition(outcome.state) {
+            return Err(ErrorCode::RcptInvalidStateTransition);
+        }
+        self.reconciliation_states
+            .insert(effect_idempotency_key.into(), outcome.state);
+        Ok(receipt)
     }
 
     async fn execute_authorized(
