@@ -12,6 +12,7 @@ a2a-identity-policy.workspace = true
 a2a-protocol.workspace = true
 a2a-runtime.workspace = true
 a2a-transport.workspace = true
+async-trait.workspace = true
 ed25519-dalek.workspace = true
 serde.workspace = true
 serde_json.workspace = true

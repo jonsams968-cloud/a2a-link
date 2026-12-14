@@ -129,6 +129,7 @@ struct Oracle {
     org_b: SigningKey,
     fail: bool,
     revoked: bool,
+    capability_revoked: bool,
     expired: bool,
     newer_epoch: bool,
 }
@@ -140,6 +141,7 @@ impl Oracle {
             org_b: key(2),
             fail: false,
             revoked: false,
+            capability_revoked: false,
             expired: false,
             newer_epoch: false,
         }
@@ -170,7 +172,9 @@ impl OnlineRevocationOracle for Oracle {
             issuer_org_id: issuer_org_id.into(),
             subject_type,
             subject_id: subject_id.into(),
-            status: if self.revoked {
+            status: if self.revoked
+                || (self.capability_revoked && subject_type == RevocationSubjectType::Capability)
+            {
                 SubjectStatus::Revoked
             } else {
                 SubjectStatus::Active
@@ -293,6 +297,7 @@ async fn v12_online_revocation_is_bound_fresh_and_fail_closed() {
 
     for (mode, expected) in [
         ("revoked", ErrorCode::IdSubjectRevoked),
+        ("capability_revoked", ErrorCode::CapRevoked),
         ("expired", ErrorCode::IdRevocationStateStale),
         ("failed", ErrorCode::IdRevocationStateStale),
         ("newer", ErrorCode::CapRevocationEpochStale),
@@ -300,6 +305,7 @@ async fn v12_online_revocation_is_bound_fresh_and_fail_closed() {
         let mut oracle = Oracle::new();
         match mode {
             "revoked" => oracle.revoked = true,
+            "capability_revoked" => oracle.capability_revoked = true,
             "expired" => oracle.expired = true,
             "failed" => oracle.fail = true,
             _ => oracle.newer_epoch = true,
@@ -356,24 +362,66 @@ fn signed_receipt(signing_key: &SigningKey) -> TaskReceipt {
 fn v17_reconciliation_preserves_committed_fact_and_disputes_tampering() {
     let signing_key = key(2);
     let verifying_key = signing_key.verifying_key();
+    let counterparty_key = key(1);
+    let counterparty_verifying_key = counterparty_key.verifying_key();
+    let counterparty = IdentityChain {
+        org_id: "org-a".into(),
+        principal_id: "human-a".into(),
+        harness_id: "harness-a".into(),
+        instance_id: "instance-a".into(),
+        key_epoch: 1,
+    };
     let receipt = signed_receipt(&signing_key);
-    let pending = reconcile_receipt(&receipt, None, &verifying_key).unwrap();
+    let pending =
+        reconcile_receipt(&receipt, None, &verifying_key, &counterparty_verifying_key).unwrap();
     assert_eq!(pending.state, ReconciliationState::Pending);
     assert_eq!(pending.audit_event, "rcpt.counter_signature_pending");
 
     let mut countersigned = receipt.clone();
-    countersigned.counter_signature =
-        Some(counter_sign_receipt(&countersigned, &signing_key, "org-b-root").unwrap());
+    countersigned.counter_signature = Some(
+        counter_sign_receipt(
+            &countersigned,
+            counterparty.clone(),
+            &counterparty_key,
+            "org-a-root",
+        )
+        .unwrap(),
+    );
     assert_eq!(
-        reconcile_receipt(&countersigned, None, &verifying_key)
-            .unwrap()
-            .state,
+        reconcile_receipt(
+            &countersigned,
+            None,
+            &verifying_key,
+            &counterparty_verifying_key
+        )
+        .unwrap()
+        .state,
         ReconciliationState::Confirmed
     );
+    assert_eq!(
+        counter_sign_receipt(&receipt, receipt.actor.clone(), &signing_key, "org-b-root")
+            .unwrap_err(),
+        ErrorCode::RcptInvalidSignature
+    );
+    // Manually crafted counter-signature using actor's own verifying key must also dispute.
+    let mut forged_same_key = receipt.clone();
+    forged_same_key.counter_signature = Some(
+        counter_sign_receipt(&receipt, counterparty.clone(), &signing_key, "org-b-root").unwrap(),
+    );
+    let same_key_err =
+        reconcile_receipt(&forged_same_key, None, &verifying_key, &verifying_key).unwrap_err();
+    assert_eq!(same_key_err.code, ErrorCode::RcptInvalidSignature);
+    assert_eq!(same_key_err.outcome.state, ReconciliationState::Disputed);
 
     let mut tampered_receipt = receipt.clone();
     tampered_receipt.result_hash = Some("sha256:tampered".into());
-    let error = reconcile_receipt(&tampered_receipt, None, &verifying_key).unwrap_err();
+    let error = reconcile_receipt(
+        &tampered_receipt,
+        None,
+        &verifying_key,
+        &counterparty_verifying_key,
+    )
+    .unwrap_err();
     assert_eq!(error.code, ErrorCode::RcptInvalidSignature);
     assert_eq!(error.outcome.state, ReconciliationState::Disputed);
     assert_eq!(
@@ -381,21 +429,36 @@ fn v17_reconciliation_preserves_committed_fact_and_disputes_tampering() {
         EffectState::Committed
     );
 
-    let mut bad_counter: CounterSignature =
-        counter_sign_receipt(&receipt, &signing_key, "org-b-root").unwrap();
+    let mut bad_counter: CounterSignature = counter_sign_receipt(
+        &receipt,
+        counterparty.clone(),
+        &counterparty_key,
+        "org-a-root",
+    )
+    .unwrap();
     bad_counter.receipt_hash = "sha256:forged".into();
     let mut bad_counter_receipt = receipt.clone();
     bad_counter_receipt.counter_signature = Some(bad_counter);
     assert_eq!(
-        reconcile_receipt(&bad_counter_receipt, None, &verifying_key)
-            .unwrap_err()
-            .code,
+        reconcile_receipt(
+            &bad_counter_receipt,
+            None,
+            &verifying_key,
+            &counterparty_verifying_key
+        )
+        .unwrap_err()
+        .code,
         ErrorCode::RcptChainHashMismatch
     );
     assert_eq!(
-        reconcile_receipt(&receipt, Some("sha256:wrong-parent"), &verifying_key)
-            .unwrap_err()
-            .code,
+        reconcile_receipt(
+            &receipt,
+            Some("sha256:wrong-parent"),
+            &verifying_key,
+            &counterparty_verifying_key
+        )
+        .unwrap_err()
+        .code,
         ErrorCode::RcptChainHashMismatch
     );
 }

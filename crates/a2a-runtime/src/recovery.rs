@@ -44,15 +44,24 @@ impl PrecommitRevocationGuard {
                 grant.subject.principal_id.as_str(),
                 RevocationSubjectType::Principal,
                 grant.revocation_epochs.caller_org.epoch,
+                ErrorCode::IdSubjectRevoked,
             ),
             (
                 grant.revocation_epochs.resource_org.org_id.as_str(),
                 grant.revocation_epochs.resource_org.org_id.as_str(),
                 RevocationSubjectType::Organization,
                 grant.revocation_epochs.resource_org.epoch,
+                ErrorCode::IdSubjectRevoked,
+            ),
+            (
+                grant.revocation_epochs.resource_org.org_id.as_str(),
+                grant.capability_id.as_str(),
+                RevocationSubjectType::Capability,
+                grant.revocation_epochs.resource_org.epoch,
+                ErrorCode::CapRevoked,
             ),
         ];
-        for (org, subject, subject_type, epoch) in expectations {
+        for (org, subject, subject_type, epoch, revoked_code) in expectations {
             let proof = oracle
                 .query_revocation_proof(org, subject, subject_type, expected_challenge)
                 .await?;
@@ -72,7 +81,7 @@ impl PrecommitRevocationGuard {
                 return Err(if proof.status == SubjectStatus::Active {
                     ErrorCode::CapRevocationEpochStale
                 } else {
-                    ErrorCode::IdSubjectRevoked
+                    revoked_code
                 });
             }
         }
@@ -200,12 +209,16 @@ pub fn unsigned_receipt_hash(receipt: &TaskReceipt) -> Result<String, ErrorCode>
 
 pub fn counter_sign_receipt(
     receipt: &TaskReceipt,
+    counterparty: a2a_protocol::IdentityChain,
     signing_key: &SigningKey,
     key_id: &str,
 ) -> Result<CounterSignature, ErrorCode> {
+    if counterparty == receipt.actor {
+        return Err(ErrorCode::RcptInvalidSignature);
+    }
     let mut counter = CounterSignature {
         receipt_hash: unsigned_receipt_hash(receipt)?,
-        signer: receipt.actor.clone(),
+        signer: counterparty,
         signature: a2a_protocol::Signature {
             key_id: key_id.into(),
             algorithm: "Ed25519".into(),
@@ -225,7 +238,8 @@ pub fn counter_sign_receipt(
 pub fn reconcile_receipt(
     receipt: &TaskReceipt,
     expected_previous_receipt_hash: Option<&str>,
-    counter_verifying_key: &VerifyingKey,
+    actor_verifying_key: &VerifyingKey,
+    counterparty_verifying_key: &VerifyingKey,
 ) -> Result<ReconciliationOutcome, ReconciliationError> {
     if receipt.previous_receipt_hash.as_deref() != expected_previous_receipt_hash {
         return Err(disputed(ErrorCode::RcptChainHashMismatch));
@@ -234,7 +248,7 @@ pub fn reconcile_receipt(
         receipt,
         &receipt.signature,
         &["signature", "counter_signature"],
-        counter_verifying_key,
+        actor_verifying_key,
     )
     .map_err(|_| disputed(ErrorCode::RcptInvalidSignature))?;
     let Some(counter) = &receipt.counter_signature else {
@@ -243,9 +257,11 @@ pub fn reconcile_receipt(
             audit_event: "rcpt.counter_signature_pending".into(),
         });
     };
+    if counter.signer == receipt.actor || actor_verifying_key == counterparty_verifying_key {
+        return Err(disputed(ErrorCode::RcptInvalidSignature));
+    }
     if counter.receipt_hash
         != unsigned_receipt_hash(receipt).map_err(|_| disputed(ErrorCode::RcptChainHashMismatch))?
-        || counter.signer != receipt.actor
     {
         return Err(disputed(ErrorCode::RcptChainHashMismatch));
     }
@@ -253,7 +269,7 @@ pub fn reconcile_receipt(
         counter,
         &counter.signature,
         &["signature"],
-        counter_verifying_key,
+        counterparty_verifying_key,
     )
     .map_err(|_| disputed(ErrorCode::RcptInvalidSignature))?;
     Ok(ReconciliationOutcome {

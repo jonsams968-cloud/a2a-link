@@ -13,10 +13,11 @@ use a2a_protocol::{
     SideEffect, Signature, StaticGenesis, SubjectStatus, TraceBudget, Usage, DIGEST_DOMAIN,
     SPEC_VERSION,
 };
-use a2a_runtime::DangerousRuntime;
+use a2a_runtime::{DangerousRuntime, OnlineRevocationOracle, PrecommitRevocationGuard};
 use a2a_transport::{
     decode_envelope, encode_envelope, open_envelope, seal_and_sign_envelope, BlindRelay,
 };
+use async_trait::async_trait;
 use ed25519_dalek::SigningKey;
 use serde::Serialize;
 use serde_json::json;
@@ -184,33 +185,44 @@ pub async fn run() -> Result<String, ErrorCode> {
         &org_b,
         "org-b-root",
     )?;
+    let oracle = LocalRevocationOracle {
+        org_a: org_a.clone(),
+        org_b: org_b.clone(),
+        unreachable: false,
+        revoked_capability: None,
+    };
+    let mut revocation_guard = PrecommitRevocationGuard::default();
     let mut dangerous = DangerousRuntime::new(LinearMemoryLedgerAdapter::new());
     let receipt = dangerous
-        .execute(a2a_runtime::DangerousExecution {
-            request: &request,
-            digest_input: &digest,
-            grant: &grant,
-            approvals: &approvals,
-            keyring: &keyring,
-            resource_signing_key: &org_b,
-            resource_key_id: "org-b-root",
-            actor: IdentityChain {
-                org_id: "org-b".into(),
-                principal_id: "human-b".into(),
-                harness_id: "harness-b".into(),
-                instance_id: "instance-b".into(),
-                key_epoch: 1,
+        .execute_with_revocation(
+            a2a_runtime::DangerousExecution {
+                request: &request,
+                digest_input: &digest,
+                grant: &grant,
+                approvals: &approvals,
+                keyring: &keyring,
+                resource_signing_key: &org_b,
+                resource_key_id: "org-b-root",
+                actor: IdentityChain {
+                    org_id: "org-b".into(),
+                    principal_id: "human-b".into(),
+                    harness_id: "harness-b".into(),
+                    instance_id: "instance-b".into(),
+                    key_epoch: 1,
+                },
+                expected_revocation_challenge: "challenge-self-check",
+                resource_policy_hash: "sha256:org-b-policy",
+                effect_id: "effect-self-check",
+                effect_idempotency_key: "effect-idem-self-check",
+                fencing_token: 1,
+                now: NOW,
             },
-            expected_revocation_challenge: "challenge-self-check",
-            resource_policy_hash: "sha256:org-b-policy",
-            effect_id: "effect-self-check",
-            effect_idempotency_key: "effect-idem-self-check",
-            fencing_token: 1,
-            now: NOW,
-        })
+            &mut revocation_guard,
+            &oracle,
+        )
         .await?;
     Ok(format!(
-        "genesis_orgs={} relay={} relay_bytes={} a_class={:?} b_class={:?} receipt={}",
+        "genesis_orgs={} relay={} relay_bytes={} a_class={:?} b_class={:?} online_revocation=verified receipt={}",
         genesis.organizations.len(),
         relayed.destination_org_id,
         relayed_plaintext.len(),
@@ -218,6 +230,60 @@ pub async fn run() -> Result<String, ErrorCode> {
         receipt.task_state,
         decision.operation_digest
     ))
+}
+
+struct LocalRevocationOracle {
+    org_a: SigningKey,
+    org_b: SigningKey,
+    unreachable: bool,
+    revoked_capability: Option<String>,
+}
+
+#[async_trait]
+impl OnlineRevocationOracle for LocalRevocationOracle {
+    async fn query_revocation_proof(
+        &self,
+        issuer_org_id: &str,
+        subject_id: &str,
+        subject_type: RevocationSubjectType,
+        challenge: &str,
+    ) -> Result<RevocationProof, ErrorCode> {
+        if self.unreachable {
+            return Err(ErrorCode::IdRevocationStateStale);
+        }
+        let signing_key = if issuer_org_id == "org-a" {
+            &self.org_a
+        } else {
+            &self.org_b
+        };
+        let is_revoked_cap = subject_type == RevocationSubjectType::Capability
+            && self.revoked_capability.as_deref() == Some(subject_id);
+        let mut proof = RevocationProof {
+            record_type: "RevocationProof".into(),
+            proof_id: format!("online-{issuer_org_id}-{subject_id}"),
+            network_id: NETWORK.into(),
+            issuer_org_id: issuer_org_id.into(),
+            subject_type,
+            subject_id: subject_id.into(),
+            status: if is_revoked_cap {
+                SubjectStatus::Revoked
+            } else {
+                SubjectStatus::Active
+            },
+            revocation_epoch: if is_revoked_cap { 2 } else { 1 },
+            as_of: ISSUED.into(),
+            expires_at: EXPIRES.into(),
+            nonce: challenge.into(),
+            signature: empty_signature(&format!("{issuer_org_id}-root")),
+        };
+        proof.signature = sign_excluding(
+            &proof,
+            &["signature"],
+            signing_key,
+            &format!("{issuer_org_id}-root"),
+        );
+        Ok(proof)
+    }
 }
 
 fn organization(org: &str, key: &SigningKey) -> OrganizationRoot {
@@ -556,4 +622,88 @@ fn approval(
     };
     approval.human_signature = sign_excluding(&approval, &["human_signature"], key, human);
     approval
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn selfcheck_exercises_online_revocation_and_fails_closed() {
+        let summary = run().await.unwrap();
+        assert!(summary.contains("online_revocation=verified"));
+        assert!(summary.contains("b_class=Succeeded"));
+
+        let org_a = key(1);
+        let org_b = key(2);
+        let human_a = key(10);
+        let human_b = key(11);
+        let genesis = StaticGenesis {
+            record_type: "StaticGenesis".into(),
+            network_id: NETWORK.into(),
+            constitution_hash: CONSTITUTION.into(),
+            created_at: ISSUED.into(),
+            governance_mode: "static_federation_m1".into(),
+            organizations: vec![organization("org-a", &org_a), organization("org-b", &org_b)],
+            bootstrap_fingerprints: vec!["sha256:org-a".into(), "sha256:org-b".into()],
+            genesis_signatures: vec![],
+        };
+        let mut keyring = Keyring::from_genesis(&genesis).unwrap();
+        keyring.insert_human_key("human-a", "org-a", human_a.verifying_key());
+        keyring.insert_human_key("human-b", "org-b", human_b.verifying_key());
+        let (request, digest, grant, approvals) =
+            dangerous_case(&org_a, &org_b, &human_a, &human_b);
+
+        let mut dangerous = DangerousRuntime::new(LinearMemoryLedgerAdapter::new());
+        let mut guard = PrecommitRevocationGuard::default();
+        let unreachable_oracle = LocalRevocationOracle {
+            org_a: org_a.clone(),
+            org_b: org_b.clone(),
+            unreachable: true,
+            revoked_capability: None,
+        };
+        let exec = || a2a_runtime::DangerousExecution {
+            request: &request,
+            digest_input: &digest,
+            grant: &grant,
+            approvals: &approvals,
+            keyring: &keyring,
+            resource_signing_key: &org_b,
+            resource_key_id: "org-b-root",
+            actor: IdentityChain {
+                org_id: "org-b".into(),
+                principal_id: "human-b".into(),
+                harness_id: "harness-b".into(),
+                instance_id: "instance-b".into(),
+                key_epoch: 1,
+            },
+            expected_revocation_challenge: "challenge-self-check",
+            resource_policy_hash: "sha256:org-b-policy",
+            effect_id: "effect-self-check-neg",
+            effect_idempotency_key: "effect-idem-self-check-neg",
+            fencing_token: 1,
+            now: NOW,
+        };
+        assert_eq!(
+            dangerous
+                .execute_with_revocation(exec(), &mut guard, &unreachable_oracle)
+                .await
+                .unwrap_err(),
+            ErrorCode::IdRevocationStateStale
+        );
+
+        let revoked_oracle = LocalRevocationOracle {
+            org_a: org_a.clone(),
+            org_b: org_b.clone(),
+            unreachable: false,
+            revoked_capability: Some(grant.capability_id.clone()),
+        };
+        assert_eq!(
+            dangerous
+                .execute_with_revocation(exec(), &mut guard, &revoked_oracle)
+                .await
+                .unwrap_err(),
+            ErrorCode::CapRevoked
+        );
+    }
 }

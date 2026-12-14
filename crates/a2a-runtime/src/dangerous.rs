@@ -104,7 +104,7 @@ impl<A: DangerousAdapter> DangerousRuntime<A> {
         oracle: &O,
     ) -> Result<TaskReceipt, ErrorCode> {
         if self.receipts.contains_key(execution.effect_idempotency_key) {
-            return self.execute(execution).await;
+            return self.execute_authorized(execution).await;
         }
         revocation
             .authorize(
@@ -115,7 +115,7 @@ impl<A: DangerousAdapter> DangerousRuntime<A> {
                 execution.keyring,
             )
             .await?;
-        self.execute(execution).await
+        self.execute_authorized(execution).await
     }
 
     pub async fn recover(
@@ -143,7 +143,7 @@ impl<A: DangerousAdapter> DangerousRuntime<A> {
         Ok(outcome)
     }
 
-    pub async fn execute(
+    async fn execute_authorized(
         &mut self,
         execution: DangerousExecution<'_>,
     ) -> Result<TaskReceipt, ErrorCode> {
@@ -265,6 +265,12 @@ impl<A: DangerousAdapter> DangerousRuntime<A> {
         &mut self,
         execution: CompensationExecution<'_>,
     ) -> Result<TaskReceipt, ErrorCode> {
+        if self.effects.values().any(|effect| {
+            effect.effect_id == execution.compensation_of_effect_id
+                && effect.state == EffectState::CommitUnknown
+        }) {
+            return Err(ErrorCode::RcptInvalidStateTransition);
+        }
         let request_hash = sha256_jcs(&serde_json::json!({
             "task_id": execution.task_id,
             "effect_id": execution.effect_id,
