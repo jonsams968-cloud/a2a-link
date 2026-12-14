@@ -8,7 +8,13 @@ This document tracks the frozen vertical-slice delivery plan for **A2A-Link** (R
 |---|---|---|---|
 | **M0 v0.2 / v0.2.1** | 6 Draft 2020-12 JSON Schemas, decoupled `task`/`effect`/`dispatch`/`reconciliation` state machines, 93 error codes, 28 core audit events, byte-identical V-21a golden vector (`1457 bytes`, `sha256:kh9KHMmTiPT-qRxxC9xdnfhdWbnjgJG2N-9hEpVXdPs`), 82 conformance vectors, Python stdlib verifier | **Frozen & Checked In** | `spec/v0.2/`, `spec/v0.2.1/` |
 | **M1 W1** | 9-crate Rust workspace, portable `aarch64-unknown-linux-musl` + `rust-lld` + Zig build scripts, `a2a-protocol` core types/states/errors, `a2a-crypto` (RFC 8785 JCS, Ed25519, HPKE+AAD), `a2a-conformance` V-21a–V-21h | **Merged on `main`** | Commit `ed3e312` |
-| **M1 W2** | W1 P1/P2 security hardening (`ZeroizeOnDrop` on HPKE keys, strict I-JSON duplicate-key rejection, schema boundary validation), full v0.2.1 records & `a2a-identity-policy` engine (org-scoped keyring, human ownership chains, rotation/recovery, monotonic revocations, online `RevocationProof`, `CapabilityCard`/`CapabilityGrant` attenuation, dual-path A vs B/C policy evaluator, single-org lease checkpoint) + W2 conformance tests | **Ready for Review (PR #1)** | Branch `m1/w2-identity-policy` |
+| **M1 W2** | W1 P1/P2 security hardening (`ZeroizeOnDrop` on HPKE keys, strict I-JSON duplicate-key rejection, schema boundary validation), full v0.2.1 records & `a2a-identity-policy` engine + W2 conformance tests | **Merged on `main`** | PR #1 |
+| **M1 W3** | `a2a-transport`: strict I-JSON codec, outbound WSS, blind relay, encrypted outbox reconnect, idempotent delivery cache, replay isolation | **Merged on `main`** | PR #2 |
+| **M1 W4** | `a2a-runtime` A-class lightweight cross-org orchestration (`P-01`/`P-04`/`P-05`/`V-08b/c`/`V-11a/b`, signed receipts, hash audit chain) | **Merged on `main`** | PR #3 |
+| **M1 W5** | `a2a-adapter`, `a2a-adapter-postgres` (real PostgreSQL conditional write, unique idempotency, linearized reference adapter), B/C dual-approval two-boundary commit/compensation | **Merged on `main`** | PR #4 |
+| **M1 W6** | Online dual-org revocation query enforced on every dangerous commit, dispatch-aware fence exits, authoritative `commit_unknown` recovery, decoupled `reconciliation_state`, runnable dual-org `a2a-node` + compose template | **Merged on `main`** | PR #5 (`1e39b7f`) |
+| **M1 W7** | PR #5 residual closure (cold-start recovery fallback, batch recovery sweep, reconciliation persistence, compose hardening), 82/82 conformance matrix, M1 chaos drills, GitHub Actions CI (six gates + PostgreSQL integration), README + onboarding/IR runbooks | **Ready for Review** | PR #6 |
+| **M1 W8 (L0)** | `a2a-mcp` MCP server bridge + minimal `a2a init/find/call/audit` CLI, `CapabilityCard ↔ A2A Agent Card` mapping, progressive L0/L1/L2 packaging | **Planned** | PR #7 |
 
 ---
 
@@ -51,12 +57,27 @@ This document tracks the frozen vertical-slice delivery plan for **A2A-Link** (R
 - **Planned Owners**: Primary implementation **皮卡**; fault-injection & recovery tests **小秋**.
 
 ### W7–W8: Conformance Closure, Chaos Drills, CI & Operations Runbooks
-- **Deliverables**:
-  - Full 82-vector conformance matrix audit (all M1-scoped vectors automated in `cargo test --workspace`; M3-deferred vectors explicitly documented).
-  - Chaos & fault drills: network partition fail-closed, mid-commit crash recovery, stale fencing race, offline reconnect replay, key rotation/recovery drill.
-  - GitHub Actions CI (`.github/workflows/ci.yml`) running all 4 gates + Docker PostgreSQL integration tests.
-  - Operational docs: multi-org static genesis onboarding runbook, incident response (IR) runbook (key compromise / revocation propagation / `manual_required` triage), and minimal observability metrics.
-- **Planned Owners**: Joint closure **皮卡** + **小秋** + **飞书Ai机器人**, final acceptance sign-off by **美术指导** → **迪克**.
+- **W7 (PR #6)** — delivered:
+  - PR #5 residual closure: cold-start authoritative recovery fallback, batch
+    `recover_pending_unknowns` sweep, reconciliation-state persistence that never
+    rewrites a committed effect, hardened local-only compose template.
+  - Full 82-vector conformance matrix (`crates/a2a-conformance/tests/conformance_matrix.rs`)
+    asserting 82/82 with 72 live-test mappings and 10 frozen M2/M3 deferrals;
+    human-readable mirror in `docs/CONFORMANCE_MATRIX.md`.
+  - Chaos & fault drills: online revocation unreachable fail-closed, mid-commit
+    crash + cold-start recovery convergence, stale fencing, offline reconnect
+    replay, key rotation.
+  - GitHub Actions CI (`.github/workflows/ci.yml`): six-gate job plus a
+    `postgres:16-alpine` service container job running real PostgreSQL migration,
+    idempotency and fencing tests.
+  - Operational docs: root `README.md`, `docs/ONBOARDING.md` (static genesis +
+    OIDC/JWKS), `docs/INCIDENT_RESPONSE.md` (key compromise / revocation /
+    `manual_required` triage).
+- **W8 (PR #7)** — planned:
+  - L0 `a2a-mcp` MCP server bridge + minimal `a2a init/find/call/audit` CLI and
+    `CapabilityCard ↔ A2A Agent Card` compatibility mapping.
+- **Planned Owners**: joint closure **皮卡** + **小秋** + **飞书Ai机器人**, final
+  acceptance sign-off by **美术指导** → **迪克**.
 
 ---
 

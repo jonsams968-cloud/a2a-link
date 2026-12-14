@@ -1,0 +1,80 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  gates:
+    name: Six gates
+    runs-on: ubuntu-latest
+    env:
+      # The workspace defaults to an aarch64-musl cross build for release
+      # artifacts; CI runs the host GNU target so no Zig cross toolchain is
+      # required. An explicit CC keeps the repo's .cargo env from forcing the
+      # Zig wrapper for host builds.
+      CARGO_BUILD_TARGET: x86_64-unknown-linux-gnu
+      CC: cc
+      CXX: c++
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Spec vector verifier
+        run: python3 spec/v0.2.1/a2a-v0.2-verify.py
+
+      - name: Formatting
+        run: cargo fmt --all -- --check
+
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Workspace tests
+        run: cargo test --workspace
+
+      - name: Node self-check
+        run: cargo run -p a2a-node -- --self-check
+
+      - name: Compose config
+        run: docker compose config --quiet
+
+  postgres-integration:
+    name: PostgreSQL integration
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: a2a
+          POSTGRES_PASSWORD: a2a-local-only
+          POSTGRES_DB: a2a_link
+        ports:
+          - "5432:5432"
+        options: >-
+          --health-cmd "pg_isready -U a2a -d a2a_link"
+          --health-interval 3s
+          --health-timeout 3s
+          --health-retries 20
+    env:
+      CARGO_BUILD_TARGET: x86_64-unknown-linux-gnu
+      CC: cc
+      CXX: c++
+      A2A_TEST_DATABASE_URL: postgres://a2a:a2a-local-only@127.0.0.1:5432/a2a_link
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Real PostgreSQL migration, idempotency and fencing
+        run: cargo test -p a2a-adapter-postgres -- --nocapture
