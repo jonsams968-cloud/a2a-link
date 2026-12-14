@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 
-use a2a_protocol::{EffectSnapshot, ErrorCode, SideEffect};
+use a2a_protocol::{EffectSnapshot, EffectState, ErrorCode, SideEffect};
 use async_trait::async_trait;
 use std::fmt;
 
@@ -108,12 +108,28 @@ pub trait DangerousAdapter: Send + Sync {
     async fn advance_fence(&self, resource_org_id: &str) -> Result<u64, AdapterError>;
 }
 
+pub fn effect_after_commit_failure(snapshot: &EffectSnapshot, error: ErrorCode) -> EffectSnapshot {
+    let mut recovered = snapshot.clone();
+    match snapshot.dispatch_state {
+        a2a_protocol::DispatchState::NotDispatched => {
+            recovered.state = EffectState::NotCommitted;
+        }
+        a2a_protocol::DispatchState::Dispatched | a2a_protocol::DispatchState::Unknown => {
+            recovered.state = EffectState::CommitUnknown;
+            if error == ErrorCode::RcptFencingTokenStale {
+                recovered.dispatch_state = a2a_protocol::DispatchState::Unknown;
+            }
+        }
+    }
+    recovered
+}
+
 pub fn ensure_automatic_commit_supported(
     capabilities: AdapterCapabilities,
 ) -> Result<(), AdapterError> {
     if capabilities.fence_mode == FenceMode::None || !capabilities.supports_authoritative_query {
         return Err(AdapterError::new(
-            ErrorCode::CapActionDenied,
+            ErrorCode::RcptManualInterventionRequired,
             "automatic dangerous commit requires native fencing and authoritative query",
         ));
     }
