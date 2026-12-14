@@ -69,6 +69,18 @@ dependencies = [
 [[package]]
 name = "a2a-node"
 version = "0.2.1"
+dependencies = [
+ "a2a-adapter-postgres",
+ "a2a-crypto",
+ "a2a-identity-policy",
+ "a2a-protocol",
+ "a2a-runtime",
+ "a2a-transport",
+ "ed25519-dalek",
+ "serde",
+ "serde_json",
+ "tokio",
+]
 
 [[package]]
 name = "a2a-protocol"
@@ -89,6 +101,7 @@ dependencies = [
  "a2a-identity-policy",
  "a2a-protocol",
  "a2a-transport",
+ "async-trait",
  "ed25519-dalek",
  "serde",
  "serde_json",

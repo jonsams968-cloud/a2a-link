@@ -536,6 +536,14 @@ pub struct EffectSnapshot {
     pub committed_at: Option<String>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CounterSignature {
+    pub receipt_hash: String,
+    pub signer: IdentityChain,
+    pub signature: Signature,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TaskReceipt {
@@ -553,7 +561,7 @@ pub struct TaskReceipt {
     pub effect: Option<EffectSnapshot>,
     pub reconciliation_state: ReconciliationState,
     pub evidence_hashes: Vec<String>,
-    pub counter_signature: Option<Value>,
+    pub counter_signature: Option<CounterSignature>,
     pub signature: Signature,
 }
 

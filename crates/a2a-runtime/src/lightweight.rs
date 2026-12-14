@@ -395,6 +395,9 @@ fn sign_record<T: Serialize>(
         .as_object_mut()
         .and_then(|object| object.remove("signature"))
         .ok_or(ErrorCode::EnvPayloadInvalid)?;
+    if let Some(object) = value.as_object_mut() {
+        object.remove("counter_signature");
+    }
     let signature = sign_jcs(execution.resource_signing_key, &value)
         .map_err(|_| ErrorCode::EnvInvalidSignature)?;
     Ok(signature_value(execution.resource_key_id, signature))

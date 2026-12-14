@@ -1,3 +1,7 @@
+use crate::recovery::{
+    commit_failure_outcome, recover_commit_unknown, OnlineRevocationOracle,
+    PrecommitRevocationGuard, RecoveryOutcome,
+};
 use a2a_adapter::{
     ensure_automatic_commit_supported, CommitRequest, CompensateRequest, DangerousAdapter,
     PrepareRequest,
@@ -66,6 +70,7 @@ pub struct DangerousRuntime<A> {
     compensation_receipts: BTreeMap<String, CachedReceipt>,
     consumed_approvals: BTreeMap<String, String>,
     last_receipt_by_task: BTreeMap<String, TaskReceipt>,
+    effects: BTreeMap<String, EffectSnapshot>,
 }
 
 impl<A: DangerousAdapter> DangerousRuntime<A> {
@@ -76,6 +81,7 @@ impl<A: DangerousAdapter> DangerousRuntime<A> {
             compensation_receipts: BTreeMap::new(),
             consumed_approvals: BTreeMap::new(),
             last_receipt_by_task: BTreeMap::new(),
+            effects: BTreeMap::new(),
         }
     }
 
@@ -85,6 +91,56 @@ impl<A: DangerousAdapter> DangerousRuntime<A> {
 
     pub fn last_receipt(&self, task_id: &str) -> Option<&TaskReceipt> {
         self.last_receipt_by_task.get(task_id)
+    }
+
+    pub fn effect(&self, effect_idempotency_key: &str) -> Option<&EffectSnapshot> {
+        self.effects.get(effect_idempotency_key)
+    }
+
+    pub async fn execute_with_revocation<O: OnlineRevocationOracle>(
+        &mut self,
+        execution: DangerousExecution<'_>,
+        revocation: &mut PrecommitRevocationGuard,
+        oracle: &O,
+    ) -> Result<TaskReceipt, ErrorCode> {
+        if self.receipts.contains_key(execution.effect_idempotency_key) {
+            return self.execute(execution).await;
+        }
+        revocation
+            .authorize(
+                execution.grant,
+                oracle,
+                execution.expected_revocation_challenge,
+                execution.now,
+                execution.keyring,
+            )
+            .await?;
+        self.execute(execution).await
+    }
+
+    pub async fn recover(
+        &mut self,
+        effect_idempotency_key: &str,
+        resource_org_id: &str,
+        now: &str,
+        recovery_deadline: &str,
+    ) -> Result<RecoveryOutcome, ErrorCode> {
+        let current = self
+            .effects
+            .get(effect_idempotency_key)
+            .ok_or(ErrorCode::RcptEffectUnknown)?
+            .clone();
+        let outcome = recover_commit_unknown(
+            &self.adapter,
+            &current,
+            resource_org_id,
+            now,
+            recovery_deadline,
+        )
+        .await?;
+        self.effects
+            .insert(effect_idempotency_key.into(), outcome.effect.clone());
+        Ok(outcome)
     }
 
     pub async fn execute(
@@ -142,17 +198,20 @@ impl<A: DangerousAdapter> DangerousRuntime<A> {
             payload,
             occurred_at: execution.now.into(),
         };
-        self.adapter
+        let prepared = self
+            .adapter
             .prepare(&prepare)
             .await
             .map_err(|error| error.code)?;
+        self.effects
+            .insert(execution.effect_idempotency_key.into(), prepared);
         for approval in execution.approvals {
             self.consumed_approvals.insert(
                 approval.approval_id.clone(),
                 execution.request.task_id.clone(),
             );
         }
-        let committed = self
+        let committed = match self
             .adapter
             .commit(&CommitRequest {
                 resource_org_id: execution.request.resource_org_id.clone(),
@@ -162,7 +221,22 @@ impl<A: DangerousAdapter> DangerousRuntime<A> {
                 occurred_at: execution.now.into(),
             })
             .await
-            .map_err(|error| error.code)?;
+        {
+            Ok(committed) => committed,
+            Err(error) => {
+                let current = self
+                    .effects
+                    .get(execution.effect_idempotency_key)
+                    .cloned()
+                    .ok_or(ErrorCode::RcptEffectUnknown)?;
+                let outcome = commit_failure_outcome(&current, error.code);
+                self.effects
+                    .insert(execution.effect_idempotency_key.into(), outcome.effect);
+                return Err(error.code);
+            }
+        };
+        self.effects
+            .insert(execution.effect_idempotency_key.into(), committed.clone());
         let receipt = sign_effect_receipt(
             &execution.request.task_id,
             TaskState::Succeeded,
@@ -331,6 +405,10 @@ fn sign_effect_receipt(
     value
         .as_object_mut()
         .and_then(|object| object.remove("signature"))
+        .ok_or(ErrorCode::EnvPayloadInvalid)?;
+    value
+        .as_object_mut()
+        .and_then(|object| object.remove("counter_signature"))
         .ok_or(ErrorCode::EnvPayloadInvalid)?;
     let signature =
         sign_jcs(context.signing_key, &value).map_err(|_| ErrorCode::RcptInvalidSignature)?;

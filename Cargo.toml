@@ -24,6 +24,7 @@ a2a-crypto = { path = "crates/a2a-crypto" }
 a2a-adapter = { path = "crates/a2a-adapter" }
 a2a-adapter-postgres = { path = "crates/a2a-adapter-postgres" }
 a2a-identity-policy = { path = "crates/a2a-identity-policy" }
+a2a-runtime = { path = "crates/a2a-runtime" }
 a2a-transport = { path = "crates/a2a-transport" }
 async-trait = "0.1"
 base64 = "0.22"

@@ -464,7 +464,7 @@ fn p01_two_org_read_returns_signed_receipt_and_core_audit() {
     verify_record(
         &outcome.receipt,
         &outcome.receipt.signature,
-        &["signature"],
+        &["signature", "counter_signature"],
         &fixture.org_keys["org-b"].verifying_key(),
     )
     .unwrap();

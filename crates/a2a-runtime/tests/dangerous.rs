@@ -409,7 +409,7 @@ async fn v25_and_v04d_commit_dual_boundaries_replay_and_approval_consumption() {
     verify_record(
         &receipt,
         &receipt.signature,
-        &["signature"],
+        &["signature", "counter_signature"],
         &fixture.org_b.verifying_key(),
     )
     .unwrap();
