@@ -7,7 +7,7 @@ import {
   x25519GenerateKeypair,
 } from "./crypto.js";
 import { A2aError } from "./errors.js";
-import { base64UrlNoPad, parseStrictIjson, sha256Jcs } from "./json.js";
+import { base64UrlNoPad, decodeBase64UrlNoPad, parseStrictIjson, sha256Jcs } from "./json.js";
 import {
   SPEC_PACKAGE_VERSION,
   type CapabilityCard,
@@ -318,6 +318,44 @@ export function importPeerBundle(raw: string | Uint8Array): VerifiedPeer {
     parsed.lease.instance_id !== parsed.instance_id
   ) {
     throw new A2aError("ID_OWNERSHIP_CHAIN_INVALID", "peer lease metadata mismatch");
+  }
+  if (
+    parsed.lease.instance_public_key.algorithm !== "Ed25519" ||
+    parsed.lease.instance_public_key.status !== "active"
+  ) {
+    throw new A2aError("ID_OWNERSHIP_CHAIN_INVALID", "peer lease instance_public_key must be active Ed25519");
+  }
+  const leaseInstancePub = decodeBase64UrlNoPad(parsed.lease.instance_public_key.public_key);
+  if (
+    leaseInstancePub.length !== instancePublicKey.length ||
+    Buffer.compare(leaseInstancePub, instancePublicKey) !== 0
+  ) {
+    throw new A2aError(
+      "ID_OWNERSHIP_CHAIN_INVALID",
+      "peer lease.instance_public_key does not match instance_public_key",
+    );
+  }
+  const harnessSigningMatch = parsed.harness.signing_keys.find(
+    (key) =>
+      key.key_id === parsed.lease.harness_signature.key_id &&
+      key.algorithm === "Ed25519" &&
+      key.status === "active",
+  );
+  if (!harnessSigningMatch) {
+    throw new A2aError(
+      "ID_OWNERSHIP_CHAIN_INVALID",
+      "peer harness.signing_keys missing active key for lease.harness_signature.key_id",
+    );
+  }
+  const harnessInstancePub = decodeBase64UrlNoPad(harnessSigningMatch.public_key);
+  if (
+    harnessInstancePub.length !== instancePublicKey.length ||
+    Buffer.compare(harnessInstancePub, instancePublicKey) !== 0
+  ) {
+    throw new A2aError(
+      "ID_OWNERSHIP_CHAIN_INVALID",
+      "peer harness.signing_keys public key does not match instance_public_key",
+    );
   }
   verifyRecordExcluding(
     parsed.lease as unknown as Record<string, unknown>,

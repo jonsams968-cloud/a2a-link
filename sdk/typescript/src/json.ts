@@ -402,12 +402,16 @@ export function base64UrlNoPad(bytes: Uint8Array): string {
 }
 
 export function decodeBase64UrlNoPad(value: string): Uint8Array {
-  if (!/^[A-Za-z0-9_-]*$/.test(value)) {
+  if (!/^[A-Za-z0-9_-]*$/.test(value) || value.length % 4 === 1) {
     throw new A2aError("ENV_PAYLOAD_INVALID", "invalid base64url string");
   }
   const pad = (4 - (value.length % 4)) % 4;
   const standard = value.replace(/-/g, "+").replace(/_/g, "/") + "=".repeat(pad);
-  return new Uint8Array(Buffer.from(standard, "base64"));
+  const decoded = new Uint8Array(Buffer.from(standard, "base64"));
+  if (base64UrlNoPad(decoded) !== value) {
+    throw new A2aError("ENV_PAYLOAD_INVALID", "non-canonical base64url trailing bits");
+  }
+  return decoded;
 }
 
 export function sha256Bytes(bytes: Uint8Array): string {
