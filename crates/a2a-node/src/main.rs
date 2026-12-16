@@ -39,7 +39,7 @@ USAGE:
   a2a-node [--state-dir <path>] serve --relay <url> [--allow-insecure-loopback] [--once]
 
 Default state directory: $A2A_STATE_DIR or ~/.a2a-link (private keys are 0600).
-Relay transport requires wss:// unless --allow-insecure-loopback is passed for ws://127.0.0.1 / localhost.
+Relay transport requires wss:// unless --allow-insecure-loopback is passed for ws://127.0.0.1 / [::1] IP literals.
 L0 only executes A-class resource.read; B/C operations must use the L1 path.
 ";
 

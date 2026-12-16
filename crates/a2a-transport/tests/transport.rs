@@ -488,3 +488,52 @@ async fn outbox_does_not_acknowledge_an_unrelated_message() {
     assert!(!outbox.is_empty());
     server.await.unwrap();
 }
+
+#[test]
+fn loopback_allowance_requires_ip_literal_not_localhost_dns() {
+    let config = ClientConfig {
+        allow_insecure_loopback: true,
+    };
+    assert!(a2a_transport::validate_gateway_url("ws://127.0.0.1:9000", config).is_ok());
+    assert!(a2a_transport::validate_gateway_url("ws://[::1]:9000", config).is_ok());
+    assert!(a2a_transport::validate_gateway_url("ws://localhost:9000", config).is_err());
+    assert!(a2a_transport::validate_gateway_url("ws://127.0.0.1.evil.test:9000", config).is_err());
+}
+
+#[tokio::test]
+async fn relay_rejects_second_live_provider_for_same_org() {
+    let bound = a2a_transport::bind_blind_relay("127.0.0.1:0")
+        .await
+        .unwrap();
+    let address = bound.local_addr();
+    let server = tokio::spawn(async move {
+        let _ = bound.run().await;
+    });
+    let (mut first, _) = tokio_tungstenite::connect_async(format!("ws://{address}"))
+        .await
+        .unwrap();
+    first
+        .send(Message::Text(
+            r#"{"type":"register","org_id":"org-b"}"#.into(),
+        ))
+        .await
+        .unwrap();
+    let ack = first.next().await.unwrap().unwrap();
+    assert!(ack.to_text().unwrap().contains("registered"));
+
+    let (mut second, _) = tokio_tungstenite::connect_async(format!("ws://{address}"))
+        .await
+        .unwrap();
+    second
+        .send(Message::Text(
+            r#"{"type":"register","org_id":"org-b"}"#.into(),
+        ))
+        .await
+        .unwrap();
+    let rejected = second.next().await.unwrap().unwrap();
+    assert!(rejected
+        .to_text()
+        .unwrap()
+        .contains("ORG_ALREADY_REGISTERED"));
+    server.abort();
+}

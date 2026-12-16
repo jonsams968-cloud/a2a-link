@@ -138,9 +138,24 @@ async fn serve_provider_socket(
 ) -> io::Result<()> {
     let (tx, mut rx) = mpsc::channel::<RelayForward>(64);
     let connection_id = state.next_id.fetch_add(1, Ordering::Relaxed) + 1;
-    {
+    let duplicate = {
         let mut orgs = state.orgs.lock().expect("relay org map lock");
-        orgs.insert(org_id.clone(), RegisteredOrg { connection_id, tx });
+        if orgs.contains_key(&org_id) {
+            true
+        } else {
+            orgs.insert(org_id.clone(), RegisteredOrg { connection_id, tx });
+            false
+        }
+    };
+    if duplicate {
+        let err = json!({
+            "error": "ORG_ALREADY_REGISTERED",
+            "message": format!("an outbound provider for org `{org_id}` is already connected")
+        })
+        .to_string();
+        let _ = socket.send(Message::Text(err.into())).await;
+        let _ = socket.close(None).await;
+        return Ok(());
     }
     let ack = serde_json::to_string(&RegisteredMessage {
         kind: "registered".into(),

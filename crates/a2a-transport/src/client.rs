@@ -3,7 +3,6 @@ use futures_util::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
 use std::future::Future;
 use std::io;
-use std::net::IpAddr;
 use tokio_tungstenite::tungstenite::Message;
 use url::Url;
 
@@ -209,9 +208,8 @@ pub fn validate_gateway_url(value: &str, config: ClientConfig) -> io::Result<()>
 
 fn is_loopback(url: &Url) -> bool {
     match url.host() {
-        Some(url::Host::Domain(domain)) => domain == "localhost",
-        Some(url::Host::Ipv4(address)) => IpAddr::V4(address).is_loopback(),
-        Some(url::Host::Ipv6(address)) => IpAddr::V6(address).is_loopback(),
-        None => false,
+        Some(url::Host::Ipv4(address)) => address.is_loopback(),
+        Some(url::Host::Ipv6(address)) => address.is_loopback(),
+        Some(url::Host::Domain(_)) | None => false,
     }
 }

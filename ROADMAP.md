@@ -15,8 +15,8 @@ This document tracks the vertical-slice delivery plan for **A2A-Link** (Rust ref
 | **M1 W6** | Online dual-org revocation query enforced on every dangerous commit, dispatch-aware fence exits, authoritative `commit_unknown` recovery, decoupled `reconciliation_state`, runnable dual-org `a2a-node` + compose template | **Merged on `main`** | PR #5 (`1e39b7f`) |
 | **M1 W7** | PR #5 residual closure (cold-start recovery fallback, batch recovery sweep, reconciliation persistence, compose hardening), 82/82 conformance matrix, M1 chaos drills, GitHub Actions CI (six gates + PostgreSQL integration), README + onboarding/IR runbooks | **Merged on `main`** | PR #6 (`f850612`) |
 | **M1 W8 (L0)** | `CapabilityCard ↔ A2A Agent Card` discovery mapping, `a2a-node` L0 `init/find/call/audit` CLI, thin `a2a-mcp` stdio MCP server, README/ROADMAP updates | **Merged on `main`** | PR #7 (`814b5d6`) |
-| **M2-1** | L0/MCP security hardening (`OpenOptionsExt::mode(0o600)`, `ZeroizeOnDrop`, default-locked `a2a-mcp` `--state-dir`), cross-process `a2a-node` blind relay / outbound `serve` / `call --relay` + loopback E2E tests, GitHub Release pipeline | **In Review** | PR #8 |
-| **M2-2** | `BoundedPreAuthorization` (`V-06a`, closing conformance to 73/82) + revocation propagation SLO benchmarks | **Planned** | PR #9 |
+| **M2-1** | L0/MCP security hardening (`OpenOptionsExt::mode(0o600)`, `ZeroizeOnDrop`, default-locked `a2a-mcp` `--state-dir`), cross-process `a2a-node` blind relay / outbound `serve` / `call --relay` + loopback E2E tests, GitHub Release pipeline | **Merged on `main`** | PR #8 (`df6f433`) |
+| **M2-2** | `BoundedPreAuthorization` (`V-06a`, closing conformance to 73/82) + revocation propagation SLO benchmarks, loopback IP-literal and relay live-provider hardening | **In Review** | PR #9 |
 | **M2-3** | Independent second-language SDK (TypeScript / Python) byte-identical on V-21a golden vector + cross-implementation interop with Rust `a2a-node` | **Planned** | PR #10 |
 
 ---
@@ -99,8 +99,12 @@ This document tracks the vertical-slice delivery plan for **A2A-Link** (Rust ref
   - Real cross-process TCP/WebSocket blind relay (`a2a-node relay`), outbound provider (`a2a-node serve --relay`), peer exchange (`peer export/import`), and encrypted caller (`a2a-node call --relay`), enforcing `wss://` by default (`--allow-insecure-loopback` for loopback `ws://127.0.0.1` testing).
   - Automated `.github/workflows/release.yml` building Linux `x86_64` & `aarch64` release tarballs (`a2a-node` + `a2a-mcp`), `spec/v0.2.1` bundle, and `SHA256SUMS.txt`.
 - **M2-2 (PR #9 — Bounded Pre-Authorization & SLO Benchmarks)**:
-  - `BoundedPreAuthorization` mandate support closing `V-06a` (advancing live conformance coverage to 73/82).
-  - Revocation propagation SLO benchmarks and latency regression checks.
+  - M2 extension schema (`spec/m2/bounded-preauth-v0.2.json`) plus dual-org-signed `BoundedPreAuthorization`, `PreAuthorizedTask`, and `PreAuthorizationAudit` records; frozen v0.2.1 files unchanged.
+  - Runtime `execute_preauthorized` shares the online revocation gate with `execute_with_revocation`, additionally querying the mandate as a capability subject and failing closed on revoked mandates or stale holder key epochs.
+  - `V-06a` closed by a live test (conformance now 73/82 covered, 9 deferred): aggregate usage past `approval_threshold` yields `policy.aggregate_impact` + `require_approval`, hard caps still raise `POLICY_TRACE_BUDGET_EXCEEDED`; Risk C and irreversible side effects are always denied; Risk B opt-in requires native fencing plus authoritative query support.
+  - `revocation_slo.rs` covers four-tuple `(org_id, subject_type, subject_id, epoch)` + challenge cache isolation, fail-closed oracle modes, and a machine-readable p50/p95/p99 baseline.
+  - Transport P2 hardening: `--allow-insecure-loopback` accepts only loopback IP literals (`127.0.0.0/8`, `::1`), not `localhost`; relay rejects a second live provider registration for the same org.
+  - M2-3 (PR #10) remains the next planned work item.
 - **M2-3 (PR #10 — Second-Language SDK & Cross-Implementation Interop)**:
   - Independent TypeScript or Python SDK passing the frozen V-21a golden vector byte-for-byte (`1457 bytes`, `sha256:kh9KHMmTiPT-qRxxC9xdnfhdWbnjgJG2N-9hEpVXdPs`).
   - Cross-implementation HPKE+AAD envelope and `TaskReceipt` interop against Rust `a2a-node`.
