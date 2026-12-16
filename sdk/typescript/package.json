@@ -1,0 +1,29 @@
+{
+  "name": "@a2a-link/sdk",
+  "version": "0.2.1",
+  "description": "Zero-runtime-dependency TypeScript SDK for A2A-Link (a2a-protocol/v0.2.1)",
+  "license": "Apache-2.0",
+  "type": "module",
+  "main": "./dist/src/index.js",
+  "types": "./dist/src/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/src/index.d.ts",
+      "default": "./dist/src/index.js"
+    }
+  },
+  "engines": {
+    "node": ">=22.0.0"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "test:unit": "npm run build && node --test dist/test/vectors.test.js dist/test/crypto.test.js",
+    "test:interop": "npm run build && node --test dist/test/interop.test.js",
+    "test": "npm run build && node --test dist/test/*.test.js"
+  },
+  "devDependencies": {
+    "@types/node": "^26.6.12",
+    "typescript": "^7.0.2"
+  }
+}
