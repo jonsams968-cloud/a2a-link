@@ -104,7 +104,50 @@ operation is refused by `call`; those require the L1 dual-human approval path.
 ```
 
 Point it at a state directory with `a2a-mcp --state-dir ~/.a2a-link` (or the
-`A2A_STATE_DIR` environment variable) and wire it into any MCP client.
+`A2A_STATE_DIR` environment variable) and wire it into any MCP client. By
+default `a2a-mcp` locks the startup `--state-dir` and rejects per-call
+`state_dir` overrides with `isError: true`; pass `--allow-state-dir-override`
+only in trusted multi-workspace local setups.
+
+### Cross-node blind relay (A-class E2E)
+
+Two independent `a2a-node` processes can communicate over a stateless blind TCP/WebSocket relay (`a2a-node relay`) that routes strictly by `recipient.org_id` and never sees plaintext or private keys. `wss://` is required by default; `--allow-insecure-loopback` permits `ws://127.0.0.1` / `localhost` for local testing.
+
+```bash
+# 1) Initialize two independent nodes and exchange public peer bundles (no private keys).
+a2a-node --state-dir /tmp/org-a init --org org-a --principal alice --harness harness-a
+a2a-node --state-dir /tmp/org-b init --org org-b --principal bob --harness harness-b
+a2a-node --state-dir /tmp/org-a peer export --out /tmp/peer-a.json
+a2a-node --state-dir /tmp/org-b peer export --out /tmp/peer-b.json
+a2a-node --state-dir /tmp/org-a peer import --file /tmp/peer-b.json
+a2a-node --state-dir /tmp/org-b peer import --file /tmp/peer-a.json
+
+# 2) Start the blind relay (no state-dir, zero keys).
+a2a-node relay --listen 127.0.0.1:9000
+
+# 3) Connect Org B outbound to the relay.
+a2a-node --state-dir /tmp/org-b serve --relay ws://127.0.0.1:9000 --allow-insecure-loopback
+
+# 4) Call Org B from Org A with HPKE+AAD encryption and verify both audit logs.
+a2a-node --state-dir /tmp/org-a call \
+  --relay ws://127.0.0.1:9000 \
+  --allow-insecure-loopback \
+  --capability cap-org-b-harness-b \
+  --operation resource.read \
+  --resource a2a://org-b.local \
+  --params '{"entry_id":"e1"}'
+a2a-node --state-dir /tmp/org-a audit --verify
+a2a-node --state-dir /tmp/org-b audit --verify
+```
+
+## Releases
+
+Push a `v*` tag or run the **Release** workflow manually (`workflow_dispatch` with a `v*` tag input) in `.github/workflows/release.yml` to build and publish:
+
+- `a2a-link-<tag>-linux-x86_64.tar.gz` (`a2a-node`, `a2a-mcp`, `README.md`)
+- `a2a-link-<tag>-linux-aarch64.tar.gz` (`a2a-node`, `a2a-mcp`, `README.md`)
+- `a2a-link-<tag>-spec-v0.2.1.tar.gz` (`spec/v0.2.1/`)
+- `SHA256SUMS.txt`
 
 ## Documentation
 

@@ -1,6 +1,6 @@
 # A2A-Link Execution Roadmap
 
-This document tracks the frozen vertical-slice delivery plan for **A2A-Link** (Rust reference implementation, `a2a-protocol/v0.2.1`) and provides a clean handoff checkpoint while `opencode-go` quota resets for squad members.
+This document tracks the vertical-slice delivery plan for **A2A-Link** (Rust reference implementation, `a2a-protocol/v0.2.1`). M0 + M1 (W1–W8) are completely merged on `main` (`814b5d6`), and M2 is actively underway.
 
 ## Current Baseline
 
@@ -8,13 +8,16 @@ This document tracks the frozen vertical-slice delivery plan for **A2A-Link** (R
 |---|---|---|---|
 | **M0 v0.2 / v0.2.1** | 6 Draft 2020-12 JSON Schemas, decoupled `task`/`effect`/`dispatch`/`reconciliation` state machines, 93 error codes, 28 core audit events, byte-identical V-21a golden vector (`1457 bytes`, `sha256:kh9KHMmTiPT-qRxxC9xdnfhdWbnjgJG2N-9hEpVXdPs`), 82 conformance vectors, Python stdlib verifier | **Frozen & Checked In** | `spec/v0.2/`, `spec/v0.2.1/` |
 | **M1 W1** | 9-crate Rust workspace, portable `aarch64-unknown-linux-musl` + `rust-lld` + Zig build scripts, `a2a-protocol` core types/states/errors, `a2a-crypto` (RFC 8785 JCS, Ed25519, HPKE+AAD), `a2a-conformance` V-21a–V-21h | **Merged on `main`** | Commit `ed3e312` |
-| **M1 W2** | W1 P1/P2 security hardening (`ZeroizeOnDrop` on HPKE keys, strict I-JSON duplicate-key rejection, schema boundary validation), full v0.2.1 records & `a2a-identity-policy` engine + W2 conformance tests | **Merged on `main`** | PR #1 |
-| **M1 W3** | `a2a-transport`: strict I-JSON codec, outbound WSS, blind relay, encrypted outbox reconnect, idempotent delivery cache, replay isolation | **Merged on `main`** | PR #2 |
-| **M1 W4** | `a2a-runtime` A-class lightweight cross-org orchestration (`P-01`/`P-04`/`P-05`/`V-08b/c`/`V-11a/b`, signed receipts, hash audit chain) | **Merged on `main`** | PR #3 |
-| **M1 W5** | `a2a-adapter`, `a2a-adapter-postgres` (real PostgreSQL conditional write, unique idempotency, linearized reference adapter), B/C dual-approval two-boundary commit/compensation | **Merged on `main`** | PR #4 |
+| **M1 W2** | W1 P1/P2 security hardening (`ZeroizeOnDrop` on HPKE keys, strict I-JSON duplicate-key rejection, schema boundary validation), full v0.2.1 records & `a2a-identity-policy` engine + W2 conformance tests | **Merged on `main`** | PR #1 (`f1e14b9`) |
+| **M1 W3** | `a2a-transport`: strict I-JSON codec, outbound WSS, blind relay, encrypted outbox reconnect, idempotent delivery cache, replay isolation | **Merged on `main`** | PR #2 (`7421ccb`) |
+| **M1 W4** | `a2a-runtime` A-class lightweight cross-org orchestration (`P-01`/`P-04`/`P-05`/`V-08b/c`/`V-11a/b`, signed receipts, hash audit chain) | **Merged on `main`** | PR #3 (`7d85fa1`) |
+| **M1 W5** | `a2a-adapter`, `a2a-adapter-postgres` (real PostgreSQL conditional write, unique idempotency, linearized reference adapter), B/C dual-approval two-boundary commit/compensation | **Merged on `main`** | PR #4 (`2861a21`) |
 | **M1 W6** | Online dual-org revocation query enforced on every dangerous commit, dispatch-aware fence exits, authoritative `commit_unknown` recovery, decoupled `reconciliation_state`, runnable dual-org `a2a-node` + compose template | **Merged on `main`** | PR #5 (`1e39b7f`) |
 | **M1 W7** | PR #5 residual closure (cold-start recovery fallback, batch recovery sweep, reconciliation persistence, compose hardening), 82/82 conformance matrix, M1 chaos drills, GitHub Actions CI (six gates + PostgreSQL integration), README + onboarding/IR runbooks | **Merged on `main`** | PR #6 (`f850612`) |
-| **M1 W8 (L0)** | `CapabilityCard ↔ A2A Agent Card` discovery mapping, `a2a-node` L0 `init/find/call/audit` CLI, thin `a2a-mcp` stdio MCP server, README/ROADMAP updates | **Ready for Review** | PR #7 |
+| **M1 W8 (L0)** | `CapabilityCard ↔ A2A Agent Card` discovery mapping, `a2a-node` L0 `init/find/call/audit` CLI, thin `a2a-mcp` stdio MCP server, README/ROADMAP updates | **Merged on `main`** | PR #7 (`814b5d6`) |
+| **M2-1** | L0/MCP security hardening (`OpenOptionsExt::mode(0o600)`, `ZeroizeOnDrop`, default-locked `a2a-mcp` `--state-dir`), cross-process `a2a-node` blind relay / outbound `serve` / `call --relay` + loopback E2E tests, GitHub Release pipeline | **In Review** | PR #8 |
+| **M2-2** | `BoundedPreAuthorization` (`V-06a`, closing conformance to 73/82) + revocation propagation SLO benchmarks | **Planned** | PR #9 |
+| **M2-3** | Independent second-language SDK (TypeScript / Python) byte-identical on V-21a golden vector + cross-implementation interop with Rust `a2a-node` | **Planned** | PR #10 |
 
 ---
 
@@ -88,8 +91,23 @@ This document tracks the frozen vertical-slice delivery plan for **A2A-Link** (R
 
 ---
 
-## Explicitly Out of M1 Scope (Deferred to M2–M4)
+## M2 Execution Plan (Federation Scale & Interop)
 
-- **M2 (Federation Scale & Interop)**: Independent second SDK, revocation propagation SLO benchmarks, external security review, bounded pre-authorization mandates (approval fatigue relief), off-site audit log anchoring.
+- **M2-1 (PR #8 — Security Hardening, Real Blind-Relay E2E & Release Pipeline)**:
+  - Atomic `0o600` private key creation (`OpenOptionsExt::mode(0o600)`) and `ZeroizeOnDrop` on `LoadedState.encryption_private` in `a2a-runtime::l0`.
+  - Default-locked `--state-dir` in `a2a-mcp` (tool `state_dir` overrides fail closed with `isError: true` unless `--allow-state-dir-override` is passed).
+  - Real cross-process TCP/WebSocket blind relay (`a2a-node relay`), outbound provider (`a2a-node serve --relay`), peer exchange (`peer export/import`), and encrypted caller (`a2a-node call --relay`), enforcing `wss://` by default (`--allow-insecure-loopback` for loopback `ws://127.0.0.1` testing).
+  - Automated `.github/workflows/release.yml` building Linux `x86_64` & `aarch64` release tarballs (`a2a-node` + `a2a-mcp`), `spec/v0.2.1` bundle, and `SHA256SUMS.txt`.
+- **M2-2 (PR #9 — Bounded Pre-Authorization & SLO Benchmarks)**:
+  - `BoundedPreAuthorization` mandate support closing `V-06a` (advancing live conformance coverage to 73/82).
+  - Revocation propagation SLO benchmarks and latency regression checks.
+- **M2-3 (PR #10 — Second-Language SDK & Cross-Implementation Interop)**:
+  - Independent TypeScript or Python SDK passing the frozen V-21a golden vector byte-for-byte (`1457 bytes`, `sha256:kh9KHMmTiPT-qRxxC9xdnfhdWbnjgJG2N-9hEpVXdPs`).
+  - Cross-implementation HPKE+AAD envelope and `TaskReceipt` interop against Rust `a2a-node`.
+
+---
+
+## Remaining Scope (M3–M4)
+
 - **M3 (Shadow → Live Governance & Reputation)**: 70/30 bicameral voting, live `MainNetworkResolution`, formal fork execution (`V-15`), multi-dimensional decaying reputation sandbox, read-only `InspectionReport` patrol pipelines.
 - **M4 (Open Network Evolution)**: Pluggable P2P/NAT transport, permissionless onboarding, optional settlement/billing adapters.

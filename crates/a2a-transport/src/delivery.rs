@@ -72,6 +72,26 @@ impl DeliveryCache {
     where
         F: FnOnce(Vec<u8>) -> String,
     {
+        self.try_deliver(
+            wire,
+            verifying_key,
+            recipient_private_key,
+            now,
+            |plaintext| Ok(handle(plaintext)),
+        )
+    }
+
+    pub fn try_deliver<F>(
+        &mut self,
+        wire: &[u8],
+        verifying_key: &VerifyingKey,
+        recipient_private_key: &[u8],
+        now: &str,
+        handle: F,
+    ) -> Result<DeliveryReceipt, ErrorCode>
+    where
+        F: FnOnce(Vec<u8>) -> Result<String, ErrorCode>,
+    {
         let current_time =
             OffsetDateTime::parse(now, &Rfc3339).map_err(|_| ErrorCode::EnvPayloadInvalid)?;
         self.evict_expired(current_time);
@@ -101,7 +121,7 @@ impl DeliveryCache {
 
         let receipt = DeliveryReceipt {
             message_id: envelope.message_id.clone(),
-            result: handle(plaintext),
+            result: handle(plaintext)?,
             cached: false,
         };
         self.nonces.insert(

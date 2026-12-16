@@ -10,7 +10,7 @@ fn bin() -> &'static str {
     env!("CARGO_BIN_EXE_a2a-mcp")
 }
 
-fn state_dir(label: &str) -> PathBuf {
+fn state_dir_for(label: &str, org: &str, principal: &str, harness: &str) -> PathBuf {
     let unique = COUNTER.fetch_add(1, Ordering::SeqCst);
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -21,15 +21,24 @@ fn state_dir(label: &str) -> PathBuf {
         std::process::id()
     ));
     let _ = std::fs::remove_dir_all(&dir);
-    a2a_runtime::init(&dir, "org-a", "alice", "harness-a", "2026-12-14T00:00:00Z").unwrap();
+    a2a_runtime::init(&dir, org, principal, harness, "2026-12-14T00:00:00Z").unwrap();
     dir
+}
+
+fn state_dir(label: &str) -> PathBuf {
+    state_dir_for(label, "org-a", "alice", "harness-a")
 }
 
 /// Send newline-framed requests to a fresh server process and collect replies.
 fn exchange(dir: &Path, requests: &[Value]) -> Vec<Value> {
+    exchange_with_args(dir, &[], requests)
+}
+
+fn exchange_with_args(dir: &Path, extra_args: &[&str], requests: &[Value]) -> Vec<Value> {
     let mut child = Command::new(bin())
         .arg("--state-dir")
         .arg(dir)
+        .args(extra_args)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -151,4 +160,100 @@ fn stdio_unknown_method_and_notification_are_handled() {
     assert_eq!(responses.len(), 2);
     assert_eq!(responses[0]["error"]["code"], -32601);
     assert_eq!(responses[1]["id"], 10);
+}
+
+#[test]
+fn stdio_rejects_state_dir_override_by_default() {
+    let dir_a = state_dir_for("locked-a", "org-a", "alice", "harness-a");
+    let dir_b = state_dir_for("locked-b", "org-b", "bob", "harness-b");
+    let responses = exchange(
+        &dir_a,
+        &[
+            json!({"jsonrpc":"2.0","id":1,"method":"tools/list"}),
+            tool_call("a2a_find", json!({ "state_dir": dir_b })),
+            tool_call(
+                "a2a_call",
+                json!({
+                    "state_dir": dir_b,
+                    "capability": "cap-org-b-harness-b",
+                    "operation": "resource.read",
+                    "resource": "a2a://org-b.local"
+                }),
+            ),
+            tool_call("a2a_audit", json!({ "state_dir": dir_b, "verify": true })),
+        ],
+    );
+
+    let tools = responses[0]["result"]["tools"].as_array().unwrap();
+    for tool in tools {
+        assert!(
+            tool["inputSchema"]["properties"].get("state_dir").is_none(),
+            "locked server must not advertise state_dir override"
+        );
+    }
+
+    for response in &responses[1..] {
+        assert_eq!(response["result"]["isError"], true);
+        assert!(
+            text_of(response).contains("state_dir override is disabled"),
+            "{}",
+            text_of(response)
+        );
+    }
+
+    let (summary_b, _) = a2a_runtime::audit(&dir_b, true).unwrap();
+    assert_eq!(summary_b.events, 0);
+}
+
+#[test]
+fn stdio_allows_state_dir_override_when_explicitly_enabled() {
+    let dir_a = state_dir_for("override-a", "org-a", "alice", "harness-a");
+    let dir_b = state_dir_for("override-b", "org-b", "bob", "harness-b");
+    let responses = exchange_with_args(
+        &dir_a,
+        &["--allow-state-dir-override"],
+        &[
+            json!({"jsonrpc":"2.0","id":1,"method":"tools/list"}),
+            tool_call(
+                "a2a_find",
+                json!({ "state_dir": dir_b, "format": "a2a-agent-card" }),
+            ),
+            tool_call(
+                "a2a_call",
+                json!({
+                    "state_dir": dir_b,
+                    "capability": "cap-org-b-harness-b",
+                    "operation": "resource.read",
+                    "resource": "a2a://org-b.local",
+                    "params": { "entry_id": "override-ok" }
+                }),
+            ),
+            tool_call("a2a_audit", json!({ "state_dir": dir_b, "verify": true })),
+        ],
+    );
+
+    let tools = responses[0]["result"]["tools"].as_array().unwrap();
+    for tool in tools {
+        assert!(
+            tool["inputSchema"]["properties"].get("state_dir").is_some(),
+            "override-enabled server should advertise state_dir"
+        );
+    }
+
+    assert_eq!(responses[1]["result"]["isError"], false);
+    let card: Value = serde_json::from_str(text_of(&responses[1])).unwrap();
+    assert_eq!(card["url"], "a2a://org-b.local");
+
+    assert_eq!(responses[2]["result"]["isError"], false);
+    let call: Value = serde_json::from_str(text_of(&responses[2])).unwrap();
+    assert_eq!(call["receipt"]["task_state"], "succeeded");
+    assert_eq!(call["result"]["parameters"]["entry_id"], "override-ok");
+
+    assert_eq!(responses[3]["result"]["isError"], false);
+    let audit_b: Value = serde_json::from_str(text_of(&responses[3])).unwrap();
+    assert_eq!(audit_b["events"], 2);
+    assert_eq!(audit_b["verified"], true);
+
+    let (summary_a, _) = a2a_runtime::audit(&dir_a, true).unwrap();
+    assert_eq!(summary_a.events, 0);
 }

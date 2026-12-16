@@ -1,0 +1,1009 @@
+//! Cross-node L0 networking helpers: public peer trust bundles, encrypted
+//! remote A-class call construction/verification, and the provider-side
+//! `LightweightGateway` handler used by `a2a-node serve`.
+
+use crate::l0::{
+    append_line, audit_path, audit_resume, build_signed_lease, default_a_constraints,
+    empty_signature, harness_path, hex_decode, hex_encode, load_json, load_state, offset,
+    parse_action, principal_path, receipts_path, restrict_dir, sign_excluding, unique_suffix,
+    validate_identifier, write_json, LoadedState,
+};
+use crate::{
+    envelope_hash, L0CallSummary, L0CardFormat, L0Error, L0Result, LightweightExecution,
+    LightweightGateway, OwnershipContext, SignedResourcePolicy,
+};
+use a2a_crypto::{operation_digest, sha256_jcs};
+use a2a_identity_policy::{verify_record, verifying_key, verifying_key_from_bytes};
+use a2a_protocol::{
+    parse_strict_ijson, A2aAgentCard, Action, AuditEvent, CapabilityCard, CapabilityGrant,
+    DecisionRequest, EncryptedPayload, EndpointRef, Envelope, ErrorCode, HarnessRecord, Hop,
+    HpkeEncryption, InstanceLease, OperationDigestInput, PrincipalRecord, RevocationEpoch,
+    RevocationEpochPair, RiskClass, SideEffect, TaskReceipt, TaskState, TraceBudget, DIGEST_DOMAIN,
+    SPEC_PACKAGE_VERSION, SPEC_VERSION,
+};
+use a2a_transport::{
+    decode_envelope, encode_envelope, open_envelope, seal_and_sign_envelope, BlindRelay,
+    DeliveryCache,
+};
+use ed25519_dalek::VerifyingKey;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::fs;
+use std::path::{Path, PathBuf};
+
+/// Public identity, keys and discovery cards exported by a node for cross-org
+/// A-class calls. Never contains private key material.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PeerBundle {
+    pub version: String,
+    pub network_id: String,
+    pub constitution_hash: String,
+    pub org_id: String,
+    pub principal_id: String,
+    pub harness_id: String,
+    pub instance_id: String,
+    pub org_key_id: String,
+    pub human_key_id: String,
+    pub instance_key_id: String,
+    pub org_public_key: String,
+    pub human_public_key: String,
+    pub instance_public_key: String,
+    pub encryption_public_key: String,
+    pub principal: PrincipalRecord,
+    pub harness: HarnessRecord,
+    pub lease: InstanceLease,
+    pub cards: Vec<CapabilityCard>,
+}
+
+/// Prepared encrypted request awaiting transport over a blind relay.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RemoteCallRequest {
+    pub envelope_wire: Vec<u8>,
+    pub capability_id: String,
+    pub operation: String,
+    pub resource: String,
+    pub task_id: String,
+    pub trace_id: String,
+    pub peer_org_id: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct RemoteResultPayload {
+    receipt: TaskReceipt,
+    result: Value,
+}
+
+#[derive(Debug, Deserialize)]
+struct RemoteErrorPayload {
+    code: String,
+    message: String,
+}
+
+fn peers_dir(dir: &Path) -> PathBuf {
+    dir.join("peers")
+}
+
+fn peer_path(dir: &Path, org_id: &str) -> PathBuf {
+    peers_dir(dir).join(format!("{org_id}.json"))
+}
+
+fn parse_verifying_key_hex(label: &str, hex: &str) -> L0Result<VerifyingKey> {
+    let bytes = hex_decode(hex)?;
+    let arr: [u8; 32] = bytes
+        .try_into()
+        .map_err(|_| L0Error::State(format!("invalid {label} length")))?;
+    verifying_key_from_bytes(&arr).map_err(L0Error::Protocol)
+}
+
+fn verify_peer_bundle(
+    bundle: &PeerBundle,
+) -> L0Result<(VerifyingKey, VerifyingKey, VerifyingKey, Vec<u8>)> {
+    validate_identifier("org", &bundle.org_id)?;
+    validate_identifier("principal", &bundle.principal_id)?;
+    validate_identifier("harness", &bundle.harness_id)?;
+    let org_key = parse_verifying_key_hex("org_public_key", &bundle.org_public_key)?;
+    let human_key = parse_verifying_key_hex("human_public_key", &bundle.human_public_key)?;
+    let instance_key = parse_verifying_key_hex("instance_public_key", &bundle.instance_public_key)?;
+    let encryption_public = hex_decode(&bundle.encryption_public_key)?;
+    if encryption_public.len() != 32 {
+        return Err(L0Error::State(
+            "invalid encryption_public_key length".into(),
+        ));
+    }
+
+    if bundle.principal.org_id != bundle.org_id
+        || bundle.principal.principal_id != bundle.principal_id
+    {
+        return Err(L0Error::State("peer principal metadata mismatch".into()));
+    }
+    verify_record(
+        &bundle.principal,
+        &bundle.principal.org_attestation,
+        &["org_attestation"],
+        &org_key,
+    )?;
+
+    if bundle.harness.org_id != bundle.org_id
+        || bundle.harness.harness_id != bundle.harness_id
+        || bundle.harness.owner_principal_id != bundle.principal_id
+    {
+        return Err(L0Error::State("peer harness metadata mismatch".into()));
+    }
+    let mut harness_value = serde_json::to_value(&bundle.harness)?;
+    for field in ["owner_attestation", "record_signature"] {
+        harness_value
+            .as_object_mut()
+            .ok_or_else(|| L0Error::State("peer harness is not an object".into()))?
+            .remove(field);
+    }
+    let expected_hash = sha256_jcs(&harness_value).map_err(|_| ErrorCode::EnvPayloadInvalid)?;
+    if bundle.harness.owner_attestation.statement_hash != expected_hash {
+        return Err(L0Error::Protocol(ErrorCode::IdOwnershipChainInvalid));
+    }
+    verify_record(
+        &bundle.harness.owner_attestation,
+        &bundle.harness.owner_attestation.signature,
+        &["signature"],
+        &human_key,
+    )?;
+
+    if bundle.lease.harness_id != bundle.harness_id
+        || bundle.lease.instance_id != bundle.instance_id
+    {
+        return Err(L0Error::State("peer lease metadata mismatch".into()));
+    }
+    if verifying_key(&bundle.lease.instance_public_key)? != instance_key {
+        return Err(L0Error::Protocol(ErrorCode::IdOwnershipChainInvalid));
+    }
+    verify_record(
+        &bundle.lease,
+        &bundle.lease.harness_signature,
+        &["harness_signature"],
+        &instance_key,
+    )?;
+
+    for card in &bundle.cards {
+        if card.provider.org_id != bundle.org_id || card.network_id != bundle.network_id {
+            return Err(L0Error::State(
+                "peer capability card org/network mismatch".into(),
+            ));
+        }
+        verify_record(card, &card.card_signature, &["card_signature"], &org_key)?;
+    }
+
+    Ok((org_key, human_key, instance_key, encryption_public))
+}
+
+/// Export the local node's public identity, signed records, fresh instance
+/// lease, encryption public key and discovery cards.
+pub fn export_peer(dir: &Path, now: &str) -> L0Result<PeerBundle> {
+    let state = load_state(dir)?;
+    let issued_at = offset(now, -60)?;
+    let expires_at = offset(now, 24 * 60 * 60)?;
+    let lease = build_signed_lease(&state, &issued_at, &expires_at)?;
+    let principal: PrincipalRecord = load_json(&principal_path(dir))?;
+    let harness: HarnessRecord = load_json(&harness_path(dir))?;
+
+    Ok(PeerBundle {
+        version: SPEC_PACKAGE_VERSION.into(),
+        network_id: state.config.network_id.clone(),
+        constitution_hash: state.config.constitution_hash.clone(),
+        org_id: state.config.org_id.clone(),
+        principal_id: state.config.principal_id.clone(),
+        harness_id: state.config.harness_id.clone(),
+        instance_id: state.config.instance_id.clone(),
+        org_key_id: state.config.org_key_id.clone(),
+        human_key_id: state.config.human_key_id.clone(),
+        instance_key_id: state.config.instance_key_id.clone(),
+        org_public_key: hex_encode(&state.org_key.verifying_key().to_bytes()),
+        human_public_key: hex_encode(&state.human_key.verifying_key().to_bytes()),
+        instance_public_key: hex_encode(&state.instance_key.verifying_key().to_bytes()),
+        encryption_public_key: hex_encode(&state.encryption_public),
+        principal,
+        harness,
+        lease,
+        cards: state.cards,
+    })
+}
+
+/// Verify and persist a peer's public bundle under `<state_dir>/peers/<org_id>.json`.
+pub fn import_peer(dir: &Path, bundle: &PeerBundle) -> L0Result<PathBuf> {
+    let state = load_state(dir)?;
+    if bundle.network_id != state.config.network_id
+        || bundle.constitution_hash != state.config.constitution_hash
+    {
+        return Err(L0Error::Protocol(ErrorCode::EnvNetworkMismatch));
+    }
+    if bundle.org_id == state.config.org_id {
+        return Err(L0Error::State(format!(
+            "cannot import peer `{}`: matches local org_id",
+            bundle.org_id
+        )));
+    }
+    verify_peer_bundle(bundle)?;
+
+    let peers = peers_dir(dir);
+    fs::create_dir_all(&peers)?;
+    restrict_dir(&peers)?;
+    let path = peer_path(dir, &bundle.org_id);
+    write_json(&path, bundle)?;
+    Ok(path)
+}
+
+/// Load and verify all imported peers in `<state_dir>/peers`.
+pub fn load_peers(dir: &Path) -> L0Result<Vec<PeerBundle>> {
+    let peers = peers_dir(dir);
+    if !peers.exists() {
+        return Ok(Vec::new());
+    }
+    let mut bundles = Vec::new();
+    let mut entries: Vec<PathBuf> = fs::read_dir(&peers)?
+        .filter_map(|entry| entry.ok().map(|e| e.path()))
+        .filter(|path| path.extension().and_then(|ext| ext.to_str()) == Some("json"))
+        .collect();
+    entries.sort();
+    for path in entries {
+        let bundle: PeerBundle = load_json(&path)?;
+        verify_peer_bundle(&bundle)?;
+        bundles.push(bundle);
+    }
+    Ok(bundles)
+}
+
+fn load_peer_by_org(dir: &Path, org_id: &str) -> L0Result<PeerBundle> {
+    validate_identifier("org", org_id)?;
+    let path = peer_path(dir, org_id);
+    if !path.exists() {
+        return Err(L0Error::State(format!(
+            "unknown peer `{org_id}`; import its peer bundle with `peer import --file <path>` first"
+        )));
+    }
+    let bundle: PeerBundle = load_json(&path)?;
+    if bundle.org_id != org_id {
+        return Err(L0Error::State("peer bundle org_id mismatch".into()));
+    }
+    verify_peer_bundle(&bundle)?;
+    Ok(bundle)
+}
+
+/// Verify and render local discovery cards, optionally including imported peer cards.
+pub fn find_with_peers(dir: &Path, format: L0CardFormat, include_peers: bool) -> L0Result<String> {
+    let state = load_state(dir)?;
+    let org_verifying = state.org_key.verifying_key();
+    let mut all_cards = Vec::new();
+    for card in &state.cards {
+        verify_record(
+            card,
+            &card.card_signature,
+            &["card_signature"],
+            &org_verifying,
+        )?;
+        all_cards.push(card.clone());
+    }
+    if include_peers {
+        for peer in load_peers(dir)? {
+            all_cards.extend(peer.cards);
+        }
+    }
+    let value = match format {
+        L0CardFormat::Json => serde_json::to_value(&all_cards)?,
+        L0CardFormat::A2aAgentCard => {
+            let views: Vec<A2aAgentCard> = all_cards
+                .iter()
+                .map(A2aAgentCard::from_capability_card)
+                .collect();
+            if views.len() == 1 {
+                serde_json::to_value(&views[0])?
+            } else {
+                serde_json::to_value(views)?
+            }
+        }
+    };
+    Ok(serde_json::to_string_pretty(&value)?)
+}
+
+fn resolve_target_peer_and_card(
+    dir: &Path,
+    peer_org: Option<&str>,
+    capability: &str,
+) -> L0Result<(PeerBundle, CapabilityCard)> {
+    if let Some(org_id) = peer_org {
+        let peer = load_peer_by_org(dir, org_id)?;
+        let card = peer
+            .cards
+            .iter()
+            .find(|card| card.card_id == capability)
+            .cloned()
+            .ok_or_else(|| {
+                L0Error::State(format!(
+                    "capability `{capability}` not found on peer `{org_id}`"
+                ))
+            })?;
+        return Ok((peer, card));
+    }
+    for peer in load_peers(dir)? {
+        if let Some(card) = peer.cards.iter().find(|card| card.card_id == capability) {
+            return Ok((peer.clone(), card.clone()));
+        }
+    }
+    Err(L0Error::State(format!(
+        "capability `{capability}` not found in any imported peer; import a peer bundle or pass --peer <org>"
+    )))
+}
+
+/// Build an HPKE+AAD encrypted and Ed25519-signed `Envelope` for an A-class
+/// cross-node call via a blind relay. B/C operations fail closed before any
+/// envelope is built.
+pub fn prepare_remote_call(
+    dir: &Path,
+    peer_org: Option<&str>,
+    capability: &str,
+    operation: &str,
+    resource: &str,
+    params: &str,
+    now: &str,
+) -> L0Result<RemoteCallRequest> {
+    let state = load_state(dir)?;
+    let action = parse_action(operation)?;
+    let (peer, card) = resolve_target_peer_and_card(dir, peer_org, capability)?;
+
+    if action != Action::Read
+        || card.risk_class != RiskClass::A
+        || card.side_effect != SideEffect::None
+        || card.requires_human_approval
+        || !card.actions.contains(&action)
+    {
+        return Err(L0Error::Unsupported(format!(
+            "refusing `{operation}` on `{capability}`: L0 only executes A-class `resource.read`. \
+             B/C or side-effecting operations require the L1 dual-human approval path and a \
+             CapabilityGrant; discovery cards never authorize execution."
+        )));
+    }
+    if resource != card.resource {
+        return Err(L0Error::State(format!(
+            "resource `{resource}` is outside capability `{capability}` (bound to `{}`)",
+            card.resource
+        )));
+    }
+    let parameters: Value = if params.trim().is_empty() {
+        json!({})
+    } else {
+        serde_json::from_str(params)
+            .map_err(|error| L0Error::State(format!("invalid --params JSON: {error}")))?
+    };
+    if !parameters.is_object() {
+        return Err(L0Error::State("--params must be a JSON object".into()));
+    }
+
+    let (_, _, _, peer_encryption_public) = verify_peer_bundle(&peer)?;
+    let not_before = offset(now, -60)?;
+    let expires_at = offset(now, 300)?;
+    let unique = unique_suffix(now);
+    let task_id = format!("task-net-{unique}");
+    let trace_id = format!("trace-net-{unique}");
+    let grant_id = format!("grant-{unique}");
+    let identity = state.identity();
+
+    let mut budget = TraceBudget {
+        budget_hash: "sha256:l0-budget".into(),
+        max_cost: a2a_protocol::DecimalString::new("10")
+            .map_err(|_| L0Error::State("failed to build trace budget".into()))?,
+        currency: None,
+        max_effect_count: 1,
+        max_affected_upper_bound: 1,
+        impact_scope: card.resource.clone(),
+        root_signature: empty_signature(&state.config.human_key_id),
+    };
+    budget.root_signature = sign_excluding(
+        &budget,
+        &["root_signature"],
+        &state.human_key,
+        &state.config.human_key_id,
+    )?;
+
+    let request = DecisionRequest {
+        record_type: "DecisionRequest".into(),
+        network_id: state.config.network_id.clone(),
+        task_id: task_id.clone(),
+        trace_id: trace_id.clone(),
+        requester: identity.clone(),
+        resource_org_id: peer.org_id.clone(),
+        resource: card.resource.clone(),
+        operation: Action::Read,
+        parameters,
+        trace_budget: budget,
+        impact_checkpoint: None,
+        parent_capability_id: None,
+    };
+
+    let envelope = Envelope {
+        spec_version: SPEC_VERSION.into(),
+        network_id: state.config.network_id.clone(),
+        constitution_hash: state.config.constitution_hash.clone(),
+        message_id: format!("message-net-{unique}"),
+        message_type: "task.offer".into(),
+        trace_id: trace_id.clone(),
+        causation_id: None,
+        parent_envelope_hash: None,
+        sender: identity,
+        recipient: EndpointRef {
+            org_id: peer.org_id.clone(),
+            harness_id: peer.harness_id.clone(),
+            instance_id: peer.instance_id.clone(),
+        },
+        issued_at: not_before,
+        expires_at,
+        deadline: offset(now, 240)?,
+        nonce: format!("nonce-{unique}"),
+        idempotency_key: format!("idem-{unique}"),
+        hop: Hop {
+            remaining: 4,
+            path_hash: vec![],
+        },
+        capability_id: Some(grant_id),
+        payload: EncryptedPayload {
+            media_type: String::new(),
+            encryption: HpkeEncryption {
+                algorithm: String::new(),
+                suite: String::new(),
+                recipient_key_id: format!("{}-encryption", peer.org_id),
+                encapsulated_key: String::new(),
+                aad_hash: String::new(),
+            },
+            ciphertext: String::new(),
+            plaintext_hash: String::new(),
+        },
+        critical_extensions: vec![],
+        signature: empty_signature(&state.config.instance_key_id),
+    };
+    let envelope = seal_and_sign_envelope(
+        envelope,
+        &serde_json::to_vec(&request)?,
+        &peer_encryption_public,
+        &state.instance_key,
+        &state.config.instance_key_id,
+    )?;
+    let envelope_wire = encode_envelope(&envelope)?;
+
+    Ok(RemoteCallRequest {
+        envelope_wire,
+        capability_id: capability.into(),
+        operation: operation.into(),
+        resource: card.resource,
+        task_id,
+        trace_id,
+        peer_org_id: peer.org_id,
+    })
+}
+
+/// Verify an encrypted response envelope from a remote node, validate the
+/// provider's `TaskReceipt` signature, persist the receipt and append a signed
+/// local audit event.
+pub fn complete_remote_call(
+    dir: &Path,
+    prepared: &RemoteCallRequest,
+    response_wire: &[u8],
+    now: &str,
+) -> L0Result<L0CallSummary> {
+    let state = load_state(dir)?;
+    let peer = load_peer_by_org(dir, &prepared.peer_org_id)?;
+    let (peer_org_verifying, _, peer_instance_verifying, _) = verify_peer_bundle(&peer)?;
+
+    if let Ok(value) = serde_json::from_slice::<Value>(response_wire) {
+        if value.get("error").is_some() && value.get("spec_version").is_none() {
+            let code = value
+                .get("error")
+                .and_then(Value::as_str)
+                .unwrap_or("REMOTE_ERROR");
+            let message = value
+                .get("message")
+                .and_then(Value::as_str)
+                .unwrap_or("remote relay/node returned an error");
+            return Err(L0Error::State(format!("{code}: {message}")));
+        }
+    }
+
+    let verified = decode_envelope(response_wire, &peer_instance_verifying, now)?;
+    let plaintext = open_envelope(&verified, state.encryption_private.as_slice())?;
+    let envelope = verified.into_inner();
+    if envelope.sender.org_id != peer.org_id || envelope.recipient.org_id != state.config.org_id {
+        return Err(L0Error::Protocol(ErrorCode::EnvNetworkMismatch));
+    }
+
+    if envelope.message_type == "task.error" {
+        let err: RemoteErrorPayload = serde_json::from_slice(&plaintext)?;
+        if err.code == "PolicyRiskEscalationDenied" {
+            return Err(L0Error::Unsupported(err.message));
+        }
+        return Err(L0Error::State(format!("{}: {}", err.code, err.message)));
+    }
+    if envelope.message_type != "task.result" {
+        return Err(L0Error::State(format!(
+            "unexpected response message_type `{}`",
+            envelope.message_type
+        )));
+    }
+
+    let payload: RemoteResultPayload = serde_json::from_slice(&plaintext)?;
+    verify_record(
+        &payload.receipt,
+        &payload.receipt.signature,
+        &["signature", "counter_signature"],
+        &peer_org_verifying,
+    )?;
+    if payload.receipt.task_id != prepared.task_id
+        || payload.receipt.task_state != TaskState::Succeeded
+    {
+        return Err(L0Error::State(
+            "remote receipt task_id or task_state mismatch".into(),
+        ));
+    }
+
+    append_line(&receipts_path(dir), &serde_json::to_vec(&payload.receipt)?)?;
+    let prev_hash = audit_resume(dir)?.map(|(hash, _)| hash);
+    let mut audit_event = AuditEvent {
+        record_type: "AuditEvent".into(),
+        catalog_version: "a2a-audit/v0.2".into(),
+        event_id: format!("audit-net-{}", unique_suffix(now)),
+        network_id: state.config.network_id.clone(),
+        trace_id: prepared.trace_id.clone(),
+        task_id: Some(prepared.task_id.clone()),
+        event_name: "policy.decision_recorded".into(),
+        actor: state.identity(),
+        occurred_at: now.into(),
+        event_payload_hash: sha256_jcs(&payload.receipt)
+            .map_err(|_| ErrorCode::AuditWriteFailed)?,
+        previous_event_hash: prev_hash,
+        retention_class: "standard".into(),
+        signature: empty_signature(&state.config.org_key_id),
+    };
+    audit_event.signature = sign_excluding(
+        &audit_event,
+        &["signature"],
+        &state.org_key,
+        &state.config.org_key_id,
+    )?;
+    append_line(&audit_path(dir), &serde_json::to_vec(&audit_event)?)?;
+
+    Ok(L0CallSummary {
+        capability_id: prepared.capability_id.clone(),
+        operation: prepared.operation.clone(),
+        resource: prepared.resource.clone(),
+        task_id: prepared.task_id.clone(),
+        receipt: payload.receipt,
+        result: payload.result,
+    })
+}
+
+/// Provider-side L0 runtime handling forwarded encrypted envelopes from a blind
+/// relay via [`LightweightGateway`].
+pub struct NodeServer {
+    dir: PathBuf,
+    org_id: String,
+    gateway: LightweightGateway,
+    delivery_cache: DeliveryCache,
+}
+
+struct ReplyContext {
+    state: LoadedState,
+    peer: PeerBundle,
+    request_envelope: Envelope,
+}
+
+struct WireError {
+    code: ErrorCode,
+    message: String,
+    reply: Option<Box<ReplyContext>>,
+}
+
+impl WireError {
+    fn plain(code: ErrorCode, message: impl Into<String>) -> Self {
+        Self {
+            code,
+            message: message.into(),
+            reply: None,
+        }
+    }
+}
+
+impl NodeServer {
+    pub fn load(dir: &Path) -> L0Result<Self> {
+        let state = load_state(dir)?;
+        let mut gateway = LightweightGateway::new(state.config.org_id.clone());
+        if let Some((hash, sequence)) = audit_resume(dir)? {
+            gateway.resume_audit_chain(Some(hash), sequence);
+        }
+        Ok(Self {
+            dir: dir.to_path_buf(),
+            org_id: state.config.org_id,
+            gateway,
+            delivery_cache: DeliveryCache::default(),
+        })
+    }
+
+    pub fn org_id(&self) -> &str {
+        &self.org_id
+    }
+
+    /// Process one incoming wire envelope, returning either an HPKE+AAD
+    /// encrypted response envelope or a plain JSON error if the sender could
+    /// not be authenticated.
+    pub fn handle_wire(&mut self, wire: &[u8], now: &str) -> Vec<u8> {
+        match self.try_handle_wire(wire, now) {
+            Ok(response_wire) => response_wire,
+            Err(err) => {
+                if let Some(reply) = err.reply {
+                    if let Ok(wire) = build_error_envelope(
+                        &reply.state,
+                        &reply.peer,
+                        &reply.request_envelope,
+                        err.code,
+                        &err.message,
+                        now,
+                    ) {
+                        return wire;
+                    }
+                }
+                serde_json::to_vec(&json!({
+                    "error": format!("{:?}", err.code),
+                    "message": err.message,
+                }))
+                .unwrap_or_else(|_| br#"{"error":"INTERNAL"}"#.to_vec())
+            }
+        }
+    }
+
+    fn try_handle_wire(&mut self, wire: &[u8], now: &str) -> Result<Vec<u8>, WireError> {
+        let state = load_state(&self.dir)
+            .map_err(|err| WireError::plain(ErrorCode::EnvPayloadInvalid, err.to_string()))?;
+        let routed = BlindRelay
+            .route(wire)
+            .map_err(|code| WireError::plain(code, format!("invalid envelope: {code:?}")))?;
+        if routed.destination_org_id != state.config.org_id {
+            return Err(WireError::plain(
+                ErrorCode::EnvNetworkMismatch,
+                format!(
+                    "envelope targets `{}` instead of `{}`",
+                    routed.destination_org_id, state.config.org_id
+                ),
+            ));
+        }
+
+        let header_value = parse_strict_ijson(&routed.wire).map_err(|_| {
+            WireError::plain(ErrorCode::EnvPayloadInvalid, "invalid I-JSON envelope")
+        })?;
+        let request_envelope: Envelope = serde_json::from_value(header_value).map_err(|_| {
+            WireError::plain(ErrorCode::EnvPayloadInvalid, "invalid envelope fields")
+        })?;
+        let peer = load_peer_by_org(&self.dir, &request_envelope.sender.org_id)
+            .map_err(|err| WireError::plain(ErrorCode::IdOwnershipChainInvalid, err.to_string()))?;
+        let (peer_org_key, peer_human_key, peer_instance_key, peer_encryption_public) =
+            verify_peer_bundle(&peer).map_err(|err| {
+                WireError::plain(ErrorCode::IdOwnershipChainInvalid, err.to_string())
+            })?;
+
+        let dir = self.dir.clone();
+        let gateway = &mut self.gateway;
+        let receipt = self
+            .delivery_cache
+            .try_deliver(
+                &routed.wire,
+                &peer_instance_key,
+                state.encryption_private.as_slice(),
+                now,
+                |plaintext| {
+                    execute_remote_request(
+                        &dir,
+                        gateway,
+                        &state,
+                        &peer,
+                        peer_org_key,
+                        peer_human_key,
+                        &peer_instance_key,
+                        &peer_encryption_public,
+                        &routed.wire,
+                        &request_envelope,
+                        &plaintext,
+                        now,
+                    )
+                },
+            )
+            .map_err(|code| {
+                let message = if code == ErrorCode::PolicyRiskEscalationDenied {
+                    "refusing non-A-class operation: L0 only executes A-class `resource.read`; B/C operations require the L1 dual-human approval path".to_string()
+                } else {
+                    format!("request rejected: {code:?}")
+                };
+                WireError {
+                    code,
+                    message,
+                    reply: Some(Box::new(ReplyContext {
+                        state,
+                        peer,
+                        request_envelope,
+                    })),
+                }
+            })?;
+
+        Ok(receipt.result.into_bytes())
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn execute_remote_request(
+    dir: &Path,
+    gateway: &mut LightweightGateway,
+    state: &LoadedState,
+    peer: &PeerBundle,
+    peer_org_key: VerifyingKey,
+    peer_human_key: VerifyingKey,
+    peer_instance_key: &VerifyingKey,
+    peer_encryption_public: &[u8],
+    wire: &[u8],
+    request_envelope: &Envelope,
+    plaintext: &[u8],
+    now: &str,
+) -> Result<String, ErrorCode> {
+    let request: DecisionRequest =
+        serde_json::from_slice(plaintext).map_err(|_| ErrorCode::EnvPayloadInvalid)?;
+    if request.operation != Action::Read {
+        return Err(ErrorCode::PolicyRiskEscalationDenied);
+    }
+
+    let card = state
+        .cards
+        .iter()
+        .find(|card| {
+            card.resource == request.resource
+                && card.risk_class == RiskClass::A
+                && card.side_effect == SideEffect::None
+                && !card.requires_human_approval
+                && card.actions.contains(&Action::Read)
+        })
+        .ok_or(ErrorCode::PolicyRiskEscalationDenied)?;
+    verify_record(
+        card,
+        &card.card_signature,
+        &["card_signature"],
+        &state.org_key.verifying_key(),
+    )?;
+
+    let constraints = default_a_constraints(&card.resource).map_err(|_| ErrorCode::PolicyDenied)?;
+    let digest_input = OperationDigestInput {
+        digest_domain: DIGEST_DOMAIN.into(),
+        normalization_version: "postgres-ledger/v1.0.0".into(),
+        network_id: state.config.network_id.clone(),
+        constitution_hash: state.config.constitution_hash.clone(),
+        trace_id: request.trace_id.clone(),
+        task_id: request.task_id.clone(),
+        caller: request.requester.clone(),
+        resource_org_id: state.config.org_id.clone(),
+        executor: state.endpoint(),
+        resource: card.resource.clone(),
+        operation: Action::Read,
+        parameters: request.parameters.clone(),
+        risk_class: RiskClass::A,
+        side_effect: SideEffect::None,
+        normalized_constraints: constraints.clone(),
+        compensation_plan: None,
+    };
+    let digest =
+        operation_digest(&digest_input).map_err(|_| ErrorCode::PolicyDigestInputInvalid)?;
+
+    let grant_id = request_envelope
+        .capability_id
+        .clone()
+        .unwrap_or_else(|| card.card_id.clone());
+    let not_before = offset(now, -60).map_err(|_| ErrorCode::EnvPayloadInvalid)?;
+    let expires_at = offset(now, 300).map_err(|_| ErrorCode::EnvPayloadInvalid)?;
+    let mut grant = CapabilityGrant {
+        record_type: "CapabilityGrant".into(),
+        spec_version: SPEC_VERSION.into(),
+        capability_id: grant_id,
+        network_id: state.config.network_id.clone(),
+        constitution_hash: state.config.constitution_hash.clone(),
+        issuer: state.endpoint(),
+        audience: state.endpoint(),
+        subject: request.requester.clone(),
+        resource: card.resource.clone(),
+        operation: Action::Read,
+        risk_class: RiskClass::A,
+        side_effect: SideEffect::None,
+        constraints,
+        task_id: request.task_id.clone(),
+        trace_budget_hash: request.trace_budget.budget_hash.clone(),
+        operation_digest: digest,
+        approval_refs: vec![],
+        dual_control_group_id: None,
+        revocation_epochs: RevocationEpochPair {
+            caller_org: RevocationEpoch {
+                org_id: peer.org_id.clone(),
+                epoch: 1,
+            },
+            resource_org: RevocationEpoch {
+                org_id: state.config.org_id.clone(),
+                epoch: 1,
+            },
+        },
+        revocation_proofs: vec![],
+        execution_fence: None,
+        single_use: false,
+        nonce: format!("grant-nonce-{}", unique_suffix(now)),
+        not_before,
+        expires_at,
+        parent_capability_id: None,
+        issuer_signature: empty_signature(&state.config.org_key_id),
+    };
+    grant.issuer_signature = sign_excluding(
+        &grant,
+        &["issuer_signature"],
+        &state.org_key,
+        &state.config.org_key_id,
+    )
+    .map_err(|_| ErrorCode::EnvInvalidSignature)?;
+
+    let mut resource_policy = SignedResourcePolicy {
+        org_id: state.config.org_id.clone(),
+        policy_hash: "sha256:l0-policy".into(),
+        allowed_callbacks: vec![],
+        signature: empty_signature(&state.config.org_key_id),
+    };
+    resource_policy.signature = sign_excluding(
+        &resource_policy,
+        &["signature"],
+        &state.org_key,
+        &state.config.org_key_id,
+    )
+    .map_err(|_| ErrorCode::EnvInvalidSignature)?;
+
+    let mut keyring = state.keyring();
+    keyring.insert_org_key(&peer.org_id, &peer.org_key_id, peer_org_key);
+    keyring.insert_human_key(&peer.principal_id, &peer.org_id, peer_human_key);
+
+    let outcome = gateway.execute(
+        LightweightExecution {
+            wire,
+            sender_verifying_key: peer_instance_key,
+            recipient_private_key: state.encryption_private.as_slice(),
+            keyring: &keyring,
+            ownership: OwnershipContext {
+                principal: &peer.principal,
+                harness: &peer.harness,
+                lease: &peer.lease,
+            },
+            resource_signing_key: &state.org_key,
+            resource_key_id: &state.config.org_key_id,
+            actor: request.requester.clone(),
+            grant: &grant,
+            digest_input: &digest_input,
+            parent: None,
+            resource_policy: &resource_policy,
+            now,
+        },
+        |parameters| {
+            Ok(json!({
+                "status": "ok",
+                "capability": card.card_id,
+                "operation": "resource.read",
+                "resource": request.resource,
+                "parameters": parameters,
+            }))
+        },
+    )?;
+
+    let receipt_bytes =
+        serde_json::to_vec(&outcome.receipt).map_err(|_| ErrorCode::AuditWriteFailed)?;
+    append_line(&receipts_path(dir), &receipt_bytes).map_err(|_| ErrorCode::AuditWriteFailed)?;
+    for event in &outcome.audit_events {
+        let event_bytes = serde_json::to_vec(event).map_err(|_| ErrorCode::AuditWriteFailed)?;
+        append_line(&audit_path(dir), &event_bytes).map_err(|_| ErrorCode::AuditWriteFailed)?;
+    }
+
+    let payload_bytes = serde_json::to_vec(&json!({
+        "receipt": outcome.receipt,
+        "result": outcome.result,
+    }))
+    .map_err(|_| ErrorCode::EnvPayloadInvalid)?;
+    let response_wire = seal_response_envelope(
+        state,
+        peer,
+        request_envelope,
+        "task.result",
+        &payload_bytes,
+        peer_encryption_public,
+        now,
+    )?;
+    String::from_utf8(response_wire).map_err(|_| ErrorCode::EnvPayloadInvalid)
+}
+
+fn build_error_envelope(
+    state: &LoadedState,
+    peer: &PeerBundle,
+    request_envelope: &Envelope,
+    code: ErrorCode,
+    message: &str,
+    now: &str,
+) -> Result<Vec<u8>, ErrorCode> {
+    let (_, _, _, peer_encryption_public) =
+        verify_peer_bundle(peer).map_err(|_| ErrorCode::IdOwnershipChainInvalid)?;
+    let payload_bytes = serde_json::to_vec(&json!({
+        "code": format!("{code:?}"),
+        "message": message,
+    }))
+    .map_err(|_| ErrorCode::EnvPayloadInvalid)?;
+    seal_response_envelope(
+        state,
+        peer,
+        request_envelope,
+        "task.error",
+        &payload_bytes,
+        &peer_encryption_public,
+        now,
+    )
+}
+
+fn seal_response_envelope(
+    state: &LoadedState,
+    peer: &PeerBundle,
+    request_envelope: &Envelope,
+    message_type: &str,
+    plaintext: &[u8],
+    peer_encryption_public: &[u8],
+    now: &str,
+) -> Result<Vec<u8>, ErrorCode> {
+    let not_before = offset(now, -60).map_err(|_| ErrorCode::EnvPayloadInvalid)?;
+    let expires_at = offset(now, 300).map_err(|_| ErrorCode::EnvPayloadInvalid)?;
+    let deadline = offset(now, 240).map_err(|_| ErrorCode::EnvPayloadInvalid)?;
+    let unique = unique_suffix(now);
+    let parent_hash = envelope_hash(request_envelope)?;
+
+    let envelope = Envelope {
+        spec_version: SPEC_VERSION.into(),
+        network_id: state.config.network_id.clone(),
+        constitution_hash: state.config.constitution_hash.clone(),
+        message_id: format!("resp-{unique}"),
+        message_type: message_type.into(),
+        trace_id: request_envelope.trace_id.clone(),
+        causation_id: Some(request_envelope.message_id.clone()),
+        parent_envelope_hash: Some(parent_hash),
+        sender: state.identity(),
+        recipient: EndpointRef {
+            org_id: peer.org_id.clone(),
+            harness_id: peer.harness_id.clone(),
+            instance_id: peer.instance_id.clone(),
+        },
+        issued_at: not_before,
+        expires_at,
+        deadline,
+        nonce: format!("resp-nonce-{unique}"),
+        idempotency_key: format!("resp-idem-{unique}"),
+        hop: Hop {
+            remaining: request_envelope.hop.remaining.saturating_sub(1).max(1),
+            path_hash: vec![],
+        },
+        capability_id: request_envelope.capability_id.clone(),
+        payload: EncryptedPayload {
+            media_type: String::new(),
+            encryption: HpkeEncryption {
+                algorithm: String::new(),
+                suite: String::new(),
+                recipient_key_id: format!("{}-encryption", peer.org_id),
+                encapsulated_key: String::new(),
+                aad_hash: String::new(),
+            },
+            ciphertext: String::new(),
+            plaintext_hash: String::new(),
+        },
+        critical_extensions: vec![],
+        signature: empty_signature(&state.config.instance_key_id),
+    };
+    let sealed = seal_and_sign_envelope(
+        envelope,
+        plaintext,
+        peer_encryption_public,
+        &state.instance_key,
+        &state.config.instance_key_id,
+    )?;
+    encode_envelope(&sealed)
+}

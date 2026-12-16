@@ -27,6 +27,7 @@ use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
 use time::{format_description::well_known::Rfc3339, Duration, OffsetDateTime};
+use zeroize::{Zeroize, ZeroizeOnDrop};
 
 pub const DEFAULT_NETWORK_ID: &str = "a2a-l0-local";
 pub const DEFAULT_CONSTITUTION_HASH: &str = "sha256:a2a-link-l0";
@@ -134,39 +135,39 @@ pub fn default_state_dir() -> PathBuf {
     home.join(".a2a-link")
 }
 
-fn key_path(dir: &Path, name: &str) -> PathBuf {
+pub(crate) fn key_path(dir: &Path, name: &str) -> PathBuf {
     dir.join("keys").join(format!("{name}.key"))
 }
 
-fn encryption_public_path(dir: &Path) -> PathBuf {
+pub(crate) fn encryption_public_path(dir: &Path) -> PathBuf {
     dir.join("keys").join("encryption.pub")
 }
 
-fn config_path(dir: &Path) -> PathBuf {
+pub(crate) fn config_path(dir: &Path) -> PathBuf {
     dir.join("config.json")
 }
 
-fn cards_path(dir: &Path) -> PathBuf {
+pub(crate) fn cards_path(dir: &Path) -> PathBuf {
     dir.join("cards.json")
 }
 
-fn principal_path(dir: &Path) -> PathBuf {
+pub(crate) fn principal_path(dir: &Path) -> PathBuf {
     dir.join("principal.json")
 }
 
-fn harness_path(dir: &Path) -> PathBuf {
+pub(crate) fn harness_path(dir: &Path) -> PathBuf {
     dir.join("harness.json")
 }
 
-fn receipts_path(dir: &Path) -> PathBuf {
+pub(crate) fn receipts_path(dir: &Path) -> PathBuf {
     dir.join("receipts.jsonl")
 }
 
-fn audit_path(dir: &Path) -> PathBuf {
+pub(crate) fn audit_path(dir: &Path) -> PathBuf {
     dir.join("audit.jsonl")
 }
 
-fn sign_excluding<T: Serialize>(
+pub(crate) fn sign_excluding<T: Serialize>(
     record: &T,
     excluded: &[&str],
     key: &SigningKey,
@@ -184,7 +185,7 @@ fn sign_excluding<T: Serialize>(
     Ok(signature_value(key_id, signature))
 }
 
-fn empty_signature(key_id: &str) -> Signature {
+pub(crate) fn empty_signature(key_id: &str) -> Signature {
     Signature {
         key_id: key_id.into(),
         algorithm: "Ed25519".into(),
@@ -192,7 +193,7 @@ fn empty_signature(key_id: &str) -> Signature {
     }
 }
 
-fn hex_encode(bytes: &[u8]) -> String {
+pub(crate) fn hex_encode(bytes: &[u8]) -> String {
     let mut out = String::with_capacity(bytes.len() * 2);
     for byte in bytes {
         out.push_str(&format!("{byte:02x}"));
@@ -200,7 +201,7 @@ fn hex_encode(bytes: &[u8]) -> String {
     out
 }
 
-fn hex_decode(value: &str) -> L0Result<Vec<u8>> {
+pub(crate) fn hex_decode(value: &str) -> L0Result<Vec<u8>> {
     if value.len() % 2 != 0 {
         return Err(L0Error::State("invalid key encoding".into()));
     }
@@ -218,9 +219,31 @@ fn hex_decode(value: &str) -> L0Result<Vec<u8>> {
     Ok(bytes)
 }
 
+#[cfg(unix)]
 fn write_private(path: &Path, bytes: &[u8]) -> L0Result<()> {
-    fs::write(path, hex_encode(bytes))?;
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let mut encoded = hex_encode(bytes);
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(path)?;
+    let write_result = file.write_all(encoded.as_bytes());
+    encoded.zeroize();
+    write_result?;
     restrict(path)
+}
+
+#[cfg(not(unix))]
+fn write_private(path: &Path, bytes: &[u8]) -> L0Result<()> {
+    let mut encoded = hex_encode(bytes);
+    let write_result = fs::write(path, encoded.as_bytes());
+    encoded.zeroize();
+    write_result?;
+    Ok(())
 }
 
 #[cfg(unix)]
@@ -237,7 +260,7 @@ fn restrict(_path: &Path) -> L0Result<()> {
 }
 
 #[cfg(unix)]
-fn restrict_dir(path: &Path) -> L0Result<()> {
+pub(crate) fn restrict_dir(path: &Path) -> L0Result<()> {
     use std::os::unix::fs::PermissionsExt;
     let permissions = fs::Permissions::from_mode(0o700);
     fs::set_permissions(path, permissions)?;
@@ -245,44 +268,64 @@ fn restrict_dir(path: &Path) -> L0Result<()> {
 }
 
 #[cfg(not(unix))]
-fn restrict_dir(_path: &Path) -> L0Result<()> {
+pub(crate) fn restrict_dir(_path: &Path) -> L0Result<()> {
     Ok(())
 }
 
 fn read_signing_key(path: &Path) -> L0Result<SigningKey> {
-    let encoded = fs::read_to_string(path)?;
-    let bytes = hex_decode(encoded.trim())?;
-    let seed: [u8; KEY_LEN] = bytes
-        .try_into()
-        .map_err(|_| L0Error::State(format!("invalid key length in {}", path.display())))?;
-    Ok(SigningKey::from_bytes(&seed))
+    let mut encoded = fs::read_to_string(path)?;
+    let mut bytes = hex_decode(encoded.trim())?;
+    encoded.zeroize();
+    let mut seed: [u8; KEY_LEN] = match bytes.as_slice().try_into() {
+        Ok(seed) => seed,
+        Err(_) => {
+            bytes.zeroize();
+            return Err(L0Error::State(format!(
+                "invalid key length in {}",
+                path.display()
+            )));
+        }
+    };
+    bytes.zeroize();
+    let key = SigningKey::from_bytes(&seed);
+    seed.zeroize();
+    Ok(key)
 }
 
-fn load_json<T: for<'de> Deserialize<'de>>(path: &Path) -> L0Result<T> {
+pub(crate) fn load_json<T: for<'de> Deserialize<'de>>(path: &Path) -> L0Result<T> {
     let bytes = fs::read(path)?;
     Ok(serde_json::from_slice(&bytes)?)
 }
 
-fn write_json<T: Serialize>(path: &Path, value: &T) -> L0Result<()> {
+pub(crate) fn write_json<T: Serialize>(path: &Path, value: &T) -> L0Result<()> {
     let bytes = serde_json::to_vec_pretty(value)?;
     fs::write(path, bytes)?;
     Ok(())
 }
 
-struct LoadedState {
-    config: L0Config,
-    principal: PrincipalRecord,
-    harness: HarnessRecord,
-    cards: Vec<CapabilityCard>,
-    org_key: SigningKey,
-    human_key: SigningKey,
-    instance_key: SigningKey,
-    encryption_public: Vec<u8>,
-    encryption_private: Vec<u8>,
+#[derive(Zeroize, ZeroizeOnDrop)]
+pub(crate) struct PrivateKeyBytes(Vec<u8>);
+
+impl PrivateKeyBytes {
+    pub(crate) fn as_slice(&self) -> &[u8] {
+        &self.0
+    }
+}
+
+pub(crate) struct LoadedState {
+    pub(crate) config: L0Config,
+    pub(crate) principal: PrincipalRecord,
+    pub(crate) harness: HarnessRecord,
+    pub(crate) cards: Vec<CapabilityCard>,
+    pub(crate) org_key: SigningKey,
+    pub(crate) human_key: SigningKey,
+    pub(crate) instance_key: SigningKey,
+    pub(crate) encryption_public: Vec<u8>,
+    pub(crate) encryption_private: PrivateKeyBytes,
 }
 
 impl LoadedState {
-    fn keyring(&self) -> Keyring {
+    pub(crate) fn keyring(&self) -> Keyring {
         let mut keyring = Keyring::default();
         keyring.insert_org_key(
             &self.config.org_id,
@@ -297,7 +340,7 @@ impl LoadedState {
         keyring
     }
 
-    fn identity(&self) -> IdentityChain {
+    pub(crate) fn identity(&self) -> IdentityChain {
         IdentityChain {
             org_id: self.config.org_id.clone(),
             principal_id: self.config.principal_id.clone(),
@@ -307,7 +350,7 @@ impl LoadedState {
         }
     }
 
-    fn endpoint(&self) -> EndpointRef {
+    pub(crate) fn endpoint(&self) -> EndpointRef {
         EndpointRef {
             org_id: self.config.org_id.clone(),
             harness_id: self.config.harness_id.clone(),
@@ -316,7 +359,7 @@ impl LoadedState {
     }
 }
 
-fn load_state(dir: &Path) -> L0Result<LoadedState> {
+pub(crate) fn load_state(dir: &Path) -> L0Result<LoadedState> {
     if !config_path(dir).exists() {
         return Err(L0Error::State(format!(
             "no L0 state at {}; run `a2a-node --state-dir {} init --org <org> --principal <principal> --harness <harness>` first",
@@ -332,7 +375,9 @@ fn load_state(dir: &Path) -> L0Result<LoadedState> {
     let human_key = read_signing_key(&key_path(dir, "human"))?;
     let instance_key = read_signing_key(&key_path(dir, "instance"))?;
     let encryption_public = hex_decode(fs::read_to_string(encryption_public_path(dir))?.trim())?;
-    let encryption_private = hex_decode(fs::read_to_string(key_path(dir, "encryption"))?.trim())?;
+    let mut enc_priv_hex = fs::read_to_string(key_path(dir, "encryption"))?;
+    let encryption_private = PrivateKeyBytes(hex_decode(enc_priv_hex.trim())?);
+    enc_priv_hex.zeroize();
     Ok(LoadedState {
         config,
         principal,
@@ -518,8 +563,11 @@ pub fn init(
     })
 }
 
-fn validate_identifier(label: &str, value: &str) -> L0Result<()> {
+pub(crate) fn validate_identifier(label: &str, value: &str) -> L0Result<()> {
     let valid = !value.is_empty()
+        && value != "."
+        && value != ".."
+        && !value.contains("..")
         && value.len() <= 64
         && value
             .chars()
@@ -528,7 +576,7 @@ fn validate_identifier(label: &str, value: &str) -> L0Result<()> {
         Ok(())
     } else {
         Err(L0Error::State(format!(
-            "invalid {label} `{value}`: use 1-64 chars of [A-Za-z0-9._-]"
+            "invalid {label} `{value}`: use 1-64 chars of [A-Za-z0-9._-] without `..`"
         )))
     }
 }
@@ -555,7 +603,7 @@ fn a2a_crypto_base64(bytes: &[u8]) -> String {
     out
 }
 
-fn offset(now: &str, seconds: i64) -> L0Result<String> {
+pub(crate) fn offset(now: &str, seconds: i64) -> L0Result<String> {
     let parsed = OffsetDateTime::parse(now, &Rfc3339)
         .map_err(|_| L0Error::State(format!("invalid RFC3339 time `{now}`")))?;
     (parsed + Duration::seconds(seconds))
@@ -593,7 +641,7 @@ pub fn find(dir: &Path, format: L0CardFormat) -> L0Result<String> {
     Ok(serde_json::to_string_pretty(&value)?)
 }
 
-fn parse_action(operation: &str) -> L0Result<Action> {
+pub(crate) fn parse_action(operation: &str) -> L0Result<Action> {
     match operation {
         "resource.read" => Ok(Action::Read),
         "resource.prepare" => Ok(Action::Prepare),
@@ -670,19 +718,7 @@ pub fn call(
     let trace_id = format!("trace-l0-{unique}");
     let identity = state.identity();
     let endpoint = state.endpoint();
-    let constraints = NormalizedConstraints {
-        max_cost: DecimalString::new("10")
-            .map_err(|_| L0Error::State("failed to build default constraints".into()))?,
-        currency: None,
-        max_effect_count: 1,
-        rate_limit: RateLimit {
-            count: 100,
-            window_seconds: 60,
-        },
-        data_scope: card.resource.clone(),
-        regions: vec!["local".into()],
-        max_delegation_depth: 0,
-    };
+    let constraints = default_a_constraints(&card.resource)?;
     let digest_input = OperationDigestInput {
         digest_domain: DIGEST_DOMAIN.into(),
         normalization_version: "postgres-ledger/v1.0.0".into(),
@@ -781,26 +817,7 @@ pub fn call(
         parent_capability_id: None,
     };
 
-    let mut lease = InstanceLease {
-        record_type: "InstanceLease".into(),
-        instance_id: state.config.instance_id.clone(),
-        harness_id: state.config.harness_id.clone(),
-        device_public_key_hash: format!("sha256:{}", state.config.instance_id),
-        instance_public_key: public_key_bytes(
-            &state.config.instance_key_id,
-            state.instance_key.verifying_key().to_bytes(),
-        ),
-        issued_at: not_before.clone(),
-        expires_at: expires_at.clone(),
-        lease_epoch: 1,
-        harness_signature: empty_signature(&state.config.instance_key_id),
-    };
-    lease.harness_signature = sign_excluding(
-        &lease,
-        &["harness_signature"],
-        &state.instance_key,
-        &state.config.instance_key_id,
-    )?;
+    let lease = build_signed_lease(&state, &not_before, &expires_at)?;
 
     let message_id = format!("message-l0-{unique}");
     let mut envelope = Envelope {
@@ -871,7 +888,7 @@ pub fn call(
         LightweightExecution {
             wire: &wire,
             sender_verifying_key: &state.instance_key.verifying_key(),
-            recipient_private_key: &state.encryption_private,
+            recipient_private_key: state.encryption_private.as_slice(),
             keyring: &keyring,
             ownership: crate::OwnershipContext {
                 principal: &state.principal,
@@ -913,7 +930,10 @@ pub fn call(
     })
 }
 
-fn unique_suffix(now: &str) -> String {
+pub(crate) fn unique_suffix(now: &str) -> String {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|duration| duration.as_nanos())
@@ -922,10 +942,10 @@ fn unique_suffix(now: &str) -> String {
         .chars()
         .filter(|ch| ch.is_ascii_alphanumeric())
         .collect();
-    format!("{stamp}-{nanos:x}")
+    format!("{stamp}-{nanos:x}-{seq}")
 }
 
-fn append_line(path: &Path, bytes: &[u8]) -> L0Result<()> {
+pub(crate) fn append_line(path: &Path, bytes: &[u8]) -> L0Result<()> {
     use std::io::Write;
     let mut file = fs::OpenOptions::new()
         .create(true)
@@ -973,8 +993,52 @@ pub fn audit(dir: &Path, verify: bool) -> L0Result<(L0AuditSummary, Vec<AuditEve
     ))
 }
 
+pub(crate) fn default_a_constraints(resource: &str) -> L0Result<NormalizedConstraints> {
+    Ok(NormalizedConstraints {
+        max_cost: DecimalString::new("10")
+            .map_err(|_| L0Error::State("failed to build default constraints".into()))?,
+        currency: None,
+        max_effect_count: 1,
+        rate_limit: RateLimit {
+            count: 100,
+            window_seconds: 60,
+        },
+        data_scope: resource.to_string(),
+        regions: vec!["local".into()],
+        max_delegation_depth: 0,
+    })
+}
+
+pub(crate) fn build_signed_lease(
+    state: &LoadedState,
+    issued_at: &str,
+    expires_at: &str,
+) -> L0Result<InstanceLease> {
+    let mut lease = InstanceLease {
+        record_type: "InstanceLease".into(),
+        instance_id: state.config.instance_id.clone(),
+        harness_id: state.config.harness_id.clone(),
+        device_public_key_hash: format!("sha256:{}", state.config.instance_id),
+        instance_public_key: public_key_bytes(
+            &state.config.instance_key_id,
+            state.instance_key.verifying_key().to_bytes(),
+        ),
+        issued_at: issued_at.to_string(),
+        expires_at: expires_at.to_string(),
+        lease_epoch: 1,
+        harness_signature: empty_signature(&state.config.instance_key_id),
+    };
+    lease.harness_signature = sign_excluding(
+        &lease,
+        &["harness_signature"],
+        &state.instance_key,
+        &state.config.instance_key_id,
+    )?;
+    Ok(lease)
+}
+
 /// Initialize the audit chain state for a call, resuming from an existing log.
-fn audit_resume(dir: &Path) -> L0Result<Option<(String, u64)>> {
+pub(crate) fn audit_resume(dir: &Path) -> L0Result<Option<(String, u64)>> {
     let events = read_events(dir)?;
     let last = events.last().map(|event| {
         sha256_jcs(event)
@@ -984,5 +1048,34 @@ fn audit_resume(dir: &Path) -> L0Result<Option<(String, u64)>> {
     match last {
         Some(result) => Ok(Some(result?)),
         None => Ok(None),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn write_private_creates_0600_file_and_encryption_private_is_zeroize_on_drop() {
+        let dir = std::env::temp_dir().join(format!("a2a-l0-priv-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("secret.key");
+        write_private(&path, &[0xAB; 32]).unwrap();
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+
+        assert!(std::mem::needs_drop::<PrivateKeyBytes>());
+        let mut secret = PrivateKeyBytes(vec![0x5Au8; 32]);
+        assert_eq!(secret.as_slice(), &[0x5Au8; 32]);
+        secret.zeroize();
+        assert!(secret.as_slice().is_empty());
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

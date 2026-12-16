@@ -8,7 +8,8 @@ mod relay;
 
 pub use a2a_crypto::HPKE_INFO;
 pub use client::{
-    flush_outbox, flush_outbox_with_config, send_envelope, send_envelope_with_config, ClientConfig,
+    flush_outbox, flush_outbox_with_config, send_envelope, send_envelope_with_config,
+    serve_outbound_relay, validate_gateway_url, ClientConfig,
 };
 pub use codec::{
     decode_envelope, encode_envelope, open_envelope, seal_and_sign_envelope, VerifiedEnvelope,
@@ -16,4 +17,4 @@ pub use codec::{
 };
 pub use delivery::{DeliveryCache, DeliveryReceipt};
 pub use outbox::{EncryptedOutbox, PendingEnvelope, StoredEnvelope};
-pub use relay::{BlindRelay, RelayPacket};
+pub use relay::{bind_blind_relay, BlindRelay, BoundRelay, RelayPacket};

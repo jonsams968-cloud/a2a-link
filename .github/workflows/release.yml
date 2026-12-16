@@ -1,0 +1,176 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag name (must start with v, e.g. v0.2.1-m1)"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ inputs.tag || github.ref_name }}
+  cancel-in-progress: false
+
+jobs:
+  verify-spec:
+    name: Verify and package spec/v0.2.1
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Verify frozen v0.2.1 spec corpus
+        run: python3 spec/v0.2.1/a2a-v0.2-verify.py
+
+      - name: Resolve release tag
+        id: meta
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          TAG="${INPUT_TAG:-$REF_NAME}"
+          if [[ "$TAG" != v* ]]; then
+            echo "Release tag must start with 'v' (got '$TAG')" >&2
+            exit 1
+          fi
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+
+      - name: Package spec/v0.2.1
+        env:
+          TAG: ${{ steps.meta.outputs.tag }}
+        run: |
+          mkdir -p dist
+          tar -czf "dist/a2a-link-${TAG}-spec-v0.2.1.tar.gz" spec/v0.2.1
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-spec
+          path: dist/*.tar.gz
+          if-no-files-found: error
+
+  build:
+    name: Build (${{ matrix.artifact_arch }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-gnu
+            artifact_arch: linux-x86_64
+            cross: false
+          - target: aarch64-unknown-linux-gnu
+            artifact_arch: linux-aarch64
+            cross: true
+    env:
+      # Override `.cargo/config.toml` host Zig wrappers so cc-rs uses the
+      # runner's native compiler for host build scripts and the target C
+      # toolchain for target crates.
+      CARGO_BUILD_TARGET: ${{ matrix.target }}
+      CC: cc
+      CXX: c++
+      HOST_CC: cc
+      CC_x86_64_unknown_linux_gnu: cc
+      CXX_x86_64_unknown_linux_gnu: c++
+      HOST_CC_x86_64_unknown_linux_gnu: cc
+      CC_aarch64_unknown_linux_gnu: aarch64-linux-gnu-gcc
+      CXX_aarch64_unknown_linux_gnu: aarch64-linux-gnu-g++
+      HOST_CC_aarch64_unknown_linux_gnu: cc
+      CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: aarch64-linux-gnu-gcc
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install aarch64 cross-compiler
+        if: matrix.cross
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends gcc-aarch64-linux-gnu
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          prefix-key: release-${{ matrix.target }}
+
+      - name: Build release binaries
+        run: cargo build --release --locked --target "${{ matrix.target }}" -p a2a-node -p a2a-mcp
+
+      - name: Smoke check native release binaries
+        if: ${{ !matrix.cross }}
+        run: |
+          "target/${{ matrix.target }}/release/a2a-node" --version
+          "target/${{ matrix.target }}/release/a2a-node" --self-check
+          "target/${{ matrix.target }}/release/a2a-mcp" --version
+
+      - name: Package release archive
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+          REF_NAME: ${{ github.ref_name }}
+          TARGET: ${{ matrix.target }}
+          ARCH: ${{ matrix.artifact_arch }}
+        run: |
+          TAG="${INPUT_TAG:-$REF_NAME}"
+          if [[ "$TAG" != v* ]]; then
+            echo "Release tag must start with 'v' (got '$TAG')" >&2
+            exit 1
+          fi
+          STAGE="stage/a2a-link-${TAG}-${ARCH}"
+          mkdir -p "$STAGE" dist
+          cp "target/${TARGET}/release/a2a-node" "$STAGE/a2a-node"
+          cp "target/${TARGET}/release/a2a-mcp" "$STAGE/a2a-mcp"
+          cp README.md "$STAGE/README.md"
+          chmod 0755 "$STAGE/a2a-node" "$STAGE/a2a-mcp"
+          tar -C stage -czf "dist/a2a-link-${TAG}-${ARCH}.tar.gz" "a2a-link-${TAG}-${ARCH}"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ matrix.artifact_arch }}
+          path: dist/*.tar.gz
+          if-no-files-found: error
+
+  release:
+    name: Publish GitHub Release
+    needs: [verify-spec, build]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS.txt
+        run: |
+          cd dist
+          sha256sum ./*.tar.gz | sed 's|^\([0-9a-f]*\)  \./|\1  |' > SHA256SUMS.txt
+          sha256sum -c SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          INPUT_TAG: ${{ inputs.tag }}
+          REF_NAME: ${{ github.ref_name }}
+          TARGET_SHA: ${{ github.sha }}
+        run: |
+          TAG="${INPUT_TAG:-$REF_NAME}"
+          if [[ "$TAG" != v* ]]; then
+            echo "Release tag must start with 'v' (got '$TAG')" >&2
+            exit 1
+          fi
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist/* --clobber
+          else
+            gh release create "$TAG" dist/* \
+              --target "$TARGET_SHA" \
+              --title "A2A-Link $TAG" \
+              --generate-notes
+          fi
