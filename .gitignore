@@ -2,3 +2,5 @@
 /toolchain
 **/*.rs.bk
 .DS_Store
+node_modules/
+sdk/typescript/dist/

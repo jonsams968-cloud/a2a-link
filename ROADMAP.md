@@ -16,8 +16,8 @@ This document tracks the vertical-slice delivery plan for **A2A-Link** (Rust ref
 | **M1 W7** | PR #5 residual closure (cold-start recovery fallback, batch recovery sweep, reconciliation persistence, compose hardening), 82/82 conformance matrix, M1 chaos drills, GitHub Actions CI (six gates + PostgreSQL integration), README + onboarding/IR runbooks | **Merged on `main`** | PR #6 (`f850612`) |
 | **M1 W8 (L0)** | `CapabilityCard ↔ A2A Agent Card` discovery mapping, `a2a-node` L0 `init/find/call/audit` CLI, thin `a2a-mcp` stdio MCP server, README/ROADMAP updates | **Merged on `main`** | PR #7 (`814b5d6`) |
 | **M2-1** | L0/MCP security hardening (`OpenOptionsExt::mode(0o600)`, `ZeroizeOnDrop`, default-locked `a2a-mcp` `--state-dir`), cross-process `a2a-node` blind relay / outbound `serve` / `call --relay` + loopback E2E tests, GitHub Release pipeline | **Merged on `main`** | PR #8 (`df6f433`) |
-| **M2-2** | `BoundedPreAuthorization` (`V-06a`, closing conformance to 73/82) + revocation propagation SLO benchmarks, loopback IP-literal and relay live-provider hardening | **In Review** | PR #9 |
-| **M2-3** | Independent second-language SDK (TypeScript / Python) byte-identical on V-21a golden vector + cross-implementation interop with Rust `a2a-node` | **Planned** | PR #10 |
+| **M2-2** | `BoundedPreAuthorization` (`V-06a`, closing conformance to 73/82) + revocation propagation SLO benchmarks, loopback IP-literal and relay live-provider hardening | **Merged on `main`** | PR #9 (`33a2f97`) |
+| **M2-3** | Zero-runtime-dep TypeScript SDK (`sdk/typescript/`), byte-identical V-21a–h + RFC 9180 HPKE Base Mode + TS ↔ Rust `a2a-node` blind-relay interop + CI `sdk-interop` job | **In Review** | PR #10 |
 
 ---
 
@@ -106,8 +106,10 @@ This document tracks the vertical-slice delivery plan for **A2A-Link** (Rust ref
   - Transport P2 hardening: `--allow-insecure-loopback` accepts only loopback IP literals (`127.0.0.0/8`, `::1`), not `localhost`; relay rejects a second live provider registration for the same org.
   - M2-3 (PR #10) remains the next planned work item.
 - **M2-3 (PR #10 — Second-Language SDK & Cross-Implementation Interop)**:
-  - Independent TypeScript or Python SDK passing the frozen V-21a golden vector byte-for-byte (`1457 bytes`, `sha256:kh9KHMmTiPT-qRxxC9xdnfhdWbnjgJG2N-9hEpVXdPs`).
-  - Cross-implementation HPKE+AAD envelope and `TaskReceipt` interop against Rust `a2a-node`.
+  - Zero-runtime-dependency TypeScript SDK (`sdk/typescript/`) using only Node 22 built-in `node:crypto` + `WebSocket`.
+  - Strict recursive I-JSON parser, RFC 8785 JCS canonicalization, 16-field `OperationDigestInput` passing the frozen V-21a golden vector byte-for-byte (`1457 bytes`, `sha256:kh9KHMmTiPT-qRxxC9xdnfhdWbnjgJG2N-9hEpVXdPs`) and `V-21b`–`V-21h`.
+  - Ed25519 JCS signing/verification and RFC 9180 HPKE Base Mode (`DHKEM_X25519_HKDF_SHA256_HKDF_SHA256_CHACHA20_POLY1305`, `info="a2a-link/v0.2"`, AAD `a2a-hpke-aad/v0.2`) interoperating directly with Rust `a2a-crypto` / `a2a-transport`.
+  - Bidirectional `PeerBundle` exchange and real TS ↔ Rust `a2a-node` blind-relay E2E tests (positive A-class roundtrip, tampered AAD/signature rejection, and client + server B/C fail-closed enforcement), wired into `.github/workflows/ci.yml` (`sdk-interop`).
 
 ---
 

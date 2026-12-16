@@ -86,3 +86,41 @@ jobs:
 
       - name: Real PostgreSQL migration, idempotency and fencing
         run: cargo test -p a2a-adapter-postgres -- --nocapture
+
+  sdk-interop:
+    name: TypeScript SDK & Rust interop
+    runs-on: ubuntu-latest
+    env:
+      CARGO_BUILD_TARGET: x86_64-unknown-linux-gnu
+      CC: cc
+      CXX: c++
+      HOST_CC: cc
+      CC_x86_64_unknown_linux_gnu: cc
+      CXX_x86_64_unknown_linux_gnu: c++
+      HOST_CC_x86_64_unknown_linux_gnu: cc
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+          cache-dependency-path: sdk/typescript/package-lock.json
+
+      - name: Build Rust a2a-node
+        run: cargo build -p a2a-node
+
+      - name: Install TypeScript SDK devDependencies
+        working-directory: sdk/typescript
+        run: npm ci
+
+      - name: TypeScript typecheck
+        working-directory: sdk/typescript
+        run: npm run typecheck
+
+      - name: TypeScript V-21a-h unit tests and TS-to-Rust blind relay interop
+        working-directory: sdk/typescript
+        env:
+          A2A_NODE_BIN: ${{ github.workspace }}/target/x86_64-unknown-linux-gnu/debug/a2a-node
+        run: npm test
