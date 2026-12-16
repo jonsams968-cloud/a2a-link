@@ -1,0 +1,173 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://a2a-link.dev/spec/m2/bounded-preauth-v0.2.json",
+  "title": "A2A-Link M2 bounded pre-authorization extension (v0.2)",
+  "description": "M2 extension records for bounded pre-authorization. Frozen v0.2.1 base records remain unchanged.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["record_type", "spec_version"],
+  "properties": {
+    "record_type": {"enum": ["BoundedPreAuthorization", "PreAuthorizedTask", "PreAuthorizationAudit"]},
+    "spec_version": {"const": "a2a-m2/v0.2"}
+  },
+  "$defs": {
+    "decimal_string": {"type": "string", "pattern": "^-?(0|[1-9][0-9]*)(\\.[0-9]+)?$"},
+    "usage": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["cost", "effect_count", "affected_upper_bound"],
+      "properties": {
+        "cost": {"$ref": "#/$defs/decimal_string"},
+        "effect_count": {"type": "integer", "minimum": 0},
+        "affected_upper_bound": {"type": "integer", "minimum": 0}
+      }
+    },
+    "signature": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["key_id", "algorithm", "value"],
+      "properties": {
+        "key_id": {"type": "string", "minLength": 1},
+        "algorithm": {"const": "Ed25519"},
+        "value": {"type": ["string", "null"]}
+      }
+    },
+    "normalized_constraints": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["max_cost", "currency", "max_effect_count", "rate_limit", "data_scope", "regions", "max_delegation_depth"],
+      "properties": {
+        "max_cost": {"$ref": "#/$defs/decimal_string"},
+        "currency": {"type": ["string", "null"]},
+        "max_effect_count": {"type": "integer", "minimum": 0},
+        "rate_limit": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["count", "window_seconds"],
+          "properties": {
+            "count": {"type": "integer", "minimum": 0},
+            "window_seconds": {"type": "integer", "minimum": 0}
+          }
+        },
+        "data_scope": {"type": "string"},
+        "regions": {"type": "array", "items": {"type": "string"}},
+        "max_delegation_depth": {"type": "integer", "minimum": 0}
+      }
+    },
+    "revocation_epoch_pair": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["caller_org", "resource_org"],
+      "properties": {
+        "caller_org": {"$ref": "#/$defs/revocation_epoch"},
+        "resource_org": {"$ref": "#/$defs/revocation_epoch"}
+      }
+    },
+    "revocation_epoch": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["org_id", "epoch"],
+      "properties": {
+        "org_id": {"type": "string", "minLength": 1},
+        "epoch": {"type": "integer", "minimum": 1}
+      }
+    },
+    "identity_chain": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["org_id", "principal_id", "harness_id", "instance_id", "key_epoch"],
+      "properties": {
+        "org_id": {"type": "string", "minLength": 1},
+        "principal_id": {"type": "string", "minLength": 1},
+        "harness_id": {"type": "string", "minLength": 1},
+        "instance_id": {"type": "string", "minLength": 1},
+        "key_epoch": {"type": "integer", "minimum": 1}
+      }
+    },
+    "endpoint_ref": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["org_id", "harness_id", "instance_id"],
+      "properties": {
+        "org_id": {"type": "string", "minLength": 1},
+        "harness_id": {"type": "string", "minLength": 1},
+        "instance_id": {"type": "string", "minLength": 1}
+      }
+    },
+    "BoundedPreAuthorization": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["record_type", "spec_version", "preauth_id", "mandate_hash", "network_id", "constitution_hash", "issuer", "resource_org_id", "resource", "holder", "allowed_actions", "risk_ceiling", "risk_b_opt_in", "side_effect_ceiling", "per_task_caps", "aggregate_caps", "approval_threshold", "max_uses", "not_before", "expires_at", "issued_at", "approval_refs", "dual_control_group_id", "policy_hash", "revocation_epochs", "parent_capability_id", "delegation_depth", "nonce", "issuer_signature", "resource_org_signature"],
+      "properties": {
+        "record_type": {"const": "BoundedPreAuthorization"},
+        "spec_version": {"const": "a2a-m2/v0.2"},
+        "preauth_id": {"type": "string", "minLength": 1},
+        "mandate_hash": {"type": "string", "pattern": "^sha256:[0-9a-f]{64}$"},
+        "network_id": {"type": "string", "minLength": 1},
+        "constitution_hash": {"type": "string", "minLength": 1},
+        "issuer": {"$ref": "#/$defs/endpoint_ref"},
+        "resource_org_id": {"type": "string", "minLength": 1},
+        "resource": {"type": "string", "minLength": 1},
+        "holder": {"$ref": "#/$defs/identity_chain"},
+        "allowed_actions": {"type": "array", "minItems": 1, "items": {"enum": ["read", "prepare", "commit", "compensate"]}},
+        "risk_ceiling": {"enum": ["A", "B"]},
+        "risk_b_opt_in": {"type": "boolean"},
+        "side_effect_ceiling": {"enum": ["none", "reversible", "compensatable"]},
+        "per_task_caps": {"$ref": "#/$defs/normalized_constraints"},
+        "aggregate_caps": {"$ref": "#/$defs/usage"},
+        "approval_threshold": {"$ref": "#/$defs/usage"},
+        "max_uses": {"type": "integer", "minimum": 1},
+        "not_before": {"type": "string"},
+        "expires_at": {"type": "string"},
+        "issued_at": {"type": "string"},
+        "approval_refs": {"type": "array", "minItems": 2, "uniqueItems": true, "items": {"type": "string", "minLength": 1}},
+        "dual_control_group_id": {"type": "string", "minLength": 1},
+        "policy_hash": {"type": "string", "minLength": 1},
+        "revocation_epochs": {"$ref": "#/$defs/revocation_epoch_pair"},
+        "parent_capability_id": {"type": ["string", "null"]},
+        "delegation_depth": {"type": "integer", "minimum": 0, "maximum": 2},
+        "nonce": {"type": "string", "minLength": 1},
+        "issuer_signature": {"$ref": "#/$defs/signature"},
+        "resource_org_signature": {"$ref": "#/$defs/signature"}
+      }
+    },
+    "PreAuthorizedTask": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["record_type", "spec_version", "preauth_id", "mandate_hash", "operation_digest", "use_sequence", "usage_before", "requested_delta", "approval_threshold"],
+      "properties": {
+        "record_type": {"const": "PreAuthorizedTask"},
+        "spec_version": {"const": "a2a-m2/v0.2"},
+        "preauth_id": {"type": "string", "minLength": 1},
+        "mandate_hash": {"type": "string", "pattern": "^sha256:[0-9a-f]{64}$"},
+        "operation_digest": {"type": "string", "minLength": 1},
+        "use_sequence": {"type": "integer", "minimum": 1},
+        "usage_before": {"$ref": "#/$defs/usage"},
+        "requested_delta": {"$ref": "#/$defs/usage"},
+        "approval_threshold": {"$ref": "#/$defs/usage"}
+      }
+    },
+    "PreAuthorizationAudit": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["record_type", "spec_version", "preauth_id", "mandate_hash", "operation_digest", "use_sequence", "decision", "audit_event", "reason_codes", "usage_before", "requested_delta", "usage_after", "approval_threshold", "aggregate_caps", "decided_at"],
+      "properties": {
+        "record_type": {"const": "PreAuthorizationAudit"},
+        "spec_version": {"const": "a2a-m2/v0.2"},
+        "preauth_id": {"type": "string", "minLength": 1},
+        "mandate_hash": {"type": "string", "pattern": "^sha256:[0-9a-f]{64}$"},
+        "operation_digest": {"type": "string", "minLength": 1},
+        "use_sequence": {"type": "integer", "minimum": 1},
+        "decision": {"enum": ["allow", "require_approval", "deny"]},
+        "audit_event": {"enum": ["policy.aggregate_impact", "policy.bounded_preauth_used"]},
+        "reason_codes": {"type": "array", "items": {"type": "string"}},
+        "usage_before": {"$ref": "#/$defs/usage"},
+        "requested_delta": {"$ref": "#/$defs/usage"},
+        "usage_after": {"$ref": "#/$defs/usage"},
+        "approval_threshold": {"$ref": "#/$defs/usage"},
+        "aggregate_caps": {"$ref": "#/$defs/usage"},
+        "decided_at": {"type": "string"}
+      }
+    }
+  }
+}

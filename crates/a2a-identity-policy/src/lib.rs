@@ -8,7 +8,11 @@ mod support;
 use a2a_protocol::{RiskClass, SideEffect};
 pub use capability::*;
 pub use identity::*;
-pub use policy::{evaluate_policy, PolicyEvaluation};
+pub use policy::{
+    evaluate_policy, evaluate_policy_with_preauth, validate_bounded_preauth,
+    BoundedPreAuthValidation, PolicyEvaluation, PreAuthorizationContext,
+    PreAuthorizedPolicyOutcome,
+};
 pub use support::{
     public_key_bytes, signature_value, verify_record, verifying_key, verifying_key_from_bytes,
     Keyring,

@@ -2,8 +2,9 @@ use a2a_adapter::{effect_after_commit_failure, DangerousAdapter, EffectQuery};
 use a2a_crypto::{sha256_jcs, sign_jcs};
 use a2a_identity_policy::{signature_value, verify_record, verify_revocation_proof, Keyring};
 use a2a_protocol::{
-    CapabilityGrant, CounterSignature, DispatchState, EffectSnapshot, EffectState, ErrorCode,
-    ReconciliationState, RevocationProof, RevocationSubjectType, SubjectStatus, TaskReceipt,
+    BoundedPreAuthorization, CapabilityGrant, CounterSignature, DispatchState, EffectSnapshot,
+    EffectState, ErrorCode, ReconciliationState, RevocationProof, RevocationSubjectType,
+    SubjectStatus, TaskReceipt,
 };
 use async_trait::async_trait;
 use ed25519_dalek::{SigningKey, VerifyingKey};
@@ -86,6 +87,59 @@ impl PrecommitRevocationGuard {
             }
         }
         self.consumed_challenges.insert(expected_challenge.into());
+        Ok(())
+    }
+
+    /// Pre-commit revocation gate for a bounded pre-authorization task.
+    ///
+    /// It first runs the exact same dual-org + capability queries as
+    /// [`Self::authorize`], then resolves the mandate itself as a capability
+    /// subject scoped to the resource org. A revoked or epoch-stale mandate
+    /// fails closed before any policy allowance can be produced.
+    pub async fn authorize_preauthorized<O: OnlineRevocationOracle>(
+        &mut self,
+        grant: &CapabilityGrant,
+        mandate: &BoundedPreAuthorization,
+        oracle: &O,
+        expected_challenge: &str,
+        now: &str,
+        keyring: &Keyring,
+    ) -> Result<(), ErrorCode> {
+        self.authorize(grant, oracle, expected_challenge, now, keyring)
+            .await?;
+        if mandate.network_id != grant.network_id
+            || mandate.revocation_epochs != grant.revocation_epochs
+        {
+            return Err(ErrorCode::IdRevocationStateStale);
+        }
+        let mandate_challenge = format!("{expected_challenge}:preauth");
+        let proof = oracle
+            .query_revocation_proof(
+                &mandate.resource_org_id,
+                &mandate.preauth_id,
+                RevocationSubjectType::Capability,
+                &mandate_challenge,
+            )
+            .await?;
+        verify_revocation_proof(
+            &proof,
+            &mandate.network_id,
+            now,
+            &mandate_challenge,
+            &mandate.preauth_id,
+            RevocationSubjectType::Capability,
+            keyring,
+        )?;
+        if proof.issuer_org_id != mandate.resource_org_id
+            || proof.revocation_epoch != mandate.revocation_epochs.resource_org.epoch
+            || proof.status != SubjectStatus::Active
+        {
+            return Err(if proof.status == SubjectStatus::Active {
+                ErrorCode::CapRevocationEpochStale
+            } else {
+                ErrorCode::CapRevoked
+            });
+        }
         Ok(())
     }
 }
