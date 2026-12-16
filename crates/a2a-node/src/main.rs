@@ -3,11 +3,21 @@
 mod selfcheck;
 
 use a2a_protocol::SPEC_PACKAGE_VERSION;
-use a2a_runtime::{audit, call, default_state_dir, find, init, L0CardFormat, L0Error};
+use a2a_runtime::{
+    audit, call, complete_remote_call, default_state_dir, export_peer, find_with_peers,
+    import_peer, init, prepare_remote_call, L0CardFormat, L0Error, NodeServer, PeerBundle,
+};
+use a2a_transport::{
+    bind_blind_relay, send_envelope_with_config, serve_outbound_relay, validate_gateway_url,
+    ClientConfig,
+};
 use serde_json::json;
 use std::collections::BTreeMap;
+use std::fs;
+use std::io::Write;
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::sync::{Arc, Mutex};
 use time::{format_description::well_known::Rfc3339, OffsetDateTime};
 
 type Options = BTreeMap<String, String>;
@@ -20,11 +30,16 @@ USAGE:
   a2a-node --self-check
   a2a-node --version
   a2a-node [--state-dir <path>] init --org <org> --principal <principal> --harness <harness>
-  a2a-node [--state-dir <path>] find [--format json|a2a-agent-card]
-  a2a-node [--state-dir <path>] call --capability <id> --operation <op> --resource <uri> [--params <json>]
+  a2a-node [--state-dir <path>] find [--format json|a2a-agent-card] [--peers]
+  a2a-node [--state-dir <path>] call --capability <id> --operation <op> --resource <uri> [--params <json>] [--relay <url>] [--peer <org>] [--allow-insecure-loopback]
   a2a-node [--state-dir <path>] audit [--verify]
+  a2a-node [--state-dir <path>] peer export [--out <path>]
+  a2a-node [--state-dir <path>] peer import --file <path>
+  a2a-node relay [--listen <addr>]
+  a2a-node [--state-dir <path>] serve --relay <url> [--allow-insecure-loopback] [--once]
 
 Default state directory: $A2A_STATE_DIR or ~/.a2a-link (private keys are 0600).
+Relay transport requires wss:// unless --allow-insecure-loopback is passed for ws://127.0.0.1 / localhost.
 L0 only executes A-class resource.read; B/C operations must use the L1 path.
 ";
 
@@ -90,7 +105,7 @@ fn run() -> Result<(), (u8, String)> {
                 print!("{HELP}");
                 return Ok(());
             }
-            "init" | "find" | "call" | "audit" => break,
+            "init" | "find" | "call" | "audit" | "peer" | "relay" | "serve" => break,
             other => {
                 return Err((
                     2,
@@ -104,7 +119,7 @@ fn run() -> Result<(), (u8, String)> {
     }
     let subcommand = args[index].as_str();
     let (options, positionals) = parse_options(&args[index + 1..])?;
-    if !positionals.is_empty() {
+    if subcommand != "peer" && !positionals.is_empty() {
         return Err((2, format!("unexpected argument `{}`", positionals[0])));
     }
     let now = OffsetDateTime::now_utc()
@@ -141,7 +156,11 @@ fn run() -> Result<(), (u8, String)> {
                     ))
                 }
             };
-            println!("{}", find(&state_dir, format).map_err(to_exit)?);
+            let include_peers = options.contains_key("peers");
+            println!(
+                "{}",
+                find_with_peers(&state_dir, format, include_peers).map_err(to_exit)?
+            );
         }
         "call" => {
             let capability = required(&options, "capability")?;
@@ -151,20 +170,58 @@ fn run() -> Result<(), (u8, String)> {
                 .unwrap_or("resource.read");
             let resource = required(&options, "resource")?;
             let params = options.get("params").map(String::as_str).unwrap_or("{}");
-            let summary =
-                call(&state_dir, capability, operation, resource, params, &now).map_err(to_exit)?;
-            println!(
-                "{}",
-                serde_json::to_string_pretty(&json!({
-                    "capability": summary.capability_id,
-                    "operation": summary.operation,
-                    "resource": summary.resource,
-                    "task_id": summary.task_id,
-                    "receipt": summary.receipt,
-                    "result": summary.result,
-                }))
-                .map_err(|error| (1, error.to_string()))?
-            );
+            if let Some(relay_url) = options.get("relay").map(String::as_str) {
+                let config = ClientConfig {
+                    allow_insecure_loopback: options.contains_key("allow-insecure-loopback"),
+                };
+                validate_gateway_url(relay_url, config).map_err(|error| (2, error.to_string()))?;
+                let peer_org = options.get("peer").map(String::as_str);
+                let prepared = prepare_remote_call(
+                    &state_dir, peer_org, capability, operation, resource, params, &now,
+                )
+                .map_err(to_exit)?;
+                let response_wire = futures_block(send_envelope_with_config(
+                    relay_url,
+                    prepared.envelope_wire.clone(),
+                    config,
+                ))
+                .map_err(|error| (1, format!("relay transport error: {error}")))?;
+                let reply_now = OffsetDateTime::now_utc()
+                    .format(&Rfc3339)
+                    .map_err(|_| (1, "failed to read clock".to_string()))?;
+                let summary =
+                    complete_remote_call(&state_dir, &prepared, &response_wire, &reply_now)
+                        .map_err(to_exit)?;
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&json!({
+                        "relay": relay_url,
+                        "peer_org_id": prepared.peer_org_id,
+                        "capability": summary.capability_id,
+                        "operation": summary.operation,
+                        "resource": summary.resource,
+                        "task_id": summary.task_id,
+                        "receipt": summary.receipt,
+                        "result": summary.result,
+                    }))
+                    .map_err(|error| (1, error.to_string()))?
+                );
+            } else {
+                let summary = call(&state_dir, capability, operation, resource, params, &now)
+                    .map_err(to_exit)?;
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&json!({
+                        "capability": summary.capability_id,
+                        "operation": summary.operation,
+                        "resource": summary.resource,
+                        "task_id": summary.task_id,
+                        "receipt": summary.receipt,
+                        "result": summary.result,
+                    }))
+                    .map_err(|error| (1, error.to_string()))?
+                );
+            }
         }
         "audit" => {
             let verify = options.contains_key("verify");
@@ -179,6 +236,133 @@ fn run() -> Result<(), (u8, String)> {
                 }))
                 .map_err(|error| (1, error.to_string()))?
             );
+        }
+        "peer" => {
+            if positionals.len() != 1 {
+                return Err((2, "usage: peer <export|import> ...".into()));
+            }
+            match positionals[0].as_str() {
+                "export" => {
+                    let bundle = export_peer(&state_dir, &now).map_err(to_exit)?;
+                    let rendered = serde_json::to_string_pretty(&bundle)
+                        .map_err(|error| (1, error.to_string()))?;
+                    if let Some(out_path) = options.get("out") {
+                        let path = PathBuf::from(out_path);
+                        if let Some(parent) = path.parent() {
+                            if !parent.as_os_str().is_empty() {
+                                fs::create_dir_all(parent)
+                                    .map_err(|error| (1, error.to_string()))?;
+                            }
+                        }
+                        fs::write(&path, format!("{rendered}\n"))
+                            .map_err(|error| (1, error.to_string()))?;
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(&json!({
+                                "org_id": bundle.org_id,
+                                "out": path,
+                                "cards": bundle.cards.len(),
+                            }))
+                            .map_err(|error| (1, error.to_string()))?
+                        );
+                    } else {
+                        println!("{rendered}");
+                    }
+                }
+                "import" => {
+                    let file_path = required(&options, "file")?;
+                    let raw = fs::read_to_string(file_path)
+                        .map_err(|error| (1, format!("failed to read {file_path}: {error}")))?;
+                    let bundle: PeerBundle = serde_json::from_str(&raw)
+                        .map_err(|error| (1, format!("invalid peer bundle JSON: {error}")))?;
+                    let saved = import_peer(&state_dir, &bundle).map_err(to_exit)?;
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&json!({
+                            "imported_org": bundle.org_id,
+                            "path": saved,
+                            "cards": bundle.cards.len(),
+                        }))
+                        .map_err(|error| (1, error.to_string()))?
+                    );
+                }
+                other => {
+                    return Err((
+                        2,
+                        format!("unknown peer subcommand `{other}`; expected export or import"),
+                    ))
+                }
+            }
+        }
+        "relay" => {
+            let listen = options
+                .get("listen")
+                .map(String::as_str)
+                .unwrap_or("127.0.0.1:9000");
+            futures_block_multi(async move {
+                let bound = bind_blind_relay(listen)
+                    .await
+                    .map_err(|error| (1, format!("failed to bind relay on {listen}: {error}")))?;
+                let addr = bound.local_addr();
+                println!(
+                    "{}",
+                    json!({
+                        "status": "listening",
+                        "listen": addr.to_string(),
+                        "ws_url": format!("ws://{addr}"),
+                    })
+                );
+                let _ = std::io::stdout().flush();
+                bound
+                    .run()
+                    .await
+                    .map_err(|error| (1, format!("relay failed: {error}")))
+            })?;
+        }
+        "serve" => {
+            let relay_url = required(&options, "relay")?.to_string();
+            let config = ClientConfig {
+                allow_insecure_loopback: options.contains_key("allow-insecure-loopback"),
+            };
+            validate_gateway_url(&relay_url, config).map_err(|error| (2, error.to_string()))?;
+            let max_requests = options.contains_key("once").then_some(1);
+            let server = NodeServer::load(&state_dir).map_err(to_exit)?;
+            let org_id = server.org_id().to_string();
+            let shared = Arc::new(Mutex::new(server));
+
+            futures_block_multi(async move {
+                let ready_org = org_id.clone();
+                let ready_relay = relay_url.clone();
+                serve_outbound_relay(
+                    &relay_url,
+                    &org_id,
+                    config,
+                    max_requests,
+                    move || {
+                        println!(
+                            "{}",
+                            json!({
+                                "status": "connected",
+                                "org_id": ready_org,
+                                "relay": ready_relay,
+                            })
+                        );
+                        let _ = std::io::stdout().flush();
+                    },
+                    move |wire| {
+                        let shared = Arc::clone(&shared);
+                        async move {
+                            let req_now = OffsetDateTime::now_utc()
+                                .format(&Rfc3339)
+                                .unwrap_or_else(|_| "1970-01-01T00:00:00Z".into());
+                            let mut guard = shared.lock().expect("node server lock");
+                            guard.handle_wire(&wire, &req_now)
+                        }
+                    },
+                )
+                .await
+                .map_err(|error| (1, format!("serve relay error: {error}")))
+            })?;
         }
         _ => unreachable!(),
     }
@@ -205,8 +389,11 @@ fn parse_options(args: &[String]) -> Result<ParsedOptions, (u8, String)> {
                 index += 1;
                 continue;
             }
-            if flag == "verify" {
-                options.insert("verify".into(), "true".into());
+            if matches!(
+                flag,
+                "verify" | "allow-insecure-loopback" | "once" | "peers"
+            ) {
+                options.insert(flag.into(), "true".into());
                 index += 1;
                 continue;
             }
@@ -234,6 +421,14 @@ fn to_exit(error: L0Error) -> (u8, String) {
 
 fn futures_block<F: std::future::Future>(future: F) -> F::Output {
     tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("runtime")
+        .block_on(future)
+}
+
+fn futures_block_multi<F: std::future::Future>(future: F) -> F::Output {
+    tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
         .expect("runtime")

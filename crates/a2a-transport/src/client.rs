@@ -1,6 +1,7 @@
 use crate::outbox::EncryptedOutbox;
 use futures_util::{SinkExt, StreamExt};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
+use std::future::Future;
 use std::io;
 use std::net::IpAddr;
 use tokio_tungstenite::tungstenite::Message;
@@ -77,7 +78,121 @@ pub async fn flush_outbox_with_config(
     Ok(delivered)
 }
 
-fn validate_gateway_url(value: &str, config: ClientConfig) -> io::Result<()> {
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct RegisterMessage {
+    #[serde(rename = "type")]
+    pub kind: String,
+    pub org_id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct RegisteredMessage {
+    #[serde(rename = "type")]
+    pub kind: String,
+    pub org_id: String,
+}
+
+/// Connect outbound to a blind relay, register `org_id`, and serve forwarded
+/// encrypted envelope frames until `max_requests` are processed or the socket
+/// closes.
+pub async fn serve_outbound_relay<R, F, Fut>(
+    url: &str,
+    org_id: &str,
+    config: ClientConfig,
+    max_requests: Option<usize>,
+    on_ready: R,
+    mut handler: F,
+) -> io::Result<()>
+where
+    R: FnOnce(),
+    F: FnMut(Vec<u8>) -> Fut,
+    Fut: Future<Output = Vec<u8>>,
+{
+    validate_gateway_url(url, config)?;
+    if org_id.trim().is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "org_id must not be empty",
+        ));
+    }
+    let (mut socket, _) = tokio_tungstenite::connect_async(url)
+        .await
+        .map_err(io::Error::other)?;
+    let register = serde_json::to_string(&RegisterMessage {
+        kind: "register".into(),
+        org_id: org_id.to_string(),
+    })
+    .map_err(io::Error::other)?;
+    socket
+        .send(Message::Text(register.into()))
+        .await
+        .map_err(io::Error::other)?;
+    let ack = socket
+        .next()
+        .await
+        .ok_or_else(|| io::Error::new(io::ErrorKind::UnexpectedEof, "relay closed before ack"))?
+        .map_err(io::Error::other)?;
+    match ack {
+        Message::Text(text) => {
+            let parsed: RegisteredMessage =
+                serde_json::from_str(&text).map_err(io::Error::other)?;
+            if parsed.kind != "registered" || parsed.org_id != org_id {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "unexpected relay registration ack",
+                ));
+            }
+        }
+        _ => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "relay returned non-text registration ack",
+            ));
+        }
+    }
+    on_ready();
+
+    let mut handled = 0usize;
+    while let Some(frame) = socket.next().await {
+        let message = frame.map_err(io::Error::other)?;
+        match message {
+            Message::Binary(bytes) => {
+                if bytes.len() < 8 {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "relay frame missing request correlation prefix",
+                    ));
+                }
+                let request_id = &bytes[..8];
+                let wire = bytes[8..].to_vec();
+                let response = handler(wire).await;
+                let mut reply = Vec::with_capacity(8 + response.len());
+                reply.extend_from_slice(request_id);
+                reply.extend_from_slice(&response);
+                socket
+                    .send(Message::Binary(reply.into()))
+                    .await
+                    .map_err(io::Error::other)?;
+                handled += 1;
+                if max_requests.is_some_and(|limit| handled >= limit) {
+                    break;
+                }
+            }
+            Message::Ping(payload) => {
+                socket
+                    .send(Message::Pong(payload))
+                    .await
+                    .map_err(io::Error::other)?;
+            }
+            Message::Close(_) => break,
+            Message::Pong(_) | Message::Text(_) | Message::Frame(_) => {}
+        }
+    }
+    let _ = socket.close(None).await;
+    Ok(())
+}
+
+pub fn validate_gateway_url(value: &str, config: ClientConfig) -> io::Result<()> {
     let url =
         Url::parse(value).map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
     if url.scheme() == "wss" {
