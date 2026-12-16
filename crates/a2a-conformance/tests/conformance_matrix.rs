@@ -82,7 +82,7 @@ const MATRIX: &[(&str, Coverage)] = &[
     ),
     (
         "V-06a",
-        Coverage::Deferred("M2-bounded-preauthorization: aggregate impact require_approval flow"),
+        Coverage::Test("v06a_preauth_split_accumulates_into_require_approval"),
     ),
     (
         "V-06b",
@@ -461,6 +461,6 @@ fn conformance_matrix_covers_all_82_frozen_vectors() {
         }
     }
     assert_eq!(covered + deferred, 82);
-    assert_eq!(deferred, 10, "expected 10 frozen M2/M3 deferrals");
-    assert_eq!(covered, 72, "expected 72 vectors covered by live tests");
+    assert_eq!(deferred, 9, "expected 9 frozen M2/M3 deferrals");
+    assert_eq!(covered, 73, "expected 73 vectors covered by live tests");
 }

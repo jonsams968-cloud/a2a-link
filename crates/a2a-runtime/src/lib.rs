@@ -12,7 +12,9 @@ pub use recovery::{
     PrecommitRevocationGuard, ReconciliationError, ReconciliationOutcome, RecoveryOutcome,
 };
 
-pub use dangerous::{CompensationExecution, DangerousExecution, DangerousRuntime};
+pub use dangerous::{
+    CompensationExecution, DangerousExecution, DangerousRuntime, PreAuthorizedExecution,
+};
 
 pub use l0::{
     audit, call, default_state_dir, find, init, L0AuditSummary, L0CallSummary, L0CardFormat,

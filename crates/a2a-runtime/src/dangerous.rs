@@ -7,10 +7,14 @@ use a2a_adapter::{
     PrepareRequest,
 };
 use a2a_crypto::{sha256_jcs, sign_jcs};
-use a2a_identity_policy::{evaluate_policy, signature_value, Keyring, PolicyEvaluation};
+use a2a_identity_policy::{
+    evaluate_policy, evaluate_policy_with_preauth, signature_value, Keyring, PolicyEvaluation,
+    PreAuthorizationContext,
+};
 use a2a_protocol::{
-    ApprovalRecord, CapabilityGrant, DecimalString, DecisionRequest, EffectSnapshot, EffectState,
-    ErrorCode, IdentityChain, OperationDigestInput, ReconciliationState, TaskReceipt, TaskState,
+    ApprovalRecord, BoundedPreAuthorization, CapabilityGrant, DecimalString, DecisionKind,
+    DecisionRequest, EffectSnapshot, EffectState, ErrorCode, IdentityChain, OperationDigestInput,
+    PreAuthorizationAudit, PreAuthorizedTask, ReconciliationState, TaskReceipt, TaskState, Usage,
 };
 use ed25519_dalek::SigningKey;
 use serde_json::Value;
@@ -64,6 +68,18 @@ struct CachedReceipt {
     receipt: TaskReceipt,
 }
 
+pub struct PreAuthorizedExecution<'a> {
+    pub execution: DangerousExecution<'a>,
+    pub mandate: &'a BoundedPreAuthorization,
+    pub task: &'a PreAuthorizedTask,
+}
+
+#[derive(Debug, Clone)]
+struct PreAuthTraceState {
+    sequence: u64,
+    usage_after: Usage,
+}
+
 pub struct DangerousRuntime<A> {
     adapter: A,
     receipts: BTreeMap<String, CachedReceipt>,
@@ -72,6 +88,8 @@ pub struct DangerousRuntime<A> {
     last_receipt_by_task: BTreeMap<String, TaskReceipt>,
     effects: BTreeMap<String, EffectSnapshot>,
     reconciliation_states: BTreeMap<String, ReconciliationState>,
+    preauth_audits: Vec<PreAuthorizationAudit>,
+    preauth_traces: BTreeMap<String, PreAuthTraceState>,
 }
 
 impl<A: DangerousAdapter> DangerousRuntime<A> {
@@ -84,7 +102,13 @@ impl<A: DangerousAdapter> DangerousRuntime<A> {
             last_receipt_by_task: BTreeMap::new(),
             effects: BTreeMap::new(),
             reconciliation_states: BTreeMap::new(),
+            preauth_audits: Vec::new(),
+            preauth_traces: BTreeMap::new(),
         }
+    }
+
+    pub fn preauth_audits(&self) -> &[PreAuthorizationAudit] {
+        &self.preauth_audits
     }
 
     pub fn adapter(&self) -> &A {
@@ -131,19 +155,78 @@ impl<A: DangerousAdapter> DangerousRuntime<A> {
         revocation: &mut PrecommitRevocationGuard,
         oracle: &O,
     ) -> Result<TaskReceipt, ErrorCode> {
-        if self.receipts.contains_key(execution.effect_idempotency_key) {
-            return self.execute_authorized(execution).await;
+        self.execute_gated(execution, None, revocation, oracle)
+            .await
+    }
+
+    /// Execute a bounded pre-authorized task.
+    ///
+    /// This never bypasses the online revocation gate: it shares
+    /// [`Self::execute_gated`] with [`Self::execute_with_revocation`], adds
+    /// the mandate revocation query, and then runs `validate_bounded_preauth`
+    /// inside policy evaluation. Risk-B opt-in additionally requires a native
+    /// conditional-write fence and authoritative query support from the
+    /// configured adapter.
+    pub async fn execute_preauthorized<O: OnlineRevocationOracle>(
+        &mut self,
+        execution: PreAuthorizedExecution<'_>,
+        revocation: &mut PrecommitRevocationGuard,
+        oracle: &O,
+    ) -> Result<TaskReceipt, ErrorCode> {
+        let context = PreAuthorizationContext {
+            mandate: execution.mandate,
+            task: execution.task,
+        };
+        if context.mandate.risk_ceiling == a2a_protocol::RiskClass::B
+            || context.mandate.risk_b_opt_in
+        {
+            let capabilities = self.adapter.capabilities();
+            if capabilities.fence_mode != a2a_adapter::FenceMode::NativeConditionalWrite
+                || !capabilities.supports_authoritative_query
+            {
+                return Err(ErrorCode::PolicyRiskEscalationDenied);
+            }
         }
-        revocation
-            .authorize(
-                execution.grant,
-                oracle,
-                execution.expected_revocation_challenge,
-                execution.now,
-                execution.keyring,
-            )
-            .await?;
-        self.execute_authorized(execution).await
+        self.execute_gated(execution.execution, Some(context), revocation, oracle)
+            .await
+    }
+
+    async fn execute_gated<O: OnlineRevocationOracle>(
+        &mut self,
+        execution: DangerousExecution<'_>,
+        preauth: Option<PreAuthorizationContext<'_>>,
+        revocation: &mut PrecommitRevocationGuard,
+        oracle: &O,
+    ) -> Result<TaskReceipt, ErrorCode> {
+        if self.receipts.contains_key(execution.effect_idempotency_key) {
+            return self.execute_authorized(execution, preauth).await;
+        }
+        match preauth {
+            Some(context) => {
+                revocation
+                    .authorize_preauthorized(
+                        execution.grant,
+                        context.mandate,
+                        oracle,
+                        execution.expected_revocation_challenge,
+                        execution.now,
+                        execution.keyring,
+                    )
+                    .await?;
+            }
+            None => {
+                revocation
+                    .authorize(
+                        execution.grant,
+                        oracle,
+                        execution.expected_revocation_challenge,
+                        execution.now,
+                        execution.keyring,
+                    )
+                    .await?;
+            }
+        }
+        self.execute_authorized(execution, preauth).await
     }
 
     /// Recover a single effect by idempotency key.
@@ -263,6 +346,7 @@ impl<A: DangerousAdapter> DangerousRuntime<A> {
     async fn execute_authorized(
         &mut self,
         execution: DangerousExecution<'_>,
+        preauth: Option<PreAuthorizationContext<'_>>,
     ) -> Result<TaskReceipt, ErrorCode> {
         let request_hash = dangerous_request_hash(&execution)?;
         if let Some(cached) = self.receipts.get(execution.effect_idempotency_key) {
@@ -283,21 +367,77 @@ impl<A: DangerousAdapter> DangerousRuntime<A> {
         ensure_automatic_commit_supported(self.adapter.capabilities())
             .map_err(|error| error.code)?;
         validate_execution_amount(&execution)?;
-        evaluate_policy(
-            PolicyEvaluation {
-                request: execution.request,
-                digest_input: execution.digest_input,
-                grant: execution.grant,
-                approvals: execution.approvals,
-                expected_revocation_challenge: execution.expected_revocation_challenge,
-                resource_policy_hash: execution.resource_policy_hash.into(),
-                decided_at: execution.now.into(),
-            },
-            execution.now,
-            execution.keyring,
-            execution.resource_signing_key,
-            execution.resource_key_id,
-        )?;
+        let evaluation = PolicyEvaluation {
+            request: execution.request,
+            digest_input: execution.digest_input,
+            grant: execution.grant,
+            approvals: execution.approvals,
+            expected_revocation_challenge: execution.expected_revocation_challenge,
+            resource_policy_hash: execution.resource_policy_hash.into(),
+            decided_at: execution.now.into(),
+        };
+        let audit = match preauth {
+            Some(context) => {
+                let outcome = evaluate_policy_with_preauth(
+                    evaluation,
+                    context,
+                    execution.now,
+                    execution.keyring,
+                    execution.resource_signing_key,
+                    execution.resource_key_id,
+                )?;
+                if outcome.decision.decision != DecisionKind::Allow {
+                    self.preauth_audits.push(outcome.audit);
+                    return Err(ErrorCode::ApprovalRequired);
+                }
+                Some(outcome.audit)
+            }
+            None => {
+                evaluate_policy(
+                    evaluation,
+                    execution.now,
+                    execution.keyring,
+                    execution.resource_signing_key,
+                    execution.resource_key_id,
+                )?;
+                None
+            }
+        };
+        if let (Some(context), Some(_)) = (preauth, audit.as_ref()) {
+            let Some(previous) = self.preauth_traces.get(&execution.request.trace_id) else {
+                let zero_cost = DecimalString::new("0").map_err(|_| ErrorCode::PolicyDenied)?;
+                if context.task.use_sequence != 1
+                    || context.task.usage_before.cost != zero_cost
+                    || context.task.usage_before.effect_count != 0
+                    || context.task.usage_before.affected_upper_bound != 0
+                {
+                    return Err(ErrorCode::PolicyTraceCheckpointStale);
+                }
+                return self
+                    .prepare_and_commit(execution, request_hash, Some(context), audit)
+                    .await;
+            };
+            let expected_sequence = previous
+                .sequence
+                .checked_add(1)
+                .ok_or(ErrorCode::PolicyTraceCheckpointStale)?;
+            if context.task.use_sequence != expected_sequence
+                || context.task.usage_before != previous.usage_after
+            {
+                return Err(ErrorCode::PolicyTraceCheckpointStale);
+            }
+        }
+        self.prepare_and_commit(execution, request_hash, preauth, audit)
+            .await
+    }
+
+    async fn prepare_and_commit(
+        &mut self,
+        execution: DangerousExecution<'_>,
+        request_hash: String,
+        preauth: Option<PreAuthorizationContext<'_>>,
+        audit: Option<PreAuthorizationAudit>,
+    ) -> Result<TaskReceipt, ErrorCode> {
         let payload = serde_json::to_vec(&execution.request.parameters)
             .map_err(|_| ErrorCode::EnvPayloadInvalid)?;
         let prepare = PrepareRequest {
@@ -354,6 +494,16 @@ impl<A: DangerousAdapter> DangerousRuntime<A> {
         };
         self.effects
             .insert(execution.effect_idempotency_key.into(), committed.clone());
+        if let (Some(context), Some(audit)) = (preauth, audit) {
+            self.preauth_traces.insert(
+                execution.request.trace_id.clone(),
+                PreAuthTraceState {
+                    sequence: context.task.use_sequence,
+                    usage_after: audit.usage_after.clone(),
+                },
+            );
+            self.preauth_audits.push(audit);
+        }
         let receipt = sign_effect_receipt(
             &execution.request.task_id,
             TaskState::Succeeded,

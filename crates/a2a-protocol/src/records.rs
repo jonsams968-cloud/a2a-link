@@ -582,3 +582,74 @@ pub struct AuditEvent {
     pub retention_class: String,
     pub signature: Signature,
 }
+
+pub const M2_SPEC_VERSION: &str = "a2a-m2/v0.2";
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BoundedPreAuthorization {
+    pub record_type: String,
+    pub spec_version: String,
+    pub preauth_id: String,
+    pub mandate_hash: String,
+    pub network_id: String,
+    pub constitution_hash: String,
+    pub issuer: EndpointRef,
+    pub resource_org_id: String,
+    pub resource: String,
+    pub holder: IdentityChain,
+    pub allowed_actions: Vec<Action>,
+    pub risk_ceiling: RiskClass,
+    pub risk_b_opt_in: bool,
+    pub side_effect_ceiling: SideEffect,
+    pub per_task_caps: NormalizedConstraints,
+    pub aggregate_caps: Usage,
+    pub approval_threshold: Usage,
+    pub max_uses: u32,
+    pub not_before: String,
+    pub expires_at: String,
+    pub issued_at: String,
+    pub approval_refs: Vec<String>,
+    pub dual_control_group_id: Option<String>,
+    pub policy_hash: String,
+    pub revocation_epochs: RevocationEpochPair,
+    pub parent_capability_id: Option<String>,
+    pub delegation_depth: u8,
+    pub nonce: String,
+    pub issuer_signature: Signature,
+    pub resource_org_signature: Signature,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PreAuthorizedTask {
+    pub record_type: String,
+    pub spec_version: String,
+    pub preauth_id: String,
+    pub mandate_hash: String,
+    pub operation_digest: String,
+    pub use_sequence: u64,
+    pub usage_before: Usage,
+    pub requested_delta: Usage,
+    pub approval_threshold: Usage,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PreAuthorizationAudit {
+    pub record_type: String,
+    pub spec_version: String,
+    pub preauth_id: String,
+    pub mandate_hash: String,
+    pub operation_digest: String,
+    pub use_sequence: u64,
+    pub decision: DecisionKind,
+    pub audit_event: String,
+    pub reason_codes: Vec<String>,
+    pub usage_before: Usage,
+    pub requested_delta: Usage,
+    pub usage_after: Usage,
+    pub approval_threshold: Usage,
+    pub aggregate_caps: Usage,
+    pub decided_at: String,
+}

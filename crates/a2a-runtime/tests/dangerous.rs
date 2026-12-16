@@ -3,20 +3,21 @@ use a2a_adapter::{
     EffectQuery, PrepareRequest,
 };
 use a2a_adapter_postgres::LinearMemoryLedgerAdapter;
-use a2a_crypto::{operation_digest, sign_jcs};
+use a2a_crypto::{operation_digest, sha256_jcs, sign_jcs};
 use a2a_identity_policy::{signature_value, verify_record, Keyring};
 use a2a_protocol::{
     Action, ApprovalDecision, ApprovalRecord, Approver, ApproverRole, AuthnContext,
-    CapabilityGrant, CheckpointLease, CheckpointState, CompensationKind, CompensationPlan,
-    DecimalString, DecisionRequest, DispatchState, EffectSnapshot, EffectState, EndpointRef,
-    ErrorCode, ExecutionFence, FenceMode, IdentityChain, ImpactCheckpoint, NormalizedConstraints,
-    OperationDigestInput, RateLimit, ReconciliationState, RevocationEpoch, RevocationEpochPair,
-    RevocationProof, RevocationSubjectType, RiskClass, SideEffect, Signature, SubjectStatus,
-    TaskReceipt, TaskState, TraceBudget, Usage, DIGEST_DOMAIN, SPEC_VERSION,
+    BoundedPreAuthorization, CapabilityGrant, CheckpointLease, CheckpointState, CompensationKind,
+    CompensationPlan, DecimalString, DecisionRequest, DispatchState, EffectSnapshot, EffectState,
+    EndpointRef, ErrorCode, ExecutionFence, FenceMode, IdentityChain, ImpactCheckpoint,
+    NormalizedConstraints, OperationDigestInput, PreAuthorizedTask, RateLimit, ReconciliationState,
+    RevocationEpoch, RevocationEpochPair, RevocationProof, RevocationSubjectType, RiskClass,
+    SideEffect, Signature, SubjectStatus, TaskReceipt, TaskState, TraceBudget, Usage,
+    DIGEST_DOMAIN, M2_SPEC_VERSION, SPEC_VERSION,
 };
 use a2a_runtime::{
     CompensationExecution, DangerousExecution, DangerousRuntime, OnlineRevocationOracle,
-    PrecommitRevocationGuard, ReconciliationOutcome,
+    PreAuthorizedExecution, PrecommitRevocationGuard, ReconciliationOutcome,
 };
 use async_trait::async_trait;
 use ed25519_dalek::SigningKey;
@@ -976,4 +977,312 @@ async fn chaos_commit_interrupt_then_cold_start_recovery_converges() {
         .unwrap();
     assert_eq!(manual.effect.state, EffectState::ManualRequired);
     assert_eq!(manual.code, Some(ErrorCode::RcptManualInterventionRequired));
+}
+
+fn preauth_bundle(fixture: &Fixture, task_id: &str, amount: &str) -> Bundle {
+    let mut bundle = fixture.bundle(task_id, amount);
+    bundle.grant.risk_class = RiskClass::B;
+    bundle.grant.issuer_signature = sign_excluding(
+        &bundle.grant,
+        &["issuer_signature"],
+        &fixture.org_b,
+        "org-b-root",
+    );
+    bundle
+}
+
+fn shifted_bundle(
+    fixture: &Fixture,
+    source: &Bundle,
+    task_id: &str,
+    amount: &str,
+    trace_id: &str,
+    usage_before: &str,
+    sequence: u64,
+) -> Bundle {
+    let mut bundle = fixture.bundle(task_id, amount);
+    bundle.grant.risk_class = RiskClass::B;
+    bundle.digest.trace_id = trace_id.into();
+    bundle.request.trace_id = trace_id.into();
+    let digest_hash = operation_digest(&bundle.digest).unwrap();
+    bundle.grant.operation_digest = digest_hash;
+    bundle.grant.issuer_signature = sign_excluding(
+        &bundle.grant,
+        &["issuer_signature"],
+        &fixture.org_b,
+        "org-b-root",
+    );
+    let checkpoint = bundle.request.impact_checkpoint.as_mut().unwrap();
+    checkpoint.trace_id = trace_id.into();
+    checkpoint.sequence = sequence;
+    checkpoint.usage_before.cost = DecimalString::new(usage_before).unwrap();
+    let mut checkpoint = checkpoint.clone();
+    checkpoint.checkpoint_signature = sign_excluding(
+        &checkpoint,
+        &["checkpoint_signature"],
+        &fixture.org_b,
+        "org-b-root",
+    );
+    bundle.request.impact_checkpoint = Some(checkpoint);
+    let _ = source;
+    bundle
+}
+
+fn mandate_for(
+    fixture: &Fixture,
+    bundle: &Bundle,
+    threshold: &str,
+    expires_at: &str,
+) -> BoundedPreAuthorization {
+    let mut mandate = BoundedPreAuthorization {
+        record_type: "BoundedPreAuthorization".into(),
+        spec_version: M2_SPEC_VERSION.into(),
+        preauth_id: format!("preauth-{}", bundle.request.trace_id),
+        mandate_hash: String::new(),
+        network_id: NETWORK.into(),
+        constitution_hash: CONSTITUTION.into(),
+        issuer: EndpointRef {
+            org_id: "org-a".into(),
+            harness_id: "harness-a".into(),
+            instance_id: "instance-a".into(),
+        },
+        resource_org_id: "org-b".into(),
+        resource: bundle.request.resource.clone(),
+        holder: fixture.caller(),
+        allowed_actions: vec![Action::Commit],
+        risk_ceiling: RiskClass::B,
+        risk_b_opt_in: true,
+        side_effect_ceiling: SideEffect::Compensatable,
+        per_task_caps: fixture.constraints("50"),
+        aggregate_caps: Usage {
+            cost: DecimalString::new("100").unwrap(),
+            effect_count: 10,
+            affected_upper_bound: 10,
+        },
+        approval_threshold: Usage {
+            cost: DecimalString::new(threshold).unwrap(),
+            effect_count: 10,
+            affected_upper_bound: 10,
+        },
+        max_uses: 3,
+        not_before: ISSUED.into(),
+        expires_at: expires_at.into(),
+        issued_at: ISSUED.into(),
+        approval_refs: vec![
+            format!("approval-a-{}", bundle.request.task_id),
+            format!("approval-b-{}", bundle.request.task_id),
+        ],
+        dual_control_group_id: Some("dual-control".into()),
+        policy_hash: "sha256:org-b-policy".into(),
+        revocation_epochs: bundle.grant.revocation_epochs.clone(),
+        parent_capability_id: None,
+        delegation_depth: 0,
+        nonce: format!("mandate-nonce-{}", bundle.request.task_id),
+        issuer_signature: empty_signature("org-a-root"),
+        resource_org_signature: empty_signature("org-b-root"),
+    };
+    resign_mandate(fixture, &mut mandate);
+    mandate
+}
+
+fn resign_mandate(fixture: &Fixture, mandate: &mut BoundedPreAuthorization) {
+    mandate.mandate_hash.clear();
+    mandate.issuer_signature = empty_signature("org-a-root");
+    mandate.resource_org_signature = empty_signature("org-b-root");
+    let mut value = serde_json::to_value(&*mandate).unwrap();
+    for field in ["mandate_hash", "issuer_signature", "resource_org_signature"] {
+        value.as_object_mut().unwrap().remove(field);
+    }
+    mandate.mandate_hash = sha256_jcs(&value).unwrap();
+    mandate.issuer_signature = sign_excluding(
+        mandate,
+        &["issuer_signature", "resource_org_signature"],
+        &fixture.org_a,
+        "org-a-root",
+    );
+    mandate.resource_org_signature = sign_excluding(
+        mandate,
+        &["issuer_signature", "resource_org_signature"],
+        &fixture.org_b,
+        "org-b-root",
+    );
+}
+
+fn task_for(
+    bundle: &Bundle,
+    mandate: &BoundedPreAuthorization,
+    use_sequence: u64,
+    usage_before: &str,
+) -> PreAuthorizedTask {
+    let checkpoint = bundle.request.impact_checkpoint.as_ref().unwrap();
+    PreAuthorizedTask {
+        record_type: "PreAuthorizedTask".into(),
+        spec_version: M2_SPEC_VERSION.into(),
+        preauth_id: mandate.preauth_id.clone(),
+        mandate_hash: mandate.mandate_hash.clone(),
+        operation_digest: bundle.grant.operation_digest.clone(),
+        use_sequence,
+        usage_before: Usage {
+            cost: DecimalString::new(usage_before).unwrap(),
+            effect_count: 0,
+            affected_upper_bound: 0,
+        },
+        requested_delta: checkpoint.requested_delta.clone(),
+        approval_threshold: mandate.approval_threshold.clone(),
+    }
+}
+
+#[tokio::test]
+async fn v06a_preauth_split_accumulates_into_require_approval() {
+    let fixture = Fixture::new();
+    let first = preauth_bundle(&fixture, "preauth-1", "10.50");
+    let mandate = mandate_for(&fixture, &first, "15", EXPIRES);
+    let task1 = task_for(&first, &mandate, 1, "0");
+    let mut runtime = DangerousRuntime::new(LinearMemoryLedgerAdapter::new());
+    let oracle = FixtureOracle(&fixture);
+    let mut guard = PrecommitRevocationGuard::default();
+    let receipt = runtime
+        .execute_preauthorized(
+            PreAuthorizedExecution {
+                execution: fixture.execution(&first),
+                mandate: &mandate,
+                task: &task1,
+            },
+            &mut guard,
+            &oracle,
+        )
+        .await
+        .unwrap();
+    assert_eq!(receipt.task_state, TaskState::Succeeded);
+    assert_eq!(runtime.preauth_audits().len(), 1);
+    assert_eq!(
+        runtime.preauth_audits()[0].audit_event,
+        "policy.bounded_preauth_used"
+    );
+
+    let second = shifted_bundle(
+        &fixture,
+        &first,
+        "preauth-2",
+        "10.50",
+        &first.request.trace_id,
+        "10.50",
+        2,
+    );
+    let task2 = task_for(&second, &mandate, 2, "10.50");
+    let mut guard2 = PrecommitRevocationGuard::default();
+    let error = runtime
+        .execute_preauthorized(
+            PreAuthorizedExecution {
+                execution: fixture.execution(&second),
+                mandate: &mandate,
+                task: &task2,
+            },
+            &mut guard2,
+            &oracle,
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(error, ErrorCode::ApprovalRequired);
+    let audits = runtime.preauth_audits();
+    assert_eq!(audits.len(), 2);
+    assert_eq!(audits[1].audit_event, "policy.aggregate_impact");
+    assert!(audits[1]
+        .reason_codes
+        .iter()
+        .any(|code| code == "aggregate_impact"));
+    assert_eq!(
+        audits[1].usage_after.cost,
+        DecimalString::new("21.00").unwrap()
+    );
+}
+
+struct MandateRevokingOracle<'a>(&'a Fixture, &'a str);
+
+#[async_trait]
+impl OnlineRevocationOracle for MandateRevokingOracle<'_> {
+    async fn query_revocation_proof(
+        &self,
+        issuer_org_id: &str,
+        subject_id: &str,
+        subject_type: RevocationSubjectType,
+        challenge: &str,
+    ) -> Result<RevocationProof, ErrorCode> {
+        let signing_key = if issuer_org_id == "org-a" {
+            &self.0.org_a
+        } else {
+            &self.0.org_b
+        };
+        let revoked = subject_type == RevocationSubjectType::Capability && subject_id == self.1;
+        let mut proof = RevocationProof {
+            record_type: "RevocationProof".into(),
+            proof_id: format!("online-{issuer_org_id}-{subject_id}"),
+            network_id: NETWORK.into(),
+            issuer_org_id: issuer_org_id.into(),
+            subject_type,
+            subject_id: subject_id.into(),
+            status: if revoked {
+                SubjectStatus::Revoked
+            } else {
+                SubjectStatus::Active
+            },
+            revocation_epoch: if revoked { 2 } else { 1 },
+            as_of: ISSUED.into(),
+            expires_at: EXPIRES.into(),
+            nonce: challenge.into(),
+            signature: empty_signature(&format!("{issuer_org_id}-root")),
+        };
+        proof.signature = sign_excluding(
+            &proof,
+            &["signature"],
+            signing_key,
+            &format!("{issuer_org_id}-root"),
+        );
+        Ok(proof)
+    }
+}
+
+#[tokio::test]
+async fn preauth_fails_closed_for_revoked_mandate_and_stale_holder_epoch() {
+    let fixture = Fixture::new();
+    let bundle = preauth_bundle(&fixture, "preauth-revoke", "10.50");
+    let mandate = mandate_for(&fixture, &bundle, "100", EXPIRES);
+    let task = task_for(&bundle, &mandate, 1, "0");
+    let oracle = MandateRevokingOracle(&fixture, &mandate.preauth_id);
+    let mut runtime = DangerousRuntime::new(LinearMemoryLedgerAdapter::new());
+    let mut guard = PrecommitRevocationGuard::default();
+    let error = runtime
+        .execute_preauthorized(
+            PreAuthorizedExecution {
+                execution: fixture.execution(&bundle),
+                mandate: &mandate,
+                task: &task,
+            },
+            &mut guard,
+            &oracle,
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(error, ErrorCode::CapRevoked);
+    assert!(runtime.preauth_audits().is_empty());
+
+    let mut stale = mandate.clone();
+    stale.holder.key_epoch = 2;
+    resign_mandate(&fixture, &mut stale);
+    let task = task_for(&bundle, &stale, 1, "0");
+    let mut guard2 = PrecommitRevocationGuard::default();
+    let error = runtime
+        .execute_preauthorized(
+            PreAuthorizedExecution {
+                execution: fixture.execution(&bundle),
+                mandate: &stale,
+                task: &task,
+            },
+            &mut guard2,
+            &FixtureOracle(&fixture),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(error, ErrorCode::IdKeyEpochStale);
+    assert!(runtime.preauth_audits().is_empty());
 }

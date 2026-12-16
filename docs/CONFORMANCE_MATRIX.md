@@ -7,8 +7,8 @@ present exactly once, and verifies that every mapped Rust test function exists i
 the workspace (`cargo test --workspace` proves those tests pass).
 
 - Frozen vectors: **82**
-- Covered by live Rust tests: **72**
-- Frozen M2/M3 deferrals: **10**
+- Covered by live Rust tests: **73**
+- Frozen M2/M3 deferrals: **9**
 
 ## Matrix
 
@@ -26,7 +26,7 @@ the workspace (`cargo test --workspace` proves those tests pass).
 | `V-04d2` | Approval reused by a different task | `test` | `v25_and_v04d_commit_dual_boundaries_replay_and_approval_consumption` |
 | `V-05a` | Approval display tamper | `test` | `v25n_v05a_v05b_reject_single_approval_digest_tamper_and_budget_overflow` |
 | `V-05b` | Execution exceeds approved budget | `test` | `v25n_v05a_v05b_reject_single_approval_digest_tamper_and_budget_overflow` |
-| `V-06a` | High-risk split accumulates over threshold | `deferred` | M2-bounded-preauthorization: aggregate impact require_approval flow |
+| `V-06a` | High-risk split accumulates over threshold | `test` | `v06a_preauth_split_accumulates_into_require_approval` |
 | `V-06b` | Split breaches hard trace budget | `test` | `v25_v04_v06_v12_dangerous_path_dual_approval_and_negative_gates` |
 | `V-06c` | Checkpoint sequence stale | `test` | `v25_v04_v06_v12_dangerous_path_dual_approval_and_negative_gates` |
 | `V-07` | Delegation privilege escalation | `test` | `v07_v11b_capability_delegation_is_strictly_monotone` |
@@ -103,7 +103,6 @@ These vectors are outside the M1 vertical slice by design and are tracked for
 M2 (bounded pre-authorization) and M3 (70/30 governance), per the roadmap.
 
 - `V-03b` — Inspection attempts direct governance write: M3-governance: inspection-plane write denial not in M1 scope
-- `V-06a` — High-risk split accumulates over threshold: M2-bounded-preauthorization: aggregate impact require_approval flow
 - `V-14b` — Governance-plane fork replay: M3-governance: governance-plane fork replay guard
 - `V-15` — Fork execution (M1 disabled / M3 deferred): M3-fork: cross-network fork execution disabled in M1
 - `V-18` — Sybil duplicate ballot: M3-governance: sybil ballot weight is a governance concern
