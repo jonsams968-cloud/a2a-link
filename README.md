@@ -39,6 +39,7 @@ harness A ── a2a-node ─┐                      ┌─ a2a-node ── har
 | `a2a-node` | runnable node, `--self-check` demo, and L0 `init/find/call/audit` CLI |
 | `a2a-mcp` | thin stdio MCP server exposing `a2a_find` / `a2a_call` / `a2a_audit` |
 | `a2a-conformance` | 82-vector conformance matrix and digest/identity vectors |
+| `sdk/typescript` | Zero-runtime-dep TypeScript SDK (V-21a–h, Ed25519/HPKE, Rust relay interop) |
 
 ## Quick start
 
@@ -111,7 +112,7 @@ only in trusted multi-workspace local setups.
 
 ### Cross-node blind relay (A-class E2E)
 
-Two independent `a2a-node` processes can communicate over a stateless blind TCP/WebSocket relay (`a2a-node relay`) that routes strictly by `recipient.org_id` and never sees plaintext or private keys. `wss://` is required by default; `--allow-insecure-loopback` permits `ws://127.0.0.1` / `localhost` for local testing.
+Two independent `a2a-node` processes can communicate over a stateless blind TCP/WebSocket relay (`a2a-node relay`) that routes strictly by `recipient.org_id` and never sees plaintext or private keys. `wss://` is required by default; `--allow-insecure-loopback` permits `ws://127.0.0.1` / `ws://[::1]` IP literals for local testing.
 
 ```bash
 # 1) Initialize two independent nodes and exchange public peer bundles (no private keys).
@@ -148,6 +149,20 @@ Push a `v*` tag or run the **Release** workflow manually (`workflow_dispatch` wi
 - `a2a-link-<tag>-linux-aarch64.tar.gz` (`a2a-node`, `a2a-mcp`, `README.md`)
 - `a2a-link-<tag>-spec-v0.2.1.tar.gz` (`spec/v0.2.1/`)
 - `SHA256SUMS.txt`
+
+## TypeScript SDK (`sdk/typescript`)
+
+Requires Node.js >= 22 (zero runtime dependencies; uses built-in `node:crypto` and `WebSocket`):
+
+```bash
+cargo build -p a2a-node
+cd sdk/typescript
+npm ci
+npm run typecheck
+npm test
+```
+
+See [`sdk/typescript/README.md`](sdk/typescript/README.md) for API usage and cross-implementation interop details.
 
 ## Documentation
 

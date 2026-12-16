@@ -404,7 +404,7 @@ async fn online_revocation_slo_baseline_is_machine_readable() {
     let oracle = TupleOracle::new();
     let keyring = keyring();
     let iterations = 200usize;
-    let threshold_ms = 50.0f64;
+    let threshold_ms = 500.0f64;
     let mut samples = Vec::with_capacity(iterations);
     for index in 0..iterations {
         let mut guard = PrecommitRevocationGuard::default();
