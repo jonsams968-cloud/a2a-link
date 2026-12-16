@@ -27,6 +27,7 @@ use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
 use time::{format_description::well_known::Rfc3339, Duration, OffsetDateTime};
+use zeroize::{Zeroize, ZeroizeOnDrop};
 
 pub const DEFAULT_NETWORK_ID: &str = "a2a-l0-local";
 pub const DEFAULT_CONSTITUTION_HASH: &str = "sha256:a2a-link-l0";
@@ -218,9 +219,31 @@ fn hex_decode(value: &str) -> L0Result<Vec<u8>> {
     Ok(bytes)
 }
 
+#[cfg(unix)]
 fn write_private(path: &Path, bytes: &[u8]) -> L0Result<()> {
-    fs::write(path, hex_encode(bytes))?;
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let mut encoded = hex_encode(bytes);
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(path)?;
+    let write_result = file.write_all(encoded.as_bytes());
+    encoded.zeroize();
+    write_result?;
     restrict(path)
+}
+
+#[cfg(not(unix))]
+fn write_private(path: &Path, bytes: &[u8]) -> L0Result<()> {
+    let mut encoded = hex_encode(bytes);
+    let write_result = fs::write(path, encoded.as_bytes());
+    encoded.zeroize();
+    write_result?;
+    Ok(())
 }
 
 #[cfg(unix)]
@@ -250,12 +273,23 @@ fn restrict_dir(_path: &Path) -> L0Result<()> {
 }
 
 fn read_signing_key(path: &Path) -> L0Result<SigningKey> {
-    let encoded = fs::read_to_string(path)?;
-    let bytes = hex_decode(encoded.trim())?;
-    let seed: [u8; KEY_LEN] = bytes
-        .try_into()
-        .map_err(|_| L0Error::State(format!("invalid key length in {}", path.display())))?;
-    Ok(SigningKey::from_bytes(&seed))
+    let mut encoded = fs::read_to_string(path)?;
+    let mut bytes = hex_decode(encoded.trim())?;
+    encoded.zeroize();
+    let mut seed: [u8; KEY_LEN] = match bytes.as_slice().try_into() {
+        Ok(seed) => seed,
+        Err(_) => {
+            bytes.zeroize();
+            return Err(L0Error::State(format!(
+                "invalid key length in {}",
+                path.display()
+            )));
+        }
+    };
+    bytes.zeroize();
+    let key = SigningKey::from_bytes(&seed);
+    seed.zeroize();
+    Ok(key)
 }
 
 fn load_json<T: for<'de> Deserialize<'de>>(path: &Path) -> L0Result<T> {
@@ -269,6 +303,15 @@ fn write_json<T: Serialize>(path: &Path, value: &T) -> L0Result<()> {
     Ok(())
 }
 
+#[derive(Zeroize, ZeroizeOnDrop)]
+struct PrivateKeyBytes(Vec<u8>);
+
+impl PrivateKeyBytes {
+    fn as_slice(&self) -> &[u8] {
+        &self.0
+    }
+}
+
 struct LoadedState {
     config: L0Config,
     principal: PrincipalRecord,
@@ -278,7 +321,7 @@ struct LoadedState {
     human_key: SigningKey,
     instance_key: SigningKey,
     encryption_public: Vec<u8>,
-    encryption_private: Vec<u8>,
+    encryption_private: PrivateKeyBytes,
 }
 
 impl LoadedState {
@@ -332,7 +375,9 @@ fn load_state(dir: &Path) -> L0Result<LoadedState> {
     let human_key = read_signing_key(&key_path(dir, "human"))?;
     let instance_key = read_signing_key(&key_path(dir, "instance"))?;
     let encryption_public = hex_decode(fs::read_to_string(encryption_public_path(dir))?.trim())?;
-    let encryption_private = hex_decode(fs::read_to_string(key_path(dir, "encryption"))?.trim())?;
+    let mut enc_priv_hex = fs::read_to_string(key_path(dir, "encryption"))?;
+    let encryption_private = PrivateKeyBytes(hex_decode(enc_priv_hex.trim())?);
+    enc_priv_hex.zeroize();
     Ok(LoadedState {
         config,
         principal,
@@ -871,7 +916,7 @@ pub fn call(
         LightweightExecution {
             wire: &wire,
             sender_verifying_key: &state.instance_key.verifying_key(),
-            recipient_private_key: &state.encryption_private,
+            recipient_private_key: state.encryption_private.as_slice(),
             keyring: &keyring,
             ownership: crate::OwnershipContext {
                 principal: &state.principal,
@@ -984,5 +1029,34 @@ fn audit_resume(dir: &Path) -> L0Result<Option<(String, u64)>> {
     match last {
         Some(result) => Ok(Some(result?)),
         None => Ok(None),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn write_private_creates_0600_file_and_encryption_private_is_zeroize_on_drop() {
+        let dir = std::env::temp_dir().join(format!("a2a-l0-priv-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("secret.key");
+        write_private(&path, &[0xAB; 32]).unwrap();
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+
+        assert!(std::mem::needs_drop::<PrivateKeyBytes>());
+        let mut secret = PrivateKeyBytes(vec![0x5Au8; 32]);
+        assert_eq!(secret.as_slice(), &[0x5Au8; 32]);
+        secret.zeroize();
+        assert!(secret.as_slice().is_empty());
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
