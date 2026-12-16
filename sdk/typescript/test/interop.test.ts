@@ -72,19 +72,37 @@ async function spawnReady(
 
   const ready = await new Promise<Record<string, unknown>>((resolve, reject) => {
     const rl = createInterface({ input: child.stdout });
-    const timer = setTimeout(() => {
+    const failAndKill = (err: Error) => {
+      clearTimeout(timer);
       rl.close();
-      reject(new Error(`timed out waiting for ready line from ${args.join(" ")}: ${stderrBuf}`));
+      try {
+        child.kill("SIGKILL");
+      } catch {
+        // ignore if already exited
+      }
+      reject(err);
+    };
+    const timer = setTimeout(() => {
+      failAndKill(
+        new Error(`timed out waiting for ready line from ${args.join(" ")}: ${stderrBuf}`),
+      );
     }, 10_000);
     rl.once("line", (line) => {
       clearTimeout(timer);
       rl.close();
-      resolve(JSON.parse(line) as Record<string, unknown>);
+      try {
+        resolve(JSON.parse(line) as Record<string, unknown>);
+      } catch (err) {
+        try {
+          child.kill("SIGKILL");
+        } catch {
+          // ignore if already exited
+        }
+        reject(err);
+      }
     });
     child.once("exit", (code) => {
-      clearTimeout(timer);
-      rl.close();
-      reject(new Error(`${args.join(" ")} exited early (${code}): ${stderrBuf}`));
+      failAndKill(new Error(`${args.join(" ")} exited early (${code}): ${stderrBuf}`));
     });
   });
 

@@ -17,7 +17,7 @@ This document tracks the vertical-slice delivery plan for **A2A-Link** (Rust ref
 | **M1 W8 (L0)** | `CapabilityCard ↔ A2A Agent Card` discovery mapping, `a2a-node` L0 `init/find/call/audit` CLI, thin `a2a-mcp` stdio MCP server, README/ROADMAP updates | **Merged on `main`** | PR #7 (`814b5d6`) |
 | **M2-1** | L0/MCP security hardening (`OpenOptionsExt::mode(0o600)`, `ZeroizeOnDrop`, default-locked `a2a-mcp` `--state-dir`), cross-process `a2a-node` blind relay / outbound `serve` / `call --relay` + loopback E2E tests, GitHub Release pipeline | **Merged on `main`** | PR #8 (`df6f433`) |
 | **M2-2** | `BoundedPreAuthorization` (`V-06a`, closing conformance to 73/82) + revocation propagation SLO benchmarks, loopback IP-literal and relay live-provider hardening | **Merged on `main`** | PR #9 (`33a2f97`) |
-| **M2-3** | Zero-runtime-dep TypeScript SDK (`sdk/typescript/`), byte-identical V-21a–h + RFC 9180 HPKE Base Mode + TS ↔ Rust `a2a-node` blind-relay interop + CI `sdk-interop` job | **In Review** | PR #10 |
+| **M2-3** | Zero-runtime-dep TypeScript SDK (`sdk/typescript/`), byte-identical V-21a–h + RFC 9180 HPKE Base Mode + TS ↔ Rust `a2a-node` blind-relay interop + CI `sdk-interop` job | **Merged on `main`** | PR #10 (`95ff8c6`) |
 
 ---
 

@@ -239,8 +239,8 @@ function validateAndNormalizeConstraints(value: unknown): NormalizedConstraints 
   const regionsRaw = obj.regions.map((item, idx) =>
     requireString(item, `normalized_constraints.regions[${idx}]`),
   );
-  // Sort lexicographically (UTF-8 / ASCII code point order matching Rust String::cmp) and dedup.
-  regionsRaw.sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+  // Sort lexicographically by UTF-8 bytes, matching Rust `String::cmp`, and dedup.
+  regionsRaw.sort((a, b) => Buffer.compare(Buffer.from(a, "utf8"), Buffer.from(b, "utf8")));
   const regions: string[] = [];
   for (const region of regionsRaw) {
     if (regions[regions.length - 1] !== region) {

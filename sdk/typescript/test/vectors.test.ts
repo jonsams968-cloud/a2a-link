@@ -12,6 +12,7 @@ import {
   operationDigestJcsBytes,
   parseStrictIjson,
   sha256Hex,
+  validateAndNormalizeOperationDigestInput,
 } from "../src/index.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -175,4 +176,12 @@ test("schema boundaries reject invalid resource scheme, zero epochs/limits, and 
     mutate(candidate);
     assertDigestInvalid(() => operationDigest(candidate));
   }
+});
+
+test("regions sort by UTF-8 byte order (non-BMP U+10000 after BMP U+E000, matching Rust String::cmp)", () => {
+  const input = cloneGoldenInput();
+  const constraints = input.normalized_constraints as { regions: string[] };
+  constraints.regions = ["\u{10000}", "\uE000"];
+  const normalized = validateAndNormalizeOperationDigestInput(input);
+  assert.deepEqual(normalized.normalized_constraints.regions, ["\uE000", "\u{10000}"]);
 });
