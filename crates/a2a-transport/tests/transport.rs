@@ -24,6 +24,31 @@ fn fixture(
     idempotency_key: &str,
     plaintext: &[u8],
 ) -> Envelope {
+    fixture_at(
+        signing_key,
+        recipient_public_key,
+        message_id,
+        nonce,
+        idempotency_key,
+        plaintext,
+        "2026-12-11T09:59:00Z",
+        "2026-12-11T10:05:00Z",
+        "2026-12-11T10:04:00Z",
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn fixture_at(
+    signing_key: &SigningKey,
+    recipient_public_key: &[u8],
+    message_id: &str,
+    nonce: &str,
+    idempotency_key: &str,
+    plaintext: &[u8],
+    issued_at: &str,
+    expires_at: &str,
+    deadline: &str,
+) -> Envelope {
     let envelope = Envelope {
         spec_version: SPEC_VERSION.into(),
         network_id: "019b8a10-0000-7000-8000-000000000001".into(),
@@ -45,9 +70,9 @@ fn fixture(
             harness_id: "harness-b".into(),
             instance_id: "instance-b".into(),
         },
-        issued_at: "2026-12-11T09:59:00Z".into(),
-        expires_at: "2026-12-11T10:05:00Z".into(),
-        deadline: "2026-12-11T10:04:00Z".into(),
+        issued_at: issued_at.into(),
+        expires_at: expires_at.into(),
+        deadline: deadline.into(),
         nonce: nonce.into(),
         idempotency_key: idempotency_key.into(),
         hop: Hop {
@@ -502,6 +527,9 @@ fn loopback_allowance_requires_ip_literal_not_localhost_dns() {
 
 #[tokio::test]
 async fn relay_rejects_second_live_provider_for_same_org() {
+    use base64::Engine;
+    use ed25519_dalek::Signer;
+
     let bound = a2a_transport::bind_blind_relay("127.0.0.1:0")
         .await
         .unwrap();
@@ -509,6 +537,14 @@ async fn relay_rejects_second_live_provider_for_same_org() {
     let server = tokio::spawn(async move {
         let _ = bound.run().await;
     });
+    let signing = SigningKey::from_bytes(&[7u8; 32]);
+    let public_hex: String = signing
+        .verifying_key()
+        .to_bytes()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+
     let (mut first, _) = tokio_tungstenite::connect_async(format!("ws://{address}"))
         .await
         .unwrap();
@@ -516,6 +552,24 @@ async fn relay_rejects_second_live_provider_for_same_org() {
         .send(Message::Text(
             r#"{"type":"register","org_id":"org-b"}"#.into(),
         ))
+        .await
+        .unwrap();
+    let challenge: serde_json::Value =
+        serde_json::from_str(first.next().await.unwrap().unwrap().to_text().unwrap()).unwrap();
+    assert_eq!(challenge["type"], "challenge");
+    let nonce = challenge["nonce"].as_str().unwrap().to_string();
+    let message = a2a_transport::relay_register_message("org-b", &nonce);
+    let proof = serde_json::json!({
+        "type": "register-proof",
+        "org_id": "org-b",
+        "nonce": nonce,
+        "key_id": "org-b-root",
+        "org_public_key": public_hex,
+        "signature": base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .encode(signing.sign(message.as_bytes()).to_bytes()),
+    });
+    first
+        .send(Message::Text(proof.to_string().into()))
         .await
         .unwrap();
     let ack = first.next().await.unwrap().unwrap();
@@ -530,10 +584,493 @@ async fn relay_rejects_second_live_provider_for_same_org() {
         ))
         .await
         .unwrap();
+    let challenge: serde_json::Value =
+        serde_json::from_str(second.next().await.unwrap().unwrap().to_text().unwrap()).unwrap();
+    let nonce = challenge["nonce"].as_str().unwrap().to_string();
+    let message = a2a_transport::relay_register_message("org-b", &nonce);
+    let proof = serde_json::json!({
+        "type": "register-proof",
+        "org_id": "org-b",
+        "nonce": nonce,
+        "key_id": "org-b-root",
+        "org_public_key": public_hex,
+        "signature": base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .encode(signing.sign(message.as_bytes()).to_bytes()),
+    });
+    second
+        .send(Message::Text(proof.to_string().into()))
+        .await
+        .unwrap();
     let rejected = second.next().await.unwrap().unwrap();
     assert!(rejected
         .to_text()
         .unwrap()
         .contains("ORG_ALREADY_REGISTERED"));
     server.abort();
+}
+
+#[test]
+fn delivery_cache_wal_append_is_o1_and_compaction_trims() {
+    use std::fs;
+    use std::time::{Duration as StdDuration, Instant};
+
+    let dir = std::env::temp_dir().join(format!("a2a-delivery-wal-o1-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    let wal_path = dir.join("delivery-cache.wal");
+    let signing_key = SigningKey::from_bytes(&[15; 32]);
+    let recipient = hpke_generate_keypair();
+    let mut cache = DeliveryCache::load_from(&wal_path, 10_000, 3600).unwrap();
+    let fixed_result = "r".repeat(64);
+    let mut wal_sizes = Vec::new();
+    let mut blob_sizes = Vec::new();
+    let mut durations = Vec::new();
+    let mut last_wire = Vec::new();
+
+    for index in 0..1000u32 {
+        let envelope = fixture(
+            &signing_key,
+            &recipient.public_key,
+            &format!("message-{index:04}"),
+            &format!("nonce-{index:04}"),
+            &format!("idem-{index:04}"),
+            b"constant-payload",
+        );
+        let wire = encode_envelope(&envelope).unwrap();
+        let before = fs::metadata(&wal_path)
+            .map(|metadata| metadata.len())
+            .unwrap_or(0);
+        let started = Instant::now();
+        let receipt = cache
+            .deliver(
+                &wire,
+                &signing_key.verifying_key(),
+                &recipient.private_key,
+                NOW,
+                |_| fixed_result.clone(),
+            )
+            .unwrap();
+        durations.push(started.elapsed());
+        assert_eq!(receipt.result, fixed_result);
+        let after = fs::metadata(&wal_path).unwrap().len();
+        let (last_wal, last_blob) = cache.last_persist_bytes();
+        assert_eq!(after - before, last_wal as u64);
+        assert!(last_wal <= 1024, "WAL record grew to {last_wal} bytes");
+        wal_sizes.push(last_wal);
+        blob_sizes.push(last_blob);
+        if index == 999 {
+            last_wire = wire;
+        }
+    }
+    assert_eq!(cache.len(), 1000);
+    assert!(wal_sizes.iter().all(|size| *size == wal_sizes[0]));
+    assert!(blob_sizes.iter().all(|size| *size == blob_sizes[0]));
+    assert!(fs::metadata(&wal_path).unwrap().len() < 1_100_000);
+    let early_avg: StdDuration = durations[100..200].iter().sum::<StdDuration>() / 100;
+    let late_avg: StdDuration = durations[900..1000].iter().sum::<StdDuration>() / 100;
+    assert!(
+        late_avg <= early_avg * 10 + StdDuration::from_millis(5),
+        "late append not O(1): early={early_avg:?} late={late_avg:?}"
+    );
+
+    let duplicate = cache
+        .deliver(
+            &last_wire,
+            &signing_key.verifying_key(),
+            &recipient.private_key,
+            NOW,
+            |_| panic!("duplicate must not execute"),
+        )
+        .unwrap();
+    assert!(duplicate.cached);
+    assert_eq!(duplicate.result, fixed_result);
+    drop(cache);
+
+    let mut reloaded = DeliveryCache::load_from(&wal_path, 10_000, 3600).unwrap();
+    assert_eq!(reloaded.len(), 1000);
+    let duplicate = reloaded
+        .deliver(
+            &last_wire,
+            &signing_key.verifying_key(),
+            &recipient.private_key,
+            NOW,
+            |_| panic!("restart duplicate must not execute"),
+        )
+        .unwrap();
+    assert!(duplicate.cached);
+    assert_eq!(duplicate.result, fixed_result);
+
+    let compact_wal = dir.join("compact.wal");
+    let mut compact_cache = DeliveryCache::load_from(&compact_wal, 5, 3600).unwrap();
+    for index in 0..12u32 {
+        let envelope = fixture(
+            &signing_key,
+            &recipient.public_key,
+            &format!("compact-message-{index:04}"),
+            &format!("compact-nonce-{index:04}"),
+            &format!("compact-idem-{index:04}"),
+            b"compact",
+        );
+        compact_cache
+            .deliver(
+                &encode_envelope(&envelope).unwrap(),
+                &signing_key.verifying_key(),
+                &recipient.private_key,
+                NOW,
+                |_| fixed_result.clone(),
+            )
+            .unwrap();
+    }
+    assert_eq!(compact_cache.len(), 5);
+    assert_eq!(
+        fs::read_to_string(&compact_wal).unwrap().lines().count(),
+        12
+    );
+    compact_cache.compact().unwrap();
+    assert_eq!(fs::read_to_string(&compact_wal).unwrap().lines().count(), 5);
+    let reloaded_compact = DeliveryCache::load_from(&compact_wal, 5, 3600).unwrap();
+    assert_eq!(reloaded_compact.len(), 5);
+    let compact_len_before_torn = fs::read_to_string(&compact_wal).unwrap().lines().count();
+
+    {
+        use std::io::Write;
+        let mut file = fs::OpenOptions::new()
+            .append(true)
+            .open(&compact_wal)
+            .unwrap();
+        file.write_all(b"{\"v\":1,\"torn\":").unwrap();
+    }
+    let _repaired = DeliveryCache::load_from(&compact_wal, 5, 3600).unwrap();
+    let repaired_text = fs::read_to_string(&compact_wal).unwrap();
+    assert_eq!(repaired_text.lines().count(), compact_len_before_torn);
+    assert!(!repaired_text.contains("torn"));
+    assert!(repaired_text.ends_with('\n'));
+
+    eprintln!(
+        "delivery_wal_1000 wal_bytes_per_append={} blob_bytes_per_append={} early_avg={early_avg:?} late_avg={late_avg:?}",
+        wal_sizes[0], blob_sizes[0]
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+async fn relay_register(
+    address: std::net::SocketAddr,
+    org_id: &str,
+    signing: &SigningKey,
+) -> serde_json::Value {
+    use base64::Engine;
+    use ed25519_dalek::Signer;
+
+    let (mut socket, _) = tokio_tungstenite::connect_async(format!("ws://{address}"))
+        .await
+        .unwrap();
+    socket
+        .send(Message::Text(
+            serde_json::json!({"type": "register", "org_id": org_id})
+                .to_string()
+                .into(),
+        ))
+        .await
+        .unwrap();
+    let challenge: serde_json::Value =
+        serde_json::from_str(socket.next().await.unwrap().unwrap().to_text().unwrap()).unwrap();
+    let nonce = challenge["nonce"].as_str().unwrap().to_string();
+    let message = a2a_transport::relay_register_message(org_id, &nonce);
+    let public_hex: String = signing
+        .verifying_key()
+        .to_bytes()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    let proof = serde_json::json!({
+        "type": "register-proof",
+        "org_id": org_id,
+        "nonce": nonce,
+        "key_id": format!("{org_id}-root"),
+        "org_public_key": public_hex,
+        "signature": base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .encode(signing.sign(message.as_bytes()).to_bytes()),
+    });
+    socket
+        .send(Message::Text(proof.to_string().into()))
+        .await
+        .unwrap();
+    let text = socket
+        .next()
+        .await
+        .unwrap()
+        .unwrap()
+        .to_text()
+        .unwrap()
+        .to_string();
+    serde_json::from_str(&text).unwrap_or_else(|_| serde_json::json!({"raw": text}))
+}
+
+#[tokio::test]
+async fn relay_persists_tofu_pins_across_restart_and_rejects_key_swap() {
+    use std::collections::HashMap;
+    use std::fs;
+
+    let dir = std::env::temp_dir().join(format!("a2a-relay-pins-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    let pin_path = dir.join("relay-pins.json");
+    let first_key = SigningKey::from_bytes(&[21; 32]);
+    let attacker_key = SigningKey::from_bytes(&[22; 32]);
+
+    let bound = a2a_transport::bind_blind_relay_with_pins(
+        "127.0.0.1:0",
+        HashMap::new(),
+        Some(pin_path.clone()),
+    )
+    .await
+    .unwrap();
+    let first_addr = bound.local_addr();
+    let server = tokio::spawn(async move {
+        let _ = bound.run().await;
+    });
+    let ack = relay_register(first_addr, "org-a", &first_key).await;
+    assert_eq!(ack["type"], "registered");
+    assert!(pin_path.exists(), "TOFU pin must be persisted before ack");
+    server.abort();
+
+    let persisted = fs::read_to_string(&pin_path).unwrap();
+    assert!(persisted.contains("version"));
+    assert!(persisted.contains("pins"));
+
+    let bound = a2a_transport::bind_blind_relay_with_pins(
+        "127.0.0.1:0",
+        HashMap::new(),
+        Some(pin_path.clone()),
+    )
+    .await
+    .unwrap();
+    let second_addr = bound.local_addr();
+    let server = tokio::spawn(async move {
+        let _ = bound.run().await;
+    });
+    let rejected = relay_register(second_addr, "org-a", &attacker_key).await;
+    assert_eq!(rejected["error"], "UNTRUSTED_ORG_KEY");
+    let accepted = relay_register(second_addr, "org-a", &first_key).await;
+    assert_eq!(accepted["type"], "registered");
+    server.abort();
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn delivery_cache_expiry_survives_restart_and_compact_reclaims_blobs() {
+    use std::fs;
+
+    let dir = std::env::temp_dir().join(format!("a2a-delivery-ttl-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    let wal_path = dir.join("delivery-cache.wal");
+    let blob_dir = wal_path.with_extension("blobs");
+    let signing_key = SigningKey::from_bytes(&[31; 32]);
+    let recipient = hpke_generate_keypair();
+    let t0 = "2026-12-11T10:00:00Z";
+    let t90 = "2026-12-11T11:30:00Z";
+    let m1 = fixture_at(
+        &signing_key,
+        &recipient.public_key,
+        "ttl-message-1",
+        "ttl-nonce-1",
+        "ttl-idem-1",
+        b"payload-m1",
+        "2026-12-11T09:59:00Z",
+        "2026-12-11T12:00:00Z",
+        "2026-12-11T11:59:00Z",
+    );
+    let m2 = fixture_at(
+        &signing_key,
+        &recipient.public_key,
+        "ttl-message-2",
+        "ttl-nonce-2",
+        "ttl-idem-2",
+        b"payload-m2",
+        "2026-12-11T11:29:00Z",
+        "2026-12-11T12:30:00Z",
+        "2026-12-11T12:29:00Z",
+    );
+    let wire_m1 = encode_envelope(&m1).unwrap();
+    let wire_m2 = encode_envelope(&m2).unwrap();
+
+    let mut cache = DeliveryCache::load_from(&wal_path, 100, 3600).unwrap();
+    let first = cache
+        .deliver(
+            &wire_m1,
+            &signing_key.verifying_key(),
+            &recipient.private_key,
+            t0,
+            |_| "receipt-m1".into(),
+        )
+        .unwrap();
+    assert!(!first.cached);
+    let m1_blob = fs::read_dir(&blob_dir)
+        .unwrap()
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .next()
+        .expect("m1 blob");
+    assert!(m1_blob.exists());
+
+    let second = cache
+        .deliver(
+            &wire_m2,
+            &signing_key.verifying_key(),
+            &recipient.private_key,
+            t90,
+            |_| "receipt-m2".into(),
+        )
+        .unwrap();
+    assert!(!second.cached);
+    assert_eq!(cache.len(), 1, "expired m1 must be evicted from memory");
+    assert!(
+        m1_blob.exists(),
+        "runtime TTL eviction must leave blob reclamation to compact"
+    );
+    assert_eq!(fs::read_dir(&blob_dir).unwrap().count(), 2);
+    drop(cache);
+
+    let mut reloaded = DeliveryCache::load_from(&wal_path, 100, 3600)
+        .expect("reload must tolerate WAL entries that expired at runtime");
+    let duplicate_m2 = reloaded
+        .deliver(
+            &wire_m2,
+            &signing_key.verifying_key(),
+            &recipient.private_key,
+            t90,
+            |_| panic!("m2 must replay from cache after restart"),
+        )
+        .unwrap();
+    assert!(duplicate_m2.cached);
+    assert_eq!(duplicate_m2.result, "receipt-m2");
+    assert_eq!(
+        reloaded.len(),
+        1,
+        "expired m1 must be evicted on replay read"
+    );
+    assert!(m1_blob.exists());
+
+    reloaded.compact().unwrap();
+    assert!(
+        !m1_blob.exists(),
+        "compact must reclaim unreferenced m1 blob"
+    );
+    assert_eq!(fs::read_dir(&blob_dir).unwrap().count(), 1);
+
+    let redelivered_m1 = reloaded
+        .deliver(
+            &wire_m1,
+            &signing_key.verifying_key(),
+            &recipient.private_key,
+            t90,
+            |_| "receipt-m1-new".into(),
+        )
+        .unwrap();
+    assert!(
+        !redelivered_m1.cached,
+        "expired m1 must no longer hit cache"
+    );
+    assert_eq!(redelivered_m1.result, "receipt-m1-new");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn delivery_cache_reload_after_max_entries_shrink_succeeds() {
+    use std::fs;
+
+    let dir = std::env::temp_dir().join(format!(
+        "a2a-delivery-capacity-shrink-{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    let wal_path = dir.join("delivery-cache.wal");
+    let blob_dir = wal_path.with_extension("blobs");
+    let signing_key = SigningKey::from_bytes(&[32; 32]);
+    let recipient = hpke_generate_keypair();
+    let now = "2026-12-11T10:00:00Z";
+    let mut cache = DeliveryCache::load_from(&wal_path, 10, 3600).unwrap();
+    for index in 0..6u32 {
+        let envelope = fixture_at(
+            &signing_key,
+            &recipient.public_key,
+            &format!("capacity-message-{index:04}"),
+            &format!("capacity-nonce-{index:04}"),
+            &format!("capacity-idem-{index:04}"),
+            b"capacity",
+            "2026-12-11T09:59:00Z",
+            "2026-12-11T10:05:00Z",
+            "2026-12-11T10:04:00Z",
+        );
+        cache
+            .deliver(
+                &encode_envelope(&envelope).unwrap(),
+                &signing_key.verifying_key(),
+                &recipient.private_key,
+                now,
+                |_| "receipt-capacity".into(),
+            )
+            .unwrap();
+    }
+    assert_eq!(cache.len(), 6);
+    drop(cache);
+    assert_eq!(fs::read_dir(&blob_dir).unwrap().count(), 6);
+
+    let shrunk = DeliveryCache::load_from(&wal_path, 3, 3600)
+        .expect("reload with smaller max_entries must not delete WAL blobs");
+    assert_eq!(shrunk.len(), 3);
+    assert_eq!(
+        fs::read_dir(&blob_dir).unwrap().count(),
+        6,
+        "capacity eviction during load must not delete blobs"
+    );
+    drop(shrunk);
+
+    let expanded = DeliveryCache::load_from(&wal_path, 10, 3600)
+        .expect("reload with restored max_entries must still find all blobs");
+    assert_eq!(expanded.len(), 6);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn delivery_cache_rejects_malformed_blob_file_paths_in_wal() {
+    use std::fs;
+
+    let dir = std::env::temp_dir().join(format!("a2a-delivery-bad-blob-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    let wal_path = dir.join("delivery-cache.wal");
+    let signing_key = SigningKey::from_bytes(&[33; 32]);
+    let recipient = hpke_generate_keypair();
+    let envelope = fixture(
+        &signing_key,
+        &recipient.public_key,
+        "bad-blob-message",
+        "bad-blob-nonce",
+        "bad-blob-idem",
+        b"payload",
+    );
+    let mut cache = DeliveryCache::load_from(&wal_path, 10, 3600).unwrap();
+    cache
+        .deliver(
+            &encode_envelope(&envelope).unwrap(),
+            &signing_key.verifying_key(),
+            &recipient.private_key,
+            NOW,
+            |_| "receipt".into(),
+        )
+        .unwrap();
+    drop(cache);
+    let raw = fs::read_to_string(&wal_path).unwrap();
+    let mut record: serde_json::Value = serde_json::from_str(raw.trim()).unwrap();
+    record["blob_file"] = serde_json::json!("../../outside.blob");
+    fs::write(&wal_path, format!("{record}\n")).unwrap();
+    let error = DeliveryCache::load_from(&wal_path, 10, 3600).unwrap_err();
+    assert!(
+        error.contains("invalid delivery WAL record fields"),
+        "{error}"
+    );
+    let _ = fs::remove_dir_all(&dir);
 }

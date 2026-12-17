@@ -1,13 +1,16 @@
-use a2a_crypto::sign_jcs;
-use a2a_identity_policy::signature_value;
+use a2a_crypto::{sha256_jcs, sign_jcs};
+use a2a_identity_policy::{public_key_bytes, signature_value};
 use a2a_protocol::{
     Action, DecimalString, DecisionRequest, EncryptedPayload, EndpointRef, Envelope, Hop,
-    HpkeEncryption, IdentityChain, Signature, TraceBudget, SPEC_VERSION,
+    HpkeEncryption, IdentityChain, KeyRotation, RotationReason, Signature, TraceBudget,
+    SPEC_VERSION,
 };
-use a2a_runtime::{audit, export_peer, import_peer, init, NodeServer, PeerBundle};
+use a2a_runtime::{
+    audit, export_peer, import_peer, init, load_peers, prepare_remote_call, NodeServer, PeerBundle,
+};
 use a2a_transport::{
     bind_blind_relay, decode_envelope, encode_envelope, open_envelope, seal_and_sign_envelope,
-    send_envelope_with_config, serve_outbound_relay, BlindRelay, ClientConfig,
+    send_envelope_with_config, serve_outbound_relay, BlindRelay, ClientConfig, RelayRegistration,
 };
 use ed25519_dalek::SigningKey;
 use serde::Serialize;
@@ -345,6 +348,7 @@ async fn blind_relay_sees_only_ciphertext_and_provider_rejects_crafted_bc_reques
 
     let human_a = read_signing_key(&dir_a.join("keys/human.key"));
     let instance_a = read_signing_key(&dir_a.join("keys/instance.key"));
+    let org_b_key = read_signing_key(&dir_b.join("keys/org.key"));
     let enc_priv_a = hex_to_bytes(
         fs::read_to_string(dir_a.join("keys/encryption.key"))
             .unwrap()
@@ -468,7 +472,11 @@ async fn blind_relay_sees_only_ciphertext_and_provider_rejects_crafted_bc_reques
     let serve_task = tokio::spawn(async move {
         serve_outbound_relay(
             &serve_url,
-            "org-b",
+            RelayRegistration {
+                org_id: "org-b",
+                key_id: "org-b-root",
+                signing_key: &org_b_key,
+            },
             ClientConfig {
                 allow_insecure_loopback: true,
             },
@@ -517,4 +525,336 @@ async fn blind_relay_sees_only_ciphertext_and_provider_rejects_crafted_bc_reques
 
     serve_task.await.unwrap();
     relay_task.abort();
+}
+
+fn verifying_key_from_hex(hex: &str) -> ed25519_dalek::VerifyingKey {
+    let bytes: [u8; 32] = hex_to_bytes(hex).try_into().unwrap();
+    ed25519_dalek::VerifyingKey::from_bytes(&bytes).unwrap()
+}
+
+fn decode_call_reply(wire: &[u8], now: &str, peer_b: &PeerBundle, enc_priv_a: &[u8]) -> Value {
+    let inst_pub_b = verifying_key_from_hex(&peer_b.instance_public_key);
+    match decode_envelope(wire, &inst_pub_b, now) {
+        Ok(verified) => {
+            let plaintext = open_envelope(&verified, enc_priv_a).unwrap();
+            serde_json::from_slice(&plaintext).unwrap()
+        }
+        Err(_) => serde_json::from_slice(wire).unwrap(),
+    }
+}
+
+fn init_import_pair(label: &str, now: &str) -> (PathBuf, PathBuf, PeerBundle, PeerBundle) {
+    let dir_a = temp_dir(&format!("{label}-a"));
+    let dir_b = temp_dir(&format!("{label}-b"));
+    init(&dir_a, "org-a", "alice", "harness-a", now).unwrap();
+    init(&dir_b, "org-b", "bob", "harness-b", now).unwrap();
+    let peer_a = export_peer(&dir_a, now).unwrap();
+    let peer_b = export_peer(&dir_b, now).unwrap();
+    import_peer(&dir_a, &peer_b).unwrap();
+    import_peer(&dir_b, &peer_a).unwrap();
+    (dir_a, dir_b, peer_a, peer_b)
+}
+
+#[test]
+fn missing_and_tampered_caller_grants_are_rejected() {
+    let now = "2026-12-16T10:00:00Z";
+    let (dir_a, dir_b, peer_a, peer_b) = init_import_pair("caller-grant", now);
+    let prepared = prepare_remote_call(
+        &dir_a,
+        Some("org-b"),
+        "cap-org-b-harness-b",
+        "resource.read",
+        "a2a://org-b.local",
+        r#"{"secret":"x"}"#,
+        now,
+    )
+    .unwrap();
+    let inst_pub_a = verifying_key_from_hex(&peer_a.instance_public_key);
+    let instance_a = read_signing_key(&dir_a.join("keys/instance.key"));
+    let enc_priv_a = hex_to_bytes(
+        fs::read_to_string(dir_a.join("keys/encryption.key"))
+            .unwrap()
+            .trim(),
+    );
+    let enc_priv_b = hex_to_bytes(
+        fs::read_to_string(dir_b.join("keys/encryption.key"))
+            .unwrap()
+            .trim(),
+    );
+    let enc_pub_b = hex_to_bytes(&peer_b.encryption_public_key);
+    let verified = decode_envelope(&prepared.envelope_wire, &inst_pub_a, now).unwrap();
+    let plaintext = open_envelope(&verified, &enc_priv_b).unwrap();
+    let payload: Value = serde_json::from_slice(&plaintext).unwrap();
+    let envelope = verified.envelope().clone();
+
+    let legacy_request = payload["request"].clone();
+    let legacy_wire = encode_envelope(
+        &seal_and_sign_envelope(
+            envelope.clone(),
+            &serde_json::to_vec(&legacy_request).unwrap(),
+            &enc_pub_b,
+            &instance_a,
+            "harness-a-instance",
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    let mut server = NodeServer::load(&dir_b).unwrap();
+    let legacy_reply = server.handle_wire(&legacy_wire, now);
+    let legacy_error = decode_call_reply(&legacy_reply, now, &peer_b, &enc_priv_a);
+    assert!(
+        legacy_error["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("caller-signed")
+            || legacy_error["code"] == "EnvPayloadInvalid",
+        "unexpected legacy reply: {legacy_error}"
+    );
+
+    let mut tampered_grant = payload.clone();
+    tampered_grant["capability_grant"]["constraints"]["max_cost"] = json!("999");
+    let tampered_wire = encode_envelope(
+        &seal_and_sign_envelope(
+            envelope,
+            &serde_json::to_vec(&tampered_grant).unwrap(),
+            &enc_pub_b,
+            &instance_a,
+            "harness-a-instance",
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    let mut server = NodeServer::load(&dir_b).unwrap();
+    let tampered_reply = server.handle_wire(&tampered_wire, now);
+    let tampered_error = decode_call_reply(&tampered_reply, now, &peer_b, &enc_priv_a);
+    assert_eq!(tampered_error["code"], "CapInvalidSignature");
+}
+
+#[test]
+fn delivery_cache_survives_node_server_restart() {
+    let now = "2026-12-16T10:00:00Z";
+    let (dir_a, dir_b, _peer_a, peer_b) = init_import_pair("restart-replay", now);
+    let prepared = prepare_remote_call(
+        &dir_a,
+        Some("org-b"),
+        "cap-org-b-harness-b",
+        "resource.read",
+        "a2a://org-b.local",
+        r#"{"secret":"restart"}"#,
+        now,
+    )
+    .unwrap();
+    let enc_priv_a = hex_to_bytes(
+        fs::read_to_string(dir_a.join("keys/encryption.key"))
+            .unwrap()
+            .trim(),
+    );
+
+    let first_reply = {
+        let mut server = NodeServer::load(&dir_b).unwrap();
+        server.handle_wire(&prepared.envelope_wire, now)
+    };
+    let first = decode_call_reply(&first_reply, now, &peer_b, &enc_priv_a);
+    assert_eq!(first["receipt"]["task_state"], "succeeded");
+    assert!(dir_b.join("delivery-cache.wal").exists());
+
+    let second_reply = {
+        let mut server = NodeServer::load(&dir_b).unwrap();
+        server.handle_wire(&prepared.envelope_wire, now)
+    };
+    let second = decode_call_reply(&second_reply, now, &peer_b, &enc_priv_a);
+    assert_eq!(second["receipt"]["task_state"], "succeeded");
+    assert_eq!(second["result"]["parameters"], json!({"secret": "restart"}));
+}
+
+#[test]
+fn peer_import_rejects_pinned_key_change_and_accepts_signed_rotation_chain() {
+    let now = "2026-12-16T10:00:00Z";
+    let consumer = temp_dir("pin-consumer");
+    let original_dir = temp_dir("pin-original");
+    let rotated_dir = temp_dir("pin-rotated");
+    init(&consumer, "org-c", "carol", "harness-c", now).unwrap();
+    init(&original_dir, "org-a", "alice", "harness-a", now).unwrap();
+    init(&rotated_dir, "org-a", "alice", "harness-a", now).unwrap();
+
+    let original = export_peer(&original_dir, now).unwrap();
+    let mut rotated = export_peer(&rotated_dir, now).unwrap();
+    import_peer(&consumer, &original).unwrap();
+    let blocking_tmp = consumer.join("peers/org-a.tmp");
+    fs::create_dir_all(&blocking_tmp).unwrap();
+    let original_again = export_peer(&original_dir, now).unwrap();
+    import_peer(&consumer, &original_again).unwrap();
+    fs::remove_dir(&blocking_tmp).unwrap();
+
+    let error = import_peer(&consumer, &rotated).unwrap_err();
+    assert!(
+        error.to_string().contains("KeyRotation chain"),
+        "unexpected pin error: {error}"
+    );
+
+    let old_key = read_signing_key(&original_dir.join("keys/org.key"));
+    let new_key = read_signing_key(&rotated_dir.join("keys/org.key"));
+    let mut rotation = KeyRotation {
+        record_type: "KeyRotation".into(),
+        harness_id: original.harness_id.clone(),
+        old_key_id: original.org_key_id.clone(),
+        new_key: public_key_bytes(&rotated.org_key_id, new_key.verifying_key().to_bytes()),
+        new_epoch: original.harness.key_epoch + 1,
+        valid_from: now.into(),
+        reason: RotationReason::Routine,
+        old_key_signature: None,
+        new_key_signature: empty_signature_for_test(&rotated.org_key_id),
+        recovery_attestations: vec![],
+    };
+    rotation.old_key_signature = Some(sign_excluding(
+        &rotation,
+        &[
+            "old_key_signature",
+            "new_key_signature",
+            "recovery_attestations",
+        ],
+        &old_key,
+        &original.org_key_id,
+    ));
+    rotation.new_key_signature = sign_excluding(
+        &rotation,
+        &[
+            "old_key_signature",
+            "new_key_signature",
+            "recovery_attestations",
+        ],
+        &new_key,
+        &rotated.org_key_id,
+    );
+    rotated.key_rotations = vec![rotation];
+    rotated.harness.key_epoch = original.harness.key_epoch + 1;
+    let mut harness_value = serde_json::to_value(&rotated.harness).unwrap();
+    harness_value
+        .as_object_mut()
+        .unwrap()
+        .remove("owner_attestation");
+    harness_value
+        .as_object_mut()
+        .unwrap()
+        .remove("record_signature");
+    rotated.harness.owner_attestation.statement_hash = sha256_jcs(&harness_value).unwrap();
+    let human_key = read_signing_key(&rotated_dir.join("keys/human.key"));
+    rotated.harness.owner_attestation.signature = sign_excluding(
+        &rotated.harness.owner_attestation,
+        &["signature"],
+        &human_key,
+        &rotated.human_key_id,
+    );
+
+    let mut regressed = rotated.clone();
+    let mut regressed_rotation = regressed.key_rotations[0].clone();
+    regressed_rotation.valid_from = "2026-12-16T09:59:59Z".into();
+    regressed_rotation.old_key_signature = Some(sign_excluding(
+        &regressed_rotation,
+        &[
+            "old_key_signature",
+            "new_key_signature",
+            "recovery_attestations",
+        ],
+        &old_key,
+        &original.org_key_id,
+    ));
+    regressed_rotation.new_key_signature = sign_excluding(
+        &regressed_rotation,
+        &[
+            "old_key_signature",
+            "new_key_signature",
+            "recovery_attestations",
+        ],
+        &new_key,
+        &rotated.org_key_id,
+    );
+    regressed.key_rotations = vec![regressed_rotation];
+    let error = import_peer(&consumer, &regressed).unwrap_err();
+    assert!(
+        error.to_string().contains("IdRotationInvalid"),
+        "unexpected non-monotonic rotation error: {error}"
+    );
+
+    let mut wrong_old_key = rotated.clone();
+    wrong_old_key.key_rotations[0].old_key_id = "org-a-root-wrong".into();
+    let error = import_peer(&consumer, &wrong_old_key).unwrap_err();
+    assert!(
+        error.to_string().contains("key-id mismatch"),
+        "unexpected old_key_id error: {error}"
+    );
+
+    let mut wrong_terminal_org_key = rotated.clone();
+    wrong_terminal_org_key.org_key_id = "org-a-root-wrong".into();
+    let error = import_peer(&consumer, &wrong_terminal_org_key).unwrap_err();
+    assert!(
+        error.to_string().contains("does not terminate"),
+        "unexpected termination error: {error}"
+    );
+
+    import_peer(&consumer, &rotated).unwrap();
+    let pin_path = consumer.join("peers/org-a.pin");
+    assert!(pin_path.exists());
+    fs::remove_file(&pin_path).unwrap();
+    let error = load_peers(&consumer).unwrap_err();
+    assert!(
+        error.to_string().contains("pin file is missing"),
+        "unexpected missing pin error: {error}"
+    );
+    assert!(!consumer.join("peers/org-a.tmp").exists());
+    assert!(!consumer.join("peers/org-a.json.tmp").exists());
+    assert!(!consumer.join("peers/org-a.pin.tmp").exists());
+}
+
+fn empty_signature_for_test(key_id: &str) -> Signature {
+    Signature {
+        key_id: key_id.into(),
+        algorithm: "Ed25519".into(),
+        value: String::new(),
+    }
+}
+
+#[test]
+fn provider_serve_hot_path_p50_p95_benchmark() {
+    let now = "2026-12-16T10:00:00Z";
+    let (dir_a, dir_b, _peer_a, peer_b) = init_import_pair("serve-bench", now);
+    let enc_priv_a = hex_to_bytes(
+        fs::read_to_string(dir_a.join("keys/encryption.key"))
+            .unwrap()
+            .trim(),
+    );
+    let mut server = NodeServer::load(&dir_b).unwrap();
+    let mut durations = Vec::new();
+    for index in 0..100 {
+        let prepared = prepare_remote_call(
+            &dir_a,
+            Some("org-b"),
+            "cap-org-b-harness-b",
+            "resource.read",
+            "a2a://org-b.local",
+            &format!(r#"{{"secret":"serve-bench-{index}"}}"#),
+            now,
+        )
+        .unwrap();
+        let started = std::time::Instant::now();
+        let reply = server.handle_wire(&prepared.envelope_wire, now);
+        let elapsed = started.elapsed();
+        let value = decode_call_reply(&reply, now, &peer_b, &enc_priv_a);
+        assert_eq!(
+            value["receipt"]["task_state"], "succeeded",
+            "unexpected provider reply at {index}: {value}"
+        );
+        if index >= 5 {
+            durations.push(elapsed);
+        }
+    }
+    durations.sort();
+    let samples = durations.len();
+    let p50 = durations[samples / 2];
+    let p95 = durations[(samples * 95 / 100).min(samples - 1)];
+    let mean = durations.iter().sum::<std::time::Duration>() / samples as u32;
+    assert!(p50 > std::time::Duration::ZERO);
+    eprintln!(
+        "provider_serve_hot_path samples={samples} cache_entries=100 p50={p50:?} p95={p95:?} mean={mean:?}"
+    );
 }

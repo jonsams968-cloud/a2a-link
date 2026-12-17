@@ -57,8 +57,16 @@ impl SignedResourcePolicy {
     }
 }
 
+#[derive(Debug, Clone, Copy)]
+pub struct VerifiedRequest<'a> {
+    pub envelope: &'a Envelope,
+    pub plaintext: &'a [u8],
+    pub request: Option<&'a DecisionRequest>,
+}
+
 pub struct LightweightExecution<'a> {
     pub wire: &'a [u8],
+    pub preverified: Option<VerifiedRequest<'a>>,
     pub sender_verifying_key: &'a VerifyingKey,
     pub recipient_private_key: &'a [u8],
     pub keyring: &'a Keyring,
@@ -136,22 +144,43 @@ impl LightweightGateway {
         {
             return Err(ErrorCode::PolicyRiskEscalationDenied);
         }
-        let relayed = BlindRelay.route(execution.wire)?;
-        if relayed.destination_org_id != self.org_id {
-            return Err(ErrorCode::EnvNetworkMismatch);
-        }
-        let verified =
-            decode_envelope(&relayed.wire, execution.sender_verifying_key, execution.now)?;
-        let plaintext = open_envelope(&verified, execution.recipient_private_key)?;
-        let envelope = verified.into_inner();
+        let owned_envelope;
+        let owned_plaintext;
+        let (envelope, plaintext, preverified_request) =
+            if let Some(preverified) = execution.preverified {
+                if preverified.envelope.recipient.org_id != self.org_id {
+                    return Err(ErrorCode::EnvNetworkMismatch);
+                }
+                (
+                    preverified.envelope,
+                    preverified.plaintext,
+                    preverified.request,
+                )
+            } else {
+                let relayed = BlindRelay.route(execution.wire)?;
+                if relayed.destination_org_id != self.org_id {
+                    return Err(ErrorCode::EnvNetworkMismatch);
+                }
+                let verified =
+                    decode_envelope(&relayed.wire, execution.sender_verifying_key, execution.now)?;
+                owned_plaintext = open_envelope(&verified, execution.recipient_private_key)?;
+                owned_envelope = verified.into_inner();
+                (&owned_envelope, owned_plaintext.as_slice(), None)
+            };
         validate_envelope_domain(
-            &envelope,
+            envelope,
             &execution.grant.network_id,
             &execution.grant.constitution_hash,
         )?;
-        validate_hop_and_deadline(&envelope, execution.now)?;
-        let request: DecisionRequest =
-            serde_json::from_slice(&plaintext).map_err(|_| ErrorCode::EnvPayloadInvalid)?;
+        validate_hop_and_deadline(envelope, execution.now)?;
+        let parsed_request;
+        let request: &DecisionRequest = if let Some(request) = preverified_request {
+            request
+        } else {
+            parsed_request =
+                serde_json::from_slice(plaintext).map_err(|_| ErrorCode::EnvPayloadInvalid)?;
+            &parsed_request
+        };
         verify_ownership_chain(
             execution.ownership.principal,
             execution.ownership.harness,
@@ -167,16 +196,16 @@ impl LightweightGateway {
         {
             return Err(ErrorCode::IdOwnershipChainInvalid);
         }
-        validate_attribution(&envelope, &request, &execution)?;
-        validate_parent(&envelope, execution.grant, execution.parent)?;
+        validate_attribution(envelope, request, &execution)?;
+        validate_parent(envelope, execution.grant, execution.parent)?;
         let callback_allowed = execution
             .resource_policy
-            .allows(&causal_edge(&envelope, &request));
-        self.validate_loop(&envelope, &request, callback_allowed)?;
+            .allows(&causal_edge(envelope, request));
+        self.validate_loop(envelope, request, callback_allowed)?;
 
         let decision = evaluate_policy(
             PolicyEvaluation {
-                request: &request,
+                request,
                 digest_input: execution.digest_input,
                 grant: execution.grant,
                 approvals: &[],
@@ -189,21 +218,21 @@ impl LightweightGateway {
             execution.resource_signing_key,
             execution.resource_key_id,
         )?;
-        self.check_rate_limit(&envelope, execution.grant, execution.now)?;
-        self.record_loop(&envelope, &request);
+        self.check_rate_limit(envelope, execution.grant, execution.now)?;
+        self.record_loop(envelope, request);
         let result = read_handler(request.parameters.clone())?;
 
-        let receipt = self.sign_receipt(&envelope, &request, &result, &execution)?;
+        let receipt = self.sign_receipt(envelope, request, &result, &execution)?;
         let cap_event = self.sign_audit(
             "cap.grant_issued",
             sha256_jcs(execution.grant).map_err(|_| ErrorCode::AuditWriteFailed)?,
-            &envelope,
+            envelope,
             &execution,
         )?;
         let policy_event = self.sign_audit(
             "policy.decision_recorded",
             sha256_jcs(&decision).map_err(|_| ErrorCode::AuditWriteFailed)?,
-            &envelope,
+            envelope,
             &execution,
         )?;
         Ok(LightweightOutcome {

@@ -422,6 +422,7 @@ impl Fixture {
         gateway.execute(
             LightweightExecution {
                 wire: &node.wire,
+                preverified: None,
                 sender_verifying_key: &sender_key.verifying_key(),
                 recipient_private_key: &self.encryption_keys[org].private_key,
                 keyring: &self.keyring,

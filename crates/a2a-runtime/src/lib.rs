@@ -28,7 +28,7 @@ pub use l0_net::{
 pub use lightweight::{
     envelope_hash, lightweight_operation_digest, CallbackRule, DelegationParent,
     LightweightExecution, LightweightGateway, LightweightOutcome, OwnershipContext,
-    SignedResourcePolicy,
+    SignedResourcePolicy, VerifiedRequest,
 };
 
 use a2a_adapter::{AdapterCapabilities, FenceMode};

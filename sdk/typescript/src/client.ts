@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
-import { signRecordExcluding } from "./crypto.js";
+import { ed25519SignBytes, hexEncode, signRecordExcluding } from "./crypto.js";
+import { operationDigest } from "./digest.js";
 import {
   decodeEnvelope,
   encodeEnvelope,
@@ -14,11 +15,45 @@ import {
   SPEC_VERSION,
   type Action,
   type CapabilityCard,
+  type CapabilityGrant,
   type DecisionRequest,
+  type EndpointRef,
   type Envelope,
+  type NormalizedConstraints,
+  type OperationDigestInput,
   type TaskReceipt,
   type TraceBudget,
 } from "./types.js";
+
+export const CALLER_GRANT_EXTENSION = "a2a-l0-caller-grant/v1";
+export const RELAY_REGISTER_DOMAIN = "a2a-relay-register-v1";
+
+export function relayRegisterMessage(orgId: string, nonce: string): string {
+  return `${RELAY_REGISTER_DOMAIN}\n${orgId}\n${nonce}\n`;
+}
+
+export function buildRelayRegistrationProof(
+  identity: LocalNodeIdentity,
+  nonce: string,
+): {
+  type: "register-proof";
+  org_id: string;
+  nonce: string;
+  key_id: string;
+  org_public_key: string;
+  signature: string;
+} {
+  const message = new TextEncoder().encode(relayRegisterMessage(identity.orgId, nonce));
+  const signature = ed25519SignBytes(identity.orgPrivateKey, message);
+  return {
+    type: "register-proof",
+    org_id: identity.orgId,
+    nonce,
+    key_id: identity.orgKeyId,
+    org_public_key: hexEncode(identity.orgPublicKey),
+    signature: Buffer.from(signature).toString("base64url"),
+  };
+}
 
 export interface RelayClientOptions {
   allowInsecureLoopback?: boolean;
@@ -229,6 +264,88 @@ export function buildSignedRequestEnvelope(params: {
     parent_capability_id: null,
   };
 
+  const constraints: NormalizedConstraints = {
+    max_cost: "10",
+    currency: null,
+    max_effect_count: 1,
+    rate_limit: { count: 100, window_seconds: 60 },
+    data_scope: params.resource,
+    regions: ["local"],
+    max_delegation_depth: 0,
+  };
+  const executor: EndpointRef = {
+    org_id: params.peer.bundle.org_id,
+    harness_id: params.peer.bundle.harness_id,
+    instance_id: params.peer.bundle.instance_id,
+  };
+  const issuer: EndpointRef = {
+    org_id: params.identity.orgId,
+    harness_id: params.identity.harnessId,
+    instance_id: params.identity.instanceId,
+  };
+  const riskClass = params.operation === "resource.read" ? "A" : "B";
+  const sideEffect = params.operation === "resource.read" ? "none" : "reversible";
+  const digestInput: OperationDigestInput = {
+    digest_domain: "a2a-operation-digest/v0.2",
+    normalization_version: "postgres-ledger/v1.0.0",
+    network_id: params.identity.networkId,
+    constitution_hash: params.identity.constitutionHash,
+    trace_id: traceId,
+    task_id: taskId,
+    caller: requester,
+    resource_org_id: params.peer.bundle.org_id,
+    executor,
+    resource: params.resource,
+    operation: params.operation,
+    parameters: params.parameters,
+    risk_class: riskClass,
+    side_effect: sideEffect,
+    normalized_constraints: constraints,
+    compensation_plan: null,
+  };
+  const capabilityGrant: CapabilityGrant = {
+    record_type: "CapabilityGrant",
+    spec_version: SPEC_VERSION,
+    capability_id: grantId,
+    network_id: params.identity.networkId,
+    constitution_hash: params.identity.constitutionHash,
+    issuer,
+    audience: executor,
+    subject: requester,
+    resource: params.resource,
+    operation: params.operation,
+    risk_class: riskClass,
+    side_effect: sideEffect,
+    constraints,
+    task_id: taskId,
+    trace_budget_hash: traceBudget.budget_hash,
+    operation_digest: operationDigest(digestInput),
+    approval_refs: [],
+    dual_control_group_id: null,
+    revocation_epochs: {
+      caller_org: { org_id: params.identity.orgId, epoch: 1 },
+      resource_org: { org_id: params.peer.bundle.org_id, epoch: 1 },
+    },
+    revocation_proofs: [],
+    execution_fence: null,
+    single_use: false,
+    nonce: `grant-nonce-ts-${suffix}`,
+    not_before: offsetIso(nowIso, -60),
+    expires_at: offsetIso(nowIso, 300),
+    parent_capability_id: null,
+    issuer_signature: {
+      key_id: params.identity.orgKeyId,
+      algorithm: "Ed25519",
+      value: "",
+    },
+  };
+  capabilityGrant.issuer_signature = signRecordExcluding(
+    capabilityGrant as unknown as Record<string, unknown>,
+    ["issuer_signature"],
+    params.identity.orgPrivateKey,
+    params.identity.orgKeyId,
+  );
+
   const baseEnvelope: Envelope = {
     spec_version: SPEC_VERSION,
     network_id: params.identity.networkId,
@@ -271,7 +388,13 @@ export function buildSignedRequestEnvelope(params: {
     },
   };
 
-  const plaintext = new TextEncoder().encode(JSON.stringify(request));
+  const plaintext = new TextEncoder().encode(
+    JSON.stringify({
+      extension: CALLER_GRANT_EXTENSION,
+      request,
+      capability_grant: capabilityGrant,
+    }),
+  );
   const envelope = sealAndSignEnvelope(
     baseEnvelope,
     plaintext,

@@ -8,6 +8,8 @@ export type A2aErrorCode =
   | "ENV_EXPIRED"
   | "ENV_NETWORK_MISMATCH"
   | "ID_OWNERSHIP_CHAIN_INVALID"
+  | "ID_ROTATION_INVALID"
+  | "ID_RECOVERY_QUORUM_MISSING"
   | "RCPT_INVALID_SIGNATURE";
 
 export class A2aError extends Error {

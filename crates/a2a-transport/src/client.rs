@@ -1,4 +1,7 @@
 use crate::outbox::EncryptedOutbox;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use base64::Engine;
+use ed25519_dalek::{Signer, SigningKey};
 use futures_util::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
 use std::future::Future;
@@ -91,12 +94,43 @@ pub(crate) struct RegisteredMessage {
     pub org_id: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct RelayChallengeMessage {
+    #[serde(rename = "type")]
+    pub kind: String,
+    pub org_id: String,
+    pub nonce: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct RegisterProofMessage {
+    #[serde(rename = "type")]
+    pub kind: String,
+    pub org_id: String,
+    pub nonce: String,
+    pub key_id: String,
+    pub org_public_key: String,
+    pub signature: String,
+}
+
+pub const RELAY_REGISTER_DOMAIN: &str = "a2a-relay-register-v1";
+
+pub fn relay_register_message(org_id: &str, nonce: &str) -> String {
+    format!("{RELAY_REGISTER_DOMAIN}\n{org_id}\n{nonce}\n")
+}
+
+pub struct RelayRegistration<'a> {
+    pub org_id: &'a str,
+    pub key_id: &'a str,
+    pub signing_key: &'a SigningKey,
+}
+
 /// Connect outbound to a blind relay, register `org_id`, and serve forwarded
 /// encrypted envelope frames until `max_requests` are processed or the socket
 /// closes.
 pub async fn serve_outbound_relay<R, F, Fut>(
     url: &str,
-    org_id: &str,
+    registration: RelayRegistration<'_>,
     config: ClientConfig,
     max_requests: Option<usize>,
     on_ready: R,
@@ -108,10 +142,11 @@ where
     Fut: Future<Output = Vec<u8>>,
 {
     validate_gateway_url(url, config)?;
-    if org_id.trim().is_empty() {
+    let org_id = registration.org_id;
+    if org_id.trim().is_empty() || registration.key_id.trim().is_empty() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
-            "org_id must not be empty",
+            "org_id and key_id must not be empty",
         ));
     }
     let (mut socket, _) = tokio_tungstenite::connect_async(url)
@@ -126,6 +161,54 @@ where
         .send(Message::Text(register.into()))
         .await
         .map_err(io::Error::other)?;
+    let challenge_frame = socket
+        .next()
+        .await
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "relay closed before challenge",
+            )
+        })?
+        .map_err(io::Error::other)?;
+    let Message::Text(challenge_text) = challenge_frame else {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "relay returned non-text registration challenge",
+        ));
+    };
+    let challenge: RelayChallengeMessage =
+        serde_json::from_str(&challenge_text).map_err(io::Error::other)?;
+    if challenge.kind != "challenge" || challenge.org_id != org_id || challenge.nonce.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "unexpected relay registration challenge",
+        ));
+    }
+    let message = relay_register_message(org_id, &challenge.nonce);
+    let signature = registration.signing_key.sign(message.as_bytes());
+    let proof = RegisterProofMessage {
+        kind: "register-proof".into(),
+        org_id: org_id.to_string(),
+        nonce: challenge.nonce,
+        key_id: registration.key_id.to_string(),
+        org_public_key: registration
+            .signing_key
+            .verifying_key()
+            .to_bytes()
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect(),
+        signature: URL_SAFE_NO_PAD.encode(signature.to_bytes()),
+    };
+    socket
+        .send(Message::Text(
+            serde_json::to_string(&proof)
+                .map_err(io::Error::other)?
+                .into(),
+        ))
+        .await
+        .map_err(io::Error::other)?;
     let ack = socket
         .next()
         .await
@@ -133,6 +216,20 @@ where
         .map_err(io::Error::other)?;
     match ack {
         Message::Text(text) => {
+            if let Ok(error) = serde_json::from_str::<serde_json::Value>(&text) {
+                if let Some(code) = error.get("error").and_then(serde_json::Value::as_str) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        format!(
+                            "relay rejected registration: {code}: {}",
+                            error
+                                .get("message")
+                                .and_then(serde_json::Value::as_str)
+                                .unwrap_or("")
+                        ),
+                    ));
+                }
+            }
             let parsed: RegisteredMessage =
                 serde_json::from_str(&text).map_err(io::Error::other)?;
             if parsed.kind != "registered" || parsed.org_id != org_id {

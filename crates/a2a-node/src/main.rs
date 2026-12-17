@@ -8,11 +8,11 @@ use a2a_runtime::{
     import_peer, init, prepare_remote_call, L0CardFormat, L0Error, NodeServer, PeerBundle,
 };
 use a2a_transport::{
-    bind_blind_relay, send_envelope_with_config, serve_outbound_relay, validate_gateway_url,
-    ClientConfig,
+    bind_blind_relay_with_pins, send_envelope_with_config, serve_outbound_relay,
+    validate_gateway_url, ClientConfig, RelayRegistration,
 };
 use serde_json::json;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::io::Write;
 use std::path::PathBuf;
@@ -35,7 +35,7 @@ USAGE:
   a2a-node [--state-dir <path>] audit [--verify]
   a2a-node [--state-dir <path>] peer export [--out <path>]
   a2a-node [--state-dir <path>] peer import --file <path>
-  a2a-node relay [--listen <addr>]
+  a2a-node relay [--listen <addr>] [--org-keys org=hex,...] [--pin-file <path>]
   a2a-node [--state-dir <path>] serve --relay <url> [--allow-insecure-loopback] [--once]
 
 Default state directory: $A2A_STATE_DIR or ~/.a2a-link (private keys are 0600).
@@ -299,10 +299,36 @@ fn run() -> Result<(), (u8, String)> {
                 .get("listen")
                 .map(String::as_str)
                 .unwrap_or("127.0.0.1:9000");
+            let mut trusted_org_keys = HashMap::new();
+            if let Some(raw) = options.get("org-keys") {
+                for item in raw.split(',').filter(|item| !item.trim().is_empty()) {
+                    let (org, key) = item
+                        .split_once('=')
+                        .ok_or((2, "--org-keys expects org=hex,...".to_string()))?;
+                    let (org, key) = (org.trim(), key.trim());
+                    if org.is_empty() || key.is_empty() {
+                        return Err((2, "--org-keys expects non-empty org=hex pairs".into()));
+                    }
+                    if trusted_org_keys
+                        .insert(org.to_string(), key.to_string())
+                        .is_some()
+                    {
+                        return Err((2, format!("duplicate --org-keys entry for `{org}`")));
+                    }
+                }
+            }
+            let pin_file = options
+                .get("pin-file")
+                .cloned()
+                .unwrap_or_else(|| "relay-pins.json".to_string());
             futures_block_multi(async move {
-                let bound = bind_blind_relay(listen)
-                    .await
-                    .map_err(|error| (1, format!("failed to bind relay on {listen}: {error}")))?;
+                let bound = bind_blind_relay_with_pins(
+                    listen,
+                    trusted_org_keys,
+                    Some(PathBuf::from(pin_file)),
+                )
+                .await
+                .map_err(|error| (1, format!("failed to bind relay on {listen}: {error}")))?;
                 let addr = bound.local_addr();
                 println!(
                     "{}",
@@ -328,6 +354,8 @@ fn run() -> Result<(), (u8, String)> {
             let max_requests = options.contains_key("once").then_some(1);
             let server = NodeServer::load(&state_dir).map_err(to_exit)?;
             let org_id = server.org_id().to_string();
+            let relay_key_id = server.relay_key_id().to_string();
+            let relay_signing_key = server.relay_signing_key();
             let shared = Arc::new(Mutex::new(server));
 
             futures_block_multi(async move {
@@ -335,7 +363,11 @@ fn run() -> Result<(), (u8, String)> {
                 let ready_relay = relay_url.clone();
                 serve_outbound_relay(
                     &relay_url,
-                    &org_id,
+                    RelayRegistration {
+                        org_id: &org_id,
+                        key_id: &relay_key_id,
+                        signing_key: &relay_signing_key,
+                    },
                     config,
                     max_requests,
                     move || {
