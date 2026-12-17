@@ -1,7 +1,14 @@
-use crate::client::{RegisterMessage, RegisteredMessage};
+use crate::client::{
+    relay_register_message, RegisterMessage, RegisterProofMessage, RegisteredMessage,
+    RelayChallengeMessage,
+};
 use crate::codec::MAX_ENVELOPE_BYTES;
 use a2a_protocol::{parse_strict_ijson, Envelope, ErrorCode};
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use base64::Engine;
+use ed25519_dalek::{Signature, VerifyingKey};
 use futures_util::{SinkExt, StreamExt};
+use rand08::{rngs::OsRng, RngCore};
 use serde_json::json;
 use std::collections::HashMap;
 use std::io;
@@ -47,10 +54,11 @@ struct RegisteredOrg {
     tx: mpsc::Sender<RelayForward>,
 }
 
-#[derive(Default)]
 struct RelayState {
     orgs: Mutex<HashMap<String, RegisteredOrg>>,
     next_id: AtomicU64,
+    trusted_org_keys: HashMap<String, String>,
+    pinned_org_keys: Mutex<HashMap<String, VerifyingKey>>,
 }
 
 /// A bound TCP/WebSocket blind relay server that routes encrypted envelopes
@@ -58,6 +66,7 @@ struct RelayState {
 pub struct BoundRelay {
     listener: TcpListener,
     local_addr: SocketAddr,
+    trusted_org_keys: HashMap<String, String>,
 }
 
 impl BoundRelay {
@@ -66,7 +75,12 @@ impl BoundRelay {
     }
 
     pub async fn run(self) -> io::Result<()> {
-        let state = Arc::new(RelayState::default());
+        let state = Arc::new(RelayState {
+            orgs: Mutex::new(HashMap::new()),
+            next_id: AtomicU64::new(0),
+            trusted_org_keys: self.trusted_org_keys,
+            pinned_org_keys: Mutex::new(HashMap::new()),
+        });
         loop {
             let (stream, _) = self.listener.accept().await?;
             let state = Arc::clone(&state);
@@ -79,12 +93,113 @@ impl BoundRelay {
 
 /// Bind a blind WebSocket relay server on `addr` (e.g. `127.0.0.1:0`).
 pub async fn bind_blind_relay(addr: &str) -> io::Result<BoundRelay> {
+    bind_blind_relay_with_trust(addr, HashMap::new()).await
+}
+
+/// Bind a relay with an expected Ed25519 registration public key per org.
+/// Orgs without a configured key are trust-on-first-use pinned by org_id.
+pub async fn bind_blind_relay_with_trust(
+    addr: &str,
+    trusted_org_keys: HashMap<String, String>,
+) -> io::Result<BoundRelay> {
     let listener = TcpListener::bind(addr).await?;
     let local_addr = listener.local_addr()?;
     Ok(BoundRelay {
         listener,
         local_addr,
+        trusted_org_keys,
     })
+}
+
+fn random_nonce_hex() -> String {
+    let mut bytes = [0u8; 32];
+    OsRng.fill_bytes(&mut bytes);
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+fn decode_hex(value: &str) -> Result<Vec<u8>, String> {
+    if value.len() % 2 != 0 {
+        return Err("hex length must be even".into());
+    }
+    let mut out = Vec::with_capacity(value.len() / 2);
+    for chunk in value.as_bytes().chunks(2) {
+        let text = std::str::from_utf8(chunk).map_err(|_| "invalid hex")?;
+        out.push(u8::from_str_radix(text, 16).map_err(|_| "invalid hex")?);
+    }
+    Ok(out)
+}
+
+fn parse_org_key_hex(value: &str) -> Result<VerifyingKey, String> {
+    let bytes: [u8; 32] = decode_hex(value)?
+        .try_into()
+        .map_err(|_| "org public key must be 32 bytes".to_string())?;
+    VerifyingKey::from_bytes(&bytes).map_err(|_| "invalid Ed25519 org public key".to_string())
+}
+
+fn verify_registration_proof(
+    state: &RelayState,
+    proof: &RegisterProofMessage,
+    expected_org: &str,
+    expected_nonce: &str,
+) -> Result<(), (&'static str, String)> {
+    if proof.kind != "register-proof"
+        || proof.org_id != expected_org
+        || proof.nonce != expected_nonce
+        || proof.key_id.trim().is_empty()
+    {
+        return Err((
+            "INVALID_REGISTRATION_PROOF",
+            "registration proof fields do not match the challenge".into(),
+        ));
+    }
+    let key = parse_org_key_hex(&proof.org_public_key)
+        .map_err(|message| ("INVALID_REGISTRATION_PROOF", message))?;
+    let signature_bytes = URL_SAFE_NO_PAD.decode(&proof.signature).map_err(|_| {
+        (
+            "INVALID_REGISTRATION_PROOF",
+            "invalid base64 signature".to_string(),
+        )
+    })?;
+    let signature = Signature::from_slice(&signature_bytes).map_err(|_| {
+        (
+            "INVALID_REGISTRATION_PROOF",
+            "invalid signature length".to_string(),
+        )
+    })?;
+    let message = relay_register_message(expected_org, expected_nonce);
+    key.verify_strict(message.as_bytes(), &signature)
+        .map_err(|_| {
+            (
+                "INVALID_REGISTRATION_PROOF",
+                "registration signature verification failed".to_string(),
+            )
+        })?;
+    if let Some(expected_hex) = state.trusted_org_keys.get(expected_org) {
+        let expected = parse_org_key_hex(expected_hex).map_err(|_| {
+            (
+                "INVALID_REGISTRATION_PROOF",
+                "invalid trusted key".to_string(),
+            )
+        })?;
+        if expected != key {
+            return Err((
+                "UNTRUSTED_ORG_KEY",
+                format!("registration key is not trusted for org `{expected_org}`"),
+            ));
+        }
+    }
+    let mut pinned = state.pinned_org_keys.lock().expect("relay pin lock");
+    if let Some(existing) = pinned.get(expected_org) {
+        if *existing != key {
+            return Err((
+                "UNTRUSTED_ORG_KEY",
+                format!("org `{expected_org}` is pinned to a different registration key"),
+            ));
+        }
+    } else {
+        pinned.insert(expected_org.to_string(), key);
+    }
+    Ok(())
 }
 
 async fn handle_connection(stream: TcpStream, state: Arc<RelayState>) -> io::Result<()> {
@@ -136,6 +251,43 @@ async fn serve_provider_socket(
     state: Arc<RelayState>,
     org_id: String,
 ) -> io::Result<()> {
+    let nonce = random_nonce_hex();
+    let challenge = serde_json::to_string(&RelayChallengeMessage {
+        kind: "challenge".into(),
+        org_id: org_id.clone(),
+        nonce: nonce.clone(),
+    })
+    .map_err(io::Error::other)?;
+    socket
+        .send(Message::Text(challenge.into()))
+        .await
+        .map_err(io::Error::other)?;
+    let proof_frame = match socket.next().await {
+        Some(Ok(message)) => message,
+        Some(Err(error)) => return Err(io::Error::other(error)),
+        None => return Ok(()),
+    };
+    let proof = match proof_frame {
+        Message::Text(text) => serde_json::from_str::<RegisterProofMessage>(&text).ok(),
+        _ => None,
+    };
+    let Some(proof) = proof else {
+        let err = json!({
+            "error": "INVALID_REGISTRATION_PROOF",
+            "message": "expected signed register-proof response to nonce challenge"
+        })
+        .to_string();
+        let _ = socket.send(Message::Text(err.into())).await;
+        let _ = socket.close(None).await;
+        return Ok(());
+    };
+    if let Err((code, message)) = verify_registration_proof(&state, &proof, &org_id, &nonce) {
+        let err = json!({"error": code, "message": message}).to_string();
+        let _ = socket.send(Message::Text(err.into())).await;
+        let _ = socket.close(None).await;
+        return Ok(());
+    }
+
     let (tx, mut rx) = mpsc::channel::<RelayForward>(64);
     let connection_id = state.next_id.fetch_add(1, Ordering::Relaxed) + 1;
     let duplicate = {
@@ -298,4 +450,101 @@ async fn forward_caller_envelope(
     }
     let _ = socket.close(None).await;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ed25519_dalek::{Signer, SigningKey as DalekSigningKey};
+
+    fn test_state(trusted: HashMap<String, String>) -> RelayState {
+        RelayState {
+            orgs: Mutex::new(HashMap::new()),
+            next_id: AtomicU64::new(0),
+            trusted_org_keys: trusted,
+            pinned_org_keys: Mutex::new(HashMap::new()),
+        }
+    }
+
+    fn keypair(seed: u8) -> (DalekSigningKey, String) {
+        let signing = DalekSigningKey::from_bytes(&[seed; 32]);
+        let public = signing.verifying_key().to_bytes();
+        let hex = public.iter().map(|byte| format!("{byte:02x}")).collect();
+        (signing, hex)
+    }
+
+    fn proof(
+        signing: &DalekSigningKey,
+        org_public_hex: &str,
+        org_id: &str,
+        nonce: &str,
+    ) -> RegisterProofMessage {
+        let message = relay_register_message(org_id, nonce);
+        let signature = signing.sign(message.as_bytes());
+        RegisterProofMessage {
+            kind: "register-proof".into(),
+            org_id: org_id.into(),
+            nonce: nonce.into(),
+            key_id: "org-a-root".into(),
+            org_public_key: org_public_hex.into(),
+            signature: URL_SAFE_NO_PAD.encode(signature.to_bytes()),
+        }
+    }
+
+    #[test]
+    fn registration_proof_rejects_tampering_wrong_nonce_and_untrusted_keys() {
+        let state = test_state(HashMap::new());
+        let (signing, public_hex) = keypair(7);
+        let valid = proof(&signing, &public_hex, "org-a", "nonce-1");
+        verify_registration_proof(&state, &valid, "org-a", "nonce-1").unwrap();
+
+        let mut wrong_nonce = valid.clone();
+        wrong_nonce.nonce = "nonce-2".into();
+        assert_eq!(
+            verify_registration_proof(&state, &wrong_nonce, "org-a", "nonce-1")
+                .unwrap_err()
+                .0,
+            "INVALID_REGISTRATION_PROOF"
+        );
+
+        let mut tampered = valid.clone();
+        tampered.signature = URL_SAFE_NO_PAD.encode([0u8; 64]);
+        assert_eq!(
+            verify_registration_proof(&state, &tampered, "org-a", "nonce-1")
+                .unwrap_err()
+                .0,
+            "INVALID_REGISTRATION_PROOF"
+        );
+
+        let (other_signing, other_public_hex) = keypair(9);
+        let mut trusted = HashMap::new();
+        trusted.insert("org-a".into(), other_public_hex.clone());
+        let trusted_state = test_state(trusted);
+        let untrusted = proof(&signing, &public_hex, "org-a", "nonce-1");
+        assert_eq!(
+            verify_registration_proof(&trusted_state, &untrusted, "org-a", "nonce-1")
+                .unwrap_err()
+                .0,
+            "UNTRUSTED_ORG_KEY"
+        );
+        let trusted_proof = proof(&other_signing, &other_public_hex, "org-a", "nonce-1");
+        verify_registration_proof(&trusted_state, &trusted_proof, "org-a", "nonce-1").unwrap();
+    }
+
+    #[test]
+    fn registration_proof_pins_first_key_and_rejects_later_key_swap() {
+        let state = test_state(HashMap::new());
+        let (first_signing, first_public) = keypair(11);
+        let (second_signing, second_public) = keypair(13);
+        let first = proof(&first_signing, &first_public, "org-a", "nonce-a");
+        verify_registration_proof(&state, &first, "org-a", "nonce-a").unwrap();
+        verify_registration_proof(&state, &first, "org-a", "nonce-a").unwrap();
+        let swapped = proof(&second_signing, &second_public, "org-a", "nonce-b");
+        assert_eq!(
+            verify_registration_proof(&state, &swapped, "org-a", "nonce-b")
+                .unwrap_err()
+                .0,
+            "UNTRUSTED_ORG_KEY"
+        );
+    }
 }

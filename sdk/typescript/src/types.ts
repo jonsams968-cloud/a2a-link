@@ -153,6 +153,59 @@ export interface PublicKey {
   status: string;
 }
 
+export interface RevocationEpoch {
+  org_id: string;
+  epoch: number;
+}
+
+export interface RevocationEpochPair {
+  caller_org: RevocationEpoch;
+  resource_org: RevocationEpoch;
+}
+
+export interface CapabilityGrant {
+  record_type: "CapabilityGrant";
+  spec_version: string;
+  capability_id: string;
+  network_id: string;
+  constitution_hash: string;
+  issuer: EndpointRef;
+  audience: EndpointRef;
+  subject: IdentityChain;
+  resource: string;
+  operation: Action;
+  risk_class: RiskClass;
+  side_effect: SideEffect;
+  constraints: NormalizedConstraints;
+  task_id: string;
+  trace_budget_hash: string;
+  operation_digest: string;
+  approval_refs: string[];
+  dual_control_group_id: string | null;
+  revocation_epochs: RevocationEpochPair;
+  revocation_proofs: unknown[];
+  execution_fence: unknown | null;
+  single_use: boolean;
+  nonce: string;
+  not_before: string;
+  expires_at: string;
+  parent_capability_id: string | null;
+  issuer_signature: Signature;
+}
+
+export interface KeyRotation {
+  record_type: "KeyRotation";
+  harness_id: string;
+  old_key_id: string;
+  new_key: PublicKey;
+  new_epoch: number;
+  valid_from: string;
+  reason: "routine" | "suspected_compromise" | "recovery";
+  old_key_signature: Signature | null;
+  new_key_signature: Signature;
+  recovery_attestations: Signature[];
+}
+
 export interface PrincipalRecord {
   record_type: "PrincipalRecord";
   principal_id: string;
@@ -246,6 +299,7 @@ export interface PeerBundle {
   harness: HarnessRecord;
   lease: InstanceLease;
   cards: CapabilityCard[];
+  key_rotations?: KeyRotation[];
 }
 
 export interface TaskReceipt {

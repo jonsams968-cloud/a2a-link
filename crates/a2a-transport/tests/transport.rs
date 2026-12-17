@@ -502,6 +502,9 @@ fn loopback_allowance_requires_ip_literal_not_localhost_dns() {
 
 #[tokio::test]
 async fn relay_rejects_second_live_provider_for_same_org() {
+    use base64::Engine;
+    use ed25519_dalek::Signer;
+
     let bound = a2a_transport::bind_blind_relay("127.0.0.1:0")
         .await
         .unwrap();
@@ -509,6 +512,14 @@ async fn relay_rejects_second_live_provider_for_same_org() {
     let server = tokio::spawn(async move {
         let _ = bound.run().await;
     });
+    let signing = SigningKey::from_bytes(&[7u8; 32]);
+    let public_hex: String = signing
+        .verifying_key()
+        .to_bytes()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+
     let (mut first, _) = tokio_tungstenite::connect_async(format!("ws://{address}"))
         .await
         .unwrap();
@@ -516,6 +527,24 @@ async fn relay_rejects_second_live_provider_for_same_org() {
         .send(Message::Text(
             r#"{"type":"register","org_id":"org-b"}"#.into(),
         ))
+        .await
+        .unwrap();
+    let challenge: serde_json::Value =
+        serde_json::from_str(first.next().await.unwrap().unwrap().to_text().unwrap()).unwrap();
+    assert_eq!(challenge["type"], "challenge");
+    let nonce = challenge["nonce"].as_str().unwrap().to_string();
+    let message = a2a_transport::relay_register_message("org-b", &nonce);
+    let proof = serde_json::json!({
+        "type": "register-proof",
+        "org_id": "org-b",
+        "nonce": nonce,
+        "key_id": "org-b-root",
+        "org_public_key": public_hex,
+        "signature": base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .encode(signing.sign(message.as_bytes()).to_bytes()),
+    });
+    first
+        .send(Message::Text(proof.to_string().into()))
         .await
         .unwrap();
     let ack = first.next().await.unwrap().unwrap();
@@ -528,6 +557,23 @@ async fn relay_rejects_second_live_provider_for_same_org() {
         .send(Message::Text(
             r#"{"type":"register","org_id":"org-b"}"#.into(),
         ))
+        .await
+        .unwrap();
+    let challenge: serde_json::Value =
+        serde_json::from_str(second.next().await.unwrap().unwrap().to_text().unwrap()).unwrap();
+    let nonce = challenge["nonce"].as_str().unwrap().to_string();
+    let message = a2a_transport::relay_register_message("org-b", &nonce);
+    let proof = serde_json::json!({
+        "type": "register-proof",
+        "org_id": "org-b",
+        "nonce": nonce,
+        "key_id": "org-b-root",
+        "org_public_key": public_hex,
+        "signature": base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .encode(signing.sign(message.as_bytes()).to_bytes()),
+    });
+    second
+        .send(Message::Text(proof.to_string().into()))
         .await
         .unwrap();
     let rejected = second.next().await.unwrap().unwrap();

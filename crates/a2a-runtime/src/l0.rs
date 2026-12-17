@@ -887,6 +887,7 @@ pub fn call(
     let outcome = gateway.execute(
         LightweightExecution {
             wire: &wire,
+            preverified: None,
             sender_verifying_key: &state.instance_key.verifying_key(),
             recipient_private_key: state.encryption_private.as_slice(),
             keyring: &keyring,
@@ -917,7 +918,7 @@ pub fn call(
 
     append_line(&receipts_path(dir), &serde_json::to_vec(&outcome.receipt)?)?;
     for event in &outcome.audit_events {
-        append_line(&audit_path(dir), &serde_json::to_vec(event)?)?;
+        append_audit_event(dir, event)?;
     }
 
     Ok(L0CallSummary {
@@ -954,6 +955,52 @@ pub(crate) fn append_line(path: &Path, bytes: &[u8]) -> L0Result<()> {
     file.write_all(bytes)?;
     file.write_all(b"\n")?;
     Ok(())
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct AuditTail {
+    version: u32,
+    events: u64,
+    last_event_hash: Option<String>,
+    file_len: u64,
+}
+
+fn audit_tail_path(dir: &Path) -> PathBuf {
+    dir.join("audit.tail.json")
+}
+
+fn write_audit_tail(dir: &Path, tail: &AuditTail) -> L0Result<()> {
+    let bytes = serde_json::to_vec(tail)?;
+    let path = audit_tail_path(dir);
+    let tmp = path.with_extension("json.tmp");
+    fs::write(&tmp, bytes)?;
+    fs::rename(&tmp, &path)?;
+    Ok(())
+}
+
+/// Append one signed audit event and update the constant-time tail pointer.
+/// The pointer is only a resume hint; `audit --verify` still validates every
+/// event and the full hash/signature chain.
+pub(crate) fn append_audit_event(dir: &Path, event: &AuditEvent) -> L0Result<()> {
+    let previous = audit_resume(dir)?;
+    if event.previous_event_hash != previous.as_ref().map(|(hash, _)| hash.clone()) {
+        return Err(L0Error::State(
+            "audit chain mismatch while appending event".into(),
+        ));
+    }
+    let bytes = serde_json::to_vec(event)?;
+    let hash = sha256_jcs(event).map_err(|_| a2a_protocol::ErrorCode::AuditWriteFailed)?;
+    append_line(&audit_path(dir), &bytes)?;
+    let file_len = fs::metadata(audit_path(dir))?.len();
+    write_audit_tail(
+        dir,
+        &AuditTail {
+            version: 1,
+            events: previous.map(|(_, sequence)| sequence).unwrap_or(0) + 1,
+            last_event_hash: Some(hash),
+            file_len,
+        },
+    )
 }
 
 fn read_events(dir: &Path) -> L0Result<Vec<AuditEvent>> {
@@ -1037,18 +1084,45 @@ pub(crate) fn build_signed_lease(
     Ok(lease)
 }
 
-/// Initialize the audit chain state for a call, resuming from an existing log.
+/// Resume the audit chain from the sidecar tail pointer in O(1). If the
+/// sidecar is missing or its recorded file length does not match the log, fall
+/// back to a full scan and rebuild it.
 pub(crate) fn audit_resume(dir: &Path) -> L0Result<Option<(String, u64)>> {
-    let events = read_events(dir)?;
-    let last = events.last().map(|event| {
-        sha256_jcs(event)
-            .map(|hash| (hash, events.len() as u64))
-            .map_err(|_| L0Error::Protocol(a2a_protocol::ErrorCode::AuditWriteFailed))
-    });
-    match last {
-        Some(result) => Ok(Some(result?)),
-        None => Ok(None),
+    let log_path = audit_path(dir);
+    let log_len = match fs::metadata(&log_path) {
+        Ok(meta) => meta.len(),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error.into()),
+    };
+    if let Ok(raw) = fs::read_to_string(audit_tail_path(dir)) {
+        if let Ok(tail) = serde_json::from_str::<AuditTail>(&raw) {
+            if tail.version == 1 && tail.file_len == log_len {
+                return match (tail.events, tail.last_event_hash) {
+                    (0, _) => Ok(None),
+                    (events, Some(hash)) if events > 0 => Ok(Some((hash, events))),
+                    _ => Err(L0Error::State("invalid audit tail pointer".into())),
+                };
+            }
+        }
     }
+    let events = read_events(dir)?;
+    let last = match events.last() {
+        Some(event) => Some((
+            sha256_jcs(event).map_err(|_| a2a_protocol::ErrorCode::AuditWriteFailed)?,
+            events.len() as u64,
+        )),
+        None => None,
+    };
+    write_audit_tail(
+        dir,
+        &AuditTail {
+            version: 1,
+            events: events.len() as u64,
+            last_event_hash: last.as_ref().map(|(hash, _)| hash.clone()),
+            file_len: log_len,
+        },
+    )?;
+    Ok(last)
 }
 
 #[cfg(test)]
@@ -1076,6 +1150,68 @@ mod tests {
         secret.zeroize();
         assert!(secret.as_slice().is_empty());
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn audit_tail_resume_is_o1_and_falls_back_to_full_scan() {
+        let dir =
+            std::env::temp_dir().join(format!("a2a-l0-audit-tail-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let mut previous: Option<String> = None;
+        let append_start = std::time::Instant::now();
+        for index in 0..10_000u64 {
+            let event = AuditEvent {
+                record_type: "AuditEvent".into(),
+                catalog_version: "a2a-audit/v0.2.1".into(),
+                event_id: format!("event-{index}"),
+                network_id: "a2a-l0-local".into(),
+                trace_id: format!("trace-{index}"),
+                task_id: Some(format!("task-{index}")),
+                event_name: "task.completed".into(),
+                actor: IdentityChain {
+                    org_id: "org-a".into(),
+                    principal_id: "alice".into(),
+                    harness_id: "harness-a".into(),
+                    instance_id: "instance-harness-a".into(),
+                    key_epoch: 1,
+                },
+                occurred_at: "2026-12-16T10:00:00Z".into(),
+                event_payload_hash: format!("sha256:{index:064x}"),
+                previous_event_hash: previous.clone(),
+                retention_class: "standard".into(),
+                signature: Signature {
+                    key_id: "org-a-root".into(),
+                    algorithm: "Ed25519".into(),
+                    value: String::new(),
+                },
+            };
+            append_audit_event(&dir, &event).unwrap();
+            previous = Some(sha256_jcs(&event).unwrap());
+        }
+        let append_elapsed = append_start.elapsed();
+
+        let resume_start = std::time::Instant::now();
+        let resumed = audit_resume(&dir).unwrap();
+        let resume_elapsed = resume_start.elapsed();
+        assert_eq!(resumed, Some((previous.clone().unwrap(), 10_000)));
+        let tail: AuditTail =
+            serde_json::from_str(&fs::read_to_string(audit_tail_path(&dir)).unwrap()).unwrap();
+        assert_eq!(tail.events, 10_000);
+        assert_eq!(tail.file_len, fs::metadata(audit_path(&dir)).unwrap().len());
+
+        let scan_start = std::time::Instant::now();
+        let full = read_events(&dir).unwrap();
+        let scan_elapsed = scan_start.elapsed();
+        assert_eq!(full.len(), 10_000);
+
+        fs::remove_file(audit_tail_path(&dir)).unwrap();
+        let rebuilt = audit_resume(&dir).unwrap();
+        assert_eq!(rebuilt, Some((previous.unwrap(), 10_000)));
+        eprintln!(
+            "audit_10k append={append_elapsed:?} tail_resume={resume_elapsed:?} full_scan={scan_elapsed:?}"
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 }

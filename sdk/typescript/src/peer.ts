@@ -384,3 +384,115 @@ export function importPeerBundle(raw: string | Uint8Array): VerifiedPeer {
     encryptionPublicKey,
   };
 }
+
+
+export function peerOrgKeyFingerprint(peer: VerifiedPeer): string {
+  return sha256Jcs(hexEncode(peer.orgPublicKey));
+}
+
+/**
+ * Enforce `org_id -> org public key` pinning. A changed key is accepted only
+ * when the incoming bundle carries a valid KeyRotation chain from the pinned
+ * key to the new key.
+ */
+export function assertPeerContinuity(previous: VerifiedPeer, incoming: VerifiedPeer): void {
+  if (previous.bundle.org_id !== incoming.bundle.org_id) {
+    throw new A2aError("ID_OWNERSHIP_CHAIN_INVALID", "peer org_id changed across imports");
+  }
+  if (Buffer.compare(previous.orgPublicKey, incoming.orgPublicKey) === 0) {
+    return;
+  }
+  const rotations = incoming.bundle.key_rotations ?? [];
+  if (rotations.length === 0) {
+    throw new A2aError(
+      "ID_OWNERSHIP_CHAIN_INVALID",
+      `peer ${incoming.bundle.org_id} org public key changed without a valid KeyRotation chain`,
+    );
+  }
+  const excluded = ["old_key_signature", "new_key_signature", "recovery_attestations"] as const;
+  let epoch = previous.bundle.harness.key_epoch;
+  let currentKey = previous.orgPublicKey;
+  let currentKeyId = previous.bundle.org_key_id;
+  for (const rotation of rotations) {
+    if (
+      rotation.record_type !== "KeyRotation" ||
+      rotation.harness_id !== previous.bundle.harness.harness_id ||
+      rotation.new_epoch !== epoch + 1
+    ) {
+      throw new A2aError("ID_ROTATION_INVALID", "peer KeyRotation chain epoch/harness mismatch");
+    }
+    let nextKey: Uint8Array;
+    try {
+      nextKey = decodeBase64UrlNoPad(rotation.new_key.public_key);
+      verifyRecordExcluding(
+        rotation as unknown as Record<string, unknown>,
+        rotation.new_key_signature,
+        excluded,
+        nextKey,
+      );
+      if (rotation.reason === "routine" || rotation.reason === "suspected_compromise") {
+        if (!rotation.old_key_signature) {
+          throw new A2aError("ID_ROTATION_INVALID", "missing old key rotation signature");
+        }
+        verifyRecordExcluding(
+          rotation as unknown as Record<string, unknown>,
+          rotation.old_key_signature,
+          excluded,
+          currentKey,
+        );
+      } else if (rotation.reason === "recovery") {
+        if (rotation.recovery_attestations.length < 2) {
+          throw new A2aError("ID_RECOVERY_QUORUM_MISSING", "recovery rotation needs two attestations");
+        }
+        const signerIds = new Set<string>();
+        for (const attestation of rotation.recovery_attestations) {
+          if (signerIds.has(attestation.key_id)) {
+            throw new A2aError("ID_RECOVERY_QUORUM_MISSING", "duplicate recovery signer");
+          }
+          signerIds.add(attestation.key_id);
+          let verified = false;
+          for (const candidate of [currentKey, nextKey]) {
+            try {
+              verifyRecordExcluding(
+                rotation as unknown as Record<string, unknown>,
+                attestation,
+                excluded,
+                candidate,
+              );
+              verified = true;
+              break;
+            } catch {
+              // try next authorized key
+            }
+          }
+          if (!verified) {
+            throw new A2aError("ID_ROTATION_INVALID", "invalid recovery attestation signature");
+          }
+        }
+      } else {
+        throw new A2aError("ID_ROTATION_INVALID", `unknown rotation reason ${rotation.reason}`);
+      }
+    } catch (err) {
+      if (err instanceof A2aError && (err.code === "ID_ROTATION_INVALID" || err.code === "ID_RECOVERY_QUORUM_MISSING")) {
+        throw err;
+      }
+      throw new A2aError("ID_ROTATION_INVALID", `peer KeyRotation verification failed: ${(err as Error).message}`);
+    }
+    if (nextKey.length !== 32) {
+      throw new A2aError("ID_ROTATION_INVALID", "rotated org public key must be 32 bytes");
+    }
+    epoch = rotation.new_epoch;
+    currentKey = nextKey;
+    currentKeyId = rotation.new_key.key_id;
+  }
+  if (
+    Buffer.compare(currentKey, incoming.orgPublicKey) !== 0 ||
+    incoming.bundle.harness.key_epoch !== epoch ||
+    incoming.bundle.org_key_id !== currentKeyId
+  ) {
+    throw new A2aError(
+      "ID_ROTATION_INVALID",
+      "peer KeyRotation chain does not terminate at the new org key",
+    );
+  }
+}
