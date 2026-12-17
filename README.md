@@ -35,11 +35,11 @@ harness A ── a2a-node ─┐                      ┌─ a2a-node ── har
 | `a2a-adapter` | dangerous-adapter contract (prepare/commit/query/compensate/fence) |
 | `a2a-adapter-postgres` | reference adapter: PostgreSQL conditional-write fencing + linear memory mirror |
 | `a2a-runtime` | A-class lightweight gateway + B/C dangerous runtime, recovery, reconciliation |
-| `a2a-transport` | strict I-JSON codec, outbound WSS transport, blind relay, encrypted outbox |
-| `a2a-node` | runnable node, `--self-check` demo, and L0 `init/find/call/audit` CLI |
+| `a2a-transport` | strict I-JSON codec, outbound WSS transport, challenge-authenticated blind relay (`--org-keys`/`--pin-file`), O(1) WAL delivery cache, encrypted outbox |
+| `a2a-node` | runnable node, `--self-check` demo, L0 `init/find/call/audit` CLI (O(1) `audit.tail.json`), pinned `peer`, `relay`, `serve` |
 | `a2a-mcp` | thin stdio MCP server exposing `a2a_find` / `a2a_call` / `a2a_audit` |
-| `a2a-conformance` | 82-vector conformance matrix and digest/identity vectors |
-| `sdk/typescript` | Zero-runtime-dep TypeScript SDK (V-21a–h, Ed25519/HPKE, Rust relay interop) |
+| `a2a-conformance` | 82-vector conformance matrix (73 live + 9 M3 deferred) and digest/identity vectors |
+| `sdk/typescript` | Zero-runtime-dep TypeScript SDK (V-21a–h, Ed25519/HPKE, `assertPeerContinuity`, `buildRelayRegistrationProof`, Rust relay interop) |
 
 ## Quick start
 
@@ -110,12 +110,18 @@ default `a2a-mcp` locks the startup `--state-dir` and rejects per-call
 `state_dir` overrides with `isError: true`; pass `--allow-state-dir-override`
 only in trusted multi-workspace local setups.
 
-### Cross-node blind relay (A-class E2E)
+### Cross-node blind relay (A-class E2E, Wave 1 hardened)
 
 Two independent `a2a-node` processes can communicate over a stateless blind TCP/WebSocket relay (`a2a-node relay`) that routes strictly by `recipient.org_id` and never sees plaintext or private keys. `wss://` is required by default; `--allow-insecure-loopback` permits `ws://127.0.0.1` / `ws://[::1]` IP literals for local testing.
 
+Wave 1 (`main@87ea24f`) security & hot-path hardening:
+- **Caller-signed `CapabilityGrant`**: the caller signs and wraps the A-class `CapabilityGrant` inside the HPKE+AAD envelope; the provider verifies all grant fields and never self-signs caller authorization.
+- **Peer pinning & `KeyRotation`**: `peer import` writes `<state_dir>/peers/<org_id>.pin` atomically. Silent key swaps are rejected; key changes require a valid signed `KeyRotation` chain. *(Upgrade note: pre-Wave-1 state directories missing `.pin` fail closed on load — re-run `a2a-node peer import --file <peer.json>` once to record the pin.)*
+- **Challenge-authenticated relay registration**: `a2a-node serve` answers a per-connection 32-byte nonce challenge (`a2a-relay-register-v1`) with an Ed25519 signature (`register-proof`). `a2a-node relay` supports `--org-keys <org=hex,...>` trust anchors and `--pin-file <path>` (default `relay-pins.json`) to persist TOFU pins across restarts.
+- **O(1) WAL delivery cache & O(1) audit tail**: `DeliveryCache` uses an append-only `delivery-cache.wal` + validated `.blob` responses (`compact()` reclaims expired blobs), `NodeServer` caches verified state/peers with single-parse `VerifiedRequest` pass-through, and local calls maintain an O(1) `audit.tail.json` sidecar (`audit --verify` still validates every signature and hash link).
+
 ```bash
-# 1) Initialize two independent nodes and exchange public peer bundles (no private keys).
+# 1) Initialize two independent nodes and exchange public peer bundles (records .pin on import).
 a2a-node --state-dir /tmp/org-a init --org org-a --principal alice --harness harness-a
 a2a-node --state-dir /tmp/org-b init --org org-b --principal bob --harness harness-b
 a2a-node --state-dir /tmp/org-a peer export --out /tmp/peer-a.json
@@ -123,16 +129,17 @@ a2a-node --state-dir /tmp/org-b peer export --out /tmp/peer-b.json
 a2a-node --state-dir /tmp/org-a peer import --file /tmp/peer-b.json
 a2a-node --state-dir /tmp/org-b peer import --file /tmp/peer-a.json
 
-# 2) Start the blind relay (no state-dir, zero keys).
-a2a-node relay --listen 127.0.0.1:9000
+# 2) Start the blind relay (persists TOFU pins to --pin-file; optionally lock --org-keys).
+a2a-node relay --listen 127.0.0.1:9000 --pin-file /tmp/relay-pins.json
+# Or with explicit trust anchors:
+# a2a-node relay --listen 127.0.0.1:9000 --org-keys org-b=<org_b_public_hex> --pin-file /tmp/relay-pins.json
 
-# 3) Connect Org B outbound to the relay.
+# 3) Connect Org B outbound to the relay (answers nonce registration challenge).
 a2a-node --state-dir /tmp/org-b serve --relay ws://127.0.0.1:9000 --allow-insecure-loopback
 
-# 4) Call Org B from Org A with HPKE+AAD encryption and verify both audit logs.
+# 4) Call Org B from Org A with caller-signed grant + HPKE+AAD encryption and verify both audit logs.
 a2a-node --state-dir /tmp/org-a call \
-  --relay ws://127.0.0.1:9000 \
-  --allow-insecure-loopback \
+  --relay ws://127.0.0.1:9000 --allow-insecure-loopback \
   --capability cap-org-b-harness-b \
   --operation resource.read \
   --resource a2a://org-b.local \
@@ -152,7 +159,7 @@ Push a `v*` tag or run the **Release** workflow manually (`workflow_dispatch` wi
 
 ## TypeScript SDK (`sdk/typescript`)
 
-Requires Node.js >= 22 (zero runtime dependencies; uses built-in `node:crypto` and `WebSocket`):
+Requires Node.js >= 22 (zero runtime dependencies; uses built-in `node:crypto` and `WebSocket`; 21/21 unit & cross-implementation tests passing on `main@87ea24f`):
 
 ```bash
 cargo build -p a2a-node
@@ -162,7 +169,7 @@ npm run typecheck
 npm test
 ```
 
-See [`sdk/typescript/README.md`](sdk/typescript/README.md) for API usage and cross-implementation interop details.
+See [`sdk/typescript/README.md`](sdk/typescript/README.md) for `assertPeerContinuity`, `buildRelayRegistrationProof`, `callViaRelay`, and cross-implementation interop details.
 
 ## Documentation
 

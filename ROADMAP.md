@@ -1,6 +1,6 @@
 # A2A-Link Execution Roadmap
 
-This document tracks the vertical-slice delivery plan for **A2A-Link** (Rust reference implementation, `a2a-protocol/v0.2.1`). M0 + M1 (W1–W8) are completely merged on `main` (`814b5d6`), and M2 is actively underway.
+This document tracks the vertical-slice delivery plan for **A2A-Link** (Rust reference implementation, `a2a-protocol/v0.2.1`). M0 + M1 (W1–W8) + M2 (M2-1/2/3) + **Wave 1** (`PR #12`) are merged on `main` (`87ea24f`, 99 Rust + 21 TypeScript = 120/120 tests passing), while `spec/v0.2.1/` remains strictly frozen.
 
 ## Current Baseline
 
@@ -17,7 +17,11 @@ This document tracks the vertical-slice delivery plan for **A2A-Link** (Rust ref
 | **M1 W8 (L0)** | `CapabilityCard ↔ A2A Agent Card` discovery mapping, `a2a-node` L0 `init/find/call/audit` CLI, thin `a2a-mcp` stdio MCP server, README/ROADMAP updates | **Merged on `main`** | PR #7 (`814b5d6`) |
 | **M2-1** | L0/MCP security hardening (`OpenOptionsExt::mode(0o600)`, `ZeroizeOnDrop`, default-locked `a2a-mcp` `--state-dir`), cross-process `a2a-node` blind relay / outbound `serve` / `call --relay` + loopback E2E tests, GitHub Release pipeline | **Merged on `main`** | PR #8 (`df6f433`) |
 | **M2-2** | `BoundedPreAuthorization` (`V-06a`, closing conformance to 73/82) + revocation propagation SLO benchmarks, loopback IP-literal and relay live-provider hardening | **Merged on `main`** | PR #9 (`33a2f97`) |
-| **M2-3** | Zero-runtime-dep TypeScript SDK (`sdk/typescript/`), byte-identical V-21a–h + RFC 9180 HPKE Base Mode + TS ↔ Rust `a2a-node` blind-relay interop + CI `sdk-interop` job | **Merged on `main`** | PR #10 (`95ff8c6`) |
+| **M2-3** | Zero-runtime-dep TypeScript SDK (`sdk/typescript/`), byte-identical V-21a–h + RFC 9180 HPKE Base Mode + TS ↔ Rust `a2a-node` blind-relay interop + CI `sdk-interop` job + P1/P2 polish | **Merged on `main`** | PR #10 (`95ff8c6`), PR #11 (`3a1747c`) |
+| **Wave 1** | Caller-signed `CapabilityGrant`, Peer Pinning + `KeyRotation` (`assertPeerContinuity`), Relay nonce challenge (`--org-keys`/`--pin-file`, `buildRelayRegistrationProof`), O(1) WAL delivery cache + blobs, O(1) `audit.tail.json` sidecar, `VerifiedRequest` single-parse hot path | **Merged on `main`** | PR #12 (`87ea24f`) |
+| **Wave 2A** | Transport concurrency & speed: WebSocket connection pool, extension-layer session AEAD, lock-free/fine-grained `NodeServer` concurrency, lightweight relay routing headers + release benchmarks | **Next** | Planned |
+| **Wave 2B** | Production security anchors: real HTTP(S)/mTLS online revocation oracle client (`join_all` + TTL cache + `serve` hard gate), encrypted private key storage (Argon2id/scrypt + AEAD + `ZeroizeOnDrop`) | **Planned** | After Wave 2A |
+| **Wave 3** | Surface-scoped Harness Gateway: `SurfaceDescriptor v0.1` (≤12 required fields), `claimed` vs `attested` provenance, per-surface physical sandbox isolation (Scenario A read-only data surface → Scenario B GPU/compute surface) | **Planned** | After Wave 2B |
 
 ---
 
@@ -110,6 +114,33 @@ This document tracks the vertical-slice delivery plan for **A2A-Link** (Rust ref
   - Strict recursive I-JSON parser, RFC 8785 JCS canonicalization, 16-field `OperationDigestInput` passing the frozen V-21a golden vector byte-for-byte (`1457 bytes`, `sha256:kh9KHMmTiPT-qRxxC9xdnfhdWbnjgJG2N-9hEpVXdPs`) and `V-21b`–`V-21h`.
   - Ed25519 JCS signing/verification and RFC 9180 HPKE Base Mode (`DHKEM_X25519_HKDF_SHA256_HKDF_SHA256_CHACHA20_POLY1305`, `info="a2a-link/v0.2"`, AAD `a2a-hpke-aad/v0.2`) interoperating directly with Rust `a2a-crypto` / `a2a-transport`.
   - Bidirectional `PeerBundle` exchange and real TS ↔ Rust `a2a-node` blind-relay E2E tests (positive A-class roundtrip, tampered AAD/signature rejection, and client + server B/C fail-closed enforcement), wired into `.github/workflows/ci.yml` (`sdk-interop`).
+
+---
+
+## Architecture Evolution & Hardening Waves (`main@87ea24f`)
+
+### Decided Evolution Principle: Hardware Substrate × Reachable Surfaces × Deterministic Guardrails
+
+- **Surface-scoped Harness Gateway (not a narrow static Skill RPC server)**: A2A-Link exposes a device's **non-replicable hardware substrate** (local GPU/compute, sensors, physical custody) and **reachable surfaces** (data, compute, network, credential, physical/UI) under deterministic guardrails, rather than wrapping individual software skills as static RPC routes.
+- **Separation of discovery, planning, and side effects**: Local harnesses plan freely inside per-surface sandboxes, while every external side effect must cross the deterministic policy gateway with `OperationDigest` parameter binding and fail-closed enforcement.
+- **Frozen core preserved**: `spec/v0.2.1/` remains zero-touch; extension schemas (such as `SurfaceDescriptor v0.1`) link into `CapabilityCard` / `CapabilityGrant` / `DecisionRequest` via `(network_id, resource_org_id, resource)`.
+
+### Wave Execution Roadmap
+
+- **Wave 1 (PR #12 — `87ea24f`, Merged on `main`)**:
+  - **Caller-signed `CapabilityGrant`**: Removed provider self-signing on remote A-class calls (`RemoteRequestPayload` + `a2a-l0-caller-grant/v1`); provider validates every grant field and caller org signature.
+  - **Peer Pinning & `KeyRotation`**: `peer import` persists `.pin` fingerprints atomically; key changes require a valid `KeyRotation` chain (`assertPeerContinuity` in TS). Pre-Wave-1 state dirs missing `.pin` fail closed until `peer import` is re-run.
+  - **Challenge-Authenticated Relay**: `relay` issues one-time 32-byte nonces (`a2a-relay-register-v1`) verified against `--org-keys` or persistent `--pin-file` (`relay-pins.json`).
+  - **O(1) WAL & Hot-Path Caching**: `DeliveryCache` uses append-only `delivery-cache.wal` + validated hex `.blob` files (reclaimed via `compact()`); `NodeServer` caches verified state/peers, parses each envelope once via `VerifiedRequest`, and maintains O(1) `audit.tail.json` (`audit --verify` remains full-chain).
+- **Wave 2A (Next — P1-2 Transport Speed & Multi-Core Concurrency)**:
+  - Client WebSocket connection pooling with reconnect; extension-namespace session AEAD (X25519 handshake + HKDF + monotonic nonce + sliding replay window, preserving single-shot HPKE compatibility).
+  - Remove `NodeServer` global `Mutex` bottleneck (lock-free/concurrent reads for state/peers, sharded or single-writer cache/audit).
+  - Relay header-only forwarding without full envelope parsing, unlock disk writes from `verify_registration_proof`, default `--pin-file` inside state dir, and publish reproducible release benchmarks.
+- **Wave 2B (Planned — P0-2 & P0-5 Production Security Anchors)**:
+  - Real HTTP(S)/mTLS online revocation oracle client (`join_all` parallel queries + timeout circuit breaker + TTL/epoch cache) wired as an unconditional `serve` gate (no empty-challenge bypass).
+  - Encrypted private key storage on disk (Argon2id/scrypt + AEAD with OS Keychain/key-agent abstraction), resident in memory with `ZeroizeOnDrop` plus migration guidance.
+- **Wave 3 (Planned — Minimal Surface-Scoped Gateway)**:
+  - Slim `SurfaceDescriptor v0.1` (≤12 required fields, near-zero config), explicit `claimed` vs `attested` provenance, and per-surface OS sandbox isolation (separate process/low-privilege UID/`egress_policy: none`), starting with **Scenario A (restricted read-only data surface)** across two physical devices followed by **Scenario B (local GPU/compute surface)**.
 
 ---
 
