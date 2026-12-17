@@ -413,13 +413,25 @@ export function assertPeerContinuity(previous: VerifiedPeer, incoming: VerifiedP
   let epoch = previous.bundle.harness.key_epoch;
   let currentKey = previous.orgPublicKey;
   let currentKeyId = previous.bundle.org_key_id;
+  let previousValidFrom = Date.parse(previous.bundle.harness.valid_from);
+  if (Number.isNaN(previousValidFrom)) {
+    throw new A2aError("ID_ROTATION_INVALID", "invalid previous harness valid_from timestamp");
+  }
   for (const rotation of rotations) {
     if (
       rotation.record_type !== "KeyRotation" ||
       rotation.harness_id !== previous.bundle.harness.harness_id ||
-      rotation.new_epoch !== epoch + 1
+      rotation.new_epoch !== epoch + 1 ||
+      rotation.old_key_id !== currentKeyId
     ) {
-      throw new A2aError("ID_ROTATION_INVALID", "peer KeyRotation chain epoch/harness mismatch");
+      throw new A2aError(
+        "ID_ROTATION_INVALID",
+        "peer KeyRotation chain epoch/harness/old_key_id mismatch",
+      );
+    }
+    const rotationValidFrom = Date.parse(rotation.valid_from);
+    if (Number.isNaN(rotationValidFrom) || rotationValidFrom < previousValidFrom) {
+      throw new A2aError("ID_ROTATION_INVALID", "peer KeyRotation valid_from is not monotonic");
     }
     let nextKey: Uint8Array;
     try {
@@ -450,24 +462,20 @@ export function assertPeerContinuity(previous: VerifiedPeer, incoming: VerifiedP
             throw new A2aError("ID_RECOVERY_QUORUM_MISSING", "duplicate recovery signer");
           }
           signerIds.add(attestation.key_id);
-          let verified = false;
-          for (const candidate of [currentKey, nextKey]) {
-            try {
-              verifyRecordExcluding(
-                rotation as unknown as Record<string, unknown>,
-                attestation,
-                excluded,
-                candidate,
-              );
-              verified = true;
-              break;
-            } catch {
-              // try next authorized key
-            }
+          let candidate: Uint8Array;
+          if (attestation.key_id === currentKeyId) {
+            candidate = currentKey;
+          } else if (attestation.key_id === rotation.new_key.key_id) {
+            candidate = nextKey;
+          } else {
+            throw new A2aError("ID_ROTATION_INVALID", "recovery attestation key_id is not authorized");
           }
-          if (!verified) {
-            throw new A2aError("ID_ROTATION_INVALID", "invalid recovery attestation signature");
-          }
+          verifyRecordExcluding(
+            rotation as unknown as Record<string, unknown>,
+            attestation,
+            excluded,
+            candidate,
+          );
         }
       } else {
         throw new A2aError("ID_ROTATION_INVALID", `unknown rotation reason ${rotation.reason}`);
@@ -484,6 +492,7 @@ export function assertPeerContinuity(previous: VerifiedPeer, incoming: VerifiedP
     epoch = rotation.new_epoch;
     currentKey = nextKey;
     currentKeyId = rotation.new_key.key_id;
+    previousValidFrom = rotationValidFrom;
   }
   if (
     Buffer.compare(currentKey, incoming.orgPublicKey) !== 0 ||

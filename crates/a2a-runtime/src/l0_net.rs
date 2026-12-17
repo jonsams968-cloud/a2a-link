@@ -6,7 +6,7 @@ use crate::l0::{
     append_audit_event, append_line, audit_resume, build_signed_lease, default_a_constraints,
     empty_signature, harness_path, hex_decode, hex_encode, load_json, load_state, offset,
     parse_action, principal_path, receipts_path, restrict_dir, sign_excluding, unique_suffix,
-    validate_identifier, write_json, LoadedState,
+    validate_identifier, LoadedState,
 };
 use crate::{
     envelope_hash, L0CallSummary, L0CardFormat, L0Error, L0Result, LightweightExecution,
@@ -18,15 +18,15 @@ use a2a_identity_policy::{
     verifying_key_from_bytes, Keyring,
 };
 use a2a_protocol::{
-    parse_strict_ijson, A2aAgentCard, Action, AuditEvent, CapabilityCard, CapabilityGrant,
-    DecisionRequest, EncryptedPayload, EndpointRef, Envelope, ErrorCode, HarnessRecord, Hop,
-    HpkeEncryption, InstanceLease, KeyRotation, OperationDigestInput, PrincipalRecord,
-    RevocationEpoch, RevocationEpochPair, RiskClass, SideEffect, TaskReceipt, TaskState,
-    TraceBudget, DIGEST_DOMAIN, SPEC_PACKAGE_VERSION, SPEC_VERSION,
+    A2aAgentCard, Action, AuditEvent, CapabilityCard, CapabilityGrant, DecisionRequest,
+    EncryptedPayload, EndpointRef, Envelope, ErrorCode, HarnessRecord, Hop, HpkeEncryption,
+    InstanceLease, KeyRotation, OperationDigestInput, PrincipalRecord, RevocationEpoch,
+    RevocationEpochPair, RiskClass, SideEffect, TaskReceipt, TaskState, TraceBudget, DIGEST_DOMAIN,
+    SPEC_PACKAGE_VERSION, SPEC_VERSION,
 };
 use a2a_transport::{
-    decode_envelope, encode_envelope, open_envelope, seal_and_sign_envelope, BlindRelay,
-    DeliveryCache,
+    decode_envelope, encode_envelope, open_envelope, parse_envelope, seal_and_sign_envelope,
+    verify_envelope, DeliveryCache,
 };
 use ed25519_dalek::{SigningKey, VerifyingKey};
 use serde::{Deserialize, Serialize};
@@ -112,6 +112,18 @@ fn peer_key_fingerprint(bundle: &PeerBundle) -> L0Result<String> {
         .map_err(|_| L0Error::State("failed to fingerprint peer org key".into()))
 }
 
+fn write_atomic(path: &Path, bytes: &[u8]) -> L0Result<()> {
+    let tmp = path.with_extension("tmp");
+    fs::write(&tmp, bytes)?;
+    fs::rename(&tmp, path)?;
+    Ok(())
+}
+
+fn write_json_atomic<T: Serialize>(path: &Path, value: &T) -> L0Result<()> {
+    let bytes = serde_json::to_vec_pretty(value)?;
+    write_atomic(path, &bytes)
+}
+
 fn validate_rotation_chain(previous: &PeerBundle, incoming: &PeerBundle) -> L0Result<()> {
     if incoming.key_rotations.is_empty()
         || previous.harness.harness_id != incoming.harness.harness_id
@@ -131,14 +143,18 @@ fn validate_rotation_chain(previous: &PeerBundle, incoming: &PeerBundle) -> L0Re
     keyring.insert_org_key(&incoming.org_id, &incoming.org_key_id, new_key);
     let mut epoch = previous_harness.key_epoch;
     for rotation in &incoming.key_rotations {
-        if rotation.harness_id != previous.harness.harness_id || rotation.new_epoch != epoch + 1 {
+        if rotation.harness_id != previous.harness.harness_id
+            || rotation.new_epoch != epoch + 1
+            || rotation.old_key_id != previous_harness.signing_keys[0].key_id
+        {
             return Err(L0Error::State(
-                "peer KeyRotation chain epoch/harness mismatch".into(),
+                "peer KeyRotation chain epoch/harness/key-id mismatch".into(),
             ));
         }
         validate_key_rotation(&previous_harness, rotation, &keyring)?;
         let rotated_key = verifying_key(&rotation.new_key)?;
         previous_harness.key_epoch = rotation.new_epoch;
+        previous_harness.valid_from = rotation.valid_from.clone();
         previous_harness.signing_keys = vec![public_key_bytes(
             &rotation.new_key.key_id,
             rotated_key.to_bytes(),
@@ -148,6 +164,7 @@ fn validate_rotation_chain(previous: &PeerBundle, incoming: &PeerBundle) -> L0Re
     if previous_harness.signing_keys.len() != 1
         || verifying_key(&previous_harness.signing_keys[0])? != new_key
         || incoming.harness.key_epoch != epoch
+        || incoming.org_key_id != previous_harness.signing_keys[0].key_id
     {
         return Err(L0Error::State(
             "peer KeyRotation chain does not terminate at the new org key".into(),
@@ -320,8 +337,8 @@ pub fn import_peer(dir: &Path, bundle: &PeerBundle) -> L0Result<PathBuf> {
         }
     }
 
-    write_json(&path, bundle)?;
-    fs::write(&pin_path, incoming_fingerprint.as_bytes())?;
+    write_json_atomic(&path, bundle)?;
+    write_atomic(&pin_path, incoming_fingerprint.as_bytes())?;
     Ok(path)
 }
 
@@ -340,6 +357,19 @@ pub fn load_peers(dir: &Path) -> L0Result<Vec<PeerBundle>> {
     for path in entries {
         let bundle: PeerBundle = load_json(&path)?;
         verify_peer_bundle(&bundle)?;
+        let pin_path = peer_pin_path(dir, &bundle.org_id);
+        if !pin_path.exists() {
+            return Err(L0Error::State(format!(
+                "peer `{}` pin file is missing; re-import the peer bundle",
+                bundle.org_id
+            )));
+        }
+        if fs::read_to_string(&pin_path)?.trim() != peer_key_fingerprint(&bundle)? {
+            return Err(L0Error::State(format!(
+                "peer `{}` org public key does not match its pinned fingerprint",
+                bundle.org_id
+            )));
+        }
         bundles.push(bundle);
     }
     Ok(bundles)
@@ -359,8 +389,12 @@ fn load_peer_by_org(dir: &Path, org_id: &str) -> L0Result<PeerBundle> {
     }
     verify_peer_bundle(&bundle)?;
     let pin_path = peer_pin_path(dir, org_id);
-    if pin_path.exists() && fs::read_to_string(&pin_path)?.trim() != peer_key_fingerprint(&bundle)?
-    {
+    if !pin_path.exists() {
+        return Err(L0Error::State(format!(
+            "peer `{org_id}` pin file is missing; re-import the peer bundle"
+        )));
+    }
+    if fs::read_to_string(&pin_path)?.trim() != peer_key_fingerprint(&bundle)? {
         return Err(L0Error::State(format!(
             "peer `{org_id}` org public key does not match its pinned fingerprint"
         )));
@@ -801,7 +835,7 @@ impl NodeServer {
         if let Some((hash, sequence)) = audit_resume(dir)? {
             gateway.resume_audit_chain(Some(hash), sequence);
         }
-        let cache_path = dir.join("delivery-cache.json");
+        let cache_path = dir.join("delivery-cache.wal");
         let delivery_cache = DeliveryCache::load_from(&cache_path, 10_000, 3600)
             .map_err(|error| L0Error::State(format!("invalid delivery cache: {error}")))?;
         Ok(Self {
@@ -887,25 +921,19 @@ impl NodeServer {
     }
 
     fn try_handle_wire(&mut self, wire: &[u8], now: &str) -> Result<Vec<u8>, WireError> {
-        let routed = BlindRelay
-            .route(wire)
+        // Parse once; route, signature verification, envelope opening and
+        // delivery replay handling all reuse this parsed envelope.
+        let request_envelope = parse_envelope(wire)
             .map_err(|code| WireError::plain(code, format!("invalid envelope: {code:?}")))?;
-        if routed.destination_org_id != self.org_id {
+        if request_envelope.recipient.org_id != self.org_id {
             return Err(WireError::plain(
                 ErrorCode::EnvNetworkMismatch,
                 format!(
                     "envelope targets `{}` instead of `{}`",
-                    routed.destination_org_id, self.org_id
+                    request_envelope.recipient.org_id, self.org_id
                 ),
             ));
         }
-
-        let header_value = parse_strict_ijson(&routed.wire).map_err(|_| {
-            WireError::plain(ErrorCode::EnvPayloadInvalid, "invalid I-JSON envelope")
-        })?;
-        let request_envelope: Envelope = serde_json::from_value(header_value).map_err(|_| {
-            WireError::plain(ErrorCode::EnvPayloadInvalid, "invalid envelope fields")
-        })?;
         let sender_org_id = request_envelope.sender.org_id.clone();
         let (peer, peer_org_key, peer_human_key, peer_instance_key, peer_encryption_public) = {
             let cached = self.cached_peer(&sender_org_id).map_err(|err| {
@@ -919,15 +947,27 @@ impl NodeServer {
                 cached.encryption_public.clone(),
             )
         };
+        let rejection = |code: ErrorCode| WireError {
+            code,
+            message: format!("request rejected: {code:?}"),
+            reply: Some(Box::new(ReplyContext {
+                peer: peer.clone(),
+                request_envelope: request_envelope.clone(),
+            })),
+        };
+        let verified = verify_envelope(request_envelope.clone(), &peer_instance_key, now)
+            .map_err(rejection)?;
+        let plaintext = open_envelope(&verified, self.state.encryption_private.as_slice())
+            .map_err(rejection)?;
 
         let dir = self.dir.clone();
         let state = &self.state;
         let gateway = &mut self.gateway;
         let delivery_cache = &mut self.delivery_cache;
-        let delivered = delivery_cache.try_deliver_verified(
-            &routed.wire,
-            &peer_instance_key,
-            state.encryption_private.as_slice(),
+        let delivered = delivery_cache.try_deliver_preverified(
+            wire,
+            &verified,
+            &plaintext,
             now,
             |verified_envelope, plaintext| {
                 execute_remote_request(
@@ -939,7 +979,7 @@ impl NodeServer {
                     peer_human_key,
                     &peer_instance_key,
                     &peer_encryption_public,
-                    &routed.wire,
+                    wire,
                     verified_envelope,
                     plaintext,
                     now,

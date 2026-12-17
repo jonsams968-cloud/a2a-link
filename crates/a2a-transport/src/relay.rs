@@ -9,10 +9,12 @@ use base64::Engine;
 use ed25519_dalek::{Signature, VerifyingKey};
 use futures_util::{SinkExt, StreamExt};
 use rand08::{rngs::OsRng, RngCore};
+use serde::{Deserialize, Serialize};
 use serde_json::json;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::io;
 use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use tokio::net::{TcpListener, TcpStream};
@@ -59,6 +61,14 @@ struct RelayState {
     next_id: AtomicU64,
     trusted_org_keys: HashMap<String, String>,
     pinned_org_keys: Mutex<HashMap<String, VerifyingKey>>,
+    pin_path: Option<PathBuf>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PersistedRelayPins {
+    version: u32,
+    pins: BTreeMap<String, String>,
 }
 
 /// A bound TCP/WebSocket blind relay server that routes encrypted envelopes
@@ -67,6 +77,7 @@ pub struct BoundRelay {
     listener: TcpListener,
     local_addr: SocketAddr,
     trusted_org_keys: HashMap<String, String>,
+    pin_path: Option<PathBuf>,
 }
 
 impl BoundRelay {
@@ -75,11 +86,16 @@ impl BoundRelay {
     }
 
     pub async fn run(self) -> io::Result<()> {
+        let loaded_pins = match &self.pin_path {
+            Some(path) => load_relay_pins(path)?,
+            None => HashMap::new(),
+        };
         let state = Arc::new(RelayState {
             orgs: Mutex::new(HashMap::new()),
             next_id: AtomicU64::new(0),
             trusted_org_keys: self.trusted_org_keys,
-            pinned_org_keys: Mutex::new(HashMap::new()),
+            pinned_org_keys: Mutex::new(loaded_pins),
+            pin_path: self.pin_path,
         });
         loop {
             let (stream, _) = self.listener.accept().await?;
@@ -93,7 +109,7 @@ impl BoundRelay {
 
 /// Bind a blind WebSocket relay server on `addr` (e.g. `127.0.0.1:0`).
 pub async fn bind_blind_relay(addr: &str) -> io::Result<BoundRelay> {
-    bind_blind_relay_with_trust(addr, HashMap::new()).await
+    bind_blind_relay_with_pins(addr, HashMap::new(), None).await
 }
 
 /// Bind a relay with an expected Ed25519 registration public key per org.
@@ -102,12 +118,22 @@ pub async fn bind_blind_relay_with_trust(
     addr: &str,
     trusted_org_keys: HashMap<String, String>,
 ) -> io::Result<BoundRelay> {
+    bind_blind_relay_with_pins(addr, trusted_org_keys, None).await
+}
+
+/// Bind a relay with trusted keys and an optional persistent TOFU pin file.
+pub async fn bind_blind_relay_with_pins(
+    addr: &str,
+    trusted_org_keys: HashMap<String, String>,
+    pin_path: Option<PathBuf>,
+) -> io::Result<BoundRelay> {
     let listener = TcpListener::bind(addr).await?;
     let local_addr = listener.local_addr()?;
     Ok(BoundRelay {
         listener,
         local_addr,
         trusted_org_keys,
+        pin_path,
     })
 }
 
@@ -134,6 +160,57 @@ fn parse_org_key_hex(value: &str) -> Result<VerifyingKey, String> {
         .try_into()
         .map_err(|_| "org public key must be 32 bytes".to_string())?;
     VerifyingKey::from_bytes(&bytes).map_err(|_| "invalid Ed25519 org public key".to_string())
+}
+
+fn encode_org_key_hex(key: &VerifyingKey) -> String {
+    key.to_bytes()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+fn load_relay_pins(path: &Path) -> io::Result<HashMap<String, VerifyingKey>> {
+    if !path.exists() {
+        return Ok(HashMap::new());
+    }
+    let raw = std::fs::read_to_string(path)?;
+    let persisted: PersistedRelayPins = serde_json::from_str(&raw)
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+    if persisted.version != 1 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "unsupported relay pin file version",
+        ));
+    }
+    let mut pins = HashMap::new();
+    for (org_id, key_hex) in persisted.pins {
+        if org_id.trim().is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "relay pin file contains empty org_id",
+            ));
+        }
+        let key = parse_org_key_hex(&key_hex)
+            .map_err(|message| io::Error::new(io::ErrorKind::InvalidData, message))?;
+        pins.insert(org_id, key);
+    }
+    Ok(pins)
+}
+
+fn persist_relay_pins(path: &Path, pins: &HashMap<String, VerifyingKey>) -> Result<(), String> {
+    let mut encoded = BTreeMap::new();
+    for (org_id, key) in pins {
+        encoded.insert(org_id.clone(), encode_org_key_hex(key));
+    }
+    let persisted = PersistedRelayPins {
+        version: 1,
+        pins: encoded,
+    };
+    let bytes = serde_json::to_vec(&persisted).map_err(|error| error.to_string())?;
+    let tmp = path.with_extension("json.tmp");
+    std::fs::write(&tmp, bytes).map_err(|error| error.to_string())?;
+    std::fs::rename(&tmp, path).map_err(|error| error.to_string())?;
+    Ok(())
 }
 
 fn verify_registration_proof(
@@ -198,6 +275,12 @@ fn verify_registration_proof(
         }
     } else {
         pinned.insert(expected_org.to_string(), key);
+        if let Some(path) = &state.pin_path {
+            if let Err(message) = persist_relay_pins(path, &pinned) {
+                pinned.remove(expected_org);
+                return Err(("RELAY_PIN_WRITE_FAILED", message));
+            }
+        }
     }
     Ok(())
 }
@@ -463,6 +546,7 @@ mod tests {
             next_id: AtomicU64::new(0),
             trusted_org_keys: trusted,
             pinned_org_keys: Mutex::new(HashMap::new()),
+            pin_path: None,
         }
     }
 

@@ -13,11 +13,12 @@ pub use client::{
     RelayRegistration, RELAY_REGISTER_DOMAIN,
 };
 pub use codec::{
-    decode_envelope, encode_envelope, open_envelope, seal_and_sign_envelope, VerifiedEnvelope,
-    HPKE_SUITE, MAX_ENVELOPE_BYTES,
+    decode_envelope, encode_envelope, open_envelope, parse_envelope, seal_and_sign_envelope,
+    verify_envelope, VerifiedEnvelope, HPKE_SUITE, MAX_ENVELOPE_BYTES,
 };
 pub use delivery::{DeliveryCache, DeliveryReceipt};
 pub use outbox::{EncryptedOutbox, PendingEnvelope, StoredEnvelope};
 pub use relay::{
-    bind_blind_relay, bind_blind_relay_with_trust, BlindRelay, BoundRelay, RelayPacket,
+    bind_blind_relay, bind_blind_relay_with_pins, bind_blind_relay_with_trust, BlindRelay,
+    BoundRelay, RelayPacket,
 };

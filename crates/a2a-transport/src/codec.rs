@@ -33,17 +33,19 @@ pub fn encode_envelope(envelope: &Envelope) -> Result<Vec<u8>, ErrorCode> {
     Ok(bytes)
 }
 
-pub fn decode_envelope(
-    bytes: &[u8],
-    verifying_key: &VerifyingKey,
-    now: &str,
-) -> Result<VerifiedEnvelope, ErrorCode> {
+pub fn parse_envelope(bytes: &[u8]) -> Result<Envelope, ErrorCode> {
     if bytes.len() > MAX_ENVELOPE_BYTES {
         return Err(ErrorCode::EnvPayloadTooLarge);
     }
     let value = parse_strict_ijson(bytes).map_err(|_| ErrorCode::EnvPayloadInvalid)?;
-    let envelope: Envelope =
-        serde_json::from_value(value).map_err(|_| ErrorCode::EnvPayloadInvalid)?;
+    serde_json::from_value(value).map_err(|_| ErrorCode::EnvPayloadInvalid)
+}
+
+pub fn verify_envelope(
+    envelope: Envelope,
+    verifying_key: &VerifyingKey,
+    now: &str,
+) -> Result<VerifiedEnvelope, ErrorCode> {
     if envelope.spec_version != SPEC_VERSION {
         return Err(ErrorCode::EnvUnsupportedVersion);
     }
@@ -58,6 +60,15 @@ pub fn decode_envelope(
         return Err(ErrorCode::EnvExpired);
     }
     Ok(VerifiedEnvelope(envelope))
+}
+
+pub fn decode_envelope(
+    bytes: &[u8],
+    verifying_key: &VerifyingKey,
+    now: &str,
+) -> Result<VerifiedEnvelope, ErrorCode> {
+    let envelope = parse_envelope(bytes)?;
+    verify_envelope(envelope, verifying_key, now)
 }
 
 pub fn seal_and_sign_envelope(

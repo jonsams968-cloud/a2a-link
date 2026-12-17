@@ -8,7 +8,7 @@ use a2a_runtime::{
     import_peer, init, prepare_remote_call, L0CardFormat, L0Error, NodeServer, PeerBundle,
 };
 use a2a_transport::{
-    bind_blind_relay_with_trust, send_envelope_with_config, serve_outbound_relay,
+    bind_blind_relay_with_pins, send_envelope_with_config, serve_outbound_relay,
     validate_gateway_url, ClientConfig, RelayRegistration,
 };
 use serde_json::json;
@@ -35,7 +35,7 @@ USAGE:
   a2a-node [--state-dir <path>] audit [--verify]
   a2a-node [--state-dir <path>] peer export [--out <path>]
   a2a-node [--state-dir <path>] peer import --file <path>
-  a2a-node relay [--listen <addr>] [--org-keys org=hex,...]
+  a2a-node relay [--listen <addr>] [--org-keys org=hex,...] [--pin-file <path>]
   a2a-node [--state-dir <path>] serve --relay <url> [--allow-insecure-loopback] [--once]
 
 Default state directory: $A2A_STATE_DIR or ~/.a2a-link (private keys are 0600).
@@ -317,10 +317,18 @@ fn run() -> Result<(), (u8, String)> {
                     }
                 }
             }
+            let pin_file = options
+                .get("pin-file")
+                .cloned()
+                .unwrap_or_else(|| "relay-pins.json".to_string());
             futures_block_multi(async move {
-                let bound = bind_blind_relay_with_trust(listen, trusted_org_keys)
-                    .await
-                    .map_err(|error| (1, format!("failed to bind relay on {listen}: {error}")))?;
+                let bound = bind_blind_relay_with_pins(
+                    listen,
+                    trusted_org_keys,
+                    Some(PathBuf::from(pin_file)),
+                )
+                .await
+                .map_err(|error| (1, format!("failed to bind relay on {listen}: {error}")))?;
                 let addr = bound.local_addr();
                 println!(
                     "{}",

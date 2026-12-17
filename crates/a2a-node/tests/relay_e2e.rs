@@ -6,7 +6,7 @@ use a2a_protocol::{
     SPEC_VERSION,
 };
 use a2a_runtime::{
-    audit, export_peer, import_peer, init, prepare_remote_call, NodeServer, PeerBundle,
+    audit, export_peer, import_peer, init, load_peers, prepare_remote_call, NodeServer, PeerBundle,
 };
 use a2a_transport::{
     bind_blind_relay, decode_envelope, encode_envelope, open_envelope, seal_and_sign_envelope,
@@ -656,7 +656,7 @@ fn delivery_cache_survives_node_server_restart() {
     };
     let first = decode_call_reply(&first_reply, now, &peer_b, &enc_priv_a);
     assert_eq!(first["receipt"]["task_state"], "succeeded");
-    assert!(dir_b.join("delivery-cache.json").exists());
+    assert!(dir_b.join("delivery-cache.wal").exists());
 
     let second_reply = {
         let mut server = NodeServer::load(&dir_b).unwrap();
@@ -743,7 +743,67 @@ fn peer_import_rejects_pinned_key_change_and_accepts_signed_rotation_chain() {
         &rotated.human_key_id,
     );
 
+    let mut regressed = rotated.clone();
+    let mut regressed_rotation = regressed.key_rotations[0].clone();
+    regressed_rotation.valid_from = "2026-12-16T09:59:59Z".into();
+    regressed_rotation.old_key_signature = Some(sign_excluding(
+        &regressed_rotation,
+        &[
+            "old_key_signature",
+            "new_key_signature",
+            "recovery_attestations",
+        ],
+        &old_key,
+        &original.org_key_id,
+    ));
+    regressed_rotation.new_key_signature = sign_excluding(
+        &regressed_rotation,
+        &[
+            "old_key_signature",
+            "new_key_signature",
+            "recovery_attestations",
+        ],
+        &new_key,
+        &rotated.org_key_id,
+    );
+    regressed.key_rotations = vec![regressed_rotation];
+    let error = import_peer(&consumer, &regressed).unwrap_err();
+    assert!(
+        error.to_string().contains("IdRotationInvalid"),
+        "unexpected non-monotonic rotation error: {error}"
+    );
+
+    let mut wrong_old_key = rotated.clone();
+    wrong_old_key.key_rotations[0].old_key_id = "org-a-root-wrong".into();
+    let error = import_peer(&consumer, &wrong_old_key).unwrap_err();
+    assert!(
+        error.to_string().contains("key-id mismatch"),
+        "unexpected old_key_id error: {error}"
+    );
+
+    let mut wrong_terminal_org_key = rotated.clone();
+    wrong_terminal_org_key.org_key_id = "org-a-root-wrong".into();
+    let error = import_peer(&consumer, &wrong_terminal_org_key).unwrap_err();
+    assert!(
+        error.to_string().contains("does not terminate"),
+        "unexpected termination error: {error}"
+    );
+
     import_peer(&consumer, &rotated).unwrap();
+    let pin_path = consumer.join("peers/org-a.pin");
+    assert!(pin_path.exists());
+    fs::remove_file(&pin_path).unwrap();
+    let error = load_peers(&consumer).unwrap_err();
+    assert!(
+        error.to_string().contains("pin file is missing"),
+        "unexpected missing pin error: {error}"
+    );
+    let _ = fs::read_dir(consumer.join("peers"))
+        .unwrap()
+        .filter_map(Result::ok)
+        .filter(|entry| entry.path().extension().and_then(|ext| ext.to_str()) == Some("tmp"))
+        .collect::<Vec<_>>();
+    assert!(!consumer.join("peers/org-a.tmp").exists());
 }
 
 fn empty_signature_for_test(key_id: &str) -> Signature {
@@ -752,4 +812,49 @@ fn empty_signature_for_test(key_id: &str) -> Signature {
         algorithm: "Ed25519".into(),
         value: String::new(),
     }
+}
+
+#[test]
+fn provider_serve_hot_path_p50_p95_benchmark() {
+    let now = "2026-12-16T10:00:00Z";
+    let (dir_a, dir_b, _peer_a, peer_b) = init_import_pair("serve-bench", now);
+    let enc_priv_a = hex_to_bytes(
+        fs::read_to_string(dir_a.join("keys/encryption.key"))
+            .unwrap()
+            .trim(),
+    );
+    let mut server = NodeServer::load(&dir_b).unwrap();
+    let mut durations = Vec::new();
+    for index in 0..100 {
+        let prepared = prepare_remote_call(
+            &dir_a,
+            Some("org-b"),
+            "cap-org-b-harness-b",
+            "resource.read",
+            "a2a://org-b.local",
+            &format!(r#"{{"secret":"serve-bench-{index}"}}"#),
+            now,
+        )
+        .unwrap();
+        let started = std::time::Instant::now();
+        let reply = server.handle_wire(&prepared.envelope_wire, now);
+        let elapsed = started.elapsed();
+        let value = decode_call_reply(&reply, now, &peer_b, &enc_priv_a);
+        assert_eq!(
+            value["receipt"]["task_state"], "succeeded",
+            "unexpected provider reply at {index}: {value}"
+        );
+        if index >= 5 {
+            durations.push(elapsed);
+        }
+    }
+    durations.sort();
+    let samples = durations.len();
+    let p50 = durations[samples / 2];
+    let p95 = durations[(samples * 95 / 100).min(samples - 1)];
+    let mean = durations.iter().sum::<std::time::Duration>() / samples as u32;
+    assert!(p50 > std::time::Duration::ZERO);
+    eprintln!(
+        "provider_serve_hot_path samples={samples} cache_entries=100 p50={p50:?} p95={p95:?} mean={mean:?}"
+    );
 }
