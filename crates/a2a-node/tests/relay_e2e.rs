@@ -680,8 +680,11 @@ fn peer_import_rejects_pinned_key_change_and_accepts_signed_rotation_chain() {
     let original = export_peer(&original_dir, now).unwrap();
     let mut rotated = export_peer(&rotated_dir, now).unwrap();
     import_peer(&consumer, &original).unwrap();
+    let blocking_tmp = consumer.join("peers/org-a.tmp");
+    fs::create_dir_all(&blocking_tmp).unwrap();
     let original_again = export_peer(&original_dir, now).unwrap();
     import_peer(&consumer, &original_again).unwrap();
+    fs::remove_dir(&blocking_tmp).unwrap();
 
     let error = import_peer(&consumer, &rotated).unwrap_err();
     assert!(
@@ -798,12 +801,9 @@ fn peer_import_rejects_pinned_key_change_and_accepts_signed_rotation_chain() {
         error.to_string().contains("pin file is missing"),
         "unexpected missing pin error: {error}"
     );
-    let _ = fs::read_dir(consumer.join("peers"))
-        .unwrap()
-        .filter_map(Result::ok)
-        .filter(|entry| entry.path().extension().and_then(|ext| ext.to_str()) == Some("tmp"))
-        .collect::<Vec<_>>();
     assert!(!consumer.join("peers/org-a.tmp").exists());
+    assert!(!consumer.join("peers/org-a.json.tmp").exists());
+    assert!(!consumer.join("peers/org-a.pin.tmp").exists());
 }
 
 fn empty_signature_for_test(key_id: &str) -> Signature {

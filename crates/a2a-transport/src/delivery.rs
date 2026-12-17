@@ -83,8 +83,15 @@ fn blob_dir_for(path: &Path) -> PathBuf {
     path.with_extension("blobs")
 }
 
+fn is_valid_blob_file(name: &str) -> bool {
+    name.strip_suffix(".blob")
+        .is_some_and(|hex| hex.len() == 64 && hex.bytes().all(|byte| byte.is_ascii_hexdigit()))
+}
+
 fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), ErrorCode> {
-    let tmp = path.with_extension("tmp");
+    let mut tmp_name = path.as_os_str().to_os_string();
+    tmp_name.push(".tmp");
+    let tmp = PathBuf::from(tmp_name);
     {
         let mut file = fs::File::create(&tmp).map_err(|_| ErrorCode::AuditWriteFailed)?;
         file.write_all(bytes)
@@ -167,7 +174,7 @@ impl DeliveryCache {
                 || record.nonce_key.len() != 64
                 || record.message_id_hash.len() != 64
                 || record.wire_hash.len() != 64
-                || record.blob_file.len() != 69
+                || !is_valid_blob_file(&record.blob_file)
             {
                 return Err("invalid delivery WAL record fields".into());
             }
@@ -217,6 +224,9 @@ impl DeliveryCache {
             return Ok(());
         };
         for delivery in self.deliveries.values() {
+            if !is_valid_blob_file(&delivery.blob_file) {
+                return Err(ErrorCode::AuditWriteFailed);
+            }
             let path = blob_dir.join(&delivery.blob_file);
             let metadata = fs::metadata(path).map_err(|_| ErrorCode::AuditWriteFailed)?;
             if metadata.len() != delivery.result_len {
@@ -227,6 +237,9 @@ impl DeliveryCache {
     }
 
     fn blob_path(&self, blob_file: &str) -> Result<PathBuf, ErrorCode> {
+        if !is_valid_blob_file(blob_file) {
+            return Err(ErrorCode::AuditWriteFailed);
+        }
         let blob_dir = self.blob_dir.as_ref().ok_or(ErrorCode::AuditWriteFailed)?;
         Ok(blob_dir.join(blob_file))
     }
@@ -528,12 +541,6 @@ impl DeliveryCache {
         })
     }
 
-    fn remove_blob(&self, blob_file: &str) {
-        if let Some(blob_dir) = &self.blob_dir {
-            let _ = fs::remove_file(blob_dir.join(blob_file));
-        }
-    }
-
     fn evict_expired(&mut self, now: OffsetDateTime) {
         let expired: Vec<String> = self
             .deliveries
@@ -543,7 +550,6 @@ impl DeliveryCache {
             .collect();
         for key in expired {
             if let Some(cached) = self.deliveries.remove(&key) {
-                self.remove_blob(&cached.blob_file);
                 self.nonces.remove(&cached.nonce_key);
             }
         }
@@ -560,7 +566,6 @@ impl DeliveryCache {
                 .map(|(key, _)| key.clone());
             if let Some(oldest) = oldest {
                 if let Some(cached) = self.deliveries.remove(&oldest) {
-                    self.remove_blob(&cached.blob_file);
                     self.nonces.remove(&cached.nonce_key);
                 }
             }

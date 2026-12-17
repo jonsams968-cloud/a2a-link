@@ -113,7 +113,9 @@ fn peer_key_fingerprint(bundle: &PeerBundle) -> L0Result<String> {
 }
 
 fn write_atomic(path: &Path, bytes: &[u8]) -> L0Result<()> {
-    let tmp = path.with_extension("tmp");
+    let mut tmp_name = path.as_os_str().to_os_string();
+    tmp_name.push(".tmp");
+    let tmp = PathBuf::from(tmp_name);
     fs::write(&tmp, bytes)?;
     fs::rename(&tmp, path)?;
     Ok(())

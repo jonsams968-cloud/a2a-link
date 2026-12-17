@@ -24,6 +24,31 @@ fn fixture(
     idempotency_key: &str,
     plaintext: &[u8],
 ) -> Envelope {
+    fixture_at(
+        signing_key,
+        recipient_public_key,
+        message_id,
+        nonce,
+        idempotency_key,
+        plaintext,
+        "2026-12-11T09:59:00Z",
+        "2026-12-11T10:05:00Z",
+        "2026-12-11T10:04:00Z",
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn fixture_at(
+    signing_key: &SigningKey,
+    recipient_public_key: &[u8],
+    message_id: &str,
+    nonce: &str,
+    idempotency_key: &str,
+    plaintext: &[u8],
+    issued_at: &str,
+    expires_at: &str,
+    deadline: &str,
+) -> Envelope {
     let envelope = Envelope {
         spec_version: SPEC_VERSION.into(),
         network_id: "019b8a10-0000-7000-8000-000000000001".into(),
@@ -45,9 +70,9 @@ fn fixture(
             harness_id: "harness-b".into(),
             instance_id: "instance-b".into(),
         },
-        issued_at: "2026-12-11T09:59:00Z".into(),
-        expires_at: "2026-12-11T10:05:00Z".into(),
-        deadline: "2026-12-11T10:04:00Z".into(),
+        issued_at: issued_at.into(),
+        expires_at: expires_at.into(),
+        deadline: deadline.into(),
         nonce: nonce.into(),
         idempotency_key: idempotency_key.into(),
         hop: Hop {
@@ -829,5 +854,223 @@ async fn relay_persists_tofu_pins_across_restart_and_rejects_key_swap() {
     let accepted = relay_register(second_addr, "org-a", &first_key).await;
     assert_eq!(accepted["type"], "registered");
     server.abort();
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn delivery_cache_expiry_survives_restart_and_compact_reclaims_blobs() {
+    use std::fs;
+
+    let dir = std::env::temp_dir().join(format!("a2a-delivery-ttl-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    let wal_path = dir.join("delivery-cache.wal");
+    let blob_dir = wal_path.with_extension("blobs");
+    let signing_key = SigningKey::from_bytes(&[31; 32]);
+    let recipient = hpke_generate_keypair();
+    let t0 = "2026-12-11T10:00:00Z";
+    let t90 = "2026-12-11T11:30:00Z";
+    let m1 = fixture_at(
+        &signing_key,
+        &recipient.public_key,
+        "ttl-message-1",
+        "ttl-nonce-1",
+        "ttl-idem-1",
+        b"payload-m1",
+        "2026-12-11T09:59:00Z",
+        "2026-12-11T12:00:00Z",
+        "2026-12-11T11:59:00Z",
+    );
+    let m2 = fixture_at(
+        &signing_key,
+        &recipient.public_key,
+        "ttl-message-2",
+        "ttl-nonce-2",
+        "ttl-idem-2",
+        b"payload-m2",
+        "2026-12-11T11:29:00Z",
+        "2026-12-11T12:30:00Z",
+        "2026-12-11T12:29:00Z",
+    );
+    let wire_m1 = encode_envelope(&m1).unwrap();
+    let wire_m2 = encode_envelope(&m2).unwrap();
+
+    let mut cache = DeliveryCache::load_from(&wal_path, 100, 3600).unwrap();
+    let first = cache
+        .deliver(
+            &wire_m1,
+            &signing_key.verifying_key(),
+            &recipient.private_key,
+            t0,
+            |_| "receipt-m1".into(),
+        )
+        .unwrap();
+    assert!(!first.cached);
+    let m1_blob = fs::read_dir(&blob_dir)
+        .unwrap()
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .next()
+        .expect("m1 blob");
+    assert!(m1_blob.exists());
+
+    let second = cache
+        .deliver(
+            &wire_m2,
+            &signing_key.verifying_key(),
+            &recipient.private_key,
+            t90,
+            |_| "receipt-m2".into(),
+        )
+        .unwrap();
+    assert!(!second.cached);
+    assert_eq!(cache.len(), 1, "expired m1 must be evicted from memory");
+    assert!(
+        m1_blob.exists(),
+        "runtime TTL eviction must leave blob reclamation to compact"
+    );
+    assert_eq!(fs::read_dir(&blob_dir).unwrap().count(), 2);
+    drop(cache);
+
+    let mut reloaded = DeliveryCache::load_from(&wal_path, 100, 3600)
+        .expect("reload must tolerate WAL entries that expired at runtime");
+    let duplicate_m2 = reloaded
+        .deliver(
+            &wire_m2,
+            &signing_key.verifying_key(),
+            &recipient.private_key,
+            t90,
+            |_| panic!("m2 must replay from cache after restart"),
+        )
+        .unwrap();
+    assert!(duplicate_m2.cached);
+    assert_eq!(duplicate_m2.result, "receipt-m2");
+    assert_eq!(
+        reloaded.len(),
+        1,
+        "expired m1 must be evicted on replay read"
+    );
+    assert!(m1_blob.exists());
+
+    reloaded.compact().unwrap();
+    assert!(
+        !m1_blob.exists(),
+        "compact must reclaim unreferenced m1 blob"
+    );
+    assert_eq!(fs::read_dir(&blob_dir).unwrap().count(), 1);
+
+    let redelivered_m1 = reloaded
+        .deliver(
+            &wire_m1,
+            &signing_key.verifying_key(),
+            &recipient.private_key,
+            t90,
+            |_| "receipt-m1-new".into(),
+        )
+        .unwrap();
+    assert!(
+        !redelivered_m1.cached,
+        "expired m1 must no longer hit cache"
+    );
+    assert_eq!(redelivered_m1.result, "receipt-m1-new");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn delivery_cache_reload_after_max_entries_shrink_succeeds() {
+    use std::fs;
+
+    let dir = std::env::temp_dir().join(format!(
+        "a2a-delivery-capacity-shrink-{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    let wal_path = dir.join("delivery-cache.wal");
+    let blob_dir = wal_path.with_extension("blobs");
+    let signing_key = SigningKey::from_bytes(&[32; 32]);
+    let recipient = hpke_generate_keypair();
+    let now = "2026-12-11T10:00:00Z";
+    let mut cache = DeliveryCache::load_from(&wal_path, 10, 3600).unwrap();
+    for index in 0..6u32 {
+        let envelope = fixture_at(
+            &signing_key,
+            &recipient.public_key,
+            &format!("capacity-message-{index:04}"),
+            &format!("capacity-nonce-{index:04}"),
+            &format!("capacity-idem-{index:04}"),
+            b"capacity",
+            "2026-12-11T09:59:00Z",
+            "2026-12-11T10:05:00Z",
+            "2026-12-11T10:04:00Z",
+        );
+        cache
+            .deliver(
+                &encode_envelope(&envelope).unwrap(),
+                &signing_key.verifying_key(),
+                &recipient.private_key,
+                now,
+                |_| "receipt-capacity".into(),
+            )
+            .unwrap();
+    }
+    assert_eq!(cache.len(), 6);
+    drop(cache);
+    assert_eq!(fs::read_dir(&blob_dir).unwrap().count(), 6);
+
+    let shrunk = DeliveryCache::load_from(&wal_path, 3, 3600)
+        .expect("reload with smaller max_entries must not delete WAL blobs");
+    assert_eq!(shrunk.len(), 3);
+    assert_eq!(
+        fs::read_dir(&blob_dir).unwrap().count(),
+        6,
+        "capacity eviction during load must not delete blobs"
+    );
+    drop(shrunk);
+
+    let expanded = DeliveryCache::load_from(&wal_path, 10, 3600)
+        .expect("reload with restored max_entries must still find all blobs");
+    assert_eq!(expanded.len(), 6);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn delivery_cache_rejects_malformed_blob_file_paths_in_wal() {
+    use std::fs;
+
+    let dir = std::env::temp_dir().join(format!("a2a-delivery-bad-blob-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    let wal_path = dir.join("delivery-cache.wal");
+    let signing_key = SigningKey::from_bytes(&[33; 32]);
+    let recipient = hpke_generate_keypair();
+    let envelope = fixture(
+        &signing_key,
+        &recipient.public_key,
+        "bad-blob-message",
+        "bad-blob-nonce",
+        "bad-blob-idem",
+        b"payload",
+    );
+    let mut cache = DeliveryCache::load_from(&wal_path, 10, 3600).unwrap();
+    cache
+        .deliver(
+            &encode_envelope(&envelope).unwrap(),
+            &signing_key.verifying_key(),
+            &recipient.private_key,
+            NOW,
+            |_| "receipt".into(),
+        )
+        .unwrap();
+    drop(cache);
+    let raw = fs::read_to_string(&wal_path).unwrap();
+    let mut record: serde_json::Value = serde_json::from_str(raw.trim()).unwrap();
+    record["blob_file"] = serde_json::json!("../../outside.blob");
+    fs::write(&wal_path, format!("{record}\n")).unwrap();
+    let error = DeliveryCache::load_from(&wal_path, 10, 3600).unwrap_err();
+    assert!(
+        error.contains("invalid delivery WAL record fields"),
+        "{error}"
+    );
     let _ = fs::remove_dir_all(&dir);
 }
