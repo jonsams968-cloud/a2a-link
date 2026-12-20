@@ -9,7 +9,7 @@ use a2a_adapter::{
 use a2a_crypto::{sha256_jcs, sign_jcs};
 use a2a_identity_policy::{
     evaluate_policy, evaluate_policy_with_preauth, signature_value, Keyring, PolicyEvaluation,
-    PreAuthorizationContext,
+    PreAuthorizationContext, RevocationChallenge,
 };
 use a2a_protocol::{
     ApprovalRecord, BoundedPreAuthorization, CapabilityGrant, DecimalString, DecisionKind,
@@ -30,7 +30,7 @@ pub struct DangerousExecution<'a> {
     pub resource_signing_key: &'a SigningKey,
     pub resource_key_id: &'a str,
     pub actor: IdentityChain,
-    pub expected_revocation_challenge: &'a str,
+    pub expected_revocation_challenge: &'a RevocationChallenge,
     pub resource_policy_hash: &'a str,
     pub effect_id: &'a str,
     pub effect_idempotency_key: &'a str,
@@ -372,7 +372,7 @@ impl<A: DangerousAdapter> DangerousRuntime<A> {
             digest_input: execution.digest_input,
             grant: execution.grant,
             approvals: execution.approvals,
-            expected_revocation_challenge: execution.expected_revocation_challenge,
+            expected_revocation_challenge: Some(execution.expected_revocation_challenge),
             resource_policy_hash: execution.resource_policy_hash.into(),
             decided_at: execution.now.into(),
         };

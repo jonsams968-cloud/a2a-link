@@ -1,10 +1,12 @@
 #![forbid(unsafe_code)]
 
 mod dangerous;
+mod keystore;
 mod l0;
 mod l0_net;
 mod lightweight;
 mod recovery;
+mod revocation;
 
 pub use recovery::{
     commit_failure_outcome, counter_sign_receipt, reconcile_receipt, recover_commit_unknown,
@@ -16,13 +18,24 @@ pub use dangerous::{
     CompensationExecution, DangerousExecution, DangerousRuntime, PreAuthorizedExecution,
 };
 
+pub use keystore::{
+    key_passphrase, keystore_path, legacy_key_paths, scrypt, KeyStore, KeyStoreContext,
+    LocalEncryptedKeyStore, ScryptParams, StoredKeys, DEFAULT_PASSPHRASE_ENV, KEYSTORE_FILE,
+    PASSPHRASE_ENV_SELECTOR,
+};
 pub use l0::{
-    audit, call, default_state_dir, find, init, L0AuditSummary, L0CallSummary, L0CardFormat,
-    L0Config, L0Error, L0InitSummary, L0Result,
+    audit, call, default_state_dir, find, init, load_stored_keys, migrate_legacy_keys,
+    L0AuditSummary, L0CallSummary, L0CardFormat, L0Config, L0Error, L0InitSummary,
+    L0KeyMigrationSummary, L0Result,
 };
 pub use l0_net::{
     complete_remote_call, export_peer, find_with_peers, import_peer, load_peers,
     prepare_remote_call, NodeServer, PeerBundle, RemoteCallRequest,
+};
+pub use revocation::{
+    HttpRevocationOracle, OracleClientConfig, DEFAULT_ORACLE_CACHE_TTL,
+    DEFAULT_ORACLE_CIRCUIT_BREAKER_COOLDOWN, DEFAULT_ORACLE_CIRCUIT_BREAKER_THRESHOLD,
+    DEFAULT_ORACLE_TIMEOUT,
 };
 
 pub use lightweight::{

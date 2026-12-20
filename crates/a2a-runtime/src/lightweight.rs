@@ -1,8 +1,9 @@
+use crate::recovery::{OnlineRevocationOracle, PrecommitRevocationGuard};
 use a2a_crypto::{operation_digest, sha256_jcs, sign_jcs};
 use a2a_identity_policy::{
     detect_loop, evaluate_policy, signature_value, validate_causal_child, validate_delegation,
     validate_envelope_domain, verify_ownership_chain, verify_record, verifying_key, Keyring,
-    PolicyEvaluation,
+    PolicyEvaluation, RevocationChallenge,
 };
 use a2a_protocol::{
     Action, AuditEvent, CapabilityGrant, Decision, DecisionRequest, Envelope, ErrorCode,
@@ -118,14 +119,27 @@ impl LightweightGateway {
         self.event_sequence = event_sequence;
     }
 
-    pub fn execute<F>(
+    pub async fn execute<F, O>(
         &mut self,
         execution: LightweightExecution<'_>,
+        oracle: &O,
+        revocation: &mut PrecommitRevocationGuard,
+        challenge: &RevocationChallenge,
         read_handler: F,
     ) -> Result<LightweightOutcome, ErrorCode>
     where
         F: FnOnce(Value) -> Result<Value, ErrorCode>,
+        O: OnlineRevocationOracle,
     {
+        revocation
+            .authorize(
+                execution.grant,
+                oracle,
+                challenge,
+                execution.now,
+                execution.keyring,
+            )
+            .await?;
         if execution.resource_policy.org_id != self.org_id {
             return Err(ErrorCode::PolicyDenied);
         }
@@ -209,7 +223,7 @@ impl LightweightGateway {
                 digest_input: execution.digest_input,
                 grant: execution.grant,
                 approvals: &[],
-                expected_revocation_challenge: "",
+                expected_revocation_challenge: None,
                 resource_policy_hash: execution.resource_policy.policy_hash.clone(),
                 decided_at: execution.now.into(),
             },

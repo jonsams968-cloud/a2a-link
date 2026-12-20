@@ -4,7 +4,7 @@ use a2a_identity_policy::{
     signature_value, validate_card_declaration, validate_causal_child, validate_delegation,
     validate_envelope_domain, validate_key_rotation, verify_capability_card,
     verify_capability_card_signature, verify_grant, verify_ownership_chain,
-    verify_revocation_proof, Keyring, PolicyEvaluation,
+    verify_revocation_proof, Keyring, PolicyEvaluation, RevocationChallenge,
 };
 use a2a_protocol::{
     Action, ApprovalDecision, ApprovalRecord, Approver, ApproverRole, AuthnContext, CapabilityCard,
@@ -687,7 +687,9 @@ fn w2_review_rejects_same_org_approvers_forging_cross_org_approval() {
                 digest_input: &digest_input,
                 grant: &grant,
                 approvals: &approvals,
-                expected_revocation_challenge: "nonce-1234567890",
+                expected_revocation_challenge: Some(
+                    &RevocationChallenge::new("nonce-1234567890").unwrap()
+                ),
                 resource_policy_hash: "sha256:org-b-policy-v7".into(),
                 decided_at: NOW.into(),
             },
@@ -1006,7 +1008,9 @@ fn p01_a_class_lightweight_path_and_pollution_rejection() {
             digest_input: &digest_input,
             grant: &grant,
             approvals: &[],
-            expected_revocation_challenge: "nonce-1234567890",
+            expected_revocation_challenge: Some(
+                &RevocationChallenge::new("nonce-1234567890").unwrap(),
+            ),
             resource_policy_hash: "sha256:org-b-policy-v7".into(),
             decided_at: NOW.into(),
         },
@@ -1029,7 +1033,9 @@ fn p01_a_class_lightweight_path_and_pollution_rejection() {
                 digest_input: &digest_input,
                 grant: &grant,
                 approvals: &[],
-                expected_revocation_challenge: "nonce-1234567890",
+                expected_revocation_challenge: Some(
+                    &RevocationChallenge::new("nonce-1234567890").unwrap()
+                ),
                 resource_policy_hash: "sha256:org-b-policy-v7".into(),
                 decided_at: NOW.into(),
             },
@@ -1055,7 +1061,9 @@ fn v25_v04_v06_v12_dangerous_path_dual_approval_and_negative_gates() {
             digest_input: &digest_input,
             grant: &grant,
             approvals: &approvals,
-            expected_revocation_challenge: "nonce-1234567890",
+            expected_revocation_challenge: Some(
+                &RevocationChallenge::new("nonce-1234567890").unwrap(),
+            ),
             resource_policy_hash: "sha256:org-b-policy-v7".into(),
             decided_at: NOW.into(),
         },
@@ -1076,7 +1084,9 @@ fn v25_v04_v06_v12_dangerous_path_dual_approval_and_negative_gates() {
                 digest_input: &digest_input,
                 grant: &grant,
                 approvals: &approvals[..1],
-                expected_revocation_challenge: "nonce-1234567890",
+                expected_revocation_challenge: Some(
+                    &RevocationChallenge::new("nonce-1234567890").unwrap()
+                ),
                 resource_policy_hash: "sha256:org-b-policy-v7".into(),
                 decided_at: NOW.into(),
             },
@@ -1098,7 +1108,9 @@ fn v25_v04_v06_v12_dangerous_path_dual_approval_and_negative_gates() {
                 digest_input: &tampered_input,
                 grant: &grant,
                 approvals: &approvals,
-                expected_revocation_challenge: "nonce-1234567890",
+                expected_revocation_challenge: Some(
+                    &RevocationChallenge::new("nonce-1234567890").unwrap()
+                ),
                 resource_policy_hash: "sha256:org-b-policy-v7".into(),
                 decided_at: NOW.into(),
             },
@@ -1126,7 +1138,9 @@ fn v25_v04_v06_v12_dangerous_path_dual_approval_and_negative_gates() {
                 digest_input: &digest_input,
                 grant: &grant,
                 approvals: &toctou_approvals,
-                expected_revocation_challenge: "nonce-1234567890",
+                expected_revocation_challenge: Some(
+                    &RevocationChallenge::new("nonce-1234567890").unwrap()
+                ),
                 resource_policy_hash: "sha256:org-b-policy-v7".into(),
                 decided_at: NOW.into(),
             },
@@ -1154,7 +1168,9 @@ fn v25_v04_v06_v12_dangerous_path_dual_approval_and_negative_gates() {
                 digest_input: &digest_input,
                 grant: &grant,
                 approvals: &expired_approvals,
-                expected_revocation_challenge: "nonce-1234567890",
+                expected_revocation_challenge: Some(
+                    &RevocationChallenge::new("nonce-1234567890").unwrap()
+                ),
                 resource_policy_hash: "sha256:org-b-policy-v7".into(),
                 decided_at: NOW.into(),
             },
@@ -1178,7 +1194,9 @@ fn v25_v04_v06_v12_dangerous_path_dual_approval_and_negative_gates() {
                 digest_input: &digest_input,
                 grant: &grant,
                 approvals: &no_mfa,
-                expected_revocation_challenge: "nonce-1234567890",
+                expected_revocation_challenge: Some(
+                    &RevocationChallenge::new("nonce-1234567890").unwrap()
+                ),
                 resource_policy_hash: "sha256:org-b-policy-v7".into(),
                 decided_at: NOW.into(),
             },
@@ -1212,7 +1230,9 @@ fn v25_v04_v06_v12_dangerous_path_dual_approval_and_negative_gates() {
                 digest_input: &digest_input,
                 grant: &stale_epoch_grant,
                 approvals: &approvals,
-                expected_revocation_challenge: "nonce-1234567890",
+                expected_revocation_challenge: Some(
+                    &RevocationChallenge::new("nonce-1234567890").unwrap()
+                ),
                 resource_policy_hash: "sha256:org-b-policy-v7".into(),
                 decided_at: NOW.into(),
             },
@@ -1246,7 +1266,9 @@ fn v25_v04_v06_v12_dangerous_path_dual_approval_and_negative_gates() {
                 digest_input: &digest_input,
                 grant: &revoked_grant,
                 approvals: &approvals,
-                expected_revocation_challenge: "nonce-1234567890",
+                expected_revocation_challenge: Some(
+                    &RevocationChallenge::new("nonce-1234567890").unwrap()
+                ),
                 resource_policy_hash: "sha256:org-b-policy-v7".into(),
                 decided_at: NOW.into(),
             },
@@ -1274,7 +1296,9 @@ fn v25_v04_v06_v12_dangerous_path_dual_approval_and_negative_gates() {
                 digest_input: &digest_input,
                 grant: &missing_proof,
                 approvals: &approvals,
-                expected_revocation_challenge: "nonce-1234567890",
+                expected_revocation_challenge: Some(
+                    &RevocationChallenge::new("nonce-1234567890").unwrap()
+                ),
                 resource_policy_hash: "sha256:org-b-policy-v7".into(),
                 decided_at: NOW.into(),
             },
@@ -1296,7 +1320,9 @@ fn v25_v04_v06_v12_dangerous_path_dual_approval_and_negative_gates() {
                 digest_input: &digest_input,
                 grant: &grant,
                 approvals: &approvals,
-                expected_revocation_challenge: "nonce-1234567890",
+                expected_revocation_challenge: Some(
+                    &RevocationChallenge::new("nonce-1234567890").unwrap()
+                ),
                 resource_policy_hash: "sha256:org-b-policy-v7".into(),
                 decided_at: NOW.into(),
             },
@@ -1320,7 +1346,9 @@ fn v25_v04_v06_v12_dangerous_path_dual_approval_and_negative_gates() {
                 digest_input: &digest_input,
                 grant: &grant,
                 approvals: &approvals,
-                expected_revocation_challenge: "nonce-1234567890",
+                expected_revocation_challenge: Some(
+                    &RevocationChallenge::new("nonce-1234567890").unwrap()
+                ),
                 resource_policy_hash: "sha256:org-b-policy-v7".into(),
                 decided_at: NOW.into(),
             },
@@ -1348,7 +1376,9 @@ fn v25_v04_v06_v12_dangerous_path_dual_approval_and_negative_gates() {
                 digest_input: &digest_input,
                 grant: &unfenced,
                 approvals: &approvals,
-                expected_revocation_challenge: "nonce-1234567890",
+                expected_revocation_challenge: Some(
+                    &RevocationChallenge::new("nonce-1234567890").unwrap()
+                ),
                 resource_policy_hash: "sha256:org-b-policy-v7".into(),
                 decided_at: NOW.into(),
             },

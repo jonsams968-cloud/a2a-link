@@ -1,6 +1,8 @@
 use a2a_adapter::{effect_after_commit_failure, DangerousAdapter, EffectQuery};
 use a2a_crypto::{sha256_jcs, sign_jcs};
-use a2a_identity_policy::{signature_value, verify_record, verify_revocation_proof, Keyring};
+use a2a_identity_policy::{
+    signature_value, verify_record, verify_revocation_proof, Keyring, RevocationChallenge,
+};
 use a2a_protocol::{
     BoundedPreAuthorization, CapabilityGrant, CounterSignature, DispatchState, EffectSnapshot,
     EffectState, ErrorCode, ReconciliationState, RevocationProof, RevocationSubjectType,
@@ -8,7 +10,9 @@ use a2a_protocol::{
 };
 use async_trait::async_trait;
 use ed25519_dalek::{SigningKey, VerifyingKey};
+use futures_util::future::join_all;
 use std::collections::BTreeSet;
+use std::time::Duration;
 use time::{format_description::well_known::Rfc3339, OffsetDateTime};
 
 #[async_trait]
@@ -22,21 +26,39 @@ pub trait OnlineRevocationOracle: Send + Sync {
     ) -> Result<RevocationProof, ErrorCode>;
 }
 
-#[derive(Debug, Default)]
+pub const DEFAULT_REVOCATION_QUERY_TIMEOUT: Duration = Duration::from_secs(5);
+
+#[derive(Debug)]
 pub struct PrecommitRevocationGuard {
     consumed_challenges: BTreeSet<String>,
+    query_timeout: Duration,
+}
+
+impl Default for PrecommitRevocationGuard {
+    fn default() -> Self {
+        Self {
+            consumed_challenges: BTreeSet::new(),
+            query_timeout: DEFAULT_REVOCATION_QUERY_TIMEOUT,
+        }
+    }
 }
 
 impl PrecommitRevocationGuard {
+    pub fn with_query_timeout(mut self, timeout: Duration) -> Self {
+        self.query_timeout = timeout;
+        self
+    }
+
     pub async fn authorize<O: OnlineRevocationOracle>(
         &mut self,
         grant: &CapabilityGrant,
         oracle: &O,
-        expected_challenge: &str,
+        expected_challenge: &RevocationChallenge,
         now: &str,
         keyring: &Keyring,
     ) -> Result<(), ErrorCode> {
-        if expected_challenge.is_empty() || self.consumed_challenges.contains(expected_challenge) {
+        let challenge = expected_challenge.as_str();
+        if challenge.is_empty() || self.consumed_challenges.contains(challenge) {
             return Err(ErrorCode::IdRevocationStateStale);
         }
         let expectations = [
@@ -62,31 +84,43 @@ impl PrecommitRevocationGuard {
                 ErrorCode::CapRevoked,
             ),
         ];
-        for (org, subject, subject_type, epoch, revoked_code) in expectations {
-            let proof = oracle
-                .query_revocation_proof(org, subject, subject_type, expected_challenge)
-                .await?;
+        let query_timeout = self.query_timeout;
+        let queries = expectations
+            .iter()
+            .map(|(org, subject, subject_type, _, _)| async move {
+                tokio::time::timeout(
+                    query_timeout,
+                    oracle.query_revocation_proof(org, subject, *subject_type, challenge),
+                )
+                .await
+                .map_err(|_| ErrorCode::IdRevocationStateStale)?
+            });
+        let results = join_all(queries).await;
+        for ((org, subject, subject_type, epoch, revoked_code), result) in
+            expectations.iter().zip(results)
+        {
+            let proof = result?;
             verify_revocation_proof(
                 &proof,
                 &grant.network_id,
                 now,
-                expected_challenge,
+                challenge,
                 subject,
-                subject_type,
+                *subject_type,
                 keyring,
             )?;
-            if proof.issuer_org_id != org
-                || proof.revocation_epoch != epoch
+            if proof.issuer_org_id != *org
+                || proof.revocation_epoch != *epoch
                 || proof.status != SubjectStatus::Active
             {
                 return Err(if proof.status == SubjectStatus::Active {
                     ErrorCode::CapRevocationEpochStale
                 } else {
-                    revoked_code
+                    *revoked_code
                 });
             }
         }
-        self.consumed_challenges.insert(expected_challenge.into());
+        self.consumed_challenges.insert(challenge.into());
         Ok(())
     }
 
@@ -101,7 +135,7 @@ impl PrecommitRevocationGuard {
         grant: &CapabilityGrant,
         mandate: &BoundedPreAuthorization,
         oracle: &O,
-        expected_challenge: &str,
+        expected_challenge: &RevocationChallenge,
         now: &str,
         keyring: &Keyring,
     ) -> Result<(), ErrorCode> {
@@ -112,20 +146,23 @@ impl PrecommitRevocationGuard {
         {
             return Err(ErrorCode::IdRevocationStateStale);
         }
-        let mandate_challenge = format!("{expected_challenge}:preauth");
-        let proof = oracle
-            .query_revocation_proof(
+        let mandate_challenge = expected_challenge.derive_child("preauth")?;
+        let proof = tokio::time::timeout(
+            self.query_timeout,
+            oracle.query_revocation_proof(
                 &mandate.resource_org_id,
                 &mandate.preauth_id,
                 RevocationSubjectType::Capability,
-                &mandate_challenge,
-            )
-            .await?;
+                mandate_challenge.as_str(),
+            ),
+        )
+        .await
+        .map_err(|_| ErrorCode::IdRevocationStateStale)??;
         verify_revocation_proof(
             &proof,
             &mandate.network_id,
             now,
-            &mandate_challenge,
+            mandate_challenge.as_str(),
             &mandate.preauth_id,
             RevocationSubjectType::Capability,
             keyring,

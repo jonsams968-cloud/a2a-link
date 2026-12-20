@@ -1,17 +1,22 @@
 use a2a_crypto::{hpke_generate_keypair, operation_digest, sha256_jcs, sign_jcs, HpkeKeyPair};
-use a2a_identity_policy::{public_key_bytes, signature_value, verify_record, Keyring};
+use a2a_identity_policy::{
+    public_key_bytes, signature_value, verify_record, Keyring, RevocationChallenge,
+};
 use a2a_protocol::{
     Action, CapabilityGrant, DecimalString, DecisionRequest, EncryptedPayload, EndpointRef,
     Envelope, ErrorCode, HarnessRecord, Hop, HpkeEncryption, IdentityChain, InstanceLease,
     NormalizedConstraints, OidcSubject, OperationDigestInput, OwnerAttestation, OwnerSignerType,
-    PrincipalRecord, RateLimit, RevocationEpoch, RevocationEpochPair, RiskClass, SideEffect,
-    Signature, SubjectStatus, TaskState, TraceBudget, DIGEST_DOMAIN, SPEC_VERSION,
+    PrincipalRecord, RateLimit, RevocationEpoch, RevocationEpochPair, RevocationProof,
+    RevocationSubjectType, RiskClass, SideEffect, Signature, SubjectStatus, TaskState, TraceBudget,
+    DIGEST_DOMAIN, SPEC_VERSION,
 };
 use a2a_runtime::{
     envelope_hash, CallbackRule, DelegationParent, LightweightExecution, LightweightGateway,
-    LightweightOutcome, OwnershipContext, SignedResourcePolicy,
+    LightweightOutcome, OnlineRevocationOracle, OwnershipContext, PrecommitRevocationGuard,
+    SignedResourcePolicy,
 };
 use a2a_transport::seal_and_sign_envelope;
+use async_trait::async_trait;
 use ed25519_dalek::SigningKey;
 use serde::Serialize;
 use serde_json::json;
@@ -50,6 +55,46 @@ fn sign_excluding<T: Serialize>(
         value.as_object_mut().unwrap().remove(*field);
     }
     signature_value(id, sign_jcs(key, &value).unwrap())
+}
+
+struct FixtureOracle<'a> {
+    org_keys: &'a BTreeMap<String, SigningKey>,
+}
+
+#[async_trait]
+impl OnlineRevocationOracle for FixtureOracle<'_> {
+    async fn query_revocation_proof(
+        &self,
+        issuer_org_id: &str,
+        subject_id: &str,
+        subject_type: RevocationSubjectType,
+        challenge: &str,
+    ) -> Result<RevocationProof, ErrorCode> {
+        if challenge.is_empty() {
+            return Err(ErrorCode::IdRevocationStateStale);
+        }
+        let key = self
+            .org_keys
+            .get(issuer_org_id)
+            .ok_or(ErrorCode::IdRevocationStateStale)?;
+        let key_id = format!("{issuer_org_id}-root");
+        let mut proof = RevocationProof {
+            record_type: "RevocationProof".into(),
+            proof_id: format!("proof-{issuer_org_id}-{subject_type:?}-{subject_id}"),
+            network_id: NETWORK.into(),
+            issuer_org_id: issuer_org_id.into(),
+            subject_type,
+            subject_id: subject_id.into(),
+            status: SubjectStatus::Active,
+            revocation_epoch: 1,
+            as_of: ISSUED.into(),
+            expires_at: EXPIRES.into(),
+            nonce: challenge.into(),
+            signature: empty_signature(&key_id),
+        };
+        proof.signature = sign_excluding(&proof, &["signature"], key, &key_id);
+        Ok(proof)
+    }
 }
 
 struct Node {
@@ -419,11 +464,18 @@ impl Fixture {
             &self.org_keys[org],
             &format!("{org}-root"),
         );
-        gateway.execute(
+        let challenge = RevocationChallenge::new("fixture-challenge-0001").unwrap();
+        let oracle = FixtureOracle {
+            org_keys: &self.org_keys,
+        };
+        let mut revocation = PrecommitRevocationGuard::default();
+        let sender_verifying_key = sender_key.verifying_key();
+        let resource_key_id = format!("{org}-root");
+        let future = gateway.execute(
             LightweightExecution {
                 wire: &node.wire,
                 preverified: None,
-                sender_verifying_key: &sender_key.verifying_key(),
+                sender_verifying_key: &sender_verifying_key,
                 recipient_private_key: &self.encryption_keys[org].private_key,
                 keyring: &self.keyring,
                 ownership: OwnershipContext {
@@ -432,7 +484,7 @@ impl Fixture {
                     lease: &self.lease,
                 },
                 resource_signing_key: &self.org_keys[org],
-                resource_key_id: &format!("{org}-root"),
+                resource_key_id: &resource_key_id,
                 actor,
                 grant: &node.grant,
                 digest_input: &node.digest_input,
@@ -440,8 +492,16 @@ impl Fixture {
                 resource_policy: &resource_policy,
                 now: NOW,
             },
+            &oracle,
+            &mut revocation,
+            &challenge,
             |parameters| Ok(json!({"entry": parameters["entry_id"], "value": "10.5"})),
-        )
+        );
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(future)
     }
 }
 

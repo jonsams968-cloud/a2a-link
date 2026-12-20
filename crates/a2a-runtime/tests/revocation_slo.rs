@@ -1,16 +1,21 @@
 use a2a_crypto::sign_jcs;
-use a2a_identity_policy::{signature_value, Keyring};
+use a2a_identity_policy::{signature_value, Keyring, RevocationChallenge};
 use a2a_protocol::{
     Action, CapabilityGrant, DecimalString, EndpointRef, ErrorCode, ExecutionFence, IdentityChain,
     NormalizedConstraints, RateLimit, RevocationEpoch, RevocationEpochPair, RevocationProof,
     RevocationSubjectType, RiskClass, SideEffect, Signature, SubjectStatus,
 };
-use a2a_runtime::{OnlineRevocationOracle, PrecommitRevocationGuard};
+use a2a_runtime::{
+    HttpRevocationOracle, OnlineRevocationOracle, OracleClientConfig, PrecommitRevocationGuard,
+};
 use async_trait::async_trait;
 use ed25519_dalek::SigningKey;
-use serde::Serialize;
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Mutex;
+use serde::{Deserialize, Serialize};
+use std::io::{Read, Write};
+use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 const NETWORK: &str = "network-1";
@@ -224,9 +229,12 @@ async fn revocation_cache_isolates_full_four_tuple_and_challenge() {
     oracle.set(capability, SubjectStatus::Active);
 
     let keyring = keyring();
+    let first_challenge = RevocationChallenge::new(CHALLENGE).unwrap();
+    let second_challenge = RevocationChallenge::new("slo-challenge-0002").unwrap();
+    let third_challenge = RevocationChallenge::new("slo-challenge-0003").unwrap();
     let mut guard = PrecommitRevocationGuard::default();
     guard
-        .authorize(&grant(), &oracle, CHALLENGE, NOW, &keyring)
+        .authorize(&grant(), &oracle, &first_challenge, NOW, &keyring)
         .await
         .unwrap();
     assert_eq!(oracle.queries.load(Ordering::Relaxed), 3);
@@ -245,17 +253,14 @@ async fn revocation_cache_isolates_full_four_tuple_and_challenge() {
         SubjectStatus::Revoked,
     );
     guard
-        .authorize(&grant(), &oracle, "slo-challenge-0002", NOW, &keyring)
+        .authorize(&grant(), &oracle, &second_challenge, NOW, &keyring)
         .await
         .unwrap();
 
-    // Empty challenge fails closed without querying.
+    // Empty challenge cannot be constructed and therefore never queries.
     let before = oracle.queries.load(Ordering::Relaxed);
     assert_eq!(
-        guard
-            .authorize(&grant(), &oracle, "", NOW, &keyring)
-            .await
-            .unwrap_err(),
+        RevocationChallenge::new("").unwrap_err(),
         ErrorCode::IdRevocationStateStale
     );
     assert_eq!(oracle.queries.load(Ordering::Relaxed), before);
@@ -264,14 +269,14 @@ async fn revocation_cache_isolates_full_four_tuple_and_challenge() {
     oracle.set(capability, SubjectStatus::Revoked);
     assert_eq!(
         guard
-            .authorize(&grant(), &oracle, "slo-challenge-0003", NOW, &keyring)
+            .authorize(&grant(), &oracle, &third_challenge, NOW, &keyring)
             .await
             .unwrap_err(),
         ErrorCode::CapRevoked
     );
     oracle.set(capability, SubjectStatus::Active);
     guard
-        .authorize(&grant(), &oracle, "slo-challenge-0003", NOW, &keyring)
+        .authorize(&grant(), &oracle, &third_challenge, NOW, &keyring)
         .await
         .unwrap();
 }
@@ -373,7 +378,8 @@ async fn revocation_fail_closed_modes_never_authorize_or_consume_challenge() {
         };
         let mut guard = PrecommitRevocationGuard::default();
         challenge_counter += 1;
-        let challenge = format!("fail-closed-{challenge_counter}");
+        let challenge =
+            RevocationChallenge::new(format!("fail-closed-{challenge_counter}")).unwrap();
         let error = guard
             .authorize(&grant(), &oracle, &challenge, NOW, &keyring)
             .await
@@ -408,7 +414,7 @@ async fn online_revocation_slo_baseline_is_machine_readable() {
     let mut samples = Vec::with_capacity(iterations);
     for index in 0..iterations {
         let mut guard = PrecommitRevocationGuard::default();
-        let challenge = format!("slo-bench-{index}");
+        let challenge = RevocationChallenge::new(format!("slo-bench-{index}")).unwrap();
         let started = Instant::now();
         guard
             .authorize(&grant(), &oracle, &challenge, NOW, &keyring)
@@ -437,4 +443,476 @@ async fn online_revocation_slo_baseline_is_machine_readable() {
         p99.as_secs_f64() * 1000.0,
         threshold_ms
     );
+}
+
+#[derive(Deserialize)]
+struct HttpQuery {
+    network_id: String,
+    issuer_org_id: String,
+    subject_id: String,
+    subject_type: RevocationSubjectType,
+    challenge: String,
+}
+
+struct HttpTestOracle {
+    addr: SocketAddr,
+    stop: Arc<AtomicBool>,
+    count: Arc<AtomicUsize>,
+    max_active: Arc<AtomicUsize>,
+    delay_ms: Arc<AtomicU64>,
+    fail: Arc<AtomicBool>,
+    epoch: Arc<AtomicU64>,
+    bad_challenge: Arc<AtomicBool>,
+    bad_subject: Arc<AtomicBool>,
+    bad_signature: Arc<AtomicBool>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl HttpTestOracle {
+    fn new() -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let count = Arc::new(AtomicUsize::new(0));
+        let active = Arc::new(AtomicUsize::new(0));
+        let max_active = Arc::new(AtomicUsize::new(0));
+        let delay_ms = Arc::new(AtomicU64::new(0));
+        let fail = Arc::new(AtomicBool::new(false));
+        let epoch = Arc::new(AtomicU64::new(1));
+        let bad_challenge = Arc::new(AtomicBool::new(false));
+        let bad_subject = Arc::new(AtomicBool::new(false));
+        let bad_signature = Arc::new(AtomicBool::new(false));
+        let thread_stop = Arc::clone(&stop);
+        let thread_count = Arc::clone(&count);
+        let thread_active = Arc::clone(&active);
+        let thread_max_active = Arc::clone(&max_active);
+        let thread_delay = Arc::clone(&delay_ms);
+        let thread_fail = Arc::clone(&fail);
+        let thread_epoch = Arc::clone(&epoch);
+        let thread_bad_challenge = Arc::clone(&bad_challenge);
+        let thread_bad_subject = Arc::clone(&bad_subject);
+        let thread_bad_signature = Arc::clone(&bad_signature);
+        let thread = std::thread::spawn(move || {
+            while !thread_stop.load(Ordering::SeqCst) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let count = Arc::clone(&thread_count);
+                        let active = Arc::clone(&thread_active);
+                        let max_active = Arc::clone(&thread_max_active);
+                        let delay_ms = Arc::clone(&thread_delay);
+                        let fail = Arc::clone(&thread_fail);
+                        let epoch = Arc::clone(&thread_epoch);
+                        let bad_challenge = Arc::clone(&thread_bad_challenge);
+                        let bad_subject = Arc::clone(&thread_bad_subject);
+                        let bad_signature = Arc::clone(&thread_bad_signature);
+                        std::thread::spawn(move || {
+                            let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                            let _ = handle_http_query(
+                                &mut stream,
+                                &count,
+                                &active,
+                                &max_active,
+                                &delay_ms,
+                                &fail,
+                                &epoch,
+                                &bad_challenge,
+                                &bad_subject,
+                                &bad_signature,
+                            );
+                        });
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(2));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+        Self {
+            addr,
+            stop,
+            count,
+            max_active,
+            delay_ms,
+            fail,
+            epoch,
+            bad_challenge,
+            bad_subject,
+            bad_signature,
+            thread: Some(thread),
+        }
+    }
+
+    fn url(&self) -> String {
+        format!("http://{}/revocation/query", self.addr)
+    }
+
+    fn config(
+        &self,
+        timeout_ms: u64,
+        ttl_ms: u64,
+        threshold: u32,
+        cooldown_ms: u64,
+    ) -> OracleClientConfig {
+        OracleClientConfig {
+            allow_insecure_loopback: true,
+            timeout: Duration::from_millis(timeout_ms),
+            cache_ttl: Duration::from_millis(ttl_ms),
+            circuit_breaker_threshold: threshold,
+            circuit_breaker_cooldown: Duration::from_millis(cooldown_ms),
+        }
+    }
+}
+
+impl Drop for HttpTestOracle {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn handle_http_query(
+    stream: &mut TcpStream,
+    count: &AtomicUsize,
+    active: &AtomicUsize,
+    max_active: &AtomicUsize,
+    delay_ms: &AtomicU64,
+    fail: &AtomicBool,
+    epoch: &AtomicU64,
+    bad_challenge: &AtomicBool,
+    bad_subject: &AtomicBool,
+    bad_signature: &AtomicBool,
+) -> std::io::Result<()> {
+    count.fetch_add(1, Ordering::SeqCst);
+    let current = active.fetch_add(1, Ordering::SeqCst) + 1;
+    max_active.fetch_max(current, Ordering::SeqCst);
+    let result = (|| -> std::io::Result<()> {
+        let mut buffer = Vec::new();
+        let mut chunk = [0u8; 2048];
+        let header_end = loop {
+            if let Some(index) = buffer.windows(4).position(|window| window == b"\r\n\r\n") {
+                break index;
+            }
+            if buffer.len() > 64 * 1024 {
+                return Ok(());
+            }
+            let read = stream.read(&mut chunk)?;
+            if read == 0 {
+                return Ok(());
+            }
+            buffer.extend_from_slice(&chunk[..read]);
+        };
+        let headers = String::from_utf8_lossy(&buffer[..header_end]).to_ascii_lowercase();
+        let content_length = headers
+            .lines()
+            .find_map(|line| line.strip_prefix("content-length:"))
+            .and_then(|value| value.trim().parse::<usize>().ok())
+            .unwrap_or(0);
+        let mut body = buffer[header_end + 4..].to_vec();
+        while body.len() < content_length {
+            let read = stream.read(&mut chunk)?;
+            if read == 0 {
+                return Ok(());
+            }
+            body.extend_from_slice(&chunk[..read]);
+        }
+        let query: HttpQuery = serde_json::from_slice(&body[..content_length]).unwrap();
+        let delay = delay_ms.load(Ordering::SeqCst);
+        if delay > 0 {
+            std::thread::sleep(Duration::from_millis(delay));
+        }
+        if fail.load(Ordering::SeqCst) {
+            return write_http(stream, "503 Service Unavailable", b"oracle unavailable");
+        }
+        let signing_key = if bad_signature.load(Ordering::SeqCst) {
+            key(9)
+        } else if query.issuer_org_id == "org-a" {
+            key(1)
+        } else {
+            key(2)
+        };
+        let key_id = format!("{}-root", query.issuer_org_id);
+        let subject_id = if bad_subject.load(Ordering::SeqCst) {
+            format!("{}-wrong", query.subject_id)
+        } else {
+            query.subject_id.clone()
+        };
+        let nonce = if bad_challenge.load(Ordering::SeqCst) {
+            format!("{}-wrong", query.challenge)
+        } else {
+            query.challenge.clone()
+        };
+        let mut proof = RevocationProof {
+            record_type: "RevocationProof".into(),
+            proof_id: format!(
+                "proof-{}-{:?}-{}",
+                query.issuer_org_id, query.subject_type, query.subject_id
+            ),
+            network_id: query.network_id,
+            issuer_org_id: query.issuer_org_id.clone(),
+            subject_type: query.subject_type,
+            subject_id,
+            status: SubjectStatus::Active,
+            revocation_epoch: epoch.load(Ordering::SeqCst),
+            as_of: ISSUED.into(),
+            expires_at: EXPIRES.into(),
+            nonce,
+            signature: Signature {
+                key_id: key_id.clone(),
+                algorithm: "Ed25519".into(),
+                value: String::new(),
+            },
+        };
+        proof.signature = sign_excluding(&proof, &signing_key, &key_id);
+        let payload = serde_json::to_vec(&proof).unwrap();
+        write_http(stream, "200 OK", &payload)
+    })();
+    active.fetch_sub(1, Ordering::SeqCst);
+    result
+}
+
+fn write_http(stream: &mut TcpStream, status: &str, body: &[u8]) -> std::io::Result<()> {
+    write!(
+        stream,
+        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        body.len()
+    )?;
+    stream.write_all(body)?;
+    stream.flush()
+}
+
+#[tokio::test]
+async fn http_oracle_queries_concurrently_and_honors_ttl_cache() {
+    let server = HttpTestOracle::new();
+    server.delay_ms.store(150, Ordering::SeqCst);
+    let oracle =
+        HttpRevocationOracle::with_config(&server.url(), NETWORK, server.config(2_000, 80, 3, 100))
+            .unwrap();
+    let challenge = RevocationChallenge::new("http-concurrent-0001").unwrap();
+    let mut guard = PrecommitRevocationGuard::default();
+    guard
+        .authorize(&grant(), &oracle, &challenge, NOW, &keyring())
+        .await
+        .unwrap();
+    assert_eq!(server.count.load(Ordering::SeqCst), 3);
+    assert!(
+        server.max_active.load(Ordering::SeqCst) >= 2,
+        "oracle queries must run concurrently, max active={}",
+        server.max_active.load(Ordering::SeqCst)
+    );
+
+    let proof = oracle
+        .query_revocation_proof(
+            "org-b",
+            "org-b",
+            RevocationSubjectType::Organization,
+            challenge.as_str(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(proof.revocation_epoch, 1);
+    assert_eq!(
+        server.count.load(Ordering::SeqCst),
+        3,
+        "same challenge must hit TTL cache"
+    );
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    oracle
+        .query_revocation_proof(
+            "org-b",
+            "org-b",
+            RevocationSubjectType::Organization,
+            challenge.as_str(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        server.count.load(Ordering::SeqCst),
+        4,
+        "expired cache entry must re-query the oracle"
+    );
+}
+
+#[tokio::test]
+async fn http_oracle_circuit_breaker_and_timeout_fail_closed() {
+    let server = HttpTestOracle::new();
+    server.fail.store(true, Ordering::SeqCst);
+    let oracle = HttpRevocationOracle::with_config(
+        &server.url(),
+        NETWORK,
+        server.config(500, 1_000, 2, 120),
+    )
+    .unwrap();
+    for _ in 0..2 {
+        assert_eq!(
+            oracle
+                .query_revocation_proof(
+                    "org-b",
+                    "org-b",
+                    RevocationSubjectType::Organization,
+                    "breaker-challenge",
+                )
+                .await
+                .unwrap_err(),
+            ErrorCode::IdRevocationStateStale
+        );
+    }
+    assert_eq!(server.count.load(Ordering::SeqCst), 2);
+
+    server.fail.store(false, Ordering::SeqCst);
+    assert_eq!(
+        oracle
+            .query_revocation_proof(
+                "org-b",
+                "org-b",
+                RevocationSubjectType::Organization,
+                "breaker-challenge",
+            )
+            .await
+            .unwrap_err(),
+        ErrorCode::IdRevocationStateStale
+    );
+    assert_eq!(
+        server.count.load(Ordering::SeqCst),
+        2,
+        "open circuit must not issue HTTP requests"
+    );
+    tokio::time::sleep(Duration::from_millis(160)).await;
+    oracle
+        .query_revocation_proof(
+            "org-b",
+            "org-b",
+            RevocationSubjectType::Organization,
+            "breaker-challenge",
+        )
+        .await
+        .unwrap();
+    assert_eq!(server.count.load(Ordering::SeqCst), 3);
+
+    server.delay_ms.store(300, Ordering::SeqCst);
+    let slow =
+        HttpRevocationOracle::with_config(&server.url(), NETWORK, server.config(40, 1_000, 5, 100))
+            .unwrap();
+    let started = Instant::now();
+    assert_eq!(
+        slow.query_revocation_proof(
+            "org-b",
+            "org-b",
+            RevocationSubjectType::Organization,
+            "timeout-challenge",
+        )
+        .await
+        .unwrap_err(),
+        ErrorCode::IdRevocationStateStale
+    );
+    assert!(started.elapsed() < Duration::from_millis(500));
+}
+
+#[tokio::test]
+async fn http_oracle_epoch_push_invalidates_cache_and_rejects_rollback() {
+    let server = HttpTestOracle::new();
+    let oracle = HttpRevocationOracle::with_config(
+        &server.url(),
+        NETWORK,
+        server.config(1_000, 10_000, 3, 100),
+    )
+    .unwrap();
+    let first = oracle
+        .query_revocation_proof(
+            "org-b",
+            "org-b",
+            RevocationSubjectType::Organization,
+            "epoch-challenge",
+        )
+        .await
+        .unwrap();
+    assert_eq!(first.revocation_epoch, 1);
+    assert_eq!(server.count.load(Ordering::SeqCst), 1);
+
+    oracle.push_epoch("org-b", 2).unwrap();
+    assert_eq!(
+        oracle.push_epoch("org-b", 1).unwrap_err(),
+        ErrorCode::IdRevocationEpochConflict
+    );
+    assert_eq!(
+        oracle
+            .query_revocation_proof(
+                "org-b",
+                "org-b",
+                RevocationSubjectType::Organization,
+                "epoch-challenge",
+            )
+            .await
+            .unwrap_err(),
+        ErrorCode::IdRevocationStateStale,
+        "a proof older than the pushed epoch must be rejected even if signed"
+    );
+    assert_eq!(server.count.load(Ordering::SeqCst), 2);
+
+    server.epoch.store(2, Ordering::SeqCst);
+    let second = oracle
+        .query_revocation_proof(
+            "org-b",
+            "org-b",
+            RevocationSubjectType::Organization,
+            "epoch-challenge",
+        )
+        .await
+        .unwrap();
+    assert_eq!(second.revocation_epoch, 2);
+    assert_eq!(server.count.load(Ordering::SeqCst), 3);
+}
+
+#[tokio::test]
+async fn http_oracle_bad_binding_signature_challenge_and_subject_fail_closed() {
+    let server = HttpTestOracle::new();
+    let oracle = HttpRevocationOracle::with_config(
+        &server.url(),
+        NETWORK,
+        server.config(1_000, 1_000, 10, 100),
+    )
+    .unwrap();
+
+    server.bad_challenge.store(true, Ordering::SeqCst);
+    let challenge = RevocationChallenge::new("http-bad-challenge").unwrap();
+    assert_eq!(
+        PrecommitRevocationGuard::default()
+            .authorize(&grant(), &oracle, &challenge, NOW, &keyring())
+            .await
+            .unwrap_err(),
+        ErrorCode::IdRevocationStateStale
+    );
+
+    server.bad_challenge.store(false, Ordering::SeqCst);
+    server.bad_subject.store(true, Ordering::SeqCst);
+    let challenge = RevocationChallenge::new("http-bad-subject").unwrap();
+    assert_eq!(
+        PrecommitRevocationGuard::default()
+            .authorize(&grant(), &oracle, &challenge, NOW, &keyring())
+            .await
+            .unwrap_err(),
+        ErrorCode::IdRevocationStateStale
+    );
+
+    server.bad_subject.store(false, Ordering::SeqCst);
+    server.bad_signature.store(true, Ordering::SeqCst);
+    let challenge = RevocationChallenge::new("http-bad-signature").unwrap();
+    let error = PrecommitRevocationGuard::default()
+        .authorize(&grant(), &oracle, &challenge, NOW, &keyring())
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            error,
+            ErrorCode::CapInvalidSignature
+                | ErrorCode::EnvInvalidSignature
+                | ErrorCode::IdRevocationStateStale
+        ),
+        "unexpected bad signature error: {error:?}"
+    );
+    assert_eq!(server.count.load(Ordering::SeqCst), 9);
 }

@@ -12,12 +12,36 @@ use ed25519_dalek::SigningKey;
 use std::cmp::Ordering;
 use std::collections::BTreeSet;
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RevocationChallenge(String);
+
+impl RevocationChallenge {
+    pub fn new(value: impl Into<String>) -> Result<Self, ErrorCode> {
+        let value = value.into();
+        if value.trim().is_empty() {
+            return Err(ErrorCode::IdRevocationStateStale);
+        }
+        Ok(Self(value))
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    pub fn derive_child(&self, suffix: &str) -> Result<Self, ErrorCode> {
+        if suffix.is_empty() {
+            return Err(ErrorCode::IdRevocationStateStale);
+        }
+        Self::new(format!("{}:{suffix}", self.0))
+    }
+}
+
 pub struct PolicyEvaluation<'a> {
     pub request: &'a DecisionRequest,
     pub digest_input: &'a OperationDigestInput,
     pub grant: &'a a2a_protocol::CapabilityGrant,
     pub approvals: &'a [ApprovalRecord],
-    pub expected_revocation_challenge: &'a str,
+    pub expected_revocation_challenge: Option<&'a RevocationChallenge>,
     pub resource_policy_hash: String,
     pub decided_at: String,
 }
@@ -201,14 +225,9 @@ fn evaluate_policy_full(
                 }
                 grant.risk_class
             } else {
-                validate_dangerous(
-                    request,
-                    grant,
-                    approvals,
-                    expected_revocation_challenge,
-                    now,
-                    keyring,
-                )?
+                let challenge =
+                    expected_revocation_challenge.ok_or(ErrorCode::IdRevocationStateStale)?;
+                validate_dangerous(request, grant, approvals, challenge, now, keyring)?
             };
             let usage_after = request
                 .impact_checkpoint
@@ -539,7 +558,7 @@ fn validate_dangerous(
     request: &DecisionRequest,
     grant: &a2a_protocol::CapabilityGrant,
     approvals: &[ApprovalRecord],
-    expected_revocation_challenge: &str,
+    expected_revocation_challenge: &RevocationChallenge,
     now: &str,
     keyring: &Keyring,
 ) -> Result<RiskClass, ErrorCode> {
@@ -631,7 +650,7 @@ fn validate_dangerous(
             proof,
             &grant.network_id,
             now,
-            expected_revocation_challenge,
+            expected_revocation_challenge.as_str(),
             expected_subject_id,
             expected_subject_type,
             keyring,

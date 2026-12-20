@@ -4,7 +4,7 @@ use a2a_adapter::{
 };
 use a2a_adapter_postgres::LinearMemoryLedgerAdapter;
 use a2a_crypto::{operation_digest, sha256_jcs, sign_jcs};
-use a2a_identity_policy::{signature_value, verify_record, Keyring};
+use a2a_identity_policy::{signature_value, verify_record, Keyring, RevocationChallenge};
 use a2a_protocol::{
     Action, ApprovalDecision, ApprovalRecord, Approver, ApproverRole, AuthnContext,
     BoundedPreAuthorization, CapabilityGrant, CheckpointLease, CheckpointState, CompensationKind,
@@ -71,6 +71,7 @@ struct Fixture {
     human_a: SigningKey,
     human_b: SigningKey,
     keyring: Keyring,
+    challenge: RevocationChallenge,
 }
 
 impl Fixture {
@@ -90,6 +91,7 @@ impl Fixture {
             human_a,
             human_b,
             keyring,
+            challenge: RevocationChallenge::new(CHALLENGE).unwrap(),
         }
     }
 
@@ -370,7 +372,7 @@ impl Fixture {
             resource_signing_key: &self.org_b,
             resource_key_id: "org-b-root",
             actor: self.actor(),
-            expected_revocation_challenge: CHALLENGE,
+            expected_revocation_challenge: &self.challenge,
             resource_policy_hash: "sha256:org-b-policy",
             effect_id: &bundle.effect_id,
             effect_idempotency_key: &bundle.effect_key,
