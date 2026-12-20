@@ -19,18 +19,19 @@ pub use dangerous::{
 };
 
 pub use keystore::{
-    key_passphrase, keystore_path, legacy_key_paths, scrypt, KeyStore, KeyStoreContext,
-    LocalEncryptedKeyStore, ScryptParams, StoredKeys, DEFAULT_PASSPHRASE_ENV, KEYSTORE_FILE,
-    PASSPHRASE_ENV_SELECTOR,
+    key_passphrase, key_passphrase_from_env, keystore_path, legacy_key_paths, scrypt, KeyStore,
+    KeyStoreContext, LocalEncryptedKeyStore, ScryptParams, StoredKeys, DEFAULT_PASSPHRASE_ENV,
+    KEYSTORE_FILE, PASSPHRASE_ENV_SELECTOR,
 };
 pub use l0::{
     audit, call, default_state_dir, find, init, load_stored_keys, migrate_legacy_keys,
-    L0AuditSummary, L0CallSummary, L0CardFormat, L0Config, L0Error, L0InitSummary,
-    L0KeyMigrationSummary, L0Result,
+    rotate_keystore_passphrase, L0AuditSummary, L0CallSummary, L0CardFormat, L0Config, L0Error,
+    L0InitSummary, L0KeyMigrationSummary, L0KeyRotationSummary, L0Result,
 };
 pub use l0_net::{
     complete_remote_call, export_peer, find_with_peers, import_peer, load_peers,
-    prepare_remote_call, NodeServer, PeerBundle, RemoteCallRequest,
+    prepare_remote_call, prepare_remote_call_with_epochs, NodeServer, PeerBundle,
+    RemoteCallRequest,
 };
 pub use revocation::{
     HttpRevocationOracle, OracleClientConfig, DEFAULT_ORACLE_CACHE_TTL,

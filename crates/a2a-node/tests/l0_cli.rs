@@ -356,3 +356,130 @@ fn legacy_plaintext_keys_fail_closed_and_migrate_losslessly() {
     assert!(incomplete.join("keys/org.key").exists());
     assert!(!incomplete.join("keys/keystore.json").exists());
 }
+
+#[test]
+fn partial_migration_crash_recovery_and_inconsistent_residual_rejected() {
+    let dir = state_dir("partial-migrate");
+    let summary = init(&dir);
+    let capability = summary["capability_id"].as_str().unwrap();
+    std::env::set_var("A2A_KEY_PASSPHRASE", TEST_PASSPHRASE);
+    let keys = a2a_runtime::load_stored_keys(&dir).unwrap();
+    let keys_dir = dir.join("keys");
+
+    // Simulate crash after writing keystore.json and deleting org/instance, leaving human.key + encryption.key.
+    fs::write(
+        keys_dir.join("human.key"),
+        hex(&keys.human_key().to_bytes()),
+    )
+    .unwrap();
+    fs::write(
+        keys_dir.join("encryption.key"),
+        hex(keys.encryption_private().as_slice()),
+    )
+    .unwrap();
+
+    // Any residual keys/*.key must fail closed even when keystore.json exists.
+    let blocked = run(&dir, &["find", "--format", "json"]);
+    assert!(!blocked.status.success());
+    assert!(
+        String::from_utf8_lossy(&blocked.stderr).contains("legacy plaintext private keys detected")
+    );
+
+    // Re-running `keys migrate` recovers idempotently after verifying match with keystore.json.
+    let recovered = run_ok(&dir, &["keys", "migrate"]);
+    assert_eq!(recovered["legacy_files_removed"], true);
+    assert!(!keys_dir.join("human.key").exists());
+    assert!(!keys_dir.join("encryption.key").exists());
+    let call = run_ok(
+        &dir,
+        &[
+            "call",
+            "--capability",
+            capability,
+            "--operation",
+            "resource.read",
+            "--resource",
+            "a2a://org-a.local",
+        ],
+    );
+    assert_eq!(call["receipt"]["task_state"], "succeeded");
+
+    // Inconsistent residual plaintext key must fail closed and refuse removal.
+    fs::write(keys_dir.join("human.key"), hex(&[0x55u8; 32])).unwrap();
+    let rejected = run(&dir, &["keys", "migrate"]);
+    assert!(!rejected.status.success());
+    assert!(String::from_utf8_lossy(&rejected.stderr).contains("does not match encrypted keystore"));
+    assert!(keys_dir.join("human.key").exists());
+    assert!(keys_dir.join("keystore.json").exists());
+}
+
+#[test]
+fn keystore_passphrase_rotation_reencrypts_and_invalidates_old_passphrase() {
+    let dir = state_dir("keys-rotate");
+    let summary = init(&dir);
+    let capability = summary["capability_id"].as_str().unwrap();
+    let keystore_file = dir.join("keys/keystore.json");
+    let before: Value = serde_json::from_str(&fs::read_to_string(&keystore_file).unwrap()).unwrap();
+
+    let rotated_env = "ROTATED_TEST_KEY_PASSPHRASE";
+    let rotated_secret = "rotated-passphrase-2026";
+    let rotate_output = Command::new(bin())
+        .env("A2A_KEY_PASSPHRASE", TEST_PASSPHRASE)
+        .env(rotated_env, rotated_secret)
+        .arg("--state-dir")
+        .arg(&dir)
+        .args(["keys", "rotate", "--new-passphrase-env", rotated_env])
+        .output()
+        .expect("run keys rotate");
+    assert!(
+        rotate_output.status.success(),
+        "keys rotate failed: {}",
+        String::from_utf8_lossy(&rotate_output.stderr)
+    );
+    let rotate_json: Value = serde_json::from_slice(&rotate_output.stdout).unwrap();
+    assert_eq!(rotate_json["verified"], true);
+
+    let after_raw = fs::read_to_string(&keystore_file).unwrap();
+    let after: Value = serde_json::from_str(&after_raw).unwrap();
+    assert_ne!(before["salt"], after["salt"]);
+    assert_ne!(before["nonce"], after["nonce"]);
+    assert_ne!(before["ciphertext"], after["ciphertext"]);
+    assert!(!after_raw.contains("PRIVATE KEY"));
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = fs::metadata(&keystore_file).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+    }
+
+    // Old passphrase must fail closed after rotation.
+    let old_rejected = run(&dir, &["find", "--format", "json"]);
+    assert!(!old_rejected.status.success());
+
+    // New passphrase succeeds end-to-end.
+    let call_output = Command::new(bin())
+        .env_remove("A2A_KEY_PASSPHRASE")
+        .env(rotated_env, rotated_secret)
+        .arg("--state-dir")
+        .arg(&dir)
+        .args([
+            "call",
+            "--passphrase-env",
+            rotated_env,
+            "--capability",
+            capability,
+            "--operation",
+            "resource.read",
+            "--resource",
+            "a2a://org-a.local",
+        ])
+        .output()
+        .expect("call with rotated passphrase");
+    assert!(
+        call_output.status.success(),
+        "call with new passphrase failed: {}",
+        String::from_utf8_lossy(&call_output.stderr)
+    );
+    let call_json: Value = serde_json::from_slice(&call_output.stdout).unwrap();
+    assert_eq!(call_json["receipt"]["task_state"], "succeeded");
+}

@@ -7,7 +7,7 @@ use a2a_protocol::{
 };
 use a2a_runtime::{
     audit, export_peer, import_peer, init, load_peers, load_stored_keys, prepare_remote_call,
-    NodeServer, OracleClientConfig, PeerBundle,
+    prepare_remote_call_with_epochs, NodeServer, OracleClientConfig, PeerBundle,
 };
 use a2a_transport::{
     bind_blind_relay, decode_envelope, encode_envelope, open_envelope, seal_and_sign_envelope,
@@ -378,6 +378,9 @@ struct OracleQuery {
 
 struct TestOracle {
     url: String,
+    epoch: Arc<AtomicU64>,
+    delay_ms: Arc<AtomicU64>,
+    max_active: Arc<std::sync::atomic::AtomicUsize>,
     stop: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
 }
@@ -393,13 +396,35 @@ impl TestOracle {
         listener.set_nonblocking(true).unwrap();
         let url = format!("http://{}/revocation/query", listener.local_addr().unwrap());
         let stop = Arc::new(AtomicBool::new(false));
+        let epoch = Arc::new(AtomicU64::new(1));
+        let delay_ms = Arc::new(AtomicU64::new(0));
+        let active = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let max_active = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let thread_stop = Arc::clone(&stop);
+        let thread_epoch = Arc::clone(&epoch);
+        let thread_delay = Arc::clone(&delay_ms);
+        let thread_active = Arc::clone(&active);
+        let thread_max_active = Arc::clone(&max_active);
         let thread = std::thread::spawn(move || {
             while !thread_stop.load(Ordering::SeqCst) {
                 match listener.accept() {
                     Ok((mut stream, _)) => {
-                        let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
-                        let _ = handle_oracle_stream(&mut stream, &keys);
+                        let keys = keys.clone();
+                        let epoch = Arc::clone(&thread_epoch);
+                        let delay_ms = Arc::clone(&thread_delay);
+                        let active = Arc::clone(&thread_active);
+                        let max_active = Arc::clone(&thread_max_active);
+                        std::thread::spawn(move || {
+                            let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                            let _ = handle_oracle_stream(
+                                &mut stream,
+                                &keys,
+                                &epoch,
+                                &delay_ms,
+                                &active,
+                                &max_active,
+                            );
+                        });
                     }
                     Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
                         std::thread::sleep(Duration::from_millis(2));
@@ -410,6 +435,9 @@ impl TestOracle {
         });
         Self {
             url,
+            epoch,
+            delay_ms,
+            max_active,
             stop,
             thread: Some(thread),
         }
@@ -417,6 +445,18 @@ impl TestOracle {
 
     fn url(&self) -> &str {
         &self.url
+    }
+
+    fn set_epoch(&self, epoch: u64) {
+        self.epoch.store(epoch, Ordering::SeqCst);
+    }
+
+    fn set_delay_ms(&self, delay_ms: u64) {
+        self.delay_ms.store(delay_ms, Ordering::SeqCst);
+    }
+
+    fn max_active(&self) -> usize {
+        self.max_active.load(Ordering::SeqCst)
     }
 }
 
@@ -432,7 +472,17 @@ impl Drop for TestOracle {
 fn handle_oracle_stream(
     stream: &mut std::net::TcpStream,
     keys: &BTreeMap<String, SigningKey>,
+    epoch: &AtomicU64,
+    delay_ms: &AtomicU64,
+    active: &std::sync::atomic::AtomicUsize,
+    max_active: &std::sync::atomic::AtomicUsize,
 ) -> std::io::Result<()> {
+    let cur = active.fetch_add(1, Ordering::SeqCst) + 1;
+    max_active.fetch_max(cur, Ordering::SeqCst);
+    let delay = delay_ms.load(Ordering::SeqCst);
+    if delay > 0 {
+        std::thread::sleep(Duration::from_millis(delay));
+    }
     let mut buffer = Vec::new();
     let mut chunk = [0u8; 2048];
     let header_end = loop {
@@ -484,7 +534,7 @@ fn handle_oracle_stream(
         subject_type: query.subject_type,
         subject_id: query.subject_id,
         status: a2a_protocol::SubjectStatus::Active,
-        revocation_epoch: 1,
+        revocation_epoch: epoch.load(Ordering::SeqCst),
         as_of: "2026-12-16T00:00:00Z".into(),
         expires_at: "2030-01-01T00:00:00Z".into(),
         nonce: query.challenge,
@@ -496,7 +546,9 @@ fn handle_oracle_stream(
     };
     proof.signature = sign_excluding(&proof, &["signature"], key, &key_id);
     let response = serde_json::to_vec(&proof).unwrap();
-    write_oracle_response(stream, "200 OK", &response)
+    let res = write_oracle_response(stream, "200 OK", &response);
+    active.fetch_sub(1, Ordering::SeqCst);
+    res
 }
 
 fn write_oracle_response(
@@ -1157,6 +1209,159 @@ async fn pooled_routed_client_reuses_connection_and_node_server_handles_concurre
         );
     }
     assert_eq!(pool.idle_count(), 1);
+    serve_task.abort();
+    relay_task.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn serve_runs_oracle_without_holding_gateway_lock_and_advances_epoch() {
+    let now = "2026-12-16T00:00:00Z";
+    let (dir_a, dir_b, _peer_a, peer_b) = init_import_pair("wave2b-oracle-e2e", now);
+    let enc_priv_a = enc_private(&dir_a);
+    let oracle = TestOracle::new(&[("org-a", &dir_a), ("org-b", &dir_b)]);
+    oracle.set_delay_ms(150);
+
+    // 1. Verify NodeServer does not hold gateway/revocation_guard locks across remote Oracle I/O.
+    let shared = Arc::new(load_node(&dir_b, oracle.url()));
+    let prepared_requests: Vec<_> = (0..4)
+        .map(|index| {
+            prepare_remote_call(
+                &dir_a,
+                Some("org-b"),
+                "cap-org-b-harness-b",
+                "resource.read",
+                "a2a://org-b.local",
+                &format!(r#"{{"parallel":{index}}}"#),
+                now,
+            )
+            .unwrap()
+        })
+        .collect();
+    let started = std::time::Instant::now();
+    let mut handles = Vec::new();
+    for prepared in prepared_requests {
+        let server = Arc::clone(&shared);
+        let peer_b = peer_b.clone();
+        let enc_priv_a = enc_priv_a.clone();
+        handles.push(tokio::spawn(async move {
+            let reply = server.handle_wire(&prepared.envelope_wire, now).await;
+            let decoded = decode_call_reply(&reply, now, &peer_b, &enc_priv_a);
+            assert_eq!(decoded["receipt"]["task_state"], "succeeded");
+        }));
+    }
+    for handle in handles {
+        handle.await.unwrap();
+    }
+    assert!(
+        oracle.max_active() >= 4,
+        "NodeServer concurrent calls must hit oracle concurrently, max_active={}",
+        oracle.max_active()
+    );
+    assert!(
+        started.elapsed() < Duration::from_millis(500),
+        "NodeServer serialized 4x 150ms oracle calls: {:?}",
+        started.elapsed()
+    );
+
+    // 2. Verify live `serve` over blind relay rejects epoch=1 after oracle advances to epoch=2,
+    //    and accepts a fresh epoch=2 grant.
+    oracle.set_delay_ms(0);
+    let bound = bind_blind_relay("127.0.0.1:0").await.unwrap();
+    let ws_url = format!("ws://{}", bound.local_addr());
+    let relay_task = tokio::spawn(async move {
+        let _ = bound.run().await;
+    });
+    let org_b_key = load_keys(&dir_b).org_key();
+    let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
+    let mut ready_tx = Some(ready_tx);
+    let serve_url = ws_url.clone();
+    let provider = Arc::clone(&shared);
+    let serve_task = tokio::spawn(async move {
+        serve_outbound_relay(
+            &serve_url,
+            RelayRegistration {
+                org_id: "org-b",
+                key_id: "org-b-root",
+                signing_key: &org_b_key,
+            },
+            ClientConfig {
+                allow_insecure_loopback: true,
+            },
+            None,
+            move || {
+                if let Some(tx) = ready_tx.take() {
+                    let _ = tx.send(());
+                }
+            },
+            move |incoming| {
+                let provider = Arc::clone(&provider);
+                async move { provider.handle_wire(&incoming, now).await }
+            },
+        )
+        .await
+        .unwrap();
+    });
+    ready_rx.await.unwrap();
+
+    // Advance revocation epoch to 2 on the oracle.
+    oracle.set_epoch(2);
+    shared.revocation_oracle().push_epoch("org-a", 2).unwrap();
+    shared.revocation_oracle().push_epoch("org-b", 2).unwrap();
+
+    // Stale epoch=1 call through live relay -> serve must fail closed.
+    let stale_req = prepare_remote_call_with_epochs(
+        &dir_a,
+        Some("org-b"),
+        "cap-org-b-harness-b",
+        "resource.read",
+        "a2a://org-b.local",
+        r#"{"epoch":1}"#,
+        now,
+        1,
+        1,
+    )
+    .unwrap();
+    let stale_reply = send_envelope_with_config(
+        &ws_url,
+        stale_req.envelope_wire,
+        ClientConfig {
+            allow_insecure_loopback: true,
+        },
+    )
+    .await
+    .unwrap();
+    let stale_decoded = decode_call_reply(&stale_reply, now, &peer_b, &enc_priv_a);
+    assert_eq!(stale_decoded["code"], "CapRevocationEpochStale");
+
+    // Fresh epoch=2 call through live relay -> serve must succeed.
+    let fresh_req = prepare_remote_call_with_epochs(
+        &dir_a,
+        Some("org-b"),
+        "cap-org-b-harness-b",
+        "resource.read",
+        "a2a://org-b.local",
+        r#"{"epoch":2}"#,
+        now,
+        2,
+        2,
+    )
+    .unwrap();
+    let fresh_reply = send_envelope_with_config(
+        &ws_url,
+        fresh_req.envelope_wire,
+        ClientConfig {
+            allow_insecure_loopback: true,
+        },
+    )
+    .await
+    .unwrap();
+    let fresh_decoded = decode_call_reply(&fresh_reply, now, &peer_b, &enc_priv_a);
+    assert_eq!(fresh_decoded["receipt"]["task_state"], "succeeded");
+    assert_eq!(fresh_decoded["result"]["parameters"]["epoch"], json!(2));
+
+    let (audit_b, _) = audit(&dir_b, true).unwrap();
+    assert!(audit_b.verified);
+
     serve_task.abort();
     relay_task.abort();
 }

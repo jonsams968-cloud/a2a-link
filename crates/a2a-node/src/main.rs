@@ -5,8 +5,8 @@ mod selfcheck;
 use a2a_protocol::SPEC_PACKAGE_VERSION;
 use a2a_runtime::{
     audit, call, complete_remote_call, default_state_dir, export_peer, find_with_peers,
-    import_peer, init, migrate_legacy_keys, prepare_remote_call, L0CardFormat, L0Error, NodeServer,
-    OracleClientConfig, PeerBundle, PASSPHRASE_ENV_SELECTOR,
+    import_peer, init, migrate_legacy_keys, prepare_remote_call, rotate_keystore_passphrase,
+    L0CardFormat, L0Error, NodeServer, OracleClientConfig, PeerBundle, PASSPHRASE_ENV_SELECTOR,
 };
 use a2a_transport::{
     bind_blind_relay_with_pins, send_envelope_with_config, serve_outbound_relay,
@@ -35,6 +35,7 @@ USAGE:
   a2a-node [--state-dir <path>] call --capability <id> --operation <op> --resource <uri> [--params <json>] [--relay <url>] [--peer <org>] [--allow-insecure-loopback]
   a2a-node [--state-dir <path>] audit [--verify]
   a2a-node [--state-dir <path>] keys migrate
+  a2a-node [--state-dir <path>] keys rotate --new-passphrase-env <VAR>
   a2a-node [--state-dir <path>] peer export [--out <path>]
   a2a-node [--state-dir <path>] peer import --file <path>
   a2a-node relay [--listen <addr>] [--org-keys org=hex,...] [--pin-file <path>]
@@ -262,17 +263,38 @@ fn run() -> Result<(), (u8, String)> {
             );
         }
         "keys" => {
-            if positionals.as_slice() != ["migrate"] {
+            if positionals.len() != 1 {
                 return Err((
                     2,
-                    "usage: a2a-node --state-dir <path> keys migrate --passphrase-env <VAR>".into(),
+                    "usage: a2a-node --state-dir <path> keys <migrate|rotate --new-passphrase-env <VAR>> --passphrase-env <VAR>".into(),
                 ));
             }
-            let summary = migrate_legacy_keys(&state_dir).map_err(to_exit)?;
-            println!(
-                "{}",
-                serde_json::to_string_pretty(&summary).map_err(|error| (1, error.to_string()))?
-            );
+            match positionals[0].as_str() {
+                "migrate" => {
+                    let summary = migrate_legacy_keys(&state_dir).map_err(to_exit)?;
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&summary)
+                            .map_err(|error| (1, error.to_string()))?
+                    );
+                }
+                "rotate" => {
+                    let new_env = required(&options, "new-passphrase-env")?;
+                    let summary =
+                        rotate_keystore_passphrase(&state_dir, new_env).map_err(to_exit)?;
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&summary)
+                            .map_err(|error| (1, error.to_string()))?
+                    );
+                }
+                _ => {
+                    return Err((
+                        2,
+                        "usage: a2a-node --state-dir <path> keys <migrate|rotate --new-passphrase-env <VAR>> --passphrase-env <VAR>".into(),
+                    ));
+                }
+            }
         }
         "peer" => {
             if positionals.len() != 1 {

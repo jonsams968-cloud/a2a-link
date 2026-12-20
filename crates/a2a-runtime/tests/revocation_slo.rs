@@ -916,3 +916,329 @@ async fn http_oracle_bad_binding_signature_challenge_and_subject_fail_closed() {
     );
     assert_eq!(server.count.load(Ordering::SeqCst), 9);
 }
+
+#[tokio::test]
+async fn forged_max_epoch_and_cross_org_spoof_do_not_poison_oracle_epochs() {
+    #[derive(Clone, Copy)]
+    enum Mode {
+        CrossOrgSpoofMaxEpoch,
+        BadSigMaxEpoch,
+        ValidEpochOne,
+    }
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let addr = listener.local_addr().unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    let mode = Arc::new(Mutex::new(Mode::CrossOrgSpoofMaxEpoch));
+    let stop_flag = Arc::clone(&stop);
+    let mode_ref = Arc::clone(&mode);
+
+    let thread = std::thread::spawn(move || {
+        while !stop_flag.load(Ordering::SeqCst) {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    let mut buf = [0u8; 8192];
+                    let n = stream.read(&mut buf).unwrap_or(0);
+                    let raw = &buf[..n];
+                    let Some(split) = raw.windows(4).position(|w| w == b"\r\n\r\n") else {
+                        continue;
+                    };
+                    let query: HttpQuery = serde_json::from_slice(&raw[split + 4..]).unwrap();
+                    let current_mode = *mode_ref.lock().unwrap();
+                    let mut proof = match current_mode {
+                        Mode::CrossOrgSpoofMaxEpoch => {
+                            let forged_issuer = if query.issuer_org_id == "org-a" {
+                                "org-b"
+                            } else {
+                                "org-a"
+                            };
+                            RevocationProof {
+                                record_type: "RevocationProof".into(),
+                                proof_id: "spoof-max".into(),
+                                network_id: query.network_id,
+                                issuer_org_id: forged_issuer.into(),
+                                subject_type: query.subject_type,
+                                subject_id: query.subject_id,
+                                status: SubjectStatus::Active,
+                                revocation_epoch: u64::MAX,
+                                as_of: ISSUED.into(),
+                                expires_at: EXPIRES.into(),
+                                nonce: query.challenge,
+                                signature: Signature {
+                                    key_id: format!("{forged_issuer}-root"),
+                                    algorithm: "Ed25519".into(),
+                                    value: "AAAA".into(),
+                                },
+                            }
+                        }
+                        Mode::BadSigMaxEpoch => RevocationProof {
+                            record_type: "RevocationProof".into(),
+                            proof_id: "bad-sig-max".into(),
+                            network_id: query.network_id,
+                            issuer_org_id: query.issuer_org_id.clone(),
+                            subject_type: query.subject_type,
+                            subject_id: query.subject_id,
+                            status: SubjectStatus::Active,
+                            revocation_epoch: u64::MAX,
+                            as_of: ISSUED.into(),
+                            expires_at: EXPIRES.into(),
+                            nonce: query.challenge,
+                            signature: Signature {
+                                key_id: format!("{}-root", query.issuer_org_id),
+                                algorithm: "Ed25519".into(),
+                                value: "AAAA".into(),
+                            },
+                        },
+                        Mode::ValidEpochOne => {
+                            let signing_key = if query.issuer_org_id == "org-a" {
+                                key(1)
+                            } else {
+                                key(2)
+                            };
+                            let key_id = format!("{}-root", query.issuer_org_id);
+                            let mut p = RevocationProof {
+                                record_type: "RevocationProof".into(),
+                                proof_id: "valid-epoch-1".into(),
+                                network_id: query.network_id,
+                                issuer_org_id: query.issuer_org_id.clone(),
+                                subject_type: query.subject_type,
+                                subject_id: query.subject_id,
+                                status: SubjectStatus::Active,
+                                revocation_epoch: 1,
+                                as_of: ISSUED.into(),
+                                expires_at: EXPIRES.into(),
+                                nonce: query.challenge,
+                                signature: Signature {
+                                    key_id: key_id.clone(),
+                                    algorithm: "Ed25519".into(),
+                                    value: String::new(),
+                                },
+                            };
+                            p.signature = sign_excluding(&p, &signing_key, &key_id);
+                            p
+                        }
+                    };
+                    let body = serde_json::to_vec(&proof).unwrap();
+                    let _ = write_http(&mut stream, "200 OK", &body);
+                    let _ = &mut proof;
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+
+    let oracle = HttpRevocationOracle::with_config(
+        &format!("http://{addr}/revocation"),
+        NETWORK,
+        OracleClientConfig {
+            allow_insecure_loopback: true,
+            timeout: Duration::from_secs(1),
+            cache_ttl: Duration::from_secs(5),
+            circuit_breaker_threshold: 20,
+            circuit_breaker_cooldown: Duration::from_millis(50),
+        },
+    )
+    .unwrap();
+
+    // 1. Cross-org spoof with epoch = u64::MAX must fail closed without poisoning org-b/org-a epochs.
+    assert!(PrecommitRevocationGuard::default()
+        .authorize(
+            &grant(),
+            &oracle,
+            &RevocationChallenge::new("spoof-challenge-1").unwrap(),
+            NOW,
+            &keyring(),
+        )
+        .await
+        .is_err());
+
+    // 2. Same-org forged bad signature with epoch = u64::MAX must also fail closed without advancing epochs.
+    *mode.lock().unwrap() = Mode::BadSigMaxEpoch;
+    assert!(PrecommitRevocationGuard::default()
+        .authorize(
+            &grant(),
+            &oracle,
+            &RevocationChallenge::new("spoof-challenge-2").unwrap(),
+            NOW,
+            &keyring(),
+        )
+        .await
+        .is_err());
+
+    // 3. Immediately returning valid signed proofs at epoch = 1 must still succeed.
+    *mode.lock().unwrap() = Mode::ValidEpochOne;
+    PrecommitRevocationGuard::default()
+        .authorize(
+            &grant(),
+            &oracle,
+            &RevocationChallenge::new("valid-after-spoof").unwrap(),
+            NOW,
+            &keyring(),
+        )
+        .await
+        .expect("forged u64::MAX must not poison epoch=1 acceptance");
+
+    stop.store(true, Ordering::SeqCst);
+    let _ = thread.join();
+}
+
+#[tokio::test]
+async fn consecutive_timeouts_open_circuit_breaker() {
+    let server = HttpTestOracle::new();
+    server.delay_ms.store(200, Ordering::SeqCst);
+    let oracle =
+        HttpRevocationOracle::with_config(&server.url(), NETWORK, server.config(40, 1_000, 2, 200))
+            .unwrap();
+
+    for i in 0..2 {
+        assert_eq!(
+            oracle
+                .query_revocation_proof(
+                    "org-b",
+                    "org-b",
+                    RevocationSubjectType::Organization,
+                    &format!("timeout-breaker-{i}"),
+                )
+                .await
+                .unwrap_err(),
+            ErrorCode::IdRevocationStateStale
+        );
+    }
+    let count_after_two_timeouts = server.count.load(Ordering::SeqCst);
+    assert_eq!(count_after_two_timeouts, 2);
+
+    // Circuit breaker must now be OPEN: fail fast without touching HTTP server.
+    let started = Instant::now();
+    assert_eq!(
+        oracle
+            .query_revocation_proof(
+                "org-b",
+                "org-b",
+                RevocationSubjectType::Organization,
+                "timeout-breaker-blocked",
+            )
+            .await
+            .unwrap_err(),
+        ErrorCode::IdRevocationStateStale
+    );
+    assert_eq!(
+        server.count.load(Ordering::SeqCst),
+        count_after_two_timeouts,
+        "circuit breaker must open after consecutive timeouts"
+    );
+    assert!(started.elapsed() < Duration::from_millis(25));
+}
+
+#[tokio::test]
+async fn http_oracle_supports_ipv6_loopback_and_chunked_response() {
+    let Ok(listener) = TcpListener::bind("[::1]:0") else {
+        return;
+    };
+    listener.set_nonblocking(true).unwrap();
+    let addr = listener.local_addr().unwrap();
+    let captured_host = Arc::new(Mutex::new(String::new()));
+    let captured_host_ref = Arc::clone(&captured_host);
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_flag = Arc::clone(&stop);
+
+    let thread = std::thread::spawn(move || {
+        while !stop_flag.load(Ordering::SeqCst) {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    let mut buf = [0u8; 8192];
+                    let n = stream.read(&mut buf).unwrap_or(0);
+                    let raw = &buf[..n];
+                    let Some(split) = raw.windows(4).position(|w| w == b"\r\n\r\n") else {
+                        continue;
+                    };
+                    let header_text = String::from_utf8_lossy(&raw[..split]);
+                    for line in header_text.split("\r\n") {
+                        if let Some((name, val)) = line.split_once(':') {
+                            if name.eq_ignore_ascii_case("host") {
+                                *captured_host_ref.lock().unwrap() = val.trim().to_string();
+                            }
+                        }
+                    }
+                    let query: HttpQuery = serde_json::from_slice(&raw[split + 4..]).unwrap();
+                    let signing_key = key(2);
+                    let key_id = format!("{}-root", query.issuer_org_id);
+                    let mut proof = RevocationProof {
+                        record_type: "RevocationProof".into(),
+                        proof_id: "ipv6-chunked".into(),
+                        network_id: query.network_id,
+                        issuer_org_id: query.issuer_org_id,
+                        subject_type: query.subject_type,
+                        subject_id: query.subject_id,
+                        status: SubjectStatus::Active,
+                        revocation_epoch: 1,
+                        as_of: ISSUED.into(),
+                        expires_at: EXPIRES.into(),
+                        nonce: query.challenge,
+                        signature: Signature {
+                            key_id: key_id.clone(),
+                            algorithm: "Ed25519".into(),
+                            value: String::new(),
+                        },
+                    };
+                    proof.signature = sign_excluding(&proof, &signing_key, &key_id);
+                    let json_bytes = serde_json::to_vec(&proof).unwrap();
+                    let split_at = json_bytes.len() / 2;
+                    let part1 = &json_bytes[..split_at];
+                    let part2 = &json_bytes[split_at..];
+                    let mut resp = Vec::new();
+                    write!(
+                        resp,
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n{:x}\r\n",
+                        part1.len()
+                    )
+                    .unwrap();
+                    resp.extend_from_slice(part1);
+                    write!(resp, "\r\n{:x}\r\n", part2.len()).unwrap();
+                    resp.extend_from_slice(part2);
+                    resp.extend_from_slice(b"\r\n0\r\n\r\n");
+                    let _ = stream.write_all(&resp);
+                    let _ = stream.flush();
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+
+    let oracle = HttpRevocationOracle::with_config(
+        &format!("http://[::1]:{}/revocation", addr.port()),
+        NETWORK,
+        OracleClientConfig {
+            allow_insecure_loopback: true,
+            timeout: Duration::from_secs(1),
+            cache_ttl: Duration::from_secs(5),
+            circuit_breaker_threshold: 3,
+            circuit_breaker_cooldown: Duration::from_millis(50),
+        },
+    )
+    .unwrap();
+    let proof = oracle
+        .query_revocation_proof(
+            "org-b",
+            "org-b",
+            RevocationSubjectType::Organization,
+            "ipv6-chunked-challenge",
+        )
+        .await
+        .expect("IPv6 loopback + chunked response should decode cleanly");
+    assert_eq!(proof.proof_id, "ipv6-chunked");
+    assert_eq!(
+        *captured_host.lock().unwrap(),
+        format!("[::1]:{}", addr.port()),
+        "IPv6 Host header must use single brackets"
+    );
+
+    stop.store(true, Ordering::SeqCst);
+    let _ = thread.join();
+}

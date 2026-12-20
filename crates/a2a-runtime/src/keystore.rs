@@ -189,16 +189,46 @@ impl KeyStore for LocalEncryptedKeyStore {
     }
 
     fn load(&self, dir: &Path, context: &KeyStoreContext<'_>) -> L0Result<StoredKeys> {
+        if legacy_key_paths(dir).iter().any(|path| path.exists()) {
+            return Err(L0Error::State(format!(
+                "legacy plaintext private keys detected in {}; run `a2a-node --state-dir {} keys migrate --passphrase-env {}` before loading state",
+                dir.join("keys").display(),
+                dir.display(),
+                DEFAULT_PASSPHRASE_ENV
+            )));
+        }
+        self.load_encrypted_only(dir, context)
+    }
+
+    fn save(&self, dir: &Path, context: &KeyStoreContext<'_>, keys: &StoredKeys) -> L0Result<()> {
+        let passphrase = key_passphrase()?;
+        self.save_with_passphrase(dir, context, keys, passphrase.as_bytes())
+    }
+}
+
+impl LocalEncryptedKeyStore {
+    pub(crate) fn load_encrypted_only(
+        &self,
+        dir: &Path,
+        context: &KeyStoreContext<'_>,
+    ) -> L0Result<StoredKeys> {
+        let passphrase = key_passphrase()?;
+        self.load_with_passphrase(dir, context, passphrase.as_bytes())
+    }
+
+    pub fn load_with_passphrase(
+        &self,
+        dir: &Path,
+        context: &KeyStoreContext<'_>,
+        passphrase: &[u8],
+    ) -> L0Result<StoredKeys> {
+        if passphrase.is_empty() {
+            return Err(L0Error::State(
+                "private key passphrase must not be empty".into(),
+            ));
+        }
         let path = keystore_path(dir);
         if !path.exists() {
-            if legacy_key_paths(dir).iter().any(|path| path.exists()) {
-                return Err(L0Error::State(format!(
-                    "legacy plaintext private keys detected in {}; run `a2a-node --state-dir {} keys migrate --passphrase-env {}` before loading state",
-                    dir.join("keys").display(),
-                    dir.display(),
-                    DEFAULT_PASSPHRASE_ENV
-                )));
-            }
             return Err(L0Error::State(format!(
                 "private key keystore missing at {}",
                 path.display()
@@ -236,10 +266,9 @@ impl KeyStore for LocalEncryptedKeyStore {
         let ciphertext = STANDARD
             .decode(&envelope.ciphertext)
             .map_err(|_| L0Error::State("invalid keystore ciphertext encoding".into()))?;
-        let passphrase = key_passphrase()?;
         let mut derived = Zeroizing::new([0u8; KEY_LEN]);
         scrypt(
-            passphrase.as_bytes(),
+            passphrase,
             &salt,
             params.log_n,
             params.r,
@@ -247,35 +276,45 @@ impl KeyStore for LocalEncryptedKeyStore {
             &mut *derived,
         )?;
         let cipher = ChaCha20Poly1305::new(Key::from_slice(&*derived));
-        let mut plaintext = cipher
-            .decrypt(
-                Nonce::from_slice(&nonce_bytes),
-                Payload {
-                    msg: &ciphertext,
-                    aad: self.aad(context).as_bytes(),
-                },
-            )
-            .map_err(|_| {
-                L0Error::State(
-                    "private key keystore authentication failed: wrong passphrase or tampered keystore"
-                        .into(),
+        let plaintext = Zeroizing::new(
+            cipher
+                .decrypt(
+                    Nonce::from_slice(&nonce_bytes),
+                    Payload {
+                        msg: &ciphertext,
+                        aad: self.aad(context).as_bytes(),
+                    },
                 )
-            })?;
-        let keys = StoredKeys::from_plaintext(&plaintext)?;
-        plaintext.zeroize();
-        Ok(keys)
+                .map_err(|_| {
+                    L0Error::State(
+                        "private key keystore authentication failed: wrong passphrase or tampered keystore"
+                            .into(),
+                    )
+                })?,
+        );
+        StoredKeys::from_plaintext(&plaintext)
     }
 
-    fn save(&self, dir: &Path, context: &KeyStoreContext<'_>, keys: &StoredKeys) -> L0Result<()> {
+    pub fn save_with_passphrase(
+        &self,
+        dir: &Path,
+        context: &KeyStoreContext<'_>,
+        keys: &StoredKeys,
+        passphrase: &[u8],
+    ) -> L0Result<()> {
+        if passphrase.is_empty() {
+            return Err(L0Error::State(
+                "private key passphrase must not be empty".into(),
+            ));
+        }
         let params = self.params.validate()?;
-        let passphrase = key_passphrase()?;
         let mut salt = [0u8; SALT_LEN];
         rand08::rngs::OsRng.fill_bytes(&mut salt);
         let mut nonce_bytes = [0u8; NONCE_LEN];
         rand08::rngs::OsRng.fill_bytes(&mut nonce_bytes);
         let mut derived = Zeroizing::new([0u8; KEY_LEN]);
         scrypt(
-            passphrase.as_bytes(),
+            passphrase,
             &salt,
             params.log_n,
             params.r,
@@ -284,15 +323,17 @@ impl KeyStore for LocalEncryptedKeyStore {
         )?;
         let cipher = ChaCha20Poly1305::new(Key::from_slice(&*derived));
         let plaintext = keys.plaintext();
-        let mut ciphertext = cipher
-            .encrypt(
-                Nonce::from_slice(&nonce_bytes),
-                Payload {
-                    msg: &plaintext,
-                    aad: self.aad(context).as_bytes(),
-                },
-            )
-            .map_err(|_| L0Error::State("failed to encrypt private keys".into()))?;
+        let ciphertext = Zeroizing::new(
+            cipher
+                .encrypt(
+                    Nonce::from_slice(&nonce_bytes),
+                    Payload {
+                        msg: &plaintext,
+                        aad: self.aad(context).as_bytes(),
+                    },
+                )
+                .map_err(|_| L0Error::State("failed to encrypt private keys".into()))?,
+        );
         let envelope = KeystoreEnvelope {
             version: KEYSTORE_VERSION,
             backend: self.backend_name().into(),
@@ -302,10 +343,9 @@ impl KeyStore for LocalEncryptedKeyStore {
             p: params.p,
             salt: STANDARD.encode(salt),
             nonce: STANDARD.encode(nonce_bytes),
-            ciphertext: STANDARD.encode(&ciphertext),
+            ciphertext: STANDARD.encode(&*ciphertext),
         };
-        ciphertext.zeroize();
-        let mut encoded = serde_json::to_vec_pretty(&envelope)?;
+        let encoded = Zeroizing::new(serde_json::to_vec_pretty(&envelope)?);
         let keys_dir = dir.join("keys");
         fs::create_dir_all(&keys_dir)?;
         crate::l0::restrict_dir(dir)?;
@@ -317,7 +357,6 @@ impl KeyStore for LocalEncryptedKeyStore {
             std::process::id()
         ));
         write_atomic_private(&tmp, &path, &encoded)?;
-        encoded.zeroize();
         Ok(())
     }
 }
@@ -375,15 +414,20 @@ pub fn key_passphrase() -> L0Result<Zeroizing<String>> {
         .ok()
         .filter(|name| !name.trim().is_empty())
         .unwrap_or_else(|| DEFAULT_PASSPHRASE_ENV.to_string());
-    if !selector
-        .chars()
-        .all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
+    key_passphrase_from_env(&selector)
+}
+
+pub fn key_passphrase_from_env(selector: &str) -> L0Result<Zeroizing<String>> {
+    if selector.is_empty()
+        || !selector
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
     {
         return Err(L0Error::State(format!(
             "invalid passphrase environment selector `{selector}`"
         )));
     }
-    let passphrase = std::env::var(&selector).map_err(|_| {
+    let passphrase = std::env::var(selector).map_err(|_| {
         L0Error::State(format!(
             "private key passphrase not set; export {selector}=<secret> (or select another env var with --passphrase-env)"
         ))
@@ -406,13 +450,13 @@ fn pbkdf2_sha256(password: &[u8], salt: &[u8], iterations: u32, out: &mut [u8]) 
             <HmacSha256 as Mac>::new_from_slice(password).expect("hmac accepts any key length");
         mac.update(salt);
         mac.update(&block_index.to_be_bytes());
-        let mut u: [u8; 32] = mac.finalize().into_bytes().into();
-        let mut t = u;
+        let mut u = Zeroizing::new(<[u8; 32]>::from(mac.finalize().into_bytes()));
+        let mut t = Zeroizing::new(*u);
         for _ in 1..iterations {
             let mut mac =
                 <HmacSha256 as Mac>::new_from_slice(password).expect("hmac accepts any key length");
-            mac.update(&u);
-            u = mac.finalize().into_bytes().into();
+            mac.update(&*u);
+            *u = mac.finalize().into_bytes().into();
             for (left, right) in t.iter_mut().zip(u.iter()) {
                 *left ^= *right;
             }
@@ -457,16 +501,16 @@ fn romix(block: &mut [u8], log_n: u8, r: usize) -> L0Result<()> {
         return Err(L0Error::State("invalid scrypt block length".into()));
     }
     let mut v = Zeroizing::new(vec![0u8; block_len * n]);
-    let mut x = block.to_vec();
+    let mut x = Zeroizing::new(block.to_vec());
     for index in 0..n {
         v[index * block_len..(index + 1) * block_len].copy_from_slice(&x);
         block_mix(&mut x, r);
     }
+    let mut integer_bytes = Zeroizing::new([0u8; 8]);
     for _ in 0..n {
         let offset = (2 * r - 1) * 64;
-        let mut integer_bytes = [0u8; 8];
         integer_bytes.copy_from_slice(&x[offset..offset + 8]);
-        let j = (u64::from_le_bytes(integer_bytes) as usize) & (n - 1);
+        let j = (u64::from_le_bytes(*integer_bytes) as usize) & (n - 1);
         let selected = &v[j * block_len..(j + 1) * block_len];
         for (target, source) in x.iter_mut().zip(selected.iter()) {
             *target ^= *source;
@@ -474,13 +518,12 @@ fn romix(block: &mut [u8], log_n: u8, r: usize) -> L0Result<()> {
         block_mix(&mut x, r);
     }
     block.copy_from_slice(&x);
-    x.zeroize();
     Ok(())
 }
 
 fn block_mix(block: &mut [u8], r: usize) {
-    let mut x = [0u32; 16];
-    let mut y = vec![0u32; 32 * r];
+    let mut x = Zeroizing::new([0u32; 16]);
+    let mut y = Zeroizing::new(vec![0u32; 32 * r]);
     let last = (2 * r - 1) * 64;
     for (word, chunk) in x.iter_mut().zip(block[last..last + 64].chunks_exact(4)) {
         *word = u32::from_le_bytes(chunk.try_into().expect("four bytes"));
@@ -491,8 +534,8 @@ fn block_mix(block: &mut [u8], r: usize) {
             let chunk = &block[offset + word_index * 4..offset + word_index * 4 + 4];
             *word ^= u32::from_le_bytes(chunk.try_into().expect("four bytes"));
         }
-        x = salsa20_8(x);
-        y[index * 16..(index + 1) * 16].copy_from_slice(&x);
+        *x = salsa20_8(*x);
+        y[index * 16..(index + 1) * 16].copy_from_slice(&*x);
     }
     for index in 0..r {
         let even = &y[(2 * index) * 16..(2 * index + 1) * 16];
@@ -506,7 +549,6 @@ fn block_mix(block: &mut [u8], r: usize) {
             block[dest..dest + 4].copy_from_slice(&word.to_le_bytes());
         }
     }
-    y.zeroize();
 }
 
 fn salsa20_8(mut x: [u32; 16]) -> [u32; 16] {

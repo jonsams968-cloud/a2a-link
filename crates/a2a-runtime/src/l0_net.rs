@@ -8,7 +8,7 @@ use crate::l0::{
     parse_action, principal_path, receipts_path, restrict_dir, sign_excluding, unique_suffix,
     validate_identifier, LoadedState,
 };
-use crate::recovery::PrecommitRevocationGuard;
+use crate::recovery::{authorize_concurrent, PrecommitRevocationGuard};
 use crate::revocation::{HttpRevocationOracle, OracleClientConfig};
 use crate::{
     envelope_hash, L0CallSummary, L0CardFormat, L0Error, L0Result, LightweightExecution,
@@ -37,7 +37,6 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, RwLock};
-use tokio::sync::Mutex as AsyncMutex;
 
 /// Public identity, keys and discovery cards exported by a node for cross-org
 /// A-class calls. Never contains private key material.
@@ -486,6 +485,23 @@ pub fn prepare_remote_call(
     params: &str,
     now: &str,
 ) -> L0Result<RemoteCallRequest> {
+    prepare_remote_call_with_epochs(
+        dir, peer_org, capability, operation, resource, params, now, 1, 1,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn prepare_remote_call_with_epochs(
+    dir: &Path,
+    peer_org: Option<&str>,
+    capability: &str,
+    operation: &str,
+    resource: &str,
+    params: &str,
+    now: &str,
+    caller_epoch: u64,
+    resource_epoch: u64,
+) -> L0Result<RemoteCallRequest> {
     let state = load_state(dir)?;
     let action = parse_action(operation)?;
     let (peer, card) = resolve_target_peer_and_card(dir, peer_org, capability)?;
@@ -607,11 +623,11 @@ pub fn prepare_remote_call(
         revocation_epochs: RevocationEpochPair {
             caller_org: RevocationEpoch {
                 org_id: state.config.org_id.clone(),
-                epoch: 1,
+                epoch: caller_epoch,
             },
             resource_org: RevocationEpoch {
                 org_id: peer.org_id.clone(),
-                epoch: 1,
+                epoch: resource_epoch,
             },
         },
         revocation_proofs: vec![],
@@ -800,9 +816,9 @@ pub struct NodeServer {
     dir: PathBuf,
     org_id: String,
     state: LoadedState,
-    gateway: AsyncMutex<LightweightGateway>,
+    gateway: Mutex<LightweightGateway>,
     revocation: HttpRevocationOracle,
-    revocation_guard: AsyncMutex<PrecommitRevocationGuard>,
+    revocation_guard: Mutex<PrecommitRevocationGuard>,
     delivery_cache: Mutex<DeliveryCache>,
     peers: RwLock<BTreeMap<String, CachedPeer>>,
 }
@@ -879,9 +895,9 @@ impl NodeServer {
             dir: dir.to_path_buf(),
             org_id: state.config.org_id.clone(),
             state,
-            gateway: AsyncMutex::new(gateway),
+            gateway: Mutex::new(gateway),
             revocation,
-            revocation_guard: AsyncMutex::new(PrecommitRevocationGuard::default()),
+            revocation_guard: Mutex::new(PrecommitRevocationGuard::default()),
             delivery_cache: Mutex::new(delivery_cache),
             peers: RwLock::new(BTreeMap::new()),
         })
@@ -1036,28 +1052,24 @@ impl NodeServer {
                 return Err(rejection(code));
             }
         };
-        let executed = {
-            let mut gateway = self.gateway.lock().await;
-            let mut revocation_guard = self.revocation_guard.lock().await;
-            execute_remote_request(
-                &self.dir,
-                &mut gateway,
-                &self.state,
-                &peer,
-                peer_org_key,
-                peer_human_key,
-                &peer_instance_key,
-                &peer_encryption_public,
-                wire,
-                verified.envelope(),
-                &plaintext,
-                now,
-                &self.revocation,
-                &mut revocation_guard,
-                &challenge,
-            )
-            .await
-        };
+        let executed = execute_remote_request(
+            &self.dir,
+            &self.gateway,
+            &self.state,
+            &peer,
+            peer_org_key,
+            peer_human_key,
+            &peer_instance_key,
+            &peer_encryption_public,
+            wire,
+            verified.envelope(),
+            &plaintext,
+            now,
+            &self.revocation,
+            &self.revocation_guard,
+            &challenge,
+        )
+        .await;
         match executed {
             Ok(result) => {
                 let persisted = guard.finish(ticket, &result);
@@ -1096,7 +1108,7 @@ impl NodeServer {
 #[allow(clippy::too_many_arguments)]
 async fn execute_remote_request(
     dir: &Path,
-    gateway: &mut LightweightGateway,
+    gateway: &Mutex<LightweightGateway>,
     state: &LoadedState,
     peer: &PeerBundle,
     peer_org_key: VerifyingKey,
@@ -1108,7 +1120,7 @@ async fn execute_remote_request(
     plaintext: &[u8],
     now: &str,
     oracle: &HttpRevocationOracle,
-    revocation_guard: &mut PrecommitRevocationGuard,
+    revocation_guard: &Mutex<PrecommitRevocationGuard>,
     challenge: &RevocationChallenge,
 ) -> Result<String, ErrorCode> {
     let payload: RemoteRequestPayload = match serde_json::from_slice(plaintext) {
@@ -1204,9 +1216,9 @@ async fn execute_remote_request(
         || capability_grant.single_use
         || capability_grant.parent_capability_id.is_some()
         || capability_grant.revocation_epochs.caller_org.org_id != peer.org_id
-        || capability_grant.revocation_epochs.caller_org.epoch != 1
+        || capability_grant.revocation_epochs.caller_org.epoch == 0
         || capability_grant.revocation_epochs.resource_org.org_id != state.config.org_id
-        || capability_grant.revocation_epochs.resource_org.epoch != 1
+        || capability_grant.revocation_epochs.resource_org.epoch == 0
     {
         return Err(ErrorCode::CapInvalidSignature);
     }
@@ -1229,53 +1241,66 @@ async fn execute_remote_request(
     keyring.insert_org_key(&peer.org_id, &peer.org_key_id, peer_org_key);
     keyring.insert_human_key(&peer.principal_id, &peer.org_id, peer_human_key);
 
-    let outcome = gateway
-        .execute(
-            LightweightExecution {
-                wire,
-                preverified: Some(VerifiedRequest {
-                    envelope: verified_envelope,
-                    plaintext,
-                    request: Some(&request),
-                }),
-                sender_verifying_key: peer_instance_key,
-                recipient_private_key: state.encryption_private.as_slice(),
-                keyring: &keyring,
-                ownership: OwnershipContext {
-                    principal: &peer.principal,
-                    harness: &peer.harness,
-                    lease: &peer.lease,
-                },
-                resource_signing_key: &state.org_key,
-                resource_key_id: &state.config.org_key_id,
-                actor: request.requester.clone(),
-                grant: &capability_grant,
-                digest_input: &digest_input,
-                parent: None,
-                resource_policy: &resource_policy,
-                now,
-            },
-            oracle,
-            revocation_guard,
-            challenge,
-            |parameters| {
-                Ok(json!({
-                    "status": "ok",
-                    "capability": card.card_id,
-                    "operation": "resource.read",
-                    "resource": request.resource,
-                    "parameters": parameters,
-                }))
-            },
-        )
-        .await?;
+    let execution = LightweightExecution {
+        wire,
+        preverified: Some(VerifiedRequest {
+            envelope: verified_envelope,
+            plaintext,
+            request: Some(&request),
+        }),
+        sender_verifying_key: peer_instance_key,
+        recipient_private_key: state.encryption_private.as_slice(),
+        keyring: &keyring,
+        ownership: OwnershipContext {
+            principal: &peer.principal,
+            harness: &peer.harness,
+            lease: &peer.lease,
+        },
+        resource_signing_key: &state.org_key,
+        resource_key_id: &state.config.org_key_id,
+        actor: request.requester.clone(),
+        grant: &capability_grant,
+        digest_input: &digest_input,
+        parent: None,
+        resource_policy: &resource_policy,
+        now,
+    };
 
-    let receipt_bytes =
-        serde_json::to_vec(&outcome.receipt).map_err(|_| ErrorCode::AuditWriteFailed)?;
-    append_line(&receipts_path(dir), &receipt_bytes).map_err(|_| ErrorCode::AuditWriteFailed)?;
-    for event in &outcome.audit_events {
-        append_audit_event(dir, event).map_err(|_| ErrorCode::AuditWriteFailed)?;
-    }
+    // Release `gateway` and `revocation_guard` locks before awaiting remote
+    // HTTP(S) oracle network I/O so concurrent requests run in parallel.
+    let prepared = gateway
+        .lock()
+        .map_err(|_| ErrorCode::PolicyDenied)?
+        .prepare_local(&execution)?;
+    authorize_concurrent(
+        revocation_guard,
+        &capability_grant,
+        oracle,
+        challenge,
+        now,
+        &keyring,
+    )
+    .await?;
+    let outcome = {
+        let mut guard = gateway.lock().map_err(|_| ErrorCode::PolicyDenied)?;
+        let outcome = guard.commit_prepared(&execution, prepared, |parameters| {
+            Ok(json!({
+                "status": "ok",
+                "capability": card.card_id,
+                "operation": "resource.read",
+                "resource": request.resource,
+                "parameters": parameters,
+            }))
+        })?;
+        let receipt_bytes =
+            serde_json::to_vec(&outcome.receipt).map_err(|_| ErrorCode::AuditWriteFailed)?;
+        append_line(&receipts_path(dir), &receipt_bytes)
+            .map_err(|_| ErrorCode::AuditWriteFailed)?;
+        for event in &outcome.audit_events {
+            append_audit_event(dir, event).map_err(|_| ErrorCode::AuditWriteFailed)?;
+        }
+        outcome
+    };
 
     let payload_bytes = serde_json::to_vec(&json!({
         "receipt": outcome.receipt,

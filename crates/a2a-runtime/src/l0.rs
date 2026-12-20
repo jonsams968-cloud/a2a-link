@@ -7,7 +7,8 @@
 //! dual-human approval path.
 
 use crate::keystore::{
-    keystore_path, legacy_key_paths, KeyStore, LocalEncryptedKeyStore, StoredKeys,
+    key_passphrase, key_passphrase_from_env, keystore_path, legacy_key_paths, KeyStore,
+    LocalEncryptedKeyStore, StoredKeys,
 };
 use crate::recovery::{OnlineRevocationOracle, PrecommitRevocationGuard};
 use crate::{LightweightExecution, LightweightGateway, SignedResourcePolicy};
@@ -34,7 +35,7 @@ use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
 use time::{format_description::well_known::Rfc3339, Duration, OffsetDateTime};
-use zeroize::{Zeroize, ZeroizeOnDrop};
+use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 pub const DEFAULT_NETWORK_ID: &str = "a2a-l0-local";
 pub const DEFAULT_CONSTITUTION_HASH: &str = "sha256:a2a-link-l0";
@@ -236,23 +237,24 @@ pub(crate) fn restrict_dir(_path: &Path) -> L0Result<()> {
 }
 
 pub(crate) fn read_signing_key(path: &Path) -> L0Result<SigningKey> {
-    let mut encoded = fs::read_to_string(path)?;
-    let mut bytes = hex_decode(encoded.trim())?;
-    encoded.zeroize();
-    let mut seed: [u8; KEY_LEN] = match bytes.as_slice().try_into() {
-        Ok(seed) => seed,
-        Err(_) => {
-            bytes.zeroize();
-            return Err(L0Error::State(format!(
-                "invalid key length in {}",
-                path.display()
-            )));
-        }
-    };
-    bytes.zeroize();
-    let key = SigningKey::from_bytes(&seed);
-    seed.zeroize();
-    Ok(key)
+    let encoded = Zeroizing::new(fs::read_to_string(path)?);
+    let bytes = Zeroizing::new(hex_decode(encoded.trim())?);
+    let seed: Zeroizing<[u8; KEY_LEN]> = Zeroizing::new(
+        bytes
+            .as_slice()
+            .try_into()
+            .map_err(|_| L0Error::State(format!("invalid key length in {}", path.display())))?,
+    );
+    Ok(SigningKey::from_bytes(&seed))
+}
+
+fn read_encryption_private_key(path: &Path) -> L0Result<Zeroizing<[u8; KEY_LEN]>> {
+    let encoded = Zeroizing::new(fs::read_to_string(path)?);
+    let bytes = Zeroizing::new(hex_decode(encoded.trim())?);
+    let seed: [u8; KEY_LEN] = bytes.as_slice().try_into().map_err(|_| {
+        L0Error::State("invalid encryption private key length in legacy key file".into())
+    })?;
+    Ok(Zeroizing::new(seed))
 }
 
 pub(crate) fn load_json<T: for<'de> Deserialize<'de>>(path: &Path) -> L0Result<T> {
@@ -379,42 +381,92 @@ pub struct L0KeyMigrationSummary {
 
 /// Migrate a pre-Wave-2B plaintext `keys/*.key` directory to the encrypted
 /// keystore, verifying the encrypted copy before removing any plaintext file.
+///
+/// If a prior migration crashed after writing `keys/keystore.json` and before
+/// removing all legacy files, re-running `migrate_legacy_keys` verifies every
+/// remaining legacy `.key` file matches the encrypted keystore before cleanup.
 pub fn migrate_legacy_keys(dir: &Path) -> L0Result<L0KeyMigrationSummary> {
     let config = load_config(dir)?;
     let store = LocalEncryptedKeyStore::default();
-    if keystore_path(dir).exists() {
-        return Err(L0Error::State(
-            "encrypted private key keystore already exists; refusing to overwrite".into(),
-        ));
-    }
+    let context = crate::keystore::KeyStoreContext {
+        org_id: &config.org_id,
+        network_id: &config.network_id,
+    };
     let legacy = legacy_key_paths(dir);
+    let legacy_names = ["org", "human", "instance", "encryption"];
+
+    if keystore_path(dir).exists() {
+        let present: Vec<bool> = legacy.iter().map(|path| path.exists()).collect();
+        if !present.iter().any(|&exists| exists) {
+            return Err(L0Error::State(
+                "encrypted private key keystore already exists; refusing to overwrite".into(),
+            ));
+        }
+        let existing = store.load_encrypted_only(dir, &context)?;
+        if present[0]
+            && read_signing_key(&legacy[0])?.verifying_key() != existing.org_key().verifying_key()
+        {
+            return Err(L0Error::State(
+                "residual legacy keys/org.key does not match encrypted keystore; refusing to remove"
+                    .into(),
+            ));
+        }
+        if present[1]
+            && read_signing_key(&legacy[1])?.verifying_key() != existing.human_key().verifying_key()
+        {
+            return Err(L0Error::State(
+                "residual legacy keys/human.key does not match encrypted keystore; refusing to remove"
+                    .into(),
+            ));
+        }
+        if present[2]
+            && read_signing_key(&legacy[2])?.verifying_key()
+                != existing.instance_key().verifying_key()
+        {
+            return Err(L0Error::State(
+                "residual legacy keys/instance.key does not match encrypted keystore; refusing to remove"
+                    .into(),
+            ));
+        }
+        if present[3]
+            && read_encryption_private_key(&legacy[3])?.as_slice()
+                != existing.encryption_private().as_slice()
+        {
+            return Err(L0Error::State(
+                "residual legacy keys/encryption.key does not match encrypted keystore; refusing to remove"
+                    .into(),
+            ));
+        }
+        let mut cleaned = Vec::new();
+        for (index, path) in legacy.iter().enumerate() {
+            if present[index] {
+                fs::remove_file(path)?;
+                cleaned.push(legacy_names[index].to_string());
+            }
+        }
+        return Ok(L0KeyMigrationSummary {
+            backend: store.backend_name().into(),
+            keystore_path: keystore_path(dir).to_string_lossy().into_owned(),
+            migrated_keys: cleaned,
+            legacy_files_removed: true,
+        });
+    }
+
     if legacy.iter().any(|path| !path.exists()) {
         return Err(L0Error::State(
             "legacy plaintext private key set is incomplete; expected keys/org.key, human.key, instance.key, encryption.key".into(),
         ));
     }
-    let legacy_names = ["org", "human", "instance", "encryption"];
     let org_key = read_signing_key(&legacy[0])?;
     let human_key = read_signing_key(&legacy[1])?;
     let instance_key = read_signing_key(&legacy[2])?;
-    let mut enc_hex = fs::read_to_string(&legacy[3])?;
-    let enc_bytes = hex_decode(enc_hex.trim())?;
-    enc_hex.zeroize();
-    let encryption: [u8; KEY_LEN] = enc_bytes.as_slice().try_into().map_err(|_| {
-        L0Error::State("invalid encryption private key length in legacy key file".into())
-    })?;
-    let keys = StoredKeys::new(
-        org_key.to_bytes(),
-        human_key.to_bytes(),
-        instance_key.to_bytes(),
-        encryption,
-    );
-    let context = crate::keystore::KeyStoreContext {
-        org_id: &config.org_id,
-        network_id: &config.network_id,
-    };
+    let org_seed = Zeroizing::new(org_key.to_bytes());
+    let human_seed = Zeroizing::new(human_key.to_bytes());
+    let instance_seed = Zeroizing::new(instance_key.to_bytes());
+    let encryption = read_encryption_private_key(&legacy[3])?;
+    let keys = StoredKeys::new(*org_seed, *human_seed, *instance_seed, *encryption);
     store.save(dir, &context, &keys)?;
-    let verified = store.load(dir, &context)?;
+    let verified = store.load_encrypted_only(dir, &context)?;
     if verified.org_key().verifying_key() != org_key.verifying_key()
         || verified.human_key().verifying_key() != human_key.verifying_key()
         || verified.instance_key().verifying_key() != instance_key.verifying_key()
@@ -436,6 +488,54 @@ pub fn migrate_legacy_keys(dir: &Path) -> L0Result<L0KeyMigrationSummary> {
             .map(|name| (*name).to_string())
             .collect(),
         legacy_files_removed: true,
+    })
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct L0KeyRotationSummary {
+    pub backend: String,
+    pub keystore_path: String,
+    pub new_passphrase_env: String,
+    pub verified: bool,
+}
+
+/// Re-encrypt an existing `keys/keystore.json` under the passphrase stored in
+/// `new_passphrase_env` with a fresh random salt and nonce.
+pub fn rotate_keystore_passphrase(
+    dir: &Path,
+    new_passphrase_env: &str,
+) -> L0Result<L0KeyRotationSummary> {
+    if legacy_key_paths(dir).iter().any(|path| path.exists()) {
+        return Err(L0Error::State(format!(
+            "legacy plaintext private keys detected in {}; run `keys migrate` before rotating the keystore passphrase",
+            dir.join("keys").display()
+        )));
+    }
+    let config = load_config(dir)?;
+    let store = LocalEncryptedKeyStore::default();
+    let context = crate::keystore::KeyStoreContext {
+        org_id: &config.org_id,
+        network_id: &config.network_id,
+    };
+    let old_passphrase = key_passphrase()?;
+    let new_passphrase = key_passphrase_from_env(new_passphrase_env)?;
+    let keys = store.load_with_passphrase(dir, &context, old_passphrase.as_bytes())?;
+    store.save_with_passphrase(dir, &context, &keys, new_passphrase.as_bytes())?;
+    let verified = store.load_with_passphrase(dir, &context, new_passphrase.as_bytes())?;
+    if verified.org_key().verifying_key() != keys.org_key().verifying_key()
+        || verified.human_key().verifying_key() != keys.human_key().verifying_key()
+        || verified.instance_key().verifying_key() != keys.instance_key().verifying_key()
+        || verified.encryption_private().as_slice() != keys.encryption_private().as_slice()
+    {
+        return Err(L0Error::State(
+            "rotated keystore verification failed".into(),
+        ));
+    }
+    Ok(L0KeyRotationSummary {
+        backend: store.backend_name().into(),
+        keystore_path: keystore_path(dir).to_string_lossy().into_owned(),
+        new_passphrase_env: new_passphrase_env.to_string(),
+        verified: true,
     })
 }
 
