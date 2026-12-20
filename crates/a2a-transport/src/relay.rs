@@ -1,6 +1,6 @@
 use crate::client::{
-    relay_register_message, RegisterMessage, RegisterProofMessage, RegisteredMessage,
-    RelayChallengeMessage,
+    decode_routed_frame, relay_register_message, RegisterMessage, RegisterProofMessage,
+    RegisteredMessage, RelayChallengeMessage,
 };
 use crate::codec::MAX_ENVELOPE_BYTES;
 use a2a_protocol::{parse_strict_ijson, Envelope, ErrorCode};
@@ -43,6 +43,25 @@ impl BlindRelay {
             wire: wire.to_vec(),
         })
     }
+
+    /// Route a caller frame. If the frame carries a lightweight routing header
+    /// (`A2RH || len || recipient.org_id || wire`), route on that header alone
+    /// and never parse the envelope body; otherwise fall back to `route`.
+    pub fn route_frame(&self, frame: &[u8]) -> Result<RelayPacket, ErrorCode> {
+        match decode_routed_frame(frame) {
+            Ok(Some((destination_org_id, wire))) => {
+                if wire.len() > MAX_ENVELOPE_BYTES {
+                    return Err(ErrorCode::EnvPayloadTooLarge);
+                }
+                Ok(RelayPacket {
+                    destination_org_id,
+                    wire: wire.to_vec(),
+                })
+            }
+            Ok(None) => self.route(frame),
+            Err(code) => Err(code),
+        }
+    }
 }
 
 struct RelayForward {
@@ -61,6 +80,7 @@ struct RelayState {
     next_id: AtomicU64,
     trusted_org_keys: HashMap<String, String>,
     pinned_org_keys: Mutex<HashMap<String, VerifyingKey>>,
+    pin_write: Mutex<()>,
     pin_path: Option<PathBuf>,
 }
 
@@ -95,6 +115,7 @@ impl BoundRelay {
             next_id: AtomicU64::new(0),
             trusted_org_keys: self.trusted_org_keys,
             pinned_org_keys: Mutex::new(loaded_pins),
+            pin_write: Mutex::new(()),
             pin_path: self.pin_path,
         });
         loop {
@@ -207,7 +228,14 @@ fn persist_relay_pins(path: &Path, pins: &HashMap<String, VerifyingKey>) -> Resu
         pins: encoded,
     };
     let bytes = serde_json::to_vec(&persisted).map_err(|error| error.to_string())?;
-    let tmp = path.with_extension("json.tmp");
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;
+        }
+    }
+    let mut tmp_name = path.as_os_str().to_os_string();
+    tmp_name.push(".tmp");
+    let tmp = PathBuf::from(tmp_name);
     std::fs::write(&tmp, bytes).map_err(|error| error.to_string())?;
     std::fs::rename(&tmp, path).map_err(|error| error.to_string())?;
     Ok(())
@@ -265,20 +293,65 @@ fn verify_registration_proof(
             ));
         }
     }
-    let mut pinned = state.pinned_org_keys.lock().expect("relay pin lock");
-    if let Some(existing) = pinned.get(expected_org) {
-        if *existing != key {
-            return Err((
-                "UNTRUSTED_ORG_KEY",
-                format!("org `{expected_org}` is pinned to a different registration key"),
-            ));
+    // Fast path: already-persisted pins never take the write serialization
+    // lock and perform no disk I/O.
+    {
+        let pinned = state.pinned_org_keys.lock().expect("relay pin lock");
+        if let Some(existing) = pinned.get(expected_org) {
+            if *existing != key {
+                return Err((
+                    "UNTRUSTED_ORG_KEY",
+                    format!("org `{expected_org}` is pinned to a different registration key"),
+                ));
+            }
+            return Ok(());
         }
-    } else {
-        pinned.insert(expected_org.to_string(), key);
-        if let Some(path) = &state.pin_path {
-            if let Err(message) = persist_relay_pins(path, &pinned) {
-                pinned.remove(expected_org);
+    }
+    match &state.pin_path {
+        Some(path) => {
+            // First-time TOFU slow path: hold the dedicated write lock, then
+            // re-check memory before snapshotting. Memory is not mutated until
+            // the new pin file has been durably replaced, so a failed write
+            // leaves no partial in-memory pin and never needs a rollback that
+            // could delete a concurrently persisted entry.
+            let _write_guard = state.pin_write.lock().expect("relay pin write lock");
+            let next_pins = {
+                let pinned = state.pinned_org_keys.lock().expect("relay pin lock");
+                if let Some(existing) = pinned.get(expected_org) {
+                    if *existing != key {
+                        return Err((
+                            "UNTRUSTED_ORG_KEY",
+                            format!(
+                                "org `{expected_org}` is pinned to a different registration key"
+                            ),
+                        ));
+                    }
+                    return Ok(());
+                }
+                let mut next = pinned.clone();
+                next.insert(expected_org.to_string(), key);
+                next
+            };
+            if let Err(message) = persist_relay_pins(path, &next_pins) {
                 return Err(("RELAY_PIN_WRITE_FAILED", message));
+            }
+            state
+                .pinned_org_keys
+                .lock()
+                .expect("relay pin lock")
+                .insert(expected_org.to_string(), key);
+        }
+        None => {
+            let mut pinned = state.pinned_org_keys.lock().expect("relay pin lock");
+            if let Some(existing) = pinned.get(expected_org) {
+                if *existing != key {
+                    return Err((
+                        "UNTRUSTED_ORG_KEY",
+                        format!("org `{expected_org}` is pinned to a different registration key"),
+                    ));
+                }
+            } else {
+                pinned.insert(expected_org.to_string(), key);
             }
         }
     }
@@ -314,7 +387,7 @@ async fn handle_connection(stream: TcpStream, state: Arc<RelayState>) -> io::Res
             };
             serve_provider_socket(socket, state, register.org_id).await
         }
-        Message::Binary(wire) => forward_caller_envelope(socket, state, wire.to_vec()).await,
+        Message::Binary(wire) => serve_caller_socket(socket, state, wire.to_vec()).await,
         Message::Close(_) => Ok(()),
         _ => {
             let err = json!({
@@ -457,41 +530,30 @@ async fn serve_provider_socket(
     Ok(())
 }
 
-async fn forward_caller_envelope(
-    mut socket: tokio_tungstenite::WebSocketStream<TcpStream>,
-    state: Arc<RelayState>,
-    wire: Vec<u8>,
-) -> io::Result<()> {
-    let packet = match BlindRelay.route(&wire) {
+async fn forward_one(state: &RelayState, frame: &[u8]) -> Result<Vec<u8>, (String, String)> {
+    let packet = match BlindRelay.route_frame(frame) {
         Ok(packet) => packet,
         Err(code) => {
-            let err = json!({
-                "error": format!("{code:?}"),
-                "message": "blind relay rejected invalid envelope"
-            })
-            .to_string();
-            let _ = socket.send(Message::Text(err.into())).await;
-            let _ = socket.close(None).await;
-            return Ok(());
+            return Err((
+                format!("{code:?}"),
+                "blind relay rejected invalid envelope".into(),
+            ))
         }
     };
-
     let target_tx = {
         let orgs = state.orgs.lock().expect("relay org map lock");
         orgs.get(&packet.destination_org_id)
             .map(|registered| registered.tx.clone())
     };
     let Some(target_tx) = target_tx else {
-        let err = json!({
-            "error": "ORG_UNREACHABLE",
-            "message": format!("no outbound provider connected for org `{}`", packet.destination_org_id)
-        })
-        .to_string();
-        let _ = socket.send(Message::Text(err.into())).await;
-        let _ = socket.close(None).await;
-        return Ok(());
+        return Err((
+            "ORG_UNREACHABLE".into(),
+            format!(
+                "no outbound provider connected for org `{}`",
+                packet.destination_org_id
+            ),
+        ));
     };
-
     let (reply_tx, reply_rx) = oneshot::channel();
     if target_tx
         .send(RelayForward {
@@ -501,34 +563,58 @@ async fn forward_caller_envelope(
         .await
         .is_err()
     {
-        let err = json!({
-            "error": "ORG_UNREACHABLE",
-            "message": format!("provider channel closed for org `{}`", packet.destination_org_id)
-        })
-        .to_string();
-        let _ = socket.send(Message::Text(err.into())).await;
-        let _ = socket.close(None).await;
-        return Ok(());
+        return Err((
+            "ORG_UNREACHABLE".into(),
+            format!(
+                "provider channel closed for org `{}`",
+                packet.destination_org_id
+            ),
+        ));
     }
-
     match reply_rx.await {
-        Ok(Ok(response_wire)) => {
-            socket
-                .send(Message::Binary(response_wire.into()))
-                .await
-                .map_err(io::Error::other)?;
-        }
-        Ok(Err(message)) => {
-            let err = json!({ "error": "RELAY_FORWARD_FAILED", "message": message }).to_string();
-            let _ = socket.send(Message::Text(err.into())).await;
-        }
-        Err(_) => {
-            let err = json!({
-                "error": "RELAY_FORWARD_FAILED",
-                "message": "provider dropped response"
-            })
-            .to_string();
-            let _ = socket.send(Message::Text(err.into())).await;
+        Ok(Ok(response_wire)) => Ok(response_wire),
+        Ok(Err(message)) => Err(("RELAY_FORWARD_FAILED".into(), message)),
+        Err(_) => Err((
+            "RELAY_FORWARD_FAILED".into(),
+            "provider dropped response".into(),
+        )),
+    }
+}
+
+/// Serve one caller connection across many envelope requests so clients can
+/// keep a pooled long-lived WebSocket and avoid a handshake per request.
+async fn serve_caller_socket(
+    mut socket: tokio_tungstenite::WebSocketStream<TcpStream>,
+    state: Arc<RelayState>,
+    first_frame: Vec<u8>,
+) -> io::Result<()> {
+    let mut next_frame = Some(first_frame);
+    loop {
+        let frame = match next_frame.take() {
+            Some(frame) => frame,
+            None => match socket.next().await {
+                Some(Ok(Message::Binary(bytes))) => bytes.to_vec(),
+                Some(Ok(Message::Ping(payload))) => {
+                    if socket.send(Message::Pong(payload)).await.is_err() {
+                        break;
+                    }
+                    continue;
+                }
+                Some(Ok(Message::Close(_))) | Some(Ok(_)) | None | Some(Err(_)) => break,
+            },
+        };
+        match forward_one(&state, &frame).await {
+            Ok(response) => {
+                if socket.send(Message::Binary(response.into())).await.is_err() {
+                    break;
+                }
+            }
+            Err((code, message)) => {
+                let err = json!({ "error": code, "message": message }).to_string();
+                if socket.send(Message::Text(err.into())).await.is_err() {
+                    break;
+                }
+            }
         }
     }
     let _ = socket.close(None).await;
@@ -546,6 +632,7 @@ mod tests {
             next_id: AtomicU64::new(0),
             trusted_org_keys: trusted,
             pinned_org_keys: Mutex::new(HashMap::new()),
+            pin_write: Mutex::new(()),
             pin_path: None,
         }
     }
@@ -630,5 +717,94 @@ mod tests {
                 .0,
             "UNTRUSTED_ORG_KEY"
         );
+    }
+
+    #[test]
+    fn concurrent_first_registration_serializes_and_persists_pin() {
+        use std::sync::{Arc, Barrier};
+        use std::thread;
+
+        let dir =
+            std::env::temp_dir().join(format!("a2a-relay-pins-concurrent-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let pin_path = dir.join("relay-pins.json");
+        let mut state = test_state(HashMap::new());
+        state.pin_path = Some(pin_path.clone());
+        let state = Arc::new(state);
+        let (signing, public_hex) = keypair(17);
+        let expected_key = parse_org_key_hex(&public_hex).unwrap();
+        let registration = proof(&signing, &public_hex, "org-race", "nonce-race");
+        let barrier = Arc::new(Barrier::new(8));
+        let handles: Vec<_> = (0..8)
+            .map(|_| {
+                let state = Arc::clone(&state);
+                let barrier = Arc::clone(&barrier);
+                let registration = registration.clone();
+                thread::spawn(move || {
+                    barrier.wait();
+                    verify_registration_proof(&state, &registration, "org-race", "nonce-race")
+                })
+            })
+            .collect();
+        for handle in handles {
+            handle.join().unwrap().unwrap();
+        }
+        let persisted = load_relay_pins(&pin_path).unwrap();
+        assert_eq!(persisted.get("org-race"), Some(&expected_key));
+        assert_eq!(
+            state
+                .pinned_org_keys
+                .lock()
+                .unwrap()
+                .get("org-race")
+                .copied(),
+            Some(expected_key)
+        );
+        let (other_signing, other_public) = keypair(19);
+        let swapped = proof(&other_signing, &other_public, "org-race", "nonce-next");
+        assert_eq!(
+            verify_registration_proof(&state, &swapped, "org-race", "nonce-next")
+                .unwrap_err()
+                .0,
+            "UNTRUSTED_ORG_KEY"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn failed_pin_persist_does_not_pollute_or_delete_existing_pins() {
+        let dir =
+            std::env::temp_dir().join(format!("a2a-relay-pins-failure-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let pin_path = dir.join("relay-pins.json");
+        let mut state = test_state(HashMap::new());
+        state.pin_path = Some(pin_path.clone());
+        let (first_signing, first_public) = keypair(23);
+        let first_key = parse_org_key_hex(&first_public).unwrap();
+        let first = proof(&first_signing, &first_public, "org-a", "nonce-a");
+        verify_registration_proof(&state, &first, "org-a", "nonce-a").unwrap();
+
+        // Force the next write to fail by making the pin path a directory.
+        let blocked = dir.join("blocked-pins");
+        std::fs::create_dir_all(&blocked).unwrap();
+        state.pin_path = Some(blocked);
+        let (second_signing, second_public) = keypair(29);
+        let second = proof(&second_signing, &second_public, "org-b", "nonce-b");
+        assert_eq!(
+            verify_registration_proof(&state, &second, "org-b", "nonce-b")
+                .unwrap_err()
+                .0,
+            "RELAY_PIN_WRITE_FAILED"
+        );
+        let in_memory = state.pinned_org_keys.lock().unwrap();
+        assert_eq!(in_memory.get("org-a"), Some(&first_key));
+        assert!(!in_memory.contains_key("org-b"));
+        drop(in_memory);
+        let persisted = load_relay_pins(&pin_path).unwrap();
+        assert_eq!(persisted.get("org-a"), Some(&first_key));
+        assert!(!persisted.contains_key("org-b"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

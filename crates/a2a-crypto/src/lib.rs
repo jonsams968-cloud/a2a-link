@@ -168,6 +168,114 @@ pub fn hpke_open(
     )?)
 }
 
+#[derive(ZeroizeOnDrop)]
+pub struct X25519KeyPair {
+    pub private_key: [u8; 32],
+    pub public_key: [u8; 32],
+}
+
+/// Generate an ephemeral X25519 keypair for an extension-layer session handshake.
+pub fn x25519_generate_keypair() -> X25519KeyPair {
+    let secret = x25519_dalek::StaticSecret::random_from_rng(rand08::rngs::OsRng);
+    let public = x25519_dalek::PublicKey::from(&secret);
+    X25519KeyPair {
+        private_key: secret.to_bytes(),
+        public_key: public.to_bytes(),
+    }
+}
+
+/// Sender-side X25519 handshake: derive the shared secret and the ephemeral
+/// public key that the peer must mix into its own DH computation. Rejects
+/// low-order peer points whose DH output is the non-contributory all-zero
+/// shared secret (RFC 7748 §6.1).
+pub fn x25519_encap(
+    recipient_public_key: &[u8; 32],
+) -> Result<(X25519KeyPair, [u8; 32]), CryptoError> {
+    let ephemeral = x25519_generate_keypair();
+    let peer = x25519_dalek::PublicKey::from(*recipient_public_key);
+    let secret = x25519_dalek::StaticSecret::from(ephemeral.private_key);
+    let shared = secret.diffie_hellman(&peer);
+    if !shared.was_contributory() {
+        return Err(CryptoError::InvalidInput(
+            "low-order X25519 public key".into(),
+        ));
+    }
+    Ok((ephemeral, shared.to_bytes()))
+}
+
+/// Recipient-side X25519 handshake: derive the same shared secret from the
+/// sender's ephemeral public key, rejecting low-order points.
+pub fn x25519_decap(
+    recipient_private_key: &[u8; 32],
+    sender_public_key: &[u8; 32],
+) -> Result<[u8; 32], CryptoError> {
+    let secret = x25519_dalek::StaticSecret::from(*recipient_private_key);
+    let sender = x25519_dalek::PublicKey::from(*sender_public_key);
+    let shared = secret.diffie_hellman(&sender);
+    if !shared.was_contributory() {
+        return Err(CryptoError::InvalidInput(
+            "low-order X25519 public key".into(),
+        ));
+    }
+    Ok(shared.to_bytes())
+}
+
+/// HKDF-SHA256 expansion used to split a shared secret into directional keys.
+pub fn hkdf_sha256(
+    salt: &[u8],
+    ikm: &[u8],
+    info: &[u8],
+    out_len: usize,
+) -> Result<Vec<u8>, CryptoError> {
+    let hk = hkdf::Hkdf::<Sha256>::new(Some(salt), ikm);
+    let mut out = vec![0u8; out_len];
+    hk.expand(info, &mut out)
+        .map_err(|error| CryptoError::InvalidInput(error.to_string()))?;
+    Ok(out)
+}
+
+/// ChaCha20-Poly1305 seal with an explicit 12-byte nonce.
+pub fn aead_seal(
+    key: &[u8],
+    nonce: &[u8; 12],
+    aad: &[u8],
+    plaintext: &[u8],
+) -> Result<Vec<u8>, CryptoError> {
+    use chacha20poly1305::aead::{Aead, KeyInit, Payload};
+    let cipher = chacha20poly1305::ChaCha20Poly1305::new_from_slice(key)
+        .map_err(|_| CryptoError::InvalidInput("invalid AEAD key length".into()))?;
+    cipher
+        .encrypt(
+            nonce.into(),
+            Payload {
+                msg: plaintext,
+                aad,
+            },
+        )
+        .map_err(|_| CryptoError::InvalidInput("AEAD seal failed".into()))
+}
+
+/// ChaCha20-Poly1305 open with an explicit 12-byte nonce.
+pub fn aead_open(
+    key: &[u8],
+    nonce: &[u8; 12],
+    aad: &[u8],
+    ciphertext: &[u8],
+) -> Result<Vec<u8>, CryptoError> {
+    use chacha20poly1305::aead::{Aead, KeyInit, Payload};
+    let cipher = chacha20poly1305::ChaCha20Poly1305::new_from_slice(key)
+        .map_err(|_| CryptoError::InvalidInput("invalid AEAD key length".into()))?;
+    cipher
+        .decrypt(
+            nonce.into(),
+            Payload {
+                msg: ciphertext,
+                aad,
+            },
+        )
+        .map_err(|_| CryptoError::InvalidInput("AEAD open failed".into()))
+}
+
 pub fn ed25519_generate_keypair() -> (SigningKey, VerifyingKey) {
     let signing_key = SigningKey::generate(&mut rand08::rngs::OsRng);
     let verifying_key = signing_key.verifying_key();

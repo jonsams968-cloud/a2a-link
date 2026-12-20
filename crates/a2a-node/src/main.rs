@@ -17,7 +17,7 @@ use std::fs;
 use std::io::Write;
 use std::path::PathBuf;
 use std::process::ExitCode;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use time::{format_description::well_known::Rfc3339, OffsetDateTime};
 
 type Options = BTreeMap<String, String>;
@@ -317,18 +317,17 @@ fn run() -> Result<(), (u8, String)> {
                     }
                 }
             }
-            let pin_file = options
+            // Persist TOFU pins inside the node state directory by default so
+            // launching the relay from another working directory cannot
+            // silently reset trust.
+            let pin_file: PathBuf = options
                 .get("pin-file")
-                .cloned()
-                .unwrap_or_else(|| "relay-pins.json".to_string());
+                .map(PathBuf::from)
+                .unwrap_or_else(|| state_dir.join("relay-pins.json"));
             futures_block_multi(async move {
-                let bound = bind_blind_relay_with_pins(
-                    listen,
-                    trusted_org_keys,
-                    Some(PathBuf::from(pin_file)),
-                )
-                .await
-                .map_err(|error| (1, format!("failed to bind relay on {listen}: {error}")))?;
+                let bound = bind_blind_relay_with_pins(listen, trusted_org_keys, Some(pin_file))
+                    .await
+                    .map_err(|error| (1, format!("failed to bind relay on {listen}: {error}")))?;
                 let addr = bound.local_addr();
                 println!(
                     "{}",
@@ -356,7 +355,7 @@ fn run() -> Result<(), (u8, String)> {
             let org_id = server.org_id().to_string();
             let relay_key_id = server.relay_key_id().to_string();
             let relay_signing_key = server.relay_signing_key();
-            let shared = Arc::new(Mutex::new(server));
+            let shared = Arc::new(server);
 
             futures_block_multi(async move {
                 let ready_org = org_id.clone();
@@ -387,8 +386,7 @@ fn run() -> Result<(), (u8, String)> {
                             let req_now = OffsetDateTime::now_utc()
                                 .format(&Rfc3339)
                                 .unwrap_or_else(|_| "1970-01-01T00:00:00Z".into());
-                            let mut guard = shared.lock().expect("node server lock");
-                            guard.handle_wire(&wire, &req_now)
+                            shared.handle_wire(&wire, &req_now)
                         }
                     },
                 )

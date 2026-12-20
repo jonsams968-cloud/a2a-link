@@ -102,10 +102,76 @@ fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), ErrorCode> {
     Ok(())
 }
 
+/// A delivery admitted for execution by `begin_preverified`; the caller must
+/// finish it (persist the result) or abort it (release the in-flight slot).
+/// Linear on purpose: cloning would permit double completion.
+#[derive(Debug)]
+pub struct DeliveryTicket {
+    delivery_key: String,
+    nonce_key: String,
+    message_id_hash: String,
+    wire_hash: String,
+    message_id: String,
+    inserted_at: OffsetDateTime,
+}
+
+/// RAII guard that releases an in-flight delivery if execution unwinds.
+/// `finish` or `abort` disarm it; dropping without either cleans up the
+/// non-expiring in-flight sets so a panic cannot wedge a key permanently.
+pub struct DeliveryInflightGuard<'a> {
+    cache: &'a std::sync::Mutex<DeliveryCache>,
+    delivery_key: String,
+    nonce_key: String,
+    active: bool,
+}
+
+impl<'a> DeliveryInflightGuard<'a> {
+    pub fn new(cache: &'a std::sync::Mutex<DeliveryCache>, ticket: &DeliveryTicket) -> Self {
+        Self {
+            cache,
+            delivery_key: ticket.delivery_key.clone(),
+            nonce_key: ticket.nonce_key.clone(),
+            active: true,
+        }
+    }
+
+    pub fn finish(mut self, ticket: DeliveryTicket, result: &str) -> Result<(), ErrorCode> {
+        let mut cache = self.cache.lock().map_err(|_| ErrorCode::AuditWriteFailed)?;
+        let outcome = cache.finish_preverified(ticket, result);
+        self.active = false;
+        outcome
+    }
+
+    pub fn abort(mut self, ticket: DeliveryTicket) {
+        if let Ok(mut cache) = self.cache.lock() {
+            cache.abort_preverified(ticket);
+        }
+        self.active = false;
+    }
+}
+
+impl Drop for DeliveryInflightGuard<'_> {
+    fn drop(&mut self) {
+        if self.active {
+            if let Ok(mut cache) = self.cache.lock() {
+                cache.release_inflight(&self.delivery_key, &self.nonce_key);
+            }
+        }
+    }
+}
+
+#[derive(Debug)]
+pub enum DeliveryLookup {
+    Cached(DeliveryReceipt),
+    Fresh(DeliveryTicket),
+}
+
 #[derive(Debug)]
 pub struct DeliveryCache {
     deliveries: BTreeMap<String, CachedDelivery>,
     nonces: BTreeMap<String, SeenNonce>,
+    inflight_deliveries: BTreeSet<String>,
+    inflight_nonces: BTreeSet<String>,
     ttl: Duration,
     max_entries: usize,
     wal_path: Option<PathBuf>,
@@ -126,6 +192,8 @@ impl DeliveryCache {
         Self {
             deliveries: BTreeMap::new(),
             nonces: BTreeMap::new(),
+            inflight_deliveries: BTreeSet::new(),
+            inflight_nonces: BTreeSet::new(),
             ttl: Duration::seconds(ttl_seconds.max(0)),
             max_entries: max_entries.max(1),
             wal_path: None,
@@ -487,17 +555,16 @@ impl DeliveryCache {
         self.try_deliver_preverified(wire, &verified, &plaintext, now, handle)
     }
 
-    pub fn try_deliver_preverified<F>(
+    /// Phase 1 of delivery: check replay/idempotency state and either return a
+    /// cached receipt or admit the request as in-flight. The in-flight slot is
+    /// released by `finish_preverified` or `abort_preverified`.
+    pub fn begin_preverified(
         &mut self,
         wire: &[u8],
         verified: &VerifiedEnvelope,
-        plaintext: &[u8],
+        _plaintext: &[u8],
         now: &str,
-        handle: F,
-    ) -> Result<DeliveryReceipt, ErrorCode>
-    where
-        F: FnOnce(&Envelope, &[u8]) -> Result<String, ErrorCode>,
-    {
+    ) -> Result<DeliveryLookup, ErrorCode> {
         let current_time =
             OffsetDateTime::parse(now, &Rfc3339).map_err(|_| ErrorCode::EnvPayloadInvalid)?;
         self.evict_expired(current_time);
@@ -519,23 +586,92 @@ impl DeliveryCache {
         }
         if let Some(cached) = self.deliveries.get(&delivery_key) {
             if cached.message_id_hash == message_id_hash && cached.wire_hash == wire_hash {
-                return self.load_cached_receipt(cached, &envelope.message_id);
+                return self
+                    .load_cached_receipt(cached, &envelope.message_id)
+                    .map(DeliveryLookup::Cached);
             }
             return Err(ErrorCode::EnvIdempotencyConflict);
         }
-
-        let result = handle(envelope, plaintext)?;
-        self.persist_delivery(
+        if self.inflight_nonces.contains(&nonce_key) {
+            return Err(ErrorCode::EnvReplayDetected);
+        }
+        if !self.inflight_deliveries.insert(delivery_key.clone()) {
+            return Err(ErrorCode::EnvReplayDetected);
+        }
+        self.inflight_nonces.insert(nonce_key.clone());
+        Ok(DeliveryLookup::Fresh(DeliveryTicket {
             delivery_key,
             nonce_key,
             message_id_hash,
             wire_hash,
-            &envelope.message_id,
-            &result,
-            current_time,
-        )?;
-        Ok(DeliveryReceipt {
             message_id: envelope.message_id.clone(),
+            inserted_at: current_time,
+        }))
+    }
+
+    /// Phase 2: persist the executed result and release the in-flight slot.
+    pub fn finish_preverified(
+        &mut self,
+        ticket: DeliveryTicket,
+        result: &str,
+    ) -> Result<(), ErrorCode> {
+        let persisted = self.persist_delivery(
+            ticket.delivery_key.clone(),
+            ticket.nonce_key.clone(),
+            ticket.message_id_hash.clone(),
+            ticket.wire_hash.clone(),
+            &ticket.message_id,
+            result,
+            ticket.inserted_at,
+        );
+        self.inflight_deliveries.remove(&ticket.delivery_key);
+        self.inflight_nonces.remove(&ticket.nonce_key);
+        persisted
+    }
+
+    /// Release an in-flight slot when execution failed before persisting.
+    pub fn abort_preverified(&mut self, ticket: DeliveryTicket) {
+        self.release_inflight(&ticket.delivery_key, &ticket.nonce_key);
+    }
+
+    fn release_inflight(&mut self, delivery_key: &str, nonce_key: &str) {
+        self.inflight_deliveries.remove(delivery_key);
+        self.inflight_nonces.remove(nonce_key);
+    }
+
+    pub fn try_deliver_preverified<F>(
+        &mut self,
+        wire: &[u8],
+        verified: &VerifiedEnvelope,
+        plaintext: &[u8],
+        now: &str,
+        handle: F,
+    ) -> Result<DeliveryReceipt, ErrorCode>
+    where
+        F: FnOnce(&Envelope, &[u8]) -> Result<String, ErrorCode>,
+    {
+        let envelope = verified.envelope();
+        let ticket = match self.begin_preverified(wire, verified, plaintext, now)? {
+            DeliveryLookup::Cached(receipt) => return Ok(receipt),
+            DeliveryLookup::Fresh(ticket) => ticket,
+        };
+        let message_id = ticket.message_id.clone();
+        let result = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            handle(envelope, plaintext)
+        })) {
+            Ok(Ok(result)) => result,
+            Ok(Err(error)) => {
+                self.abort_preverified(ticket);
+                return Err(error);
+            }
+            Err(payload) => {
+                self.abort_preverified(ticket);
+                std::panic::resume_unwind(payload);
+            }
+        };
+        self.finish_preverified(ticket, &result)?;
+        Ok(DeliveryReceipt {
+            message_id,
             result,
             cached: false,
         })

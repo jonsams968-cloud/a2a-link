@@ -26,13 +26,15 @@ use a2a_protocol::{
 };
 use a2a_transport::{
     decode_envelope, encode_envelope, open_envelope, parse_envelope, seal_and_sign_envelope,
-    verify_envelope, DeliveryCache,
+    verify_envelope, DeliveryCache, DeliveryInflightGuard, DeliveryLookup,
 };
 use ed25519_dalek::{SigningKey, VerifyingKey};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, RwLock};
 
 /// Public identity, keys and discovery cards exported by a node for cross-org
 /// A-class calls. Never contains private key material.
@@ -795,11 +797,12 @@ pub struct NodeServer {
     dir: PathBuf,
     org_id: String,
     state: LoadedState,
-    gateway: LightweightGateway,
-    delivery_cache: DeliveryCache,
-    peers: std::collections::BTreeMap<String, CachedPeer>,
+    gateway: Mutex<LightweightGateway>,
+    delivery_cache: Mutex<DeliveryCache>,
+    peers: RwLock<BTreeMap<String, CachedPeer>>,
 }
 
+#[derive(Clone)]
 struct CachedPeer {
     modified: Option<std::time::SystemTime>,
     bundle: PeerBundle,
@@ -844,9 +847,9 @@ impl NodeServer {
             dir: dir.to_path_buf(),
             org_id: state.config.org_id.clone(),
             state,
-            gateway,
-            delivery_cache,
-            peers: std::collections::BTreeMap::new(),
+            gateway: Mutex::new(gateway),
+            delivery_cache: Mutex::new(delivery_cache),
+            peers: RwLock::new(BTreeMap::new()),
         })
     }
 
@@ -863,41 +866,42 @@ impl NodeServer {
     }
 
     /// Refresh a cached peer from disk when its file changed, otherwise reuse
-    /// the already-verified public key material.
-    fn cached_peer(&mut self, org_id: &str) -> L0Result<&CachedPeer> {
+    /// the already-verified public key material. The peer map is a read/write
+    /// lock so concurrent requests read verified peers without serializing.
+    fn cached_peer(&self, org_id: &str) -> L0Result<CachedPeer> {
         let path = peer_path(&self.dir, org_id);
         let modified = fs::metadata(&path)
             .ok()
             .and_then(|meta| meta.modified().ok());
-        let needs_refresh = self
-            .peers
-            .get(org_id)
-            .is_none_or(|cached| cached.modified != modified);
-        if needs_refresh {
-            let bundle = load_peer_by_org(&self.dir, org_id)?;
-            let (org_key, human_key, instance_key, encryption_public) =
-                verify_peer_bundle(&bundle)?;
-            self.peers.insert(
-                org_id.to_string(),
-                CachedPeer {
-                    modified,
-                    bundle,
-                    org_key,
-                    human_key,
-                    instance_key,
-                    encryption_public,
-                },
-            );
+        {
+            let peers = self.peers.read().expect("peer cache lock");
+            if let Some(cached) = peers.get(org_id) {
+                if cached.modified == modified {
+                    return Ok(cached.clone());
+                }
+            }
         }
+        let bundle = load_peer_by_org(&self.dir, org_id)?;
+        let (org_key, human_key, instance_key, encryption_public) = verify_peer_bundle(&bundle)?;
+        let entry = CachedPeer {
+            modified,
+            bundle,
+            org_key,
+            human_key,
+            instance_key,
+            encryption_public,
+        };
         self.peers
-            .get(org_id)
-            .ok_or_else(|| L0Error::State("peer cache entry missing".into()))
+            .write()
+            .expect("peer cache lock")
+            .insert(org_id.to_string(), entry.clone());
+        Ok(entry)
     }
 
     /// Process one incoming wire envelope, returning either an HPKE+AAD
     /// encrypted response envelope or a plain JSON error if the sender could
     /// not be authenticated.
-    pub fn handle_wire(&mut self, wire: &[u8], now: &str) -> Vec<u8> {
+    pub fn handle_wire(&self, wire: &[u8], now: &str) -> Vec<u8> {
         match self.try_handle_wire(wire, now) {
             Ok(response_wire) => response_wire,
             Err(err) => {
@@ -922,7 +926,7 @@ impl NodeServer {
         }
     }
 
-    fn try_handle_wire(&mut self, wire: &[u8], now: &str) -> Result<Vec<u8>, WireError> {
+    fn try_handle_wire(&self, wire: &[u8], now: &str) -> Result<Vec<u8>, WireError> {
         // Parse once; route, signature verification, envelope opening and
         // delivery replay handling all reuse this parsed envelope.
         let request_envelope = parse_envelope(wire)
@@ -942,11 +946,11 @@ impl NodeServer {
                 WireError::plain(ErrorCode::IdOwnershipChainInvalid, err.to_string())
             })?;
             (
-                cached.bundle.clone(),
+                cached.bundle,
                 cached.org_key,
                 cached.human_key,
                 cached.instance_key,
-                cached.encryption_public.clone(),
+                cached.encryption_public,
             )
         };
         let rejection = |code: ErrorCode| WireError {
@@ -962,35 +966,61 @@ impl NodeServer {
         let plaintext = open_envelope(&verified, self.state.encryption_private.as_slice())
             .map_err(rejection)?;
 
-        let dir = self.dir.clone();
-        let state = &self.state;
-        let gateway = &mut self.gateway;
-        let delivery_cache = &mut self.delivery_cache;
-        let delivered = delivery_cache.try_deliver_preverified(
-            wire,
-            &verified,
-            &plaintext,
-            now,
-            |verified_envelope, plaintext| {
-                execute_remote_request(
-                    &dir,
-                    gateway,
-                    state,
-                    &peer,
-                    peer_org_key,
-                    peer_human_key,
-                    &peer_instance_key,
-                    &peer_encryption_public,
-                    wire,
-                    verified_envelope,
-                    plaintext,
-                    now,
-                )
-            },
-        );
-        match delivered {
-            Ok(receipt) => Ok(receipt.result.into_bytes()),
+        let ticket = match self
+            .delivery_cache
+            .lock()
+            .expect("delivery cache lock")
+            .begin_preverified(wire, &verified, &plaintext, now)
+        {
+            Ok(DeliveryLookup::Cached(receipt)) => return Ok(receipt.result.into_bytes()),
+            Ok(DeliveryLookup::Fresh(ticket)) => ticket,
             Err(code) => {
+                return Err(WireError {
+                    code,
+                    message: format!("request rejected: {code:?}"),
+                    reply: Some(Box::new(ReplyContext {
+                        peer,
+                        request_envelope,
+                    })),
+                })
+            }
+        };
+
+        let guard = DeliveryInflightGuard::new(&self.delivery_cache, &ticket);
+        let executed = {
+            let mut gateway = self.gateway.lock().expect("gateway lock");
+            execute_remote_request(
+                &self.dir,
+                &mut gateway,
+                &self.state,
+                &peer,
+                peer_org_key,
+                peer_human_key,
+                &peer_instance_key,
+                &peer_encryption_public,
+                wire,
+                verified.envelope(),
+                &plaintext,
+                now,
+            )
+        };
+        match executed {
+            Ok(result) => {
+                let persisted = guard.finish(ticket, &result);
+                if let Err(code) = persisted {
+                    return Err(WireError {
+                        code,
+                        message: format!("request rejected: {code:?}"),
+                        reply: Some(Box::new(ReplyContext {
+                            peer,
+                            request_envelope,
+                        })),
+                    });
+                }
+                Ok(result.into_bytes())
+            }
+            Err(code) => {
+                guard.abort(ticket);
                 let message = if code == ErrorCode::PolicyRiskEscalationDenied {
                     "refusing non-A-class operation: L0 only executes A-class `resource.read`; B/C operations require the L1 dual-human approval path".to_string()
                 } else {

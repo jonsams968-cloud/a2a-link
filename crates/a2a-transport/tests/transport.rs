@@ -1074,3 +1074,190 @@ fn delivery_cache_rejects_malformed_blob_file_paths_in_wal() {
     );
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn blind_relay_routes_light_header_without_parsing_envelope_body() {
+    let relay = BlindRelay;
+    let not_an_envelope = b"this-is-not-a-valid-envelope-body";
+    let frame = a2a_transport::encode_routed_frame("org-b", not_an_envelope).unwrap();
+    let packet = relay.route_frame(&frame).unwrap();
+    assert_eq!(packet.destination_org_id, "org-b");
+    assert_eq!(packet.wire, not_an_envelope);
+
+    let malformed_header = b"A2RH\x00\x00".to_vec();
+    assert_eq!(
+        relay.route_frame(&malformed_header).unwrap_err(),
+        ErrorCode::EnvPayloadInvalid
+    );
+    assert!(a2a_transport::encode_routed_frame("org-b", &[]).is_err());
+    let empty_wire_header = b"A2RH\x00\x05org-b".to_vec();
+    assert_eq!(
+        relay.route_frame(&empty_wire_header).unwrap_err(),
+        ErrorCode::EnvPayloadInvalid
+    );
+    assert_eq!(
+        a2a_transport::decode_routed_frame(&empty_wire_header).unwrap_err(),
+        ErrorCode::EnvPayloadInvalid
+    );
+
+    let signing_key = SigningKey::from_bytes(&[11; 32]);
+    let recipient = hpke_generate_keypair();
+    let envelope = fixture(
+        &signing_key,
+        &recipient.public_key,
+        "message-header-fallback",
+        "nonce-header-fallback",
+        "idem-header-fallback",
+        b"fallback",
+    );
+    let wire = encode_envelope(&envelope).unwrap();
+    let packet = relay.route_frame(&wire).unwrap();
+    assert_eq!(packet.destination_org_id, "org-b");
+    assert_eq!(packet.wire, wire);
+}
+
+#[test]
+fn delivery_cache_two_phase_admission_blocks_concurrent_duplicates() {
+    let signing_key = SigningKey::from_bytes(&[11; 32]);
+    let recipient = hpke_generate_keypair();
+    let envelope = fixture(
+        &signing_key,
+        &recipient.public_key,
+        "message-ticket",
+        "nonce-ticket",
+        "idem-ticket",
+        b"ticket",
+    );
+    let wire = encode_envelope(&envelope).unwrap();
+    let verified = decode_envelope(&wire, &signing_key.verifying_key(), NOW).unwrap();
+    let mut cache = DeliveryCache::with_limits(16, 3600);
+    let ticket = match cache
+        .begin_preverified(&wire, &verified, b"ticket", NOW)
+        .unwrap()
+    {
+        a2a_transport::DeliveryLookup::Fresh(ticket) => ticket,
+        a2a_transport::DeliveryLookup::Cached(_) => panic!("first admission must be fresh"),
+    };
+    assert_eq!(
+        cache
+            .begin_preverified(&wire, &verified, b"ticket", NOW)
+            .unwrap_err(),
+        ErrorCode::EnvReplayDetected
+    );
+    cache.abort_preverified(ticket);
+    let ticket = match cache
+        .begin_preverified(&wire, &verified, b"ticket", NOW)
+        .unwrap()
+    {
+        a2a_transport::DeliveryLookup::Fresh(ticket) => ticket,
+        a2a_transport::DeliveryLookup::Cached(_) => panic!("abort should release admission"),
+    };
+    cache
+        .finish_preverified(ticket, "persisted-result")
+        .unwrap();
+    let replay = cache
+        .begin_preverified(&wire, &verified, b"ticket", NOW)
+        .unwrap();
+    match replay {
+        a2a_transport::DeliveryLookup::Cached(receipt) => {
+            assert_eq!(receipt.result, "persisted-result");
+            assert!(receipt.cached);
+        }
+        a2a_transport::DeliveryLookup::Fresh(_) => panic!("persisted delivery must be cached"),
+    }
+
+    // RAII guard: dropping without finish/abort releases the in-flight slot.
+    let guarded = std::sync::Mutex::new(DeliveryCache::with_limits(16, 3600));
+    let (guard_wire, guard_verified, guard_ticket) = {
+        let envelope = fixture(
+            &signing_key,
+            &recipient.public_key,
+            "message-guard",
+            "nonce-guard",
+            "idem-guard",
+            b"guard",
+        );
+        let wire = encode_envelope(&envelope).unwrap();
+        let verified = decode_envelope(&wire, &signing_key.verifying_key(), NOW).unwrap();
+        let ticket = match guarded
+            .lock()
+            .unwrap()
+            .begin_preverified(&wire, &verified, b"guard", NOW)
+            .unwrap()
+        {
+            a2a_transport::DeliveryLookup::Fresh(ticket) => ticket,
+            a2a_transport::DeliveryLookup::Cached(_) => panic!("first admission must be fresh"),
+        };
+        (wire, verified, ticket)
+    };
+    {
+        let guard = a2a_transport::DeliveryInflightGuard::new(&guarded, &guard_ticket);
+        drop(guard);
+    }
+    let retried = guarded
+        .lock()
+        .unwrap()
+        .begin_preverified(&guard_wire, &guard_verified, b"guard", NOW)
+        .unwrap();
+    match retried {
+        a2a_transport::DeliveryLookup::Fresh(ticket) => {
+            guarded.lock().unwrap().abort_preverified(ticket);
+        }
+        a2a_transport::DeliveryLookup::Cached(_) => {
+            panic!("dropped guard must release the in-flight admission")
+        }
+    }
+}
+
+#[tokio::test]
+async fn connection_pool_reuses_connection_and_reconnects_after_peer_close() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let accepts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let accepts_server = Arc::clone(&accepts);
+    let server = tokio::spawn(async move {
+        loop {
+            let Ok((stream, _)) = listener.accept().await else {
+                break;
+            };
+            let index = accepts_server.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            tokio::spawn(async move {
+                let Ok(mut socket) = tokio_tungstenite::accept_async(stream).await else {
+                    return;
+                };
+                let mut served = 0usize;
+                while let Some(Ok(message)) = socket.next().await {
+                    let Message::Binary(bytes) = message else {
+                        continue;
+                    };
+                    let mut reply = b"ok:".to_vec();
+                    reply.extend_from_slice(&bytes);
+                    if socket.send(Message::Binary(reply.into())).await.is_err() {
+                        break;
+                    }
+                    served += 1;
+                    if index == 0 && served >= 1 {
+                        let _ = socket.close(None).await;
+                        break;
+                    }
+                }
+            });
+        }
+    });
+
+    let url = format!("ws://{addr}");
+    let pool = a2a_transport::ConnectionPool::new(
+        &url,
+        ClientConfig {
+            allow_insecure_loopback: true,
+        },
+        4,
+    )
+    .unwrap();
+    assert_eq!(pool.send(b"a".to_vec()).await.unwrap(), b"ok:a");
+    assert_eq!(pool.send(b"b".to_vec()).await.unwrap(), b"ok:b");
+    assert_eq!(pool.send(b"c".to_vec()).await.unwrap(), b"ok:c");
+    assert_eq!(accepts.load(std::sync::atomic::Ordering::SeqCst), 2);
+    assert_eq!(pool.idle_count(), 1);
+    server.abort();
+}
