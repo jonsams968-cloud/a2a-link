@@ -1,17 +1,22 @@
 use a2a_crypto::{hpke_generate_keypair, operation_digest, sha256_jcs, sign_jcs, HpkeKeyPair};
-use a2a_identity_policy::{public_key_bytes, signature_value, verify_record, Keyring};
+use a2a_identity_policy::{
+    public_key_bytes, signature_value, verify_record, Keyring, RevocationChallenge,
+};
 use a2a_protocol::{
     Action, CapabilityGrant, DecimalString, DecisionRequest, EncryptedPayload, EndpointRef,
     Envelope, ErrorCode, HarnessRecord, Hop, HpkeEncryption, IdentityChain, InstanceLease,
     NormalizedConstraints, OidcSubject, OperationDigestInput, OwnerAttestation, OwnerSignerType,
-    PrincipalRecord, RateLimit, RevocationEpoch, RevocationEpochPair, RiskClass, SideEffect,
-    Signature, SubjectStatus, TaskState, TraceBudget, DIGEST_DOMAIN, SPEC_VERSION,
+    PrincipalRecord, RateLimit, RevocationEpoch, RevocationEpochPair, RevocationProof,
+    RevocationSubjectType, RiskClass, SideEffect, Signature, SubjectStatus, TaskState, TraceBudget,
+    DIGEST_DOMAIN, SPEC_VERSION,
 };
 use a2a_runtime::{
     envelope_hash, CallbackRule, DelegationParent, LightweightExecution, LightweightGateway,
-    LightweightOutcome, OwnershipContext, SignedResourcePolicy,
+    LightweightOutcome, OnlineRevocationOracle, OwnershipContext, PrecommitRevocationGuard,
+    SignedResourcePolicy,
 };
 use a2a_transport::seal_and_sign_envelope;
+use async_trait::async_trait;
 use ed25519_dalek::SigningKey;
 use serde::Serialize;
 use serde_json::json;
@@ -50,6 +55,46 @@ fn sign_excluding<T: Serialize>(
         value.as_object_mut().unwrap().remove(*field);
     }
     signature_value(id, sign_jcs(key, &value).unwrap())
+}
+
+struct FixtureOracle<'a> {
+    org_keys: &'a BTreeMap<String, SigningKey>,
+}
+
+#[async_trait]
+impl OnlineRevocationOracle for FixtureOracle<'_> {
+    async fn query_revocation_proof(
+        &self,
+        issuer_org_id: &str,
+        subject_id: &str,
+        subject_type: RevocationSubjectType,
+        challenge: &str,
+    ) -> Result<RevocationProof, ErrorCode> {
+        if challenge.is_empty() {
+            return Err(ErrorCode::IdRevocationStateStale);
+        }
+        let key = self
+            .org_keys
+            .get(issuer_org_id)
+            .ok_or(ErrorCode::IdRevocationStateStale)?;
+        let key_id = format!("{issuer_org_id}-root");
+        let mut proof = RevocationProof {
+            record_type: "RevocationProof".into(),
+            proof_id: format!("proof-{issuer_org_id}-{subject_type:?}-{subject_id}"),
+            network_id: NETWORK.into(),
+            issuer_org_id: issuer_org_id.into(),
+            subject_type,
+            subject_id: subject_id.into(),
+            status: SubjectStatus::Active,
+            revocation_epoch: 1,
+            as_of: ISSUED.into(),
+            expires_at: EXPIRES.into(),
+            nonce: challenge.into(),
+            signature: empty_signature(&key_id),
+        };
+        proof.signature = sign_excluding(&proof, &["signature"], key, &key_id);
+        Ok(proof)
+    }
 }
 
 struct Node {
@@ -419,11 +464,18 @@ impl Fixture {
             &self.org_keys[org],
             &format!("{org}-root"),
         );
-        gateway.execute(
+        let challenge = RevocationChallenge::new("fixture-challenge-0001").unwrap();
+        let oracle = FixtureOracle {
+            org_keys: &self.org_keys,
+        };
+        let mut revocation = PrecommitRevocationGuard::default();
+        let sender_verifying_key = sender_key.verifying_key();
+        let resource_key_id = format!("{org}-root");
+        let future = gateway.execute(
             LightweightExecution {
                 wire: &node.wire,
                 preverified: None,
-                sender_verifying_key: &sender_key.verifying_key(),
+                sender_verifying_key: &sender_verifying_key,
                 recipient_private_key: &self.encryption_keys[org].private_key,
                 keyring: &self.keyring,
                 ownership: OwnershipContext {
@@ -432,7 +484,7 @@ impl Fixture {
                     lease: &self.lease,
                 },
                 resource_signing_key: &self.org_keys[org],
-                resource_key_id: &format!("{org}-root"),
+                resource_key_id: &resource_key_id,
                 actor,
                 grant: &node.grant,
                 digest_input: &node.digest_input,
@@ -440,8 +492,16 @@ impl Fixture {
                 resource_policy: &resource_policy,
                 now: NOW,
             },
+            &oracle,
+            &mut revocation,
+            &challenge,
             |parameters| Ok(json!({"entry": parameters["entry_id"], "value": "10.5"})),
-        )
+        );
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(future)
     }
 }
 
@@ -683,5 +743,147 @@ fn w5_rejects_dangerous_or_side_effecting_lightweight_downgrade() {
             false,
         ),
         Err(ErrorCode::PolicyRiskEscalationDenied)
+    );
+}
+
+#[test]
+fn w5_local_policy_and_rate_limit_reject_before_revocation_oracle() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct CountingOracle<'a> {
+        inner: FixtureOracle<'a>,
+        queries: AtomicUsize,
+    }
+
+    #[async_trait]
+    impl OnlineRevocationOracle for CountingOracle<'_> {
+        async fn query_revocation_proof(
+            &self,
+            issuer_org_id: &str,
+            subject_id: &str,
+            subject_type: RevocationSubjectType,
+            challenge: &str,
+        ) -> Result<RevocationProof, ErrorCode> {
+            self.queries.fetch_add(1, Ordering::SeqCst);
+            self.inner
+                .query_revocation_proof(issuer_org_id, subject_id, subject_type, challenge)
+                .await
+        }
+    }
+
+    let fixture = Fixture::new();
+    let counting = CountingOracle {
+        inner: FixtureOracle {
+            org_keys: &fixture.org_keys,
+        },
+        queries: AtomicUsize::new(0),
+    };
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+
+    // 1. Invalid grant signature must reject before querying the remote oracle.
+    let mut bad_sig = fixture.node("org-b", "local-first-1", 2, "100", 1, None);
+    bad_sig.grant.issuer_signature.value = "AAAA".into();
+    let sender_key = fixture.sender_key.verifying_key();
+    let mut policy = SignedResourcePolicy {
+        org_id: "org-b".into(),
+        policy_hash: "sha256:org-b-lightweight-policy".into(),
+        allowed_callbacks: vec![CallbackRule {
+            org_id: "org-a".into(),
+            harness_id: "harness-a".into(),
+            resource_operation: format!("{RESOURCE}:resource.read"),
+        }],
+        signature: empty_signature("org-b-root"),
+    };
+    policy.signature = sign_excluding(
+        &policy,
+        &["signature"],
+        &fixture.org_keys["org-b"],
+        "org-b-root",
+    );
+    let actor = IdentityChain {
+        org_id: "org-b".into(),
+        principal_id: "human-org-b".into(),
+        harness_id: "harness-org-b".into(),
+        instance_id: "instance-org-b".into(),
+        key_epoch: 1,
+    };
+    let mut gw = LightweightGateway::new("org-b");
+    let mut guard = PrecommitRevocationGuard::default();
+    let err = rt
+        .block_on(gw.execute(
+            LightweightExecution {
+                wire: &bad_sig.wire,
+                preverified: None,
+                sender_verifying_key: &sender_key,
+                recipient_private_key: &fixture.encryption_keys["org-b"].private_key,
+                keyring: &fixture.keyring,
+                ownership: OwnershipContext {
+                    principal: &fixture.principal,
+                    harness: &fixture.harness,
+                    lease: &fixture.lease,
+                },
+                resource_signing_key: &fixture.org_keys["org-b"],
+                resource_key_id: "org-b-root",
+                actor: actor.clone(),
+                grant: &bad_sig.grant,
+                digest_input: &bad_sig.digest_input,
+                parent: None,
+                resource_policy: &policy,
+                now: NOW,
+            },
+            &counting,
+            &mut guard,
+            &RevocationChallenge::new("local-first-ch1").unwrap(),
+            |_| Ok(json!({})),
+        ))
+        .unwrap_err();
+    assert_eq!(err, ErrorCode::CapInvalidSignature);
+    assert_eq!(
+        counting.queries.load(Ordering::SeqCst),
+        0,
+        "invalid grant must be rejected before querying revocation oracle"
+    );
+
+    // 2. Rate-limited second request must also fail locally without hitting oracle.
+    let first = fixture.node("org-b", "local-first-2", 2, "100", 1, None);
+    let second = fixture.node("org-b", "local-first-3", 2, "100", 1, None);
+    fixture.execute(&mut gw, &first, None, false).unwrap();
+    let sender_key2 = fixture.sender_key.verifying_key();
+    let err2 = rt
+        .block_on(gw.execute(
+            LightweightExecution {
+                wire: &second.wire,
+                preverified: None,
+                sender_verifying_key: &sender_key2,
+                recipient_private_key: &fixture.encryption_keys["org-b"].private_key,
+                keyring: &fixture.keyring,
+                ownership: OwnershipContext {
+                    principal: &fixture.principal,
+                    harness: &fixture.harness,
+                    lease: &fixture.lease,
+                },
+                resource_signing_key: &fixture.org_keys["org-b"],
+                resource_key_id: "org-b-root",
+                actor,
+                grant: &second.grant,
+                digest_input: &second.digest_input,
+                parent: None,
+                resource_policy: &policy,
+                now: NOW,
+            },
+            &counting,
+            &mut guard,
+            &RevocationChallenge::new("local-first-ch2").unwrap(),
+            |_| Ok(json!({})),
+        ))
+        .unwrap_err();
+    assert_eq!(err2, ErrorCode::EnvRateLimited);
+    assert_eq!(
+        counting.queries.load(Ordering::SeqCst),
+        0,
+        "rate limit must fail before querying revocation oracle"
     );
 }

@@ -1,7 +1,7 @@
 use a2a_adapter::{CommitRequest, DangerousAdapter, PrepareRequest};
 use a2a_adapter_postgres::LinearMemoryLedgerAdapter;
 use a2a_crypto::sign_jcs;
-use a2a_identity_policy::{signature_value, Keyring};
+use a2a_identity_policy::{signature_value, Keyring, RevocationChallenge};
 use a2a_protocol::{
     CapabilityGrant, CounterSignature, DecimalString, DispatchState, EffectSnapshot, EffectState,
     EndpointRef, ErrorCode, ExecutionFence, IdentityChain, NormalizedConstraints, RateLimit,
@@ -462,18 +462,19 @@ fn grant() -> CapabilityGrant {
 
 #[tokio::test]
 async fn v12_online_revocation_is_bound_fresh_and_fail_closed() {
+    let challenge = RevocationChallenge::new("challenge-1").unwrap();
     let oracle = Oracle::new();
     let mut keyring = Keyring::default();
     keyring.insert_org_key("org-a", "org-a-root", oracle.org_a.verifying_key());
     keyring.insert_org_key("org-b", "org-b-root", oracle.org_b.verifying_key());
     let mut guard = PrecommitRevocationGuard::default();
     guard
-        .authorize(&grant(), &oracle, "challenge-1", NOW, &keyring)
+        .authorize(&grant(), &oracle, &challenge, NOW, &keyring)
         .await
         .unwrap();
     assert_eq!(
         guard
-            .authorize(&grant(), &oracle, "challenge-1", NOW, &keyring)
+            .authorize(&grant(), &oracle, &challenge, NOW, &keyring)
             .await
             .unwrap_err(),
         ErrorCode::IdRevocationStateStale
@@ -497,7 +498,7 @@ async fn v12_online_revocation_is_bound_fresh_and_fail_closed() {
         let mut guard = PrecommitRevocationGuard::default();
         assert_eq!(
             guard
-                .authorize(&grant(), &oracle, mode, NOW, &keyring)
+                .authorize(&grant(), &oracle, &challenge, NOW, &keyring)
                 .await
                 .unwrap_err(),
             expected

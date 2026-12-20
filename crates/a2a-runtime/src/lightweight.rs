@@ -1,8 +1,9 @@
+use crate::recovery::{OnlineRevocationOracle, PrecommitRevocationGuard};
 use a2a_crypto::{operation_digest, sha256_jcs, sign_jcs};
 use a2a_identity_policy::{
     detect_loop, evaluate_policy, signature_value, validate_causal_child, validate_delegation,
     validate_envelope_domain, verify_ownership_chain, verify_record, verifying_key, Keyring,
-    PolicyEvaluation,
+    PolicyEvaluation, RevocationChallenge,
 };
 use a2a_protocol::{
     Action, AuditEvent, CapabilityGrant, Decision, DecisionRequest, Envelope, ErrorCode,
@@ -89,6 +90,14 @@ pub struct LightweightOutcome {
     pub result: Value,
 }
 
+#[derive(Debug, Clone)]
+pub struct PreparedLightweight {
+    envelope: Envelope,
+    request: DecisionRequest,
+    decision: Decision,
+    callback_allowed: bool,
+}
+
 #[derive(Debug, Default)]
 pub struct LightweightGateway {
     org_id: String,
@@ -118,14 +127,10 @@ impl LightweightGateway {
         self.event_sequence = event_sequence;
     }
 
-    pub fn execute<F>(
+    pub fn prepare_local(
         &mut self,
-        execution: LightweightExecution<'_>,
-        read_handler: F,
-    ) -> Result<LightweightOutcome, ErrorCode>
-    where
-        F: FnOnce(Value) -> Result<Value, ErrorCode>,
-    {
+        execution: &LightweightExecution<'_>,
+    ) -> Result<PreparedLightweight, ErrorCode> {
         if execution.resource_policy.org_id != self.org_id {
             return Err(ErrorCode::PolicyDenied);
         }
@@ -144,43 +149,34 @@ impl LightweightGateway {
         {
             return Err(ErrorCode::PolicyRiskEscalationDenied);
         }
-        let owned_envelope;
-        let owned_plaintext;
-        let (envelope, plaintext, preverified_request) =
-            if let Some(preverified) = execution.preverified {
-                if preverified.envelope.recipient.org_id != self.org_id {
-                    return Err(ErrorCode::EnvNetworkMismatch);
-                }
-                (
-                    preverified.envelope,
-                    preverified.plaintext,
-                    preverified.request,
-                )
-            } else {
-                let relayed = BlindRelay.route(execution.wire)?;
-                if relayed.destination_org_id != self.org_id {
-                    return Err(ErrorCode::EnvNetworkMismatch);
-                }
-                let verified =
-                    decode_envelope(&relayed.wire, execution.sender_verifying_key, execution.now)?;
-                owned_plaintext = open_envelope(&verified, execution.recipient_private_key)?;
-                owned_envelope = verified.into_inner();
-                (&owned_envelope, owned_plaintext.as_slice(), None)
+        let (envelope, request) = if let Some(preverified) = execution.preverified {
+            if preverified.envelope.recipient.org_id != self.org_id {
+                return Err(ErrorCode::EnvNetworkMismatch);
+            }
+            let request = match preverified.request {
+                Some(request) => request.clone(),
+                None => serde_json::from_slice(preverified.plaintext)
+                    .map_err(|_| ErrorCode::EnvPayloadInvalid)?,
             };
+            (preverified.envelope.clone(), request)
+        } else {
+            let relayed = BlindRelay.route(execution.wire)?;
+            if relayed.destination_org_id != self.org_id {
+                return Err(ErrorCode::EnvNetworkMismatch);
+            }
+            let verified =
+                decode_envelope(&relayed.wire, execution.sender_verifying_key, execution.now)?;
+            let owned_plaintext = open_envelope(&verified, execution.recipient_private_key)?;
+            let request: DecisionRequest = serde_json::from_slice(&owned_plaintext)
+                .map_err(|_| ErrorCode::EnvPayloadInvalid)?;
+            (verified.into_inner(), request)
+        };
         validate_envelope_domain(
-            envelope,
+            &envelope,
             &execution.grant.network_id,
             &execution.grant.constitution_hash,
         )?;
-        validate_hop_and_deadline(envelope, execution.now)?;
-        let parsed_request;
-        let request: &DecisionRequest = if let Some(request) = preverified_request {
-            request
-        } else {
-            parsed_request =
-                serde_json::from_slice(plaintext).map_err(|_| ErrorCode::EnvPayloadInvalid)?;
-            &parsed_request
-        };
+        validate_hop_and_deadline(&envelope, execution.now)?;
         verify_ownership_chain(
             execution.ownership.principal,
             execution.ownership.harness,
@@ -196,20 +192,20 @@ impl LightweightGateway {
         {
             return Err(ErrorCode::IdOwnershipChainInvalid);
         }
-        validate_attribution(envelope, request, &execution)?;
-        validate_parent(envelope, execution.grant, execution.parent)?;
+        validate_attribution(&envelope, &request, execution)?;
+        validate_parent(&envelope, execution.grant, execution.parent)?;
         let callback_allowed = execution
             .resource_policy
-            .allows(&causal_edge(envelope, request));
-        self.validate_loop(envelope, request, callback_allowed)?;
+            .allows(&causal_edge(&envelope, &request));
+        self.validate_loop(&envelope, &request, callback_allowed)?;
 
         let decision = evaluate_policy(
             PolicyEvaluation {
-                request,
+                request: &request,
                 digest_input: execution.digest_input,
                 grant: execution.grant,
                 approvals: &[],
-                expected_revocation_challenge: "",
+                expected_revocation_challenge: None,
                 resource_policy_hash: execution.resource_policy.policy_hash.clone(),
                 decided_at: execution.now.into(),
             },
@@ -218,29 +214,77 @@ impl LightweightGateway {
             execution.resource_signing_key,
             execution.resource_key_id,
         )?;
-        self.check_rate_limit(envelope, execution.grant, execution.now)?;
-        self.record_loop(envelope, request);
-        let result = read_handler(request.parameters.clone())?;
+        self.check_rate_limit(&envelope, execution.grant, execution.now)?;
+        Ok(PreparedLightweight {
+            envelope,
+            request,
+            decision,
+            callback_allowed,
+        })
+    }
 
-        let receipt = self.sign_receipt(envelope, request, &result, &execution)?;
+    pub fn commit_prepared<F>(
+        &mut self,
+        execution: &LightweightExecution<'_>,
+        prepared: PreparedLightweight,
+        read_handler: F,
+    ) -> Result<LightweightOutcome, ErrorCode>
+    where
+        F: FnOnce(Value) -> Result<Value, ErrorCode>,
+    {
+        self.validate_loop(
+            &prepared.envelope,
+            &prepared.request,
+            prepared.callback_allowed,
+        )?;
+        self.record_loop(&prepared.envelope, &prepared.request);
+        let result = read_handler(prepared.request.parameters.clone())?;
+
+        let receipt =
+            self.sign_receipt(&prepared.envelope, &prepared.request, &result, execution)?;
         let cap_event = self.sign_audit(
             "cap.grant_issued",
             sha256_jcs(execution.grant).map_err(|_| ErrorCode::AuditWriteFailed)?,
-            envelope,
-            &execution,
+            &prepared.envelope,
+            execution,
         )?;
         let policy_event = self.sign_audit(
             "policy.decision_recorded",
-            sha256_jcs(&decision).map_err(|_| ErrorCode::AuditWriteFailed)?,
-            envelope,
-            &execution,
+            sha256_jcs(&prepared.decision).map_err(|_| ErrorCode::AuditWriteFailed)?,
+            &prepared.envelope,
+            execution,
         )?;
         Ok(LightweightOutcome {
-            decision,
+            decision: prepared.decision,
             receipt,
             audit_events: vec![cap_event, policy_event],
             result,
         })
+    }
+
+    pub async fn execute<F, O>(
+        &mut self,
+        execution: LightweightExecution<'_>,
+        oracle: &O,
+        revocation: &mut PrecommitRevocationGuard,
+        challenge: &RevocationChallenge,
+        read_handler: F,
+    ) -> Result<LightweightOutcome, ErrorCode>
+    where
+        F: FnOnce(Value) -> Result<Value, ErrorCode>,
+        O: OnlineRevocationOracle,
+    {
+        let prepared = self.prepare_local(&execution)?;
+        revocation
+            .authorize(
+                execution.grant,
+                oracle,
+                challenge,
+                execution.now,
+                execution.keyring,
+            )
+            .await?;
+        self.commit_prepared(&execution, prepared, read_handler)
     }
 
     fn validate_loop(

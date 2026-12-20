@@ -64,12 +64,17 @@ cargo test -p a2a-adapter-postgres
 ## L0 in three minutes
 
 L0 is the local, OIDC-free, PostgreSQL-free mode: one host, one agent, A-class
-`resource.read` only. Keys are generated locally; private keys are written with
-`0600` permissions under `~/.a2a-link` (override with `--state-dir` or
-`A2A_STATE_DIR`).
+`resource.read` only. Keys are generated locally; private keys are encrypted at
+rest in `keys/keystore.json` (`0600`, scrypt + ChaCha20-Poly1305) under
+`~/.a2a-link` (override with `--state-dir` or `A2A_STATE_DIR`). Export
+`A2A_KEY_PASSPHRASE` before every state-loading command (or select another
+variable with `--passphrase-env <VAR>`; passphrases are never accepted as
+command-line values). Legacy plaintext `keys/*.key` files fail closed until
+`a2a-node --state-dir <path> keys migrate` encrypts and removes them.
 
 ```bash
 cargo build -p a2a-node
+export A2A_KEY_PASSPHRASE='choose-a-local-passphrase'
 
 # 1) Create an identity, keys, signed records and a discovery card.
 cargo run -p a2a-node -- init --org org-a --principal alice --harness harness-a
@@ -135,7 +140,11 @@ a2a-node relay --listen 127.0.0.1:9000 --pin-file /tmp/relay-pins.json
 # a2a-node relay --listen 127.0.0.1:9000 --org-keys org-b=<org_b_public_hex> --pin-file /tmp/relay-pins.json
 
 # 3) Connect Org B outbound to the relay (answers nonce registration challenge).
-a2a-node --state-dir /tmp/org-b serve --relay ws://127.0.0.1:9000 --allow-insecure-loopback
+#    serve requires an online revocation oracle (https://; plaintext http:// only
+#    for loopback IP literals with --allow-insecure-loopback, for local tests).
+a2a-node --state-dir /tmp/org-b serve --relay ws://127.0.0.1:9000 \
+  --revocation-oracle https://oracle.example/revocation/query \
+  --allow-insecure-loopback
 
 # 4) Call Org B from Org A with caller-signed grant + HPKE+AAD encryption and verify both audit logs.
 a2a-node --state-dir /tmp/org-a call \

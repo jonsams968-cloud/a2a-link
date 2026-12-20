@@ -44,7 +44,7 @@ sha2 = "0.10"
 sqlx = { version = "0.8", default-features = false, features = ["macros", "migrate", "postgres", "runtime-tokio-rustls"] }
 thiserror = "2"
 time = { version = "0.3", features = ["parsing", "formatting"] }
-tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "sync"] }
+tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "sync", "time"] }
 tokio-tungstenite = "0.28"
 unicode-normalization = "0.1"
 url = "2"

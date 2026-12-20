@@ -12,11 +12,20 @@ a2a-identity-policy.workspace = true
 a2a-crypto.workspace = true
 a2a-transport.workspace = true
 async-trait.workspace = true
+base64.workspace = true
+chacha20poly1305.workspace = true
 ed25519-dalek.workspace = true
+futures-util.workspace = true
+hmac = "0.12"
+rand08.workspace = true
+rustls = { version = "0.23", default-features = false, features = ["std", "ring", "tls12"] }
 serde.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
 time.workspace = true
 tokio.workspace = true
+url.workspace = true
+webpki-roots = "0.26"
 zeroize.workspace = true
 
 [dev-dependencies]

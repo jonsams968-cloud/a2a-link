@@ -3,6 +3,14 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Once;
+
+const TEST_PASSPHRASE: &str = "mcp-stdio-test-passphrase";
+static ENV_INIT: Once = Once::new();
+
+fn ensure_test_env() {
+    ENV_INIT.call_once(|| std::env::set_var("A2A_KEY_PASSPHRASE", TEST_PASSPHRASE));
+}
 
 static COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -21,6 +29,7 @@ fn state_dir_for(label: &str, org: &str, principal: &str, harness: &str) -> Path
         std::process::id()
     ));
     let _ = std::fs::remove_dir_all(&dir);
+    ensure_test_env();
     a2a_runtime::init(&dir, org, principal, harness, "2026-12-14T00:00:00Z").unwrap();
     dir
 }
@@ -35,7 +44,9 @@ fn exchange(dir: &Path, requests: &[Value]) -> Vec<Value> {
 }
 
 fn exchange_with_args(dir: &Path, extra_args: &[&str], requests: &[Value]) -> Vec<Value> {
+    ensure_test_env();
     let mut child = Command::new(bin())
+        .env("A2A_KEY_PASSPHRASE", TEST_PASSPHRASE)
         .arg("--state-dir")
         .arg(dir)
         .args(extra_args)

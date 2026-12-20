@@ -8,6 +8,8 @@ use crate::l0::{
     parse_action, principal_path, receipts_path, restrict_dir, sign_excluding, unique_suffix,
     validate_identifier, LoadedState,
 };
+use crate::recovery::{authorize_concurrent, PrecommitRevocationGuard};
+use crate::revocation::{HttpRevocationOracle, OracleClientConfig};
 use crate::{
     envelope_hash, L0CallSummary, L0CardFormat, L0Error, L0Result, LightweightExecution,
     LightweightGateway, OwnershipContext, SignedResourcePolicy, VerifiedRequest,
@@ -15,7 +17,7 @@ use crate::{
 use a2a_crypto::{operation_digest, sha256_jcs};
 use a2a_identity_policy::{
     public_key_bytes, validate_key_rotation, verify_record, verifying_key,
-    verifying_key_from_bytes, Keyring,
+    verifying_key_from_bytes, Keyring, RevocationChallenge,
 };
 use a2a_protocol::{
     A2aAgentCard, Action, AuditEvent, CapabilityCard, CapabilityGrant, DecisionRequest,
@@ -483,6 +485,23 @@ pub fn prepare_remote_call(
     params: &str,
     now: &str,
 ) -> L0Result<RemoteCallRequest> {
+    prepare_remote_call_with_epochs(
+        dir, peer_org, capability, operation, resource, params, now, 1, 1,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn prepare_remote_call_with_epochs(
+    dir: &Path,
+    peer_org: Option<&str>,
+    capability: &str,
+    operation: &str,
+    resource: &str,
+    params: &str,
+    now: &str,
+    caller_epoch: u64,
+    resource_epoch: u64,
+) -> L0Result<RemoteCallRequest> {
     let state = load_state(dir)?;
     let action = parse_action(operation)?;
     let (peer, card) = resolve_target_peer_and_card(dir, peer_org, capability)?;
@@ -604,11 +623,11 @@ pub fn prepare_remote_call(
         revocation_epochs: RevocationEpochPair {
             caller_org: RevocationEpoch {
                 org_id: state.config.org_id.clone(),
-                epoch: 1,
+                epoch: caller_epoch,
             },
             resource_org: RevocationEpoch {
                 org_id: peer.org_id.clone(),
-                epoch: 1,
+                epoch: resource_epoch,
             },
         },
         revocation_proofs: vec![],
@@ -798,6 +817,8 @@ pub struct NodeServer {
     org_id: String,
     state: LoadedState,
     gateway: Mutex<LightweightGateway>,
+    revocation: HttpRevocationOracle,
+    revocation_guard: Mutex<PrecommitRevocationGuard>,
     delivery_cache: Mutex<DeliveryCache>,
     peers: RwLock<BTreeMap<String, CachedPeer>>,
 }
@@ -834,8 +855,35 @@ impl WireError {
 }
 
 impl NodeServer {
+    /// Load a provider using the explicitly configured revocation oracle in
+    /// the environment. `serve` passes its CLI/URL configuration through this
+    /// path and fails closed when no oracle is configured.
     pub fn load(dir: &Path) -> L0Result<Self> {
+        let endpoint = std::env::var("A2A_REVOCATION_ORACLE_URL").map_err(|_| {
+            L0Error::State(
+                "online revocation oracle is required for serve; pass --revocation-oracle <https-url> or set A2A_REVOCATION_ORACLE_URL"
+                    .into(),
+            )
+        })?;
+        let allow_insecure_loopback = std::env::var("A2A_REVOCATION_ALLOW_INSECURE_LOOPBACK")
+            .map(|value| value == "1" || value.eq_ignore_ascii_case("true"))
+            .unwrap_or(false);
+        let config = OracleClientConfig {
+            allow_insecure_loopback,
+            ..OracleClientConfig::default()
+        };
+        Self::load_with_revocation(dir, &endpoint, config)
+    }
+
+    pub fn load_with_revocation(
+        dir: &Path,
+        endpoint: &str,
+        config: OracleClientConfig,
+    ) -> L0Result<Self> {
         let state = load_state(dir)?;
+        let revocation =
+            HttpRevocationOracle::with_config(endpoint, state.config.network_id.clone(), config)
+                .map_err(|error| L0Error::State(error.to_string()))?;
         let mut gateway = LightweightGateway::new(state.config.org_id.clone());
         if let Some((hash, sequence)) = audit_resume(dir)? {
             gateway.resume_audit_chain(Some(hash), sequence);
@@ -848,9 +896,15 @@ impl NodeServer {
             org_id: state.config.org_id.clone(),
             state,
             gateway: Mutex::new(gateway),
+            revocation,
+            revocation_guard: Mutex::new(PrecommitRevocationGuard::default()),
             delivery_cache: Mutex::new(delivery_cache),
             peers: RwLock::new(BTreeMap::new()),
         })
+    }
+
+    pub fn revocation_oracle(&self) -> &HttpRevocationOracle {
+        &self.revocation
     }
 
     pub fn org_id(&self) -> &str {
@@ -901,8 +955,8 @@ impl NodeServer {
     /// Process one incoming wire envelope, returning either an HPKE+AAD
     /// encrypted response envelope or a plain JSON error if the sender could
     /// not be authenticated.
-    pub fn handle_wire(&self, wire: &[u8], now: &str) -> Vec<u8> {
-        match self.try_handle_wire(wire, now) {
+    pub async fn handle_wire(&self, wire: &[u8], now: &str) -> Vec<u8> {
+        match self.try_handle_wire(wire, now).await {
             Ok(response_wire) => response_wire,
             Err(err) => {
                 if let Some(reply) = err.reply {
@@ -926,7 +980,7 @@ impl NodeServer {
         }
     }
 
-    fn try_handle_wire(&self, wire: &[u8], now: &str) -> Result<Vec<u8>, WireError> {
+    async fn try_handle_wire(&self, wire: &[u8], now: &str) -> Result<Vec<u8>, WireError> {
         // Parse once; route, signature verification, envelope opening and
         // delivery replay handling all reuse this parsed envelope.
         let request_envelope = parse_envelope(wire)
@@ -987,23 +1041,35 @@ impl NodeServer {
         };
 
         let guard = DeliveryInflightGuard::new(&self.delivery_cache, &ticket);
-        let executed = {
-            let mut gateway = self.gateway.lock().expect("gateway lock");
-            execute_remote_request(
-                &self.dir,
-                &mut gateway,
-                &self.state,
-                &peer,
-                peer_org_key,
-                peer_human_key,
-                &peer_instance_key,
-                &peer_encryption_public,
-                wire,
-                verified.envelope(),
-                &plaintext,
-                now,
-            )
+        let challenge = match RevocationChallenge::new(format!(
+            "serve-{:016x}{:016x}",
+            rand08::random::<u64>(),
+            rand08::random::<u64>()
+        )) {
+            Ok(challenge) => challenge,
+            Err(code) => {
+                guard.abort(ticket);
+                return Err(rejection(code));
+            }
         };
+        let executed = execute_remote_request(
+            &self.dir,
+            &self.gateway,
+            &self.state,
+            &peer,
+            peer_org_key,
+            peer_human_key,
+            &peer_instance_key,
+            &peer_encryption_public,
+            wire,
+            verified.envelope(),
+            &plaintext,
+            now,
+            &self.revocation,
+            &self.revocation_guard,
+            &challenge,
+        )
+        .await;
         match executed {
             Ok(result) => {
                 let persisted = guard.finish(ticket, &result);
@@ -1040,9 +1106,9 @@ impl NodeServer {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn execute_remote_request(
+async fn execute_remote_request(
     dir: &Path,
-    gateway: &mut LightweightGateway,
+    gateway: &Mutex<LightweightGateway>,
     state: &LoadedState,
     peer: &PeerBundle,
     peer_org_key: VerifyingKey,
@@ -1053,6 +1119,9 @@ fn execute_remote_request(
     verified_envelope: &Envelope,
     plaintext: &[u8],
     now: &str,
+    oracle: &HttpRevocationOracle,
+    revocation_guard: &Mutex<PrecommitRevocationGuard>,
+    challenge: &RevocationChallenge,
 ) -> Result<String, ErrorCode> {
     let payload: RemoteRequestPayload = match serde_json::from_slice(plaintext) {
         Ok(payload) => payload,
@@ -1147,9 +1216,9 @@ fn execute_remote_request(
         || capability_grant.single_use
         || capability_grant.parent_capability_id.is_some()
         || capability_grant.revocation_epochs.caller_org.org_id != peer.org_id
-        || capability_grant.revocation_epochs.caller_org.epoch != 1
+        || capability_grant.revocation_epochs.caller_org.epoch == 0
         || capability_grant.revocation_epochs.resource_org.org_id != state.config.org_id
-        || capability_grant.revocation_epochs.resource_org.epoch != 1
+        || capability_grant.revocation_epochs.resource_org.epoch == 0
     {
         return Err(ErrorCode::CapInvalidSignature);
     }
@@ -1172,32 +1241,49 @@ fn execute_remote_request(
     keyring.insert_org_key(&peer.org_id, &peer.org_key_id, peer_org_key);
     keyring.insert_human_key(&peer.principal_id, &peer.org_id, peer_human_key);
 
-    let outcome = gateway.execute(
-        LightweightExecution {
-            wire,
-            preverified: Some(VerifiedRequest {
-                envelope: verified_envelope,
-                plaintext,
-                request: Some(&request),
-            }),
-            sender_verifying_key: peer_instance_key,
-            recipient_private_key: state.encryption_private.as_slice(),
-            keyring: &keyring,
-            ownership: OwnershipContext {
-                principal: &peer.principal,
-                harness: &peer.harness,
-                lease: &peer.lease,
-            },
-            resource_signing_key: &state.org_key,
-            resource_key_id: &state.config.org_key_id,
-            actor: request.requester.clone(),
-            grant: &capability_grant,
-            digest_input: &digest_input,
-            parent: None,
-            resource_policy: &resource_policy,
-            now,
+    let execution = LightweightExecution {
+        wire,
+        preverified: Some(VerifiedRequest {
+            envelope: verified_envelope,
+            plaintext,
+            request: Some(&request),
+        }),
+        sender_verifying_key: peer_instance_key,
+        recipient_private_key: state.encryption_private.as_slice(),
+        keyring: &keyring,
+        ownership: OwnershipContext {
+            principal: &peer.principal,
+            harness: &peer.harness,
+            lease: &peer.lease,
         },
-        |parameters| {
+        resource_signing_key: &state.org_key,
+        resource_key_id: &state.config.org_key_id,
+        actor: request.requester.clone(),
+        grant: &capability_grant,
+        digest_input: &digest_input,
+        parent: None,
+        resource_policy: &resource_policy,
+        now,
+    };
+
+    // Release `gateway` and `revocation_guard` locks before awaiting remote
+    // HTTP(S) oracle network I/O so concurrent requests run in parallel.
+    let prepared = gateway
+        .lock()
+        .map_err(|_| ErrorCode::PolicyDenied)?
+        .prepare_local(&execution)?;
+    authorize_concurrent(
+        revocation_guard,
+        &capability_grant,
+        oracle,
+        challenge,
+        now,
+        &keyring,
+    )
+    .await?;
+    let outcome = {
+        let mut guard = gateway.lock().map_err(|_| ErrorCode::PolicyDenied)?;
+        let outcome = guard.commit_prepared(&execution, prepared, |parameters| {
             Ok(json!({
                 "status": "ok",
                 "capability": card.card_id,
@@ -1205,15 +1291,16 @@ fn execute_remote_request(
                 "resource": request.resource,
                 "parameters": parameters,
             }))
-        },
-    )?;
-
-    let receipt_bytes =
-        serde_json::to_vec(&outcome.receipt).map_err(|_| ErrorCode::AuditWriteFailed)?;
-    append_line(&receipts_path(dir), &receipt_bytes).map_err(|_| ErrorCode::AuditWriteFailed)?;
-    for event in &outcome.audit_events {
-        append_audit_event(dir, event).map_err(|_| ErrorCode::AuditWriteFailed)?;
-    }
+        })?;
+        let receipt_bytes =
+            serde_json::to_vec(&outcome.receipt).map_err(|_| ErrorCode::AuditWriteFailed)?;
+        append_line(&receipts_path(dir), &receipt_bytes)
+            .map_err(|_| ErrorCode::AuditWriteFailed)?;
+        for event in &outcome.audit_events {
+            append_audit_event(dir, event).map_err(|_| ErrorCode::AuditWriteFailed)?;
+        }
+        outcome
+    };
 
     let payload_bytes = serde_json::to_vec(&json!({
         "receipt": outcome.receipt,

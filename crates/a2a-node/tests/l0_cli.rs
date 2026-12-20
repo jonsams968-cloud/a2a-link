@@ -5,6 +5,7 @@ use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 static COUNTER: AtomicU64 = AtomicU64::new(0);
+const TEST_PASSPHRASE: &str = "l0-cli-test-passphrase";
 
 fn bin() -> &'static str {
     env!("CARGO_BIN_EXE_a2a-node")
@@ -26,6 +27,7 @@ fn state_dir(label: &str) -> PathBuf {
 
 fn run(dir: &Path, args: &[&str]) -> std::process::Output {
     Command::new(bin())
+        .env("A2A_KEY_PASSPHRASE", TEST_PASSPHRASE)
         .arg("--state-dir")
         .arg(dir)
         .args(args)
@@ -119,15 +121,95 @@ fn init_find_call_audit_roundtrip_writes_signed_receipt_and_chain() {
         .collect();
     assert_eq!(names, vec!["cap.grant_issued", "policy.decision_recorded"]);
 
+    for plaintext in ["org.key", "human.key", "instance.key", "encryption.key"] {
+        assert!(!dir.join("keys").join(plaintext).exists());
+    }
+    let keystore = fs::read_to_string(dir.join("keys/keystore.json")).unwrap();
+    assert!(keystore.contains("local-encrypted-scrypt-chacha20poly1305"));
+    assert!(!keystore.contains("PRIVATE KEY"));
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let mode = fs::metadata(dir.join("keys").join("org.key"))
+        let mode = fs::metadata(dir.join("keys/keystore.json"))
             .unwrap()
             .permissions()
             .mode();
-        assert_eq!(mode & 0o777, 0o600, "private key must be 0600");
+        assert_eq!(mode & 0o777, 0o600, "encrypted keystore must be 0600");
     }
+}
+
+#[test]
+fn missing_wrong_or_inline_passphrases_fail_closed() {
+    let dir = state_dir("passphrase");
+    let args = [
+        "init",
+        "--org",
+        "org-a",
+        "--principal",
+        "alice",
+        "--harness",
+        "harness-a",
+    ];
+    let missing = Command::new(bin())
+        .env_remove("A2A_KEY_PASSPHRASE")
+        .env_remove("A2A_KEY_PASSPHRASE_ENV")
+        .arg("--state-dir")
+        .arg(&dir)
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(!missing.status.success());
+    assert!(String::from_utf8_lossy(&missing.stderr).contains("passphrase not set"));
+
+    let inline = Command::new(bin())
+        .arg("--state-dir")
+        .arg(&dir)
+        .args(args)
+        .args(["--passphrase", "secret"])
+        .output()
+        .unwrap();
+    assert!(!inline.status.success());
+    assert!(String::from_utf8_lossy(&inline.stderr).contains("--passphrase is not accepted"));
+
+    let custom = Command::new(bin())
+        .env_remove("A2A_KEY_PASSPHRASE")
+        .env("CUSTOM_A2A_PASSPHRASE", "custom-secret")
+        .arg("--state-dir")
+        .arg(&dir)
+        .args(args)
+        .args(["--passphrase-env", "CUSTOM_A2A_PASSPHRASE"])
+        .output()
+        .unwrap();
+    assert!(
+        custom.status.success(),
+        "{}",
+        String::from_utf8_lossy(&custom.stderr)
+    );
+
+    let wrong = Command::new(bin())
+        .env("A2A_KEY_PASSPHRASE", "wrong-secret")
+        .arg("--state-dir")
+        .arg(&dir)
+        .args(["find", "--format", "json"])
+        .output()
+        .unwrap();
+    assert!(!wrong.status.success());
+    assert!(String::from_utf8_lossy(&wrong.stderr).contains("authentication failed"));
+
+    let right = Command::new(bin())
+        .env_remove("A2A_KEY_PASSPHRASE")
+        .env("CUSTOM_A2A_PASSPHRASE", "custom-secret")
+        .arg("--state-dir")
+        .arg(&dir)
+        .args(["find", "--format", "json"])
+        .args(["--passphrase-env", "CUSTOM_A2A_PASSPHRASE"])
+        .output()
+        .unwrap();
+    assert!(
+        right.status.success(),
+        "{}",
+        String::from_utf8_lossy(&right.stderr)
+    );
 }
 
 #[test]
@@ -191,4 +273,213 @@ fn audit_verify_detects_tampered_event() {
     let output = run(&dir, &["audit", "--verify"]);
     assert!(!output.status.success());
     assert!(!String::from_utf8_lossy(&output.stderr).is_empty());
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+#[test]
+fn legacy_plaintext_keys_fail_closed_and_migrate_losslessly() {
+    let dir = state_dir("legacy-migrate");
+    let summary = init(&dir);
+    let capability = summary["capability_id"].as_str().unwrap();
+    std::env::set_var("A2A_KEY_PASSPHRASE", TEST_PASSPHRASE);
+    let keys = a2a_runtime::load_stored_keys(&dir).unwrap();
+    let keys_dir = dir.join("keys");
+    fs::write(keys_dir.join("org.key"), hex(&keys.org_key().to_bytes())).unwrap();
+    fs::write(
+        keys_dir.join("human.key"),
+        hex(&keys.human_key().to_bytes()),
+    )
+    .unwrap();
+    fs::write(
+        keys_dir.join("instance.key"),
+        hex(&keys.instance_key().to_bytes()),
+    )
+    .unwrap();
+    fs::write(
+        keys_dir.join("encryption.key"),
+        hex(keys.encryption_private().as_slice()),
+    )
+    .unwrap();
+    fs::remove_file(keys_dir.join("keystore.json")).unwrap();
+
+    let blocked = run(&dir, &["find", "--format", "json"]);
+    assert!(!blocked.status.success());
+    let stderr = String::from_utf8_lossy(&blocked.stderr);
+    assert!(
+        stderr.contains("legacy plaintext private keys detected"),
+        "{stderr}"
+    );
+    assert!(stderr.contains("keys migrate"), "{stderr}");
+
+    let migrated = run_ok(&dir, &["keys", "migrate"]);
+    assert_eq!(
+        migrated["backend"],
+        "local-encrypted-scrypt-chacha20poly1305"
+    );
+    assert_eq!(migrated["legacy_files_removed"], true);
+    for plaintext in ["org.key", "human.key", "instance.key", "encryption.key"] {
+        assert!(!keys_dir.join(plaintext).exists());
+    }
+    assert!(keys_dir.join("keystore.json").exists());
+
+    let found = run_ok(&dir, &["find", "--format", "json"]);
+    assert_eq!(found.as_array().unwrap().len(), 1);
+    let call = run_ok(
+        &dir,
+        &[
+            "call",
+            "--capability",
+            capability,
+            "--operation",
+            "resource.read",
+            "--resource",
+            "a2a://org-a.local",
+        ],
+    );
+    assert_eq!(call["receipt"]["task_state"], "succeeded");
+
+    let incomplete = state_dir("legacy-incomplete");
+    let _ = init(&incomplete);
+    let incomplete_keys = a2a_runtime::load_stored_keys(&incomplete).unwrap();
+    fs::write(
+        incomplete.join("keys/org.key"),
+        hex(&incomplete_keys.org_key().to_bytes()),
+    )
+    .unwrap();
+    fs::remove_file(incomplete.join("keys/keystore.json")).unwrap();
+    let output = run(&incomplete, &["keys", "migrate"]);
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("incomplete"));
+    assert!(incomplete.join("keys/org.key").exists());
+    assert!(!incomplete.join("keys/keystore.json").exists());
+}
+
+#[test]
+fn partial_migration_crash_recovery_and_inconsistent_residual_rejected() {
+    let dir = state_dir("partial-migrate");
+    let summary = init(&dir);
+    let capability = summary["capability_id"].as_str().unwrap();
+    std::env::set_var("A2A_KEY_PASSPHRASE", TEST_PASSPHRASE);
+    let keys = a2a_runtime::load_stored_keys(&dir).unwrap();
+    let keys_dir = dir.join("keys");
+
+    // Simulate crash after writing keystore.json and deleting org/instance, leaving human.key + encryption.key.
+    fs::write(
+        keys_dir.join("human.key"),
+        hex(&keys.human_key().to_bytes()),
+    )
+    .unwrap();
+    fs::write(
+        keys_dir.join("encryption.key"),
+        hex(keys.encryption_private().as_slice()),
+    )
+    .unwrap();
+
+    // Any residual keys/*.key must fail closed even when keystore.json exists.
+    let blocked = run(&dir, &["find", "--format", "json"]);
+    assert!(!blocked.status.success());
+    assert!(
+        String::from_utf8_lossy(&blocked.stderr).contains("legacy plaintext private keys detected")
+    );
+
+    // Re-running `keys migrate` recovers idempotently after verifying match with keystore.json.
+    let recovered = run_ok(&dir, &["keys", "migrate"]);
+    assert_eq!(recovered["legacy_files_removed"], true);
+    assert!(!keys_dir.join("human.key").exists());
+    assert!(!keys_dir.join("encryption.key").exists());
+    let call = run_ok(
+        &dir,
+        &[
+            "call",
+            "--capability",
+            capability,
+            "--operation",
+            "resource.read",
+            "--resource",
+            "a2a://org-a.local",
+        ],
+    );
+    assert_eq!(call["receipt"]["task_state"], "succeeded");
+
+    // Inconsistent residual plaintext key must fail closed and refuse removal.
+    fs::write(keys_dir.join("human.key"), hex(&[0x55u8; 32])).unwrap();
+    let rejected = run(&dir, &["keys", "migrate"]);
+    assert!(!rejected.status.success());
+    assert!(String::from_utf8_lossy(&rejected.stderr).contains("does not match encrypted keystore"));
+    assert!(keys_dir.join("human.key").exists());
+    assert!(keys_dir.join("keystore.json").exists());
+}
+
+#[test]
+fn keystore_passphrase_rotation_reencrypts_and_invalidates_old_passphrase() {
+    let dir = state_dir("keys-rotate");
+    let summary = init(&dir);
+    let capability = summary["capability_id"].as_str().unwrap();
+    let keystore_file = dir.join("keys/keystore.json");
+    let before: Value = serde_json::from_str(&fs::read_to_string(&keystore_file).unwrap()).unwrap();
+
+    let rotated_env = "ROTATED_TEST_KEY_PASSPHRASE";
+    let rotated_secret = "rotated-passphrase-2026";
+    let rotate_output = Command::new(bin())
+        .env("A2A_KEY_PASSPHRASE", TEST_PASSPHRASE)
+        .env(rotated_env, rotated_secret)
+        .arg("--state-dir")
+        .arg(&dir)
+        .args(["keys", "rotate", "--new-passphrase-env", rotated_env])
+        .output()
+        .expect("run keys rotate");
+    assert!(
+        rotate_output.status.success(),
+        "keys rotate failed: {}",
+        String::from_utf8_lossy(&rotate_output.stderr)
+    );
+    let rotate_json: Value = serde_json::from_slice(&rotate_output.stdout).unwrap();
+    assert_eq!(rotate_json["verified"], true);
+
+    let after_raw = fs::read_to_string(&keystore_file).unwrap();
+    let after: Value = serde_json::from_str(&after_raw).unwrap();
+    assert_ne!(before["salt"], after["salt"]);
+    assert_ne!(before["nonce"], after["nonce"]);
+    assert_ne!(before["ciphertext"], after["ciphertext"]);
+    assert!(!after_raw.contains("PRIVATE KEY"));
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = fs::metadata(&keystore_file).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+    }
+
+    // Old passphrase must fail closed after rotation.
+    let old_rejected = run(&dir, &["find", "--format", "json"]);
+    assert!(!old_rejected.status.success());
+
+    // New passphrase succeeds end-to-end.
+    let call_output = Command::new(bin())
+        .env_remove("A2A_KEY_PASSPHRASE")
+        .env(rotated_env, rotated_secret)
+        .arg("--state-dir")
+        .arg(&dir)
+        .args([
+            "call",
+            "--passphrase-env",
+            rotated_env,
+            "--capability",
+            capability,
+            "--operation",
+            "resource.read",
+            "--resource",
+            "a2a://org-a.local",
+        ])
+        .output()
+        .expect("call with rotated passphrase");
+    assert!(
+        call_output.status.success(),
+        "call with new passphrase failed: {}",
+        String::from_utf8_lossy(&call_output.stderr)
+    );
+    let call_json: Value = serde_json::from_slice(&call_output.stdout).unwrap();
+    assert_eq!(call_json["receipt"]["task_state"], "succeeded");
 }

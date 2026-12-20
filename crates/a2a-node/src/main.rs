@@ -5,7 +5,8 @@ mod selfcheck;
 use a2a_protocol::SPEC_PACKAGE_VERSION;
 use a2a_runtime::{
     audit, call, complete_remote_call, default_state_dir, export_peer, find_with_peers,
-    import_peer, init, prepare_remote_call, L0CardFormat, L0Error, NodeServer, PeerBundle,
+    import_peer, init, migrate_legacy_keys, prepare_remote_call, rotate_keystore_passphrase,
+    L0CardFormat, L0Error, NodeServer, OracleClientConfig, PeerBundle, PASSPHRASE_ENV_SELECTOR,
 };
 use a2a_transport::{
     bind_blind_relay_with_pins, send_envelope_with_config, serve_outbound_relay,
@@ -33,14 +34,21 @@ USAGE:
   a2a-node [--state-dir <path>] find [--format json|a2a-agent-card] [--peers]
   a2a-node [--state-dir <path>] call --capability <id> --operation <op> --resource <uri> [--params <json>] [--relay <url>] [--peer <org>] [--allow-insecure-loopback]
   a2a-node [--state-dir <path>] audit [--verify]
+  a2a-node [--state-dir <path>] keys migrate
+  a2a-node [--state-dir <path>] keys rotate --new-passphrase-env <VAR>
   a2a-node [--state-dir <path>] peer export [--out <path>]
   a2a-node [--state-dir <path>] peer import --file <path>
   a2a-node relay [--listen <addr>] [--org-keys org=hex,...] [--pin-file <path>]
-  a2a-node [--state-dir <path>] serve --relay <url> [--allow-insecure-loopback] [--once]
+  a2a-node [--state-dir <path>] serve --relay <url> --revocation-oracle <url> [--allow-insecure-loopback] [--once]
 
-Default state directory: $A2A_STATE_DIR or ~/.a2a-link (private keys are 0600).
+All state-loading commands read the private-key passphrase from $A2A_KEY_PASSPHRASE by default.
+Use --passphrase-env <VAR> to select another environment variable; never pass a passphrase on the command line.
+Private keys are encrypted at rest in keys/keystore.json (0600, scrypt + ChaCha20-Poly1305).
+Legacy plaintext keys fail closed with migration guidance; migrate with `keys migrate`.
+Default state directory: $A2A_STATE_DIR or ~/.a2a-link.
 Relay transport requires wss:// unless --allow-insecure-loopback is passed for ws://127.0.0.1 / [::1] IP literals.
-L0 only executes A-class resource.read; B/C operations must use the L1 path.
+Serve requires an https:// revocation oracle (plaintext http:// only for loopback IP literals with --allow-insecure-loopback).
+L0 only executes A-class resource.read; B/C must use the L1 dual-human approval path.
 ";
 
 fn main() -> ExitCode {
@@ -105,7 +113,7 @@ fn run() -> Result<(), (u8, String)> {
                 print!("{HELP}");
                 return Ok(());
             }
-            "init" | "find" | "call" | "audit" | "peer" | "relay" | "serve" => break,
+            "init" | "find" | "call" | "audit" | "keys" | "peer" | "relay" | "serve" => break,
             other => {
                 return Err((
                     2,
@@ -119,8 +127,25 @@ fn run() -> Result<(), (u8, String)> {
     }
     let subcommand = args[index].as_str();
     let (options, positionals) = parse_options(&args[index + 1..])?;
-    if subcommand != "peer" && !positionals.is_empty() {
+    if !matches!(subcommand, "peer" | "keys") && !positionals.is_empty() {
         return Err((2, format!("unexpected argument `{}`", positionals[0])));
+    }
+    if options.contains_key("passphrase") {
+        return Err((
+            2,
+            "--passphrase is not accepted; export the passphrase and use --passphrase-env <VAR>"
+                .into(),
+        ));
+    }
+    if let Some(var) = options.get("passphrase-env") {
+        if var.is_empty()
+            || !var
+                .chars()
+                .all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
+        {
+            return Err((2, format!("invalid --passphrase-env `{var}`")));
+        }
+        std::env::set_var(PASSPHRASE_ENV_SELECTOR, var);
     }
     let now = OffsetDateTime::now_utc()
         .format(&Rfc3339)
@@ -237,6 +262,40 @@ fn run() -> Result<(), (u8, String)> {
                 .map_err(|error| (1, error.to_string()))?
             );
         }
+        "keys" => {
+            if positionals.len() != 1 {
+                return Err((
+                    2,
+                    "usage: a2a-node --state-dir <path> keys <migrate|rotate --new-passphrase-env <VAR>> --passphrase-env <VAR>".into(),
+                ));
+            }
+            match positionals[0].as_str() {
+                "migrate" => {
+                    let summary = migrate_legacy_keys(&state_dir).map_err(to_exit)?;
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&summary)
+                            .map_err(|error| (1, error.to_string()))?
+                    );
+                }
+                "rotate" => {
+                    let new_env = required(&options, "new-passphrase-env")?;
+                    let summary =
+                        rotate_keystore_passphrase(&state_dir, new_env).map_err(to_exit)?;
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&summary)
+                            .map_err(|error| (1, error.to_string()))?
+                    );
+                }
+                _ => {
+                    return Err((
+                        2,
+                        "usage: a2a-node --state-dir <path> keys <migrate|rotate --new-passphrase-env <VAR>> --passphrase-env <VAR>".into(),
+                    ));
+                }
+            }
+        }
         "peer" => {
             if positionals.len() != 1 {
                 return Err((2, "usage: peer <export|import> ...".into()));
@@ -346,12 +405,33 @@ fn run() -> Result<(), (u8, String)> {
         }
         "serve" => {
             let relay_url = required(&options, "relay")?.to_string();
+            let allow_insecure_loopback = options.contains_key("allow-insecure-loopback");
             let config = ClientConfig {
-                allow_insecure_loopback: options.contains_key("allow-insecure-loopback"),
+                allow_insecure_loopback,
             };
             validate_gateway_url(&relay_url, config).map_err(|error| (2, error.to_string()))?;
             let max_requests = options.contains_key("once").then_some(1);
-            let server = NodeServer::load(&state_dir).map_err(to_exit)?;
+            let oracle_endpoint = options
+                .get("revocation-oracle")
+                .cloned()
+                .or_else(|| std::env::var("A2A_REVOCATION_ORACLE_URL").ok())
+                .filter(|value| !value.trim().is_empty())
+                .ok_or_else(|| {
+                    (
+                        2,
+                        "serve requires --revocation-oracle <https-url> or A2A_REVOCATION_ORACLE_URL (fail closed)"
+                            .to_string(),
+                    )
+                })?;
+            let oracle_config = OracleClientConfig {
+                allow_insecure_loopback,
+                timeout: millis_option(&options, "revocation-timeout-ms", 2000)?,
+                cache_ttl: millis_option(&options, "revocation-cache-ttl-ms", 5000)?,
+                ..OracleClientConfig::default()
+            };
+            let server =
+                NodeServer::load_with_revocation(&state_dir, &oracle_endpoint, oracle_config)
+                    .map_err(to_exit)?;
             let org_id = server.org_id().to_string();
             let relay_key_id = server.relay_key_id().to_string();
             let relay_signing_key = server.relay_signing_key();
@@ -386,7 +466,7 @@ fn run() -> Result<(), (u8, String)> {
                             let req_now = OffsetDateTime::now_utc()
                                 .format(&Rfc3339)
                                 .unwrap_or_else(|_| "1970-01-01T00:00:00Z".into());
-                            shared.handle_wire(&wire, &req_now)
+                            shared.handle_wire(&wire, &req_now).await
                         }
                     },
                 )
@@ -397,6 +477,27 @@ fn run() -> Result<(), (u8, String)> {
         _ => unreachable!(),
     }
     Ok(())
+}
+
+fn millis_option(
+    options: &BTreeMap<String, String>,
+    key: &str,
+    default_ms: u64,
+) -> Result<std::time::Duration, (u8, String)> {
+    match options.get(key) {
+        None => Ok(std::time::Duration::from_millis(default_ms)),
+        Some(raw) => raw
+            .parse::<u64>()
+            .ok()
+            .filter(|value| *value > 0)
+            .map(std::time::Duration::from_millis)
+            .ok_or_else(|| {
+                (
+                    2,
+                    format!("--{key} must be a positive integer milliseconds"),
+                )
+            }),
+    }
 }
 
 fn required<'a>(options: &'a BTreeMap<String, String>, key: &str) -> Result<&'a str, (u8, String)> {

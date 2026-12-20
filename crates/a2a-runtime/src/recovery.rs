@@ -1,6 +1,8 @@
 use a2a_adapter::{effect_after_commit_failure, DangerousAdapter, EffectQuery};
 use a2a_crypto::{sha256_jcs, sign_jcs};
-use a2a_identity_policy::{signature_value, verify_record, verify_revocation_proof, Keyring};
+use a2a_identity_policy::{
+    signature_value, verify_record, verify_revocation_proof, Keyring, RevocationChallenge,
+};
 use a2a_protocol::{
     BoundedPreAuthorization, CapabilityGrant, CounterSignature, DispatchState, EffectSnapshot,
     EffectState, ErrorCode, ReconciliationState, RevocationProof, RevocationSubjectType,
@@ -8,7 +10,10 @@ use a2a_protocol::{
 };
 use async_trait::async_trait;
 use ed25519_dalek::{SigningKey, VerifyingKey};
-use std::collections::BTreeSet;
+use futures_util::future::join_all;
+use std::collections::{BTreeSet, VecDeque};
+use std::sync::Mutex;
+use std::time::Duration;
 use time::{format_description::well_known::Rfc3339, OffsetDateTime};
 
 #[async_trait]
@@ -20,127 +25,351 @@ pub trait OnlineRevocationOracle: Send + Sync {
         subject_type: RevocationSubjectType,
         challenge: &str,
     ) -> Result<RevocationProof, ErrorCode>;
+
+    /// Record that a queried revocation proof passed cryptographic verification.
+    fn record_verified_proof(&self, _proof: &RevocationProof) {}
+
+    /// Record that a queried revocation proof failed cryptographic verification.
+    fn record_verification_failure(
+        &self,
+        _issuer_org_id: &str,
+        _subject_id: &str,
+        _subject_type: RevocationSubjectType,
+        _challenge: &str,
+    ) {
+    }
 }
 
-#[derive(Debug, Default)]
+pub const DEFAULT_REVOCATION_QUERY_TIMEOUT: Duration = Duration::from_secs(5);
+const MAX_CONSUMED_CHALLENGES: usize = 10_000;
+
+#[derive(Debug)]
 pub struct PrecommitRevocationGuard {
     consumed_challenges: BTreeSet<String>,
+    consumed_order: VecDeque<String>,
+    inflight_challenges: BTreeSet<String>,
+    query_timeout: Duration,
+}
+
+impl Default for PrecommitRevocationGuard {
+    fn default() -> Self {
+        Self {
+            consumed_challenges: BTreeSet::new(),
+            consumed_order: VecDeque::new(),
+            inflight_challenges: BTreeSet::new(),
+            query_timeout: DEFAULT_REVOCATION_QUERY_TIMEOUT,
+        }
+    }
+}
+
+pub(crate) struct RevocationChallengeReservation<'a> {
+    guard: &'a Mutex<PrecommitRevocationGuard>,
+    challenge: String,
+    active: bool,
+}
+
+impl<'a> RevocationChallengeReservation<'a> {
+    pub(crate) fn complete(mut self, commit: bool) {
+        self.active = false;
+        if let Ok(mut guard) = self.guard.lock() {
+            guard.complete_challenge(&self.challenge, commit);
+        }
+    }
+}
+
+impl Drop for RevocationChallengeReservation<'_> {
+    fn drop(&mut self) {
+        if self.active {
+            if let Ok(mut guard) = self.guard.lock() {
+                guard.complete_challenge(&self.challenge, false);
+            }
+        }
+    }
 }
 
 impl PrecommitRevocationGuard {
+    pub fn with_query_timeout(mut self, timeout: Duration) -> Self {
+        self.query_timeout = timeout;
+        self
+    }
+
+    pub fn consumed_len(&self) -> usize {
+        self.consumed_challenges.len()
+    }
+
+    fn insert_consumed_challenge(&mut self, challenge: String) {
+        if self.consumed_challenges.insert(challenge.clone()) {
+            self.consumed_order.push_back(challenge);
+            while self.consumed_order.len() > MAX_CONSUMED_CHALLENGES {
+                if let Some(oldest) = self.consumed_order.pop_front() {
+                    self.consumed_challenges.remove(&oldest);
+                }
+            }
+        }
+    }
+
+    pub(crate) fn reserve_challenge(&mut self, challenge: &str) -> Result<Duration, ErrorCode> {
+        if challenge.is_empty()
+            || challenge.trim().is_empty()
+            || self.consumed_challenges.contains(challenge)
+            || self.inflight_challenges.contains(challenge)
+        {
+            return Err(ErrorCode::IdRevocationStateStale);
+        }
+        self.inflight_challenges.insert(challenge.to_string());
+        Ok(self.query_timeout)
+    }
+
+    pub(crate) fn complete_challenge(&mut self, challenge: &str, commit: bool) {
+        self.inflight_challenges.remove(challenge);
+        if commit {
+            self.insert_consumed_challenge(challenge.to_string());
+        }
+    }
+
     pub async fn authorize<O: OnlineRevocationOracle>(
         &mut self,
         grant: &CapabilityGrant,
         oracle: &O,
-        expected_challenge: &str,
+        expected_challenge: &RevocationChallenge,
         now: &str,
         keyring: &Keyring,
     ) -> Result<(), ErrorCode> {
-        if expected_challenge.is_empty() || self.consumed_challenges.contains(expected_challenge) {
-            return Err(ErrorCode::IdRevocationStateStale);
-        }
-        let expectations = [
-            (
-                grant.revocation_epochs.caller_org.org_id.as_str(),
-                grant.subject.principal_id.as_str(),
-                RevocationSubjectType::Principal,
-                grant.revocation_epochs.caller_org.epoch,
-                ErrorCode::IdSubjectRevoked,
-            ),
-            (
-                grant.revocation_epochs.resource_org.org_id.as_str(),
-                grant.revocation_epochs.resource_org.org_id.as_str(),
-                RevocationSubjectType::Organization,
-                grant.revocation_epochs.resource_org.epoch,
-                ErrorCode::IdSubjectRevoked,
-            ),
-            (
-                grant.revocation_epochs.resource_org.org_id.as_str(),
-                grant.capability_id.as_str(),
-                RevocationSubjectType::Capability,
-                grant.revocation_epochs.resource_org.epoch,
-                ErrorCode::CapRevoked,
-            ),
-        ];
-        for (org, subject, subject_type, epoch, revoked_code) in expectations {
-            let proof = oracle
-                .query_revocation_proof(org, subject, subject_type, expected_challenge)
-                .await?;
-            verify_revocation_proof(
-                &proof,
-                &grant.network_id,
-                now,
-                expected_challenge,
-                subject,
-                subject_type,
-                keyring,
-            )?;
-            if proof.issuer_org_id != org
-                || proof.revocation_epoch != epoch
-                || proof.status != SubjectStatus::Active
-            {
-                return Err(if proof.status == SubjectStatus::Active {
-                    ErrorCode::CapRevocationEpochStale
-                } else {
-                    revoked_code
-                });
-            }
-        }
-        self.consumed_challenges.insert(expected_challenge.into());
-        Ok(())
+        self.authorize_inner(grant, None, oracle, expected_challenge, now, keyring)
+            .await
     }
 
     /// Pre-commit revocation gate for a bounded pre-authorization task.
     ///
-    /// It first runs the exact same dual-org + capability queries as
-    /// [`Self::authorize`], then resolves the mandate itself as a capability
-    /// subject scoped to the resource org. A revoked or epoch-stale mandate
-    /// fails closed before any policy allowance can be produced.
+    /// Runs the dual-org + capability + mandate queries concurrently in a
+    /// single `join_all` batch and only consumes `expected_challenge` once all
+    /// four proofs verify cleanly.
     pub async fn authorize_preauthorized<O: OnlineRevocationOracle>(
         &mut self,
         grant: &CapabilityGrant,
         mandate: &BoundedPreAuthorization,
         oracle: &O,
-        expected_challenge: &str,
+        expected_challenge: &RevocationChallenge,
         now: &str,
         keyring: &Keyring,
     ) -> Result<(), ErrorCode> {
-        self.authorize(grant, oracle, expected_challenge, now, keyring)
-            .await?;
+        self.authorize_inner(
+            grant,
+            Some(mandate),
+            oracle,
+            expected_challenge,
+            now,
+            keyring,
+        )
+        .await
+    }
+
+    async fn authorize_inner<O: OnlineRevocationOracle>(
+        &mut self,
+        grant: &CapabilityGrant,
+        mandate: Option<&BoundedPreAuthorization>,
+        oracle: &O,
+        expected_challenge: &RevocationChallenge,
+        now: &str,
+        keyring: &Keyring,
+    ) -> Result<(), ErrorCode> {
+        let challenge = expected_challenge.as_str();
+        let query_timeout = self.reserve_challenge(challenge)?;
+        let result = run_revocation_checks(
+            grant,
+            mandate,
+            oracle,
+            expected_challenge,
+            query_timeout,
+            now,
+            keyring,
+        )
+        .await;
+        self.complete_challenge(challenge, result.is_ok());
+        result
+    }
+}
+
+pub(crate) async fn authorize_concurrent<O: OnlineRevocationOracle>(
+    guard: &Mutex<PrecommitRevocationGuard>,
+    grant: &CapabilityGrant,
+    oracle: &O,
+    expected_challenge: &RevocationChallenge,
+    now: &str,
+    keyring: &Keyring,
+) -> Result<(), ErrorCode> {
+    let challenge = expected_challenge.as_str();
+    let query_timeout = guard
+        .lock()
+        .map_err(|_| ErrorCode::IdRevocationStateStale)?
+        .reserve_challenge(challenge)?;
+    let reservation = RevocationChallengeReservation {
+        guard,
+        challenge: challenge.to_string(),
+        active: true,
+    };
+    let result = run_revocation_checks(
+        grant,
+        None,
+        oracle,
+        expected_challenge,
+        query_timeout,
+        now,
+        keyring,
+    )
+    .await;
+    reservation.complete(result.is_ok());
+    result
+}
+
+async fn run_revocation_checks<O: OnlineRevocationOracle>(
+    grant: &CapabilityGrant,
+    mandate: Option<&BoundedPreAuthorization>,
+    oracle: &O,
+    expected_challenge: &RevocationChallenge,
+    query_timeout: Duration,
+    now: &str,
+    keyring: &Keyring,
+) -> Result<(), ErrorCode> {
+    if let Some(mandate) = mandate {
         if mandate.network_id != grant.network_id
             || mandate.revocation_epochs != grant.revocation_epochs
         {
             return Err(ErrorCode::IdRevocationStateStale);
         }
-        let mandate_challenge = format!("{expected_challenge}:preauth");
-        let proof = oracle
-            .query_revocation_proof(
-                &mandate.resource_org_id,
-                &mandate.preauth_id,
-                RevocationSubjectType::Capability,
-                &mandate_challenge,
-            )
-            .await?;
-        verify_revocation_proof(
-            &proof,
-            &mandate.network_id,
-            now,
-            &mandate_challenge,
-            &mandate.preauth_id,
+    }
+    let challenge = expected_challenge.as_str();
+    let mut expectations = vec![
+        (
+            grant.revocation_epochs.caller_org.org_id.as_str(),
+            grant.subject.principal_id.as_str(),
+            RevocationSubjectType::Principal,
+            grant.revocation_epochs.caller_org.epoch,
+            ErrorCode::IdSubjectRevoked,
+            challenge.to_string(),
+        ),
+        (
+            grant.revocation_epochs.resource_org.org_id.as_str(),
+            grant.revocation_epochs.resource_org.org_id.as_str(),
+            RevocationSubjectType::Organization,
+            grant.revocation_epochs.resource_org.epoch,
+            ErrorCode::IdSubjectRevoked,
+            challenge.to_string(),
+        ),
+        (
+            grant.revocation_epochs.resource_org.org_id.as_str(),
+            grant.capability_id.as_str(),
             RevocationSubjectType::Capability,
+            grant.revocation_epochs.resource_org.epoch,
+            ErrorCode::CapRevoked,
+            challenge.to_string(),
+        ),
+    ];
+    if let Some(mandate) = mandate {
+        let mandate_challenge = expected_challenge.derive_child("preauth")?;
+        expectations.push((
+            mandate.resource_org_id.as_str(),
+            mandate.preauth_id.as_str(),
+            RevocationSubjectType::Capability,
+            mandate.revocation_epochs.resource_org.epoch,
+            ErrorCode::CapRevoked,
+            mandate_challenge.as_str().to_string(),
+        ));
+    }
+
+    let queries = expectations.iter().map(
+        |(org, subject, subject_type, _, _, sub_challenge)| async move {
+            tokio::time::timeout(
+                query_timeout,
+                oracle.query_revocation_proof(org, subject, *subject_type, sub_challenge),
+            )
+            .await
+            .map_err(|_| ErrorCode::IdRevocationStateStale)?
+        },
+    );
+    let results = join_all(queries).await;
+
+    let mut verified_proofs = Vec::new();
+    let mut failed_verifications: Vec<(&str, &str, RevocationSubjectType, &str)> = Vec::new();
+    let mut first_error: Option<ErrorCode> = None;
+
+    for ((org, subject, subject_type, epoch, revoked_code, sub_challenge), result) in
+        expectations.iter().zip(results)
+    {
+        let proof = match result {
+            Ok(proof) => proof,
+            Err(error) => {
+                first_error.get_or_insert(error);
+                continue;
+            }
+        };
+        if let Err(error) = verify_revocation_proof(
+            &proof,
+            &grant.network_id,
+            now,
+            sub_challenge,
+            subject,
+            *subject_type,
             keyring,
-        )?;
-        if proof.issuer_org_id != mandate.resource_org_id
-            || proof.revocation_epoch != mandate.revocation_epochs.resource_org.epoch
-            || proof.status != SubjectStatus::Active
-        {
-            return Err(if proof.status == SubjectStatus::Active {
+        ) {
+            failed_verifications.push((*org, *subject, *subject_type, sub_challenge.as_str()));
+            first_error.get_or_insert(error);
+            continue;
+        }
+        if proof.issuer_org_id != *org {
+            failed_verifications.push((*org, *subject, *subject_type, sub_challenge.as_str()));
+            first_error.get_or_insert(ErrorCode::IdRevocationStateStale);
+            continue;
+        }
+        verified_proofs.push(proof.clone());
+        if proof.revocation_epoch != *epoch || proof.status != SubjectStatus::Active {
+            let error = if proof.status == SubjectStatus::Active {
                 ErrorCode::CapRevocationEpochStale
             } else {
-                ErrorCode::CapRevoked
-            });
+                *revoked_code
+            };
+            first_error.get_or_insert(error);
         }
-        Ok(())
+    }
+
+    // Record valid proofs first, then record any failures so a valid sibling in
+    // the same batch does not clear the oracle circuit-breaker failure count.
+    for proof in &verified_proofs {
+        oracle.record_verified_proof(proof);
+    }
+    for (org, subject, subject_type, sub_challenge) in failed_verifications {
+        oracle.record_verification_failure(org, subject, subject_type, sub_challenge);
+    }
+
+    match first_error {
+        Some(error) => Err(error),
+        None => Ok(()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn consumed_challenges_fifo_bounds_memory_and_evicts_oldest() {
+        let mut guard = PrecommitRevocationGuard::default();
+        for index in 0..(MAX_CONSUMED_CHALLENGES + 5) {
+            let challenge = format!("challenge-{index}");
+            guard.reserve_challenge(&challenge).unwrap();
+            guard.complete_challenge(&challenge, true);
+        }
+        assert_eq!(guard.consumed_len(), MAX_CONSUMED_CHALLENGES);
+        // Oldest 5 challenges were evicted; newest 10_000 remain blocked against replay.
+        assert!(guard.reserve_challenge("challenge-0").is_ok());
+        assert_eq!(
+            guard.reserve_challenge("challenge-5"),
+            Err(ErrorCode::IdRevocationStateStale)
+        );
+        assert_eq!(
+            guard.reserve_challenge(&format!("challenge-{}", MAX_CONSUMED_CHALLENGES + 4)),
+            Err(ErrorCode::IdRevocationStateStale)
+        );
     }
 }
 

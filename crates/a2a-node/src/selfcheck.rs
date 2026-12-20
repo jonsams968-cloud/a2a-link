@@ -2,6 +2,7 @@ use a2a_adapter_postgres::LinearMemoryLedgerAdapter;
 use a2a_crypto::{hpke_generate_keypair, operation_digest, sign_jcs};
 use a2a_identity_policy::{
     evaluate_policy, public_key_bytes, signature_value, Keyring, PolicyEvaluation,
+    RevocationChallenge,
 };
 use a2a_protocol::{
     Action, ApprovalDecision, ApprovalRecord, Approver, ApproverRole, AuthnContext,
@@ -88,6 +89,7 @@ fn constraints() -> NormalizedConstraints {
 }
 
 pub async fn run() -> Result<String, ErrorCode> {
+    let challenge = RevocationChallenge::new("challenge-self-check")?;
     let org_a = key(1);
     let org_b = key(2);
     let human_a = key(10);
@@ -160,7 +162,7 @@ pub async fn run() -> Result<String, ErrorCode> {
             digest_input: &light_digest,
             grant: &light_grant,
             approvals: &[],
-            expected_revocation_challenge: "",
+            expected_revocation_challenge: None,
             resource_policy_hash: "sha256:org-b-policy".into(),
             decided_at: NOW.into(),
         },
@@ -176,7 +178,7 @@ pub async fn run() -> Result<String, ErrorCode> {
             digest_input: &digest,
             grant: &grant,
             approvals: &approvals,
-            expected_revocation_challenge: "challenge-self-check",
+            expected_revocation_challenge: Some(&challenge),
             resource_policy_hash: "sha256:org-b-policy".into(),
             decided_at: NOW.into(),
         },
@@ -210,7 +212,7 @@ pub async fn run() -> Result<String, ErrorCode> {
                     instance_id: "instance-b".into(),
                     key_epoch: 1,
                 },
-                expected_revocation_challenge: "challenge-self-check",
+                expected_revocation_challenge: &challenge,
                 resource_policy_hash: "sha256:org-b-policy",
                 effect_id: "effect-self-check",
                 effect_idempotency_key: "effect-idem-self-check",
@@ -630,6 +632,7 @@ mod tests {
 
     #[tokio::test]
     async fn selfcheck_exercises_online_revocation_and_fails_closed() {
+        let challenge = RevocationChallenge::new("challenge-self-check").unwrap();
         let summary = run().await.unwrap();
         assert!(summary.contains("online_revocation=verified"));
         assert!(summary.contains("b_class=Succeeded"));
@@ -677,7 +680,7 @@ mod tests {
                 instance_id: "instance-b".into(),
                 key_epoch: 1,
             },
-            expected_revocation_challenge: "challenge-self-check",
+            expected_revocation_challenge: &challenge,
             resource_policy_hash: "sha256:org-b-policy",
             effect_id: "effect-self-check-neg",
             effect_idempotency_key: "effect-idem-self-check-neg",

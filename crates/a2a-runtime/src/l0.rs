@@ -6,20 +6,28 @@
 //! A-class read operations; any B/C request is refused and must use the L1
 //! dual-human approval path.
 
+use crate::keystore::{
+    key_passphrase, key_passphrase_from_env, keystore_path, legacy_key_paths, KeyStore,
+    LocalEncryptedKeyStore, StoredKeys,
+};
+use crate::recovery::{OnlineRevocationOracle, PrecommitRevocationGuard};
 use crate::{LightweightExecution, LightweightGateway, SignedResourcePolicy};
 use a2a_crypto::{
     ed25519_generate_keypair, hpke_generate_keypair, operation_digest, sha256_jcs, sign_jcs,
 };
+use a2a_identity_policy::RevocationChallenge;
 use a2a_identity_policy::{public_key_bytes, signature_value, verify_record, Keyring};
 use a2a_protocol::{
     A2aAgentCard, Action, AuditEvent, CapabilityCard, CapabilityGrant, CapabilityLease,
     DecimalString, DecisionRequest, EncryptedPayload, EndpointRef, Envelope, FenceMode,
     HarnessRecord, Hop, HpkeEncryption, IdentityChain, InstanceLease, NormalizedConstraints,
     OidcSubject, OperationDigestInput, OwnerAttestation, OwnerSignerType, PrincipalRecord,
-    PublicKey, RateLimit, RevocationEpoch, RevocationEpochPair, RiskClass, SideEffect, Signature,
-    SubjectStatus, TaskReceipt, TraceBudget, DIGEST_DOMAIN, SPEC_PACKAGE_VERSION, SPEC_VERSION,
+    PublicKey, RateLimit, RevocationEpoch, RevocationEpochPair, RevocationProof,
+    RevocationSubjectType, RiskClass, SideEffect, Signature, SubjectStatus, TaskReceipt,
+    TraceBudget, DIGEST_DOMAIN, SPEC_PACKAGE_VERSION, SPEC_VERSION,
 };
 use a2a_transport::{encode_envelope, seal_and_sign_envelope};
+use async_trait::async_trait;
 use ed25519_dalek::SigningKey;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -27,7 +35,7 @@ use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
 use time::{format_description::well_known::Rfc3339, Duration, OffsetDateTime};
-use zeroize::{Zeroize, ZeroizeOnDrop};
+use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 pub const DEFAULT_NETWORK_ID: &str = "a2a-l0-local";
 pub const DEFAULT_CONSTITUTION_HASH: &str = "sha256:a2a-link-l0";
@@ -135,10 +143,6 @@ pub fn default_state_dir() -> PathBuf {
     home.join(".a2a-link")
 }
 
-pub(crate) fn key_path(dir: &Path, name: &str) -> PathBuf {
-    dir.join("keys").join(format!("{name}.key"))
-}
-
 pub(crate) fn encryption_public_path(dir: &Path) -> PathBuf {
     dir.join("keys").join("encryption.pub")
 }
@@ -220,46 +224,6 @@ pub(crate) fn hex_decode(value: &str) -> L0Result<Vec<u8>> {
 }
 
 #[cfg(unix)]
-fn write_private(path: &Path, bytes: &[u8]) -> L0Result<()> {
-    use std::io::Write;
-    use std::os::unix::fs::OpenOptionsExt;
-
-    let mut encoded = hex_encode(bytes);
-    let mut file = fs::OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .mode(0o600)
-        .open(path)?;
-    let write_result = file.write_all(encoded.as_bytes());
-    encoded.zeroize();
-    write_result?;
-    restrict(path)
-}
-
-#[cfg(not(unix))]
-fn write_private(path: &Path, bytes: &[u8]) -> L0Result<()> {
-    let mut encoded = hex_encode(bytes);
-    let write_result = fs::write(path, encoded.as_bytes());
-    encoded.zeroize();
-    write_result?;
-    Ok(())
-}
-
-#[cfg(unix)]
-fn restrict(path: &Path) -> L0Result<()> {
-    use std::os::unix::fs::PermissionsExt;
-    let permissions = fs::Permissions::from_mode(0o600);
-    fs::set_permissions(path, permissions)?;
-    Ok(())
-}
-
-#[cfg(not(unix))]
-fn restrict(_path: &Path) -> L0Result<()> {
-    Ok(())
-}
-
-#[cfg(unix)]
 pub(crate) fn restrict_dir(path: &Path) -> L0Result<()> {
     use std::os::unix::fs::PermissionsExt;
     let permissions = fs::Permissions::from_mode(0o700);
@@ -272,24 +236,25 @@ pub(crate) fn restrict_dir(_path: &Path) -> L0Result<()> {
     Ok(())
 }
 
-fn read_signing_key(path: &Path) -> L0Result<SigningKey> {
-    let mut encoded = fs::read_to_string(path)?;
-    let mut bytes = hex_decode(encoded.trim())?;
-    encoded.zeroize();
-    let mut seed: [u8; KEY_LEN] = match bytes.as_slice().try_into() {
-        Ok(seed) => seed,
-        Err(_) => {
-            bytes.zeroize();
-            return Err(L0Error::State(format!(
-                "invalid key length in {}",
-                path.display()
-            )));
-        }
-    };
-    bytes.zeroize();
-    let key = SigningKey::from_bytes(&seed);
-    seed.zeroize();
-    Ok(key)
+pub(crate) fn read_signing_key(path: &Path) -> L0Result<SigningKey> {
+    let encoded = Zeroizing::new(fs::read_to_string(path)?);
+    let bytes = Zeroizing::new(hex_decode(encoded.trim())?);
+    let seed: Zeroizing<[u8; KEY_LEN]> = Zeroizing::new(
+        bytes
+            .as_slice()
+            .try_into()
+            .map_err(|_| L0Error::State(format!("invalid key length in {}", path.display())))?,
+    );
+    Ok(SigningKey::from_bytes(&seed))
+}
+
+fn read_encryption_private_key(path: &Path) -> L0Result<Zeroizing<[u8; KEY_LEN]>> {
+    let encoded = Zeroizing::new(fs::read_to_string(path)?);
+    let bytes = Zeroizing::new(hex_decode(encoded.trim())?);
+    let seed: [u8; KEY_LEN] = bytes.as_slice().try_into().map_err(|_| {
+        L0Error::State("invalid encryption private key length in legacy key file".into())
+    })?;
+    Ok(Zeroizing::new(seed))
 }
 
 pub(crate) fn load_json<T: for<'de> Deserialize<'de>>(path: &Path) -> L0Result<T> {
@@ -359,7 +324,7 @@ impl LoadedState {
     }
 }
 
-pub(crate) fn load_state(dir: &Path) -> L0Result<LoadedState> {
+pub(crate) fn load_config(dir: &Path) -> L0Result<L0Config> {
     if !config_path(dir).exists() {
         return Err(L0Error::State(format!(
             "no L0 state at {}; run `a2a-node --state-dir {} init --org <org> --principal <principal> --harness <harness>` first",
@@ -367,17 +332,32 @@ pub(crate) fn load_state(dir: &Path) -> L0Result<LoadedState> {
             dir.display()
         )));
     }
-    let config: L0Config = load_json(&config_path(dir))?;
+    load_json(&config_path(dir))
+}
+
+pub fn load_stored_keys(dir: &Path) -> L0Result<StoredKeys> {
+    let config = load_config(dir)?;
+    let store = LocalEncryptedKeyStore::default();
+    store.load(
+        dir,
+        &crate::keystore::KeyStoreContext {
+            org_id: &config.org_id,
+            network_id: &config.network_id,
+        },
+    )
+}
+
+pub(crate) fn load_state(dir: &Path) -> L0Result<LoadedState> {
+    let config = load_config(dir)?;
     let principal: PrincipalRecord = load_json(&principal_path(dir))?;
     let harness: HarnessRecord = load_json(&harness_path(dir))?;
     let cards: Vec<CapabilityCard> = load_json(&cards_path(dir))?;
-    let org_key = read_signing_key(&key_path(dir, "org"))?;
-    let human_key = read_signing_key(&key_path(dir, "human"))?;
-    let instance_key = read_signing_key(&key_path(dir, "instance"))?;
+    let keys = load_stored_keys(dir)?;
+    let org_key = keys.org_key();
+    let human_key = keys.human_key();
+    let instance_key = keys.instance_key();
     let encryption_public = hex_decode(fs::read_to_string(encryption_public_path(dir))?.trim())?;
-    let mut enc_priv_hex = fs::read_to_string(key_path(dir, "encryption"))?;
-    let encryption_private = PrivateKeyBytes(hex_decode(enc_priv_hex.trim())?);
-    enc_priv_hex.zeroize();
+    let encryption_private = PrivateKeyBytes(keys.encryption_private().to_vec());
     Ok(LoadedState {
         config,
         principal,
@@ -388,6 +368,174 @@ pub(crate) fn load_state(dir: &Path) -> L0Result<LoadedState> {
         instance_key,
         encryption_public,
         encryption_private,
+    })
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct L0KeyMigrationSummary {
+    pub backend: String,
+    pub keystore_path: String,
+    pub migrated_keys: Vec<String>,
+    pub legacy_files_removed: bool,
+}
+
+/// Migrate a pre-Wave-2B plaintext `keys/*.key` directory to the encrypted
+/// keystore, verifying the encrypted copy before removing any plaintext file.
+///
+/// If a prior migration crashed after writing `keys/keystore.json` and before
+/// removing all legacy files, re-running `migrate_legacy_keys` verifies every
+/// remaining legacy `.key` file matches the encrypted keystore before cleanup.
+pub fn migrate_legacy_keys(dir: &Path) -> L0Result<L0KeyMigrationSummary> {
+    let config = load_config(dir)?;
+    let store = LocalEncryptedKeyStore::default();
+    let context = crate::keystore::KeyStoreContext {
+        org_id: &config.org_id,
+        network_id: &config.network_id,
+    };
+    let legacy = legacy_key_paths(dir);
+    let legacy_names = ["org", "human", "instance", "encryption"];
+
+    if keystore_path(dir).exists() {
+        let present: Vec<bool> = legacy.iter().map(|path| path.exists()).collect();
+        if !present.iter().any(|&exists| exists) {
+            return Err(L0Error::State(
+                "encrypted private key keystore already exists; refusing to overwrite".into(),
+            ));
+        }
+        let existing = store.load_encrypted_only(dir, &context)?;
+        if present[0]
+            && read_signing_key(&legacy[0])?.verifying_key() != existing.org_key().verifying_key()
+        {
+            return Err(L0Error::State(
+                "residual legacy keys/org.key does not match encrypted keystore; refusing to remove"
+                    .into(),
+            ));
+        }
+        if present[1]
+            && read_signing_key(&legacy[1])?.verifying_key() != existing.human_key().verifying_key()
+        {
+            return Err(L0Error::State(
+                "residual legacy keys/human.key does not match encrypted keystore; refusing to remove"
+                    .into(),
+            ));
+        }
+        if present[2]
+            && read_signing_key(&legacy[2])?.verifying_key()
+                != existing.instance_key().verifying_key()
+        {
+            return Err(L0Error::State(
+                "residual legacy keys/instance.key does not match encrypted keystore; refusing to remove"
+                    .into(),
+            ));
+        }
+        if present[3]
+            && read_encryption_private_key(&legacy[3])?.as_slice()
+                != existing.encryption_private().as_slice()
+        {
+            return Err(L0Error::State(
+                "residual legacy keys/encryption.key does not match encrypted keystore; refusing to remove"
+                    .into(),
+            ));
+        }
+        let mut cleaned = Vec::new();
+        for (index, path) in legacy.iter().enumerate() {
+            if present[index] {
+                fs::remove_file(path)?;
+                cleaned.push(legacy_names[index].to_string());
+            }
+        }
+        return Ok(L0KeyMigrationSummary {
+            backend: store.backend_name().into(),
+            keystore_path: keystore_path(dir).to_string_lossy().into_owned(),
+            migrated_keys: cleaned,
+            legacy_files_removed: true,
+        });
+    }
+
+    if legacy.iter().any(|path| !path.exists()) {
+        return Err(L0Error::State(
+            "legacy plaintext private key set is incomplete; expected keys/org.key, human.key, instance.key, encryption.key".into(),
+        ));
+    }
+    let org_key = read_signing_key(&legacy[0])?;
+    let human_key = read_signing_key(&legacy[1])?;
+    let instance_key = read_signing_key(&legacy[2])?;
+    let org_seed = Zeroizing::new(org_key.to_bytes());
+    let human_seed = Zeroizing::new(human_key.to_bytes());
+    let instance_seed = Zeroizing::new(instance_key.to_bytes());
+    let encryption = read_encryption_private_key(&legacy[3])?;
+    let keys = StoredKeys::new(*org_seed, *human_seed, *instance_seed, *encryption);
+    store.save(dir, &context, &keys)?;
+    let verified = store.load_encrypted_only(dir, &context)?;
+    if verified.org_key().verifying_key() != org_key.verifying_key()
+        || verified.human_key().verifying_key() != human_key.verifying_key()
+        || verified.instance_key().verifying_key() != instance_key.verifying_key()
+        || verified.encryption_private().as_slice() != encryption.as_slice()
+    {
+        let _ = fs::remove_file(keystore_path(dir));
+        return Err(L0Error::State(
+            "encrypted keystore verification failed; legacy plaintext keys were retained".into(),
+        ));
+    }
+    for path in &legacy {
+        fs::remove_file(path)?;
+    }
+    Ok(L0KeyMigrationSummary {
+        backend: store.backend_name().into(),
+        keystore_path: keystore_path(dir).to_string_lossy().into_owned(),
+        migrated_keys: legacy_names
+            .iter()
+            .map(|name| (*name).to_string())
+            .collect(),
+        legacy_files_removed: true,
+    })
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct L0KeyRotationSummary {
+    pub backend: String,
+    pub keystore_path: String,
+    pub new_passphrase_env: String,
+    pub verified: bool,
+}
+
+/// Re-encrypt an existing `keys/keystore.json` under the passphrase stored in
+/// `new_passphrase_env` with a fresh random salt and nonce.
+pub fn rotate_keystore_passphrase(
+    dir: &Path,
+    new_passphrase_env: &str,
+) -> L0Result<L0KeyRotationSummary> {
+    if legacy_key_paths(dir).iter().any(|path| path.exists()) {
+        return Err(L0Error::State(format!(
+            "legacy plaintext private keys detected in {}; run `keys migrate` before rotating the keystore passphrase",
+            dir.join("keys").display()
+        )));
+    }
+    let config = load_config(dir)?;
+    let store = LocalEncryptedKeyStore::default();
+    let context = crate::keystore::KeyStoreContext {
+        org_id: &config.org_id,
+        network_id: &config.network_id,
+    };
+    let old_passphrase = key_passphrase()?;
+    let new_passphrase = key_passphrase_from_env(new_passphrase_env)?;
+    let keys = store.load_with_passphrase(dir, &context, old_passphrase.as_bytes())?;
+    store.save_with_passphrase(dir, &context, &keys, new_passphrase.as_bytes())?;
+    let verified = store.load_with_passphrase(dir, &context, new_passphrase.as_bytes())?;
+    if verified.org_key().verifying_key() != keys.org_key().verifying_key()
+        || verified.human_key().verifying_key() != keys.human_key().verifying_key()
+        || verified.instance_key().verifying_key() != keys.instance_key().verifying_key()
+        || verified.encryption_private().as_slice() != keys.encryption_private().as_slice()
+    {
+        return Err(L0Error::State(
+            "rotated keystore verification failed".into(),
+        ));
+    }
+    Ok(L0KeyRotationSummary {
+        backend: store.backend_name().into(),
+        keystore_path: keystore_path(dir).to_string_lossy().into_owned(),
+        new_passphrase_env: new_passphrase_env.to_string(),
+        verified: true,
     })
 }
 
@@ -418,10 +566,25 @@ pub fn init(
     let (instance_key, _) = ed25519_generate_keypair();
     let encryption = hpke_generate_keypair();
 
-    write_private(&key_path(dir, "org"), &org_key.to_bytes())?;
-    write_private(&key_path(dir, "human"), &human_key.to_bytes())?;
-    write_private(&key_path(dir, "instance"), &instance_key.to_bytes())?;
-    write_private(&key_path(dir, "encryption"), &encryption.private_key)?;
+    let encryption_private: [u8; KEY_LEN] =
+        encryption.private_key.as_slice().try_into().map_err(|_| {
+            L0Error::State("invalid generated encryption private key length".into())
+        })?;
+    let stored_keys = StoredKeys::new(
+        org_key.to_bytes(),
+        human_key.to_bytes(),
+        instance_key.to_bytes(),
+        encryption_private,
+    );
+    let store = LocalEncryptedKeyStore::default();
+    store.save(
+        dir,
+        &crate::keystore::KeyStoreContext {
+            org_id: org,
+            network_id: DEFAULT_NETWORK_ID,
+        },
+        &stored_keys,
+    )?;
     fs::write(
         encryption_public_path(dir),
         hex_encode(&encryption.public_key),
@@ -884,7 +1047,17 @@ pub fn call(
     if let Some((hash, sequence)) = previous {
         gateway.resume_audit_chain(Some(hash), sequence);
     }
-    let outcome = gateway.execute(
+    let challenge =
+        RevocationChallenge::new(format!("local-{unique}-{:016x}", rand08::random::<u64>()))
+            .map_err(|_| L0Error::State("failed to generate revocation challenge".into()))?;
+    let oracle = LocalSelfRevocationOracle {
+        org_id: &state.config.org_id,
+        network_id: &state.config.network_id,
+        org_key: &state.org_key,
+        now,
+    };
+    let mut revocation = PrecommitRevocationGuard::default();
+    let outcome = futures_block(gateway.execute(
         LightweightExecution {
             wire: &wire,
             preverified: None,
@@ -905,6 +1078,9 @@ pub fn call(
             resource_policy: &resource_policy,
             now,
         },
+        &oracle,
+        &mut revocation,
+        &challenge,
         |parameters| {
             Ok(json!({
                 "status": "ok",
@@ -914,7 +1090,7 @@ pub fn call(
                 "parameters": parameters,
             }))
         },
-    )?;
+    ))?;
 
     append_line(&receipts_path(dir), &serde_json::to_vec(&outcome.receipt)?)?;
     for event in &outcome.audit_events {
@@ -929,6 +1105,58 @@ pub fn call(
         receipt: outcome.receipt,
         result: outcome.result,
     })
+}
+
+struct LocalSelfRevocationOracle<'a> {
+    org_id: &'a str,
+    network_id: &'a str,
+    org_key: &'a SigningKey,
+    now: &'a str,
+}
+
+#[async_trait]
+impl OnlineRevocationOracle for LocalSelfRevocationOracle<'_> {
+    async fn query_revocation_proof(
+        &self,
+        issuer_org_id: &str,
+        subject_id: &str,
+        subject_type: RevocationSubjectType,
+        challenge: &str,
+    ) -> Result<RevocationProof, a2a_protocol::ErrorCode> {
+        if issuer_org_id != self.org_id || challenge.is_empty() {
+            return Err(a2a_protocol::ErrorCode::IdRevocationStateStale);
+        }
+        let issued_at =
+            offset(self.now, -1).map_err(|_| a2a_protocol::ErrorCode::EnvPayloadInvalid)?;
+        let expires_at =
+            offset(self.now, 60).map_err(|_| a2a_protocol::ErrorCode::EnvPayloadInvalid)?;
+        let key_id = format!("{}-root", self.org_id);
+        let mut proof = RevocationProof {
+            record_type: "RevocationProof".into(),
+            proof_id: format!("proof-local-{}-{subject_id}-{challenge}", self.org_id),
+            network_id: self.network_id.into(),
+            issuer_org_id: self.org_id.into(),
+            subject_type,
+            subject_id: subject_id.into(),
+            status: SubjectStatus::Active,
+            revocation_epoch: 1,
+            as_of: issued_at,
+            expires_at,
+            nonce: challenge.into(),
+            signature: empty_signature(&key_id),
+        };
+        proof.signature = sign_excluding(&proof, &["signature"], self.org_key, &key_id)
+            .map_err(|_| a2a_protocol::ErrorCode::IdRevocationStateStale)?;
+        Ok(proof)
+    }
+}
+
+fn futures_block<F: std::future::Future>(future: F) -> F::Output {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("revocation runtime")
+        .block_on(future)
 }
 
 pub(crate) fn unique_suffix(now: &str) -> String {
@@ -1130,27 +1358,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn write_private_creates_0600_file_and_encryption_private_is_zeroize_on_drop() {
-        let dir = std::env::temp_dir().join(format!("a2a-l0-priv-test-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("secret.key");
-        write_private(&path, &[0xAB; 32]).unwrap();
-
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
-            assert_eq!(mode, 0o600);
-        }
-
+    fn encryption_private_key_bytes_are_zeroize_on_drop() {
         assert!(std::mem::needs_drop::<PrivateKeyBytes>());
         let mut secret = PrivateKeyBytes(vec![0x5Au8; 32]);
         assert_eq!(secret.as_slice(), &[0x5Au8; 32]);
         secret.zeroize();
         assert!(secret.as_slice().is_empty());
-
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

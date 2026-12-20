@@ -6,7 +6,8 @@ use a2a_protocol::{
     SPEC_VERSION,
 };
 use a2a_runtime::{
-    audit, export_peer, import_peer, init, load_peers, prepare_remote_call, NodeServer, PeerBundle,
+    audit, export_peer, import_peer, init, load_peers, load_stored_keys, prepare_remote_call,
+    prepare_remote_call_with_epochs, NodeServer, OracleClientConfig, PeerBundle,
 };
 use a2a_transport::{
     bind_blind_relay, decode_envelope, encode_envelope, open_envelope, seal_and_sign_envelope,
@@ -14,22 +15,32 @@ use a2a_transport::{
     RelayRegistration,
 };
 use ed25519_dalek::SigningKey;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use std::collections::BTreeMap;
 use std::fs;
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Once};
+use std::thread::JoinHandle;
+use std::time::Duration;
 
 static COUNTER: AtomicU64 = AtomicU64::new(0);
+const TEST_PASSPHRASE: &str = "relay-e2e-test-passphrase";
+static ENV_INIT: Once = Once::new();
+
+fn ensure_test_env() {
+    ENV_INIT.call_once(|| std::env::set_var("A2A_KEY_PASSPHRASE", TEST_PASSPHRASE));
+}
 
 fn bin() -> &'static str {
     env!("CARGO_BIN_EXE_a2a-node")
 }
 
 fn temp_dir(label: &str) -> PathBuf {
+    ensure_test_env();
     let unique = COUNTER.fetch_add(1, Ordering::SeqCst);
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -55,6 +66,7 @@ impl Drop for ChildGuard {
 
 fn run(dir: &Path, args: &[&str]) -> std::process::Output {
     Command::new(bin())
+        .env("A2A_KEY_PASSPHRASE", TEST_PASSPHRASE)
         .arg("--state-dir")
         .arg(dir)
         .args(args)
@@ -125,17 +137,13 @@ fn setup_two_orgs(label: &str) -> (PathBuf, PathBuf) {
 
     let peer_a_raw = fs::read_to_string(&peer_a_path).unwrap();
     let peer_b_raw = fs::read_to_string(&peer_b_path).unwrap();
-    for secret_file in ["org.key", "human.key", "instance.key", "encryption.key"] {
-        let key_a = fs::read_to_string(dir_a.join("keys").join(secret_file)).unwrap();
-        let key_b = fs::read_to_string(dir_b.join("keys").join(secret_file)).unwrap();
-        assert!(
-            !peer_a_raw.contains(key_a.trim()),
-            "peer export leaked {secret_file}"
-        );
-        assert!(
-            !peer_b_raw.contains(key_b.trim()),
-            "peer export leaked {secret_file}"
-        );
+    for dir in [&dir_a, &dir_b] {
+        for plaintext in ["org.key", "human.key", "instance.key", "encryption.key"] {
+            assert!(!dir.join("keys").join(plaintext).exists());
+        }
+        let encrypted = fs::read_to_string(dir.join("keys/keystore.json")).unwrap();
+        assert!(!peer_a_raw.contains(encrypted.trim()));
+        assert!(!peer_b_raw.contains(encrypted.trim()));
     }
 
     run_ok(
@@ -153,6 +161,7 @@ fn setup_two_orgs(label: &str) -> (PathBuf, PathBuf) {
 #[test]
 fn two_nodes_complete_hpke_encrypted_a_class_call_via_blind_relay() {
     let (dir_a, dir_b) = setup_two_orgs("e2e");
+    let oracle = TestOracle::new(&[("org-a", &dir_a), ("org-b", &dir_b)]);
     let relay_workdir = temp_dir("relay-empty-workdir");
     let relay_state = temp_dir("relay-state");
 
@@ -171,9 +180,17 @@ fn two_nodes_complete_hpke_encrypted_a_class_call_via_blind_relay() {
     let ws_url = ready["ws_url"].as_str().unwrap().to_string();
 
     let mut serve_child = Command::new(bin())
+        .env("A2A_KEY_PASSPHRASE", TEST_PASSPHRASE)
         .arg("--state-dir")
         .arg(&dir_b)
-        .args(["serve", "--relay", &ws_url, "--allow-insecure-loopback"])
+        .args([
+            "serve",
+            "--relay",
+            &ws_url,
+            "--revocation-oracle",
+            oracle.url(),
+            "--allow-insecure-loopback",
+        ])
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
@@ -324,10 +341,240 @@ fn hex_to_bytes(hex: &str) -> Vec<u8> {
         .collect()
 }
 
-fn read_signing_key(path: &Path) -> SigningKey {
-    let raw = fs::read_to_string(path).unwrap();
-    let bytes: [u8; 32] = hex_to_bytes(raw.trim()).try_into().unwrap();
-    SigningKey::from_bytes(&bytes)
+fn load_keys(dir: &Path) -> a2a_runtime::StoredKeys {
+    ensure_test_env();
+    load_stored_keys(dir).unwrap()
+}
+
+fn enc_private(dir: &Path) -> Vec<u8> {
+    load_keys(dir).encryption_private().to_vec()
+}
+
+fn block_on<F: std::future::Future>(future: F) -> F::Output {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(future)
+}
+
+fn handle_wire_sync(server: &NodeServer, wire: &[u8], now: &str) -> Vec<u8> {
+    std::thread::scope(|scope| {
+        scope
+            .spawn(|| block_on(server.handle_wire(wire, now)))
+            .join()
+            .unwrap()
+    })
+}
+
+#[derive(Deserialize)]
+struct OracleQuery {
+    network_id: String,
+    issuer_org_id: String,
+    subject_id: String,
+    subject_type: a2a_protocol::RevocationSubjectType,
+    challenge: String,
+}
+
+struct TestOracle {
+    url: String,
+    epoch: Arc<AtomicU64>,
+    delay_ms: Arc<AtomicU64>,
+    max_active: Arc<std::sync::atomic::AtomicUsize>,
+    stop: Arc<AtomicBool>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl TestOracle {
+    fn new(orgs: &[(&str, &Path)]) -> Self {
+        ensure_test_env();
+        let mut keys: BTreeMap<String, SigningKey> = BTreeMap::new();
+        for (org, dir) in orgs {
+            keys.insert((*org).into(), load_keys(dir).org_key());
+        }
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let url = format!("http://{}/revocation/query", listener.local_addr().unwrap());
+        let stop = Arc::new(AtomicBool::new(false));
+        let epoch = Arc::new(AtomicU64::new(1));
+        let delay_ms = Arc::new(AtomicU64::new(0));
+        let active = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let max_active = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let thread_stop = Arc::clone(&stop);
+        let thread_epoch = Arc::clone(&epoch);
+        let thread_delay = Arc::clone(&delay_ms);
+        let thread_active = Arc::clone(&active);
+        let thread_max_active = Arc::clone(&max_active);
+        let thread = std::thread::spawn(move || {
+            while !thread_stop.load(Ordering::SeqCst) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let keys = keys.clone();
+                        let epoch = Arc::clone(&thread_epoch);
+                        let delay_ms = Arc::clone(&thread_delay);
+                        let active = Arc::clone(&thread_active);
+                        let max_active = Arc::clone(&thread_max_active);
+                        std::thread::spawn(move || {
+                            let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                            let _ = handle_oracle_stream(
+                                &mut stream,
+                                &keys,
+                                &epoch,
+                                &delay_ms,
+                                &active,
+                                &max_active,
+                            );
+                        });
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(2));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+        Self {
+            url,
+            epoch,
+            delay_ms,
+            max_active,
+            stop,
+            thread: Some(thread),
+        }
+    }
+
+    fn url(&self) -> &str {
+        &self.url
+    }
+
+    fn set_epoch(&self, epoch: u64) {
+        self.epoch.store(epoch, Ordering::SeqCst);
+    }
+
+    fn set_delay_ms(&self, delay_ms: u64) {
+        self.delay_ms.store(delay_ms, Ordering::SeqCst);
+    }
+
+    fn max_active(&self) -> usize {
+        self.max_active.load(Ordering::SeqCst)
+    }
+}
+
+impl Drop for TestOracle {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+fn handle_oracle_stream(
+    stream: &mut std::net::TcpStream,
+    keys: &BTreeMap<String, SigningKey>,
+    epoch: &AtomicU64,
+    delay_ms: &AtomicU64,
+    active: &std::sync::atomic::AtomicUsize,
+    max_active: &std::sync::atomic::AtomicUsize,
+) -> std::io::Result<()> {
+    let cur = active.fetch_add(1, Ordering::SeqCst) + 1;
+    max_active.fetch_max(cur, Ordering::SeqCst);
+    let delay = delay_ms.load(Ordering::SeqCst);
+    if delay > 0 {
+        std::thread::sleep(Duration::from_millis(delay));
+    }
+    let mut buffer = Vec::new();
+    let mut chunk = [0u8; 2048];
+    let header_end = loop {
+        if let Some(index) = buffer.windows(4).position(|window| window == b"\r\n\r\n") {
+            break index;
+        }
+        if buffer.len() > 64 * 1024 {
+            return Ok(());
+        }
+        let read = stream.read(&mut chunk)?;
+        if read == 0 {
+            return Ok(());
+        }
+        buffer.extend_from_slice(&chunk[..read]);
+    };
+    let headers = String::from_utf8_lossy(&buffer[..header_end]).to_ascii_lowercase();
+    let content_length = headers
+        .lines()
+        .find_map(|line| line.strip_prefix("content-length:"))
+        .and_then(|value| value.trim().parse::<usize>().ok())
+        .unwrap_or(0);
+    if content_length > 64 * 1024 {
+        return Ok(());
+    }
+    let mut body = buffer[header_end + 4..].to_vec();
+    while body.len() < content_length {
+        let read = stream.read(&mut chunk)?;
+        if read == 0 {
+            return Ok(());
+        }
+        body.extend_from_slice(&chunk[..read]);
+    }
+    let query: OracleQuery = match serde_json::from_slice(&body[..content_length]) {
+        Ok(query) => query,
+        Err(_) => return write_oracle_response(stream, "400 Bad Request", b"bad query"),
+    };
+    let Some(key) = keys.get(&query.issuer_org_id) else {
+        return write_oracle_response(stream, "404 Not Found", b"unknown issuer");
+    };
+    let key_id = format!("{}-root", query.issuer_org_id);
+    let mut proof = a2a_protocol::RevocationProof {
+        record_type: "RevocationProof".into(),
+        proof_id: format!(
+            "proof-{}-{:?}-{}",
+            query.issuer_org_id, query.subject_type, query.subject_id
+        ),
+        network_id: query.network_id,
+        issuer_org_id: query.issuer_org_id.clone(),
+        subject_type: query.subject_type,
+        subject_id: query.subject_id,
+        status: a2a_protocol::SubjectStatus::Active,
+        revocation_epoch: epoch.load(Ordering::SeqCst),
+        as_of: "2026-12-16T00:00:00Z".into(),
+        expires_at: "2030-01-01T00:00:00Z".into(),
+        nonce: query.challenge,
+        signature: Signature {
+            key_id: key_id.clone(),
+            algorithm: "Ed25519".into(),
+            value: String::new(),
+        },
+    };
+    proof.signature = sign_excluding(&proof, &["signature"], key, &key_id);
+    let response = serde_json::to_vec(&proof).unwrap();
+    let res = write_oracle_response(stream, "200 OK", &response);
+    active.fetch_sub(1, Ordering::SeqCst);
+    res
+}
+
+fn write_oracle_response(
+    stream: &mut std::net::TcpStream,
+    status: &str,
+    body: &[u8],
+) -> std::io::Result<()> {
+    write!(
+        stream,
+        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        body.len()
+    )?;
+    stream.write_all(body)?;
+    stream.flush()
+}
+
+fn load_node(dir: &Path, oracle_url: &str) -> NodeServer {
+    NodeServer::load_with_revocation(
+        dir,
+        oracle_url,
+        OracleClientConfig {
+            allow_insecure_loopback: true,
+            ..OracleClientConfig::default()
+        },
+    )
+    .unwrap()
 }
 
 fn sign_excluding<T: Serialize>(
@@ -356,14 +603,11 @@ async fn blind_relay_sees_only_ciphertext_and_provider_rejects_crafted_bc_reques
     import_peer(&dir_a, &peer_b).unwrap();
     import_peer(&dir_b, &peer_a).unwrap();
 
-    let human_a = read_signing_key(&dir_a.join("keys/human.key"));
-    let instance_a = read_signing_key(&dir_a.join("keys/instance.key"));
-    let org_b_key = read_signing_key(&dir_b.join("keys/org.key"));
-    let enc_priv_a = hex_to_bytes(
-        fs::read_to_string(dir_a.join("keys/encryption.key"))
-            .unwrap()
-            .trim(),
-    );
+    let keys_a = load_keys(&dir_a);
+    let human_a = keys_a.human_key();
+    let instance_a = keys_a.instance_key();
+    let org_b_key = load_keys(&dir_b).org_key();
+    let enc_priv_a = enc_private(&dir_a);
     let enc_pub_b = hex_to_bytes(&peer_b.encryption_public_key);
     let inst_pub_b = {
         let bytes: [u8; 32] = hex_to_bytes(&peer_b.instance_public_key)
@@ -475,7 +719,8 @@ async fn blind_relay_sees_only_ciphertext_and_provider_rejects_crafted_bc_reques
         let _ = bound.run().await;
     });
 
-    let server = Arc::new(NodeServer::load(&dir_b).unwrap());
+    let oracle = TestOracle::new(&[("org-a", &dir_a), ("org-b", &dir_b)]);
+    let server = Arc::new(load_node(&dir_b, oracle.url()));
     let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
     let mut ready_tx = Some(ready_tx);
     let serve_url = ws_url.clone();
@@ -498,7 +743,7 @@ async fn blind_relay_sees_only_ciphertext_and_provider_rejects_crafted_bc_reques
             },
             move |incoming| {
                 let server = Arc::clone(&server);
-                async move { server.handle_wire(&incoming, now) }
+                async move { handle_wire_sync(&server, &incoming, now) }
             },
         )
         .await
@@ -580,17 +825,10 @@ fn missing_and_tampered_caller_grants_are_rejected() {
     )
     .unwrap();
     let inst_pub_a = verifying_key_from_hex(&peer_a.instance_public_key);
-    let instance_a = read_signing_key(&dir_a.join("keys/instance.key"));
-    let enc_priv_a = hex_to_bytes(
-        fs::read_to_string(dir_a.join("keys/encryption.key"))
-            .unwrap()
-            .trim(),
-    );
-    let enc_priv_b = hex_to_bytes(
-        fs::read_to_string(dir_b.join("keys/encryption.key"))
-            .unwrap()
-            .trim(),
-    );
+    let keys_a = load_keys(&dir_a);
+    let instance_a = keys_a.instance_key();
+    let enc_priv_a = keys_a.encryption_private().to_vec();
+    let enc_priv_b = enc_private(&dir_b);
     let enc_pub_b = hex_to_bytes(&peer_b.encryption_public_key);
     let verified = decode_envelope(&prepared.envelope_wire, &inst_pub_a, now).unwrap();
     let plaintext = open_envelope(&verified, &enc_priv_b).unwrap();
@@ -609,8 +847,9 @@ fn missing_and_tampered_caller_grants_are_rejected() {
         .unwrap(),
     )
     .unwrap();
-    let server = NodeServer::load(&dir_b).unwrap();
-    let legacy_reply = server.handle_wire(&legacy_wire, now);
+    let oracle = TestOracle::new(&[("org-a", &dir_a), ("org-b", &dir_b)]);
+    let server = load_node(&dir_b, oracle.url());
+    let legacy_reply = handle_wire_sync(&server, &legacy_wire, now);
     let legacy_error = decode_call_reply(&legacy_reply, now, &peer_b, &enc_priv_a);
     assert!(
         legacy_error["message"]
@@ -634,8 +873,7 @@ fn missing_and_tampered_caller_grants_are_rejected() {
         .unwrap(),
     )
     .unwrap();
-    let server = NodeServer::load(&dir_b).unwrap();
-    let tampered_reply = server.handle_wire(&tampered_wire, now);
+    let tampered_reply = handle_wire_sync(&server, &tampered_wire, now);
     let tampered_error = decode_call_reply(&tampered_reply, now, &peer_b, &enc_priv_a);
     assert_eq!(tampered_error["code"], "CapInvalidSignature");
 }
@@ -654,23 +892,20 @@ fn delivery_cache_survives_node_server_restart() {
         now,
     )
     .unwrap();
-    let enc_priv_a = hex_to_bytes(
-        fs::read_to_string(dir_a.join("keys/encryption.key"))
-            .unwrap()
-            .trim(),
-    );
+    let enc_priv_a = enc_private(&dir_a);
 
+    let oracle = TestOracle::new(&[("org-a", &dir_a), ("org-b", &dir_b)]);
     let first_reply = {
-        let server = NodeServer::load(&dir_b).unwrap();
-        server.handle_wire(&prepared.envelope_wire, now)
+        let server = load_node(&dir_b, oracle.url());
+        handle_wire_sync(&server, &prepared.envelope_wire, now)
     };
     let first = decode_call_reply(&first_reply, now, &peer_b, &enc_priv_a);
     assert_eq!(first["receipt"]["task_state"], "succeeded");
     assert!(dir_b.join("delivery-cache.wal").exists());
 
     let second_reply = {
-        let server = NodeServer::load(&dir_b).unwrap();
-        server.handle_wire(&prepared.envelope_wire, now)
+        let server = load_node(&dir_b, oracle.url());
+        handle_wire_sync(&server, &prepared.envelope_wire, now)
     };
     let second = decode_call_reply(&second_reply, now, &peer_b, &enc_priv_a);
     assert_eq!(second["receipt"]["task_state"], "succeeded");
@@ -702,8 +937,8 @@ fn peer_import_rejects_pinned_key_change_and_accepts_signed_rotation_chain() {
         "unexpected pin error: {error}"
     );
 
-    let old_key = read_signing_key(&original_dir.join("keys/org.key"));
-    let new_key = read_signing_key(&rotated_dir.join("keys/org.key"));
+    let old_key = load_keys(&original_dir).org_key();
+    let new_key = load_keys(&rotated_dir).org_key();
     let mut rotation = KeyRotation {
         record_type: "KeyRotation".into(),
         harness_id: original.harness_id.clone(),
@@ -748,7 +983,7 @@ fn peer_import_rejects_pinned_key_change_and_accepts_signed_rotation_chain() {
         .unwrap()
         .remove("record_signature");
     rotated.harness.owner_attestation.statement_hash = sha256_jcs(&harness_value).unwrap();
-    let human_key = read_signing_key(&rotated_dir.join("keys/human.key"));
+    let human_key = load_keys(&rotated_dir).human_key();
     rotated.harness.owner_attestation.signature = sign_excluding(
         &rotated.harness.owner_attestation,
         &["signature"],
@@ -828,12 +1063,9 @@ fn empty_signature_for_test(key_id: &str) -> Signature {
 fn provider_serve_hot_path_p50_p95_benchmark() {
     let now = "2026-12-16T10:00:00Z";
     let (dir_a, dir_b, _peer_a, peer_b) = init_import_pair("serve-bench", now);
-    let enc_priv_a = hex_to_bytes(
-        fs::read_to_string(dir_a.join("keys/encryption.key"))
-            .unwrap()
-            .trim(),
-    );
-    let server = NodeServer::load(&dir_b).unwrap();
+    let enc_priv_a = enc_private(&dir_a);
+    let oracle = TestOracle::new(&[("org-a", &dir_a), ("org-b", &dir_b)]);
+    let server = load_node(&dir_b, oracle.url());
     let mut durations = Vec::new();
     for index in 0..100 {
         let prepared = prepare_remote_call(
@@ -847,7 +1079,7 @@ fn provider_serve_hot_path_p50_p95_benchmark() {
         )
         .unwrap();
         let started = std::time::Instant::now();
-        let reply = server.handle_wire(&prepared.envelope_wire, now);
+        let reply = handle_wire_sync(&server, &prepared.envelope_wire, now);
         let elapsed = started.elapsed();
         let value = decode_call_reply(&reply, now, &peer_b, &enc_priv_a);
         assert_eq!(
@@ -873,12 +1105,9 @@ fn provider_serve_hot_path_p50_p95_benchmark() {
 async fn pooled_routed_client_reuses_connection_and_node_server_handles_concurrent_requests() {
     let now = "2026-12-16T10:00:00Z";
     let (dir_a, dir_b, _peer_a, peer_b) = init_import_pair("wave2a-concurrent", now);
-    let enc_priv_a = hex_to_bytes(
-        fs::read_to_string(dir_a.join("keys/encryption.key"))
-            .unwrap()
-            .trim(),
-    );
-    let shared = Arc::new(NodeServer::load(&dir_b).unwrap());
+    let enc_priv_a = enc_private(&dir_a);
+    let oracle = TestOracle::new(&[("org-a", &dir_a), ("org-b", &dir_b)]);
+    let shared = Arc::new(load_node(&dir_b, oracle.url()));
     let mut tasks = Vec::new();
     for index in 0..8 {
         let prepared = prepare_remote_call(
@@ -895,7 +1124,7 @@ async fn pooled_routed_client_reuses_connection_and_node_server_handles_concurre
         let peer_b = peer_b.clone();
         let enc_priv_a = enc_priv_a.clone();
         tasks.push(tokio::task::spawn_blocking(move || {
-            let reply = server.handle_wire(&prepared.envelope_wire, now);
+            let reply = handle_wire_sync(&server, &prepared.envelope_wire, now);
             let decoded = decode_call_reply(&reply, now, &peer_b, &enc_priv_a);
             assert_eq!(decoded["receipt"]["task_state"], "succeeded");
             decoded["result"]["parameters"]["secret"].clone()
@@ -910,18 +1139,15 @@ async fn pooled_routed_client_reuses_connection_and_node_server_handles_concurre
 
     // Pooled long-lived client over a real blind relay with light routing headers.
     let (dir_c, dir_d, _peer_c, peer_d) = init_import_pair("wave2a-pool", now);
-    let enc_priv_c = hex_to_bytes(
-        fs::read_to_string(dir_c.join("keys/encryption.key"))
-            .unwrap()
-            .trim(),
-    );
+    let enc_priv_c = enc_private(&dir_c);
     let bound = bind_blind_relay("127.0.0.1:0").await.unwrap();
     let ws_url = format!("ws://{}", bound.local_addr());
     let relay_task = tokio::spawn(async move {
         let _ = bound.run().await;
     });
-    let org_d_key = read_signing_key(&dir_d.join("keys/org.key"));
-    let provider = Arc::new(NodeServer::load(&dir_d).unwrap());
+    let org_d_key = load_keys(&dir_d).org_key();
+    let oracle = TestOracle::new(&[("org-a", &dir_c), ("org-b", &dir_d)]);
+    let provider = Arc::new(load_node(&dir_d, oracle.url()));
     let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
     let mut ready_tx = Some(ready_tx);
     let serve_url = ws_url.clone();
@@ -944,7 +1170,7 @@ async fn pooled_routed_client_reuses_connection_and_node_server_handles_concurre
             },
             move |incoming| {
                 let provider = Arc::clone(&provider);
-                async move { provider.handle_wire(&incoming, now) }
+                async move { handle_wire_sync(&provider, &incoming, now) }
             },
         )
         .await
@@ -983,6 +1209,159 @@ async fn pooled_routed_client_reuses_connection_and_node_server_handles_concurre
         );
     }
     assert_eq!(pool.idle_count(), 1);
+    serve_task.abort();
+    relay_task.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn serve_runs_oracle_without_holding_gateway_lock_and_advances_epoch() {
+    let now = "2026-12-16T00:00:00Z";
+    let (dir_a, dir_b, _peer_a, peer_b) = init_import_pair("wave2b-oracle-e2e", now);
+    let enc_priv_a = enc_private(&dir_a);
+    let oracle = TestOracle::new(&[("org-a", &dir_a), ("org-b", &dir_b)]);
+    oracle.set_delay_ms(150);
+
+    // 1. Verify NodeServer does not hold gateway/revocation_guard locks across remote Oracle I/O.
+    let shared = Arc::new(load_node(&dir_b, oracle.url()));
+    let prepared_requests: Vec<_> = (0..4)
+        .map(|index| {
+            prepare_remote_call(
+                &dir_a,
+                Some("org-b"),
+                "cap-org-b-harness-b",
+                "resource.read",
+                "a2a://org-b.local",
+                &format!(r#"{{"parallel":{index}}}"#),
+                now,
+            )
+            .unwrap()
+        })
+        .collect();
+    let started = std::time::Instant::now();
+    let mut handles = Vec::new();
+    for prepared in prepared_requests {
+        let server = Arc::clone(&shared);
+        let peer_b = peer_b.clone();
+        let enc_priv_a = enc_priv_a.clone();
+        handles.push(tokio::spawn(async move {
+            let reply = server.handle_wire(&prepared.envelope_wire, now).await;
+            let decoded = decode_call_reply(&reply, now, &peer_b, &enc_priv_a);
+            assert_eq!(decoded["receipt"]["task_state"], "succeeded");
+        }));
+    }
+    for handle in handles {
+        handle.await.unwrap();
+    }
+    assert!(
+        oracle.max_active() >= 4,
+        "NodeServer concurrent calls must hit oracle concurrently, max_active={}",
+        oracle.max_active()
+    );
+    assert!(
+        started.elapsed() < Duration::from_millis(500),
+        "NodeServer serialized 4x 150ms oracle calls: {:?}",
+        started.elapsed()
+    );
+
+    // 2. Verify live `serve` over blind relay rejects epoch=1 after oracle advances to epoch=2,
+    //    and accepts a fresh epoch=2 grant.
+    oracle.set_delay_ms(0);
+    let bound = bind_blind_relay("127.0.0.1:0").await.unwrap();
+    let ws_url = format!("ws://{}", bound.local_addr());
+    let relay_task = tokio::spawn(async move {
+        let _ = bound.run().await;
+    });
+    let org_b_key = load_keys(&dir_b).org_key();
+    let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
+    let mut ready_tx = Some(ready_tx);
+    let serve_url = ws_url.clone();
+    let provider = Arc::clone(&shared);
+    let serve_task = tokio::spawn(async move {
+        serve_outbound_relay(
+            &serve_url,
+            RelayRegistration {
+                org_id: "org-b",
+                key_id: "org-b-root",
+                signing_key: &org_b_key,
+            },
+            ClientConfig {
+                allow_insecure_loopback: true,
+            },
+            None,
+            move || {
+                if let Some(tx) = ready_tx.take() {
+                    let _ = tx.send(());
+                }
+            },
+            move |incoming| {
+                let provider = Arc::clone(&provider);
+                async move { provider.handle_wire(&incoming, now).await }
+            },
+        )
+        .await
+        .unwrap();
+    });
+    ready_rx.await.unwrap();
+
+    // Advance revocation epoch to 2 on the oracle.
+    oracle.set_epoch(2);
+    shared.revocation_oracle().push_epoch("org-a", 2).unwrap();
+    shared.revocation_oracle().push_epoch("org-b", 2).unwrap();
+
+    // Stale epoch=1 call through live relay -> serve must fail closed.
+    let stale_req = prepare_remote_call_with_epochs(
+        &dir_a,
+        Some("org-b"),
+        "cap-org-b-harness-b",
+        "resource.read",
+        "a2a://org-b.local",
+        r#"{"epoch":1}"#,
+        now,
+        1,
+        1,
+    )
+    .unwrap();
+    let stale_reply = send_envelope_with_config(
+        &ws_url,
+        stale_req.envelope_wire,
+        ClientConfig {
+            allow_insecure_loopback: true,
+        },
+    )
+    .await
+    .unwrap();
+    let stale_decoded = decode_call_reply(&stale_reply, now, &peer_b, &enc_priv_a);
+    assert_eq!(stale_decoded["code"], "CapRevocationEpochStale");
+
+    // Fresh epoch=2 call through live relay -> serve must succeed.
+    let fresh_req = prepare_remote_call_with_epochs(
+        &dir_a,
+        Some("org-b"),
+        "cap-org-b-harness-b",
+        "resource.read",
+        "a2a://org-b.local",
+        r#"{"epoch":2}"#,
+        now,
+        2,
+        2,
+    )
+    .unwrap();
+    let fresh_reply = send_envelope_with_config(
+        &ws_url,
+        fresh_req.envelope_wire,
+        ClientConfig {
+            allow_insecure_loopback: true,
+        },
+    )
+    .await
+    .unwrap();
+    let fresh_decoded = decode_call_reply(&fresh_reply, now, &peer_b, &enc_priv_a);
+    assert_eq!(fresh_decoded["receipt"]["task_state"], "succeeded");
+    assert_eq!(fresh_decoded["result"]["parameters"]["epoch"], json!(2));
+
+    let (audit_b, _) = audit(&dir_b, true).unwrap();
+    assert!(audit_b.verified);
+
     serve_task.abort();
     relay_task.abort();
 }

@@ -4,7 +4,7 @@ use a2a_adapter::{
 };
 use a2a_adapter_postgres::LinearMemoryLedgerAdapter;
 use a2a_crypto::{operation_digest, sha256_jcs, sign_jcs};
-use a2a_identity_policy::{signature_value, verify_record, Keyring};
+use a2a_identity_policy::{signature_value, verify_record, Keyring, RevocationChallenge};
 use a2a_protocol::{
     Action, ApprovalDecision, ApprovalRecord, Approver, ApproverRole, AuthnContext,
     BoundedPreAuthorization, CapabilityGrant, CheckpointLease, CheckpointState, CompensationKind,
@@ -71,6 +71,7 @@ struct Fixture {
     human_a: SigningKey,
     human_b: SigningKey,
     keyring: Keyring,
+    challenge: RevocationChallenge,
 }
 
 impl Fixture {
@@ -90,6 +91,7 @@ impl Fixture {
             human_a,
             human_b,
             keyring,
+            challenge: RevocationChallenge::new(CHALLENGE).unwrap(),
         }
     }
 
@@ -370,7 +372,7 @@ impl Fixture {
             resource_signing_key: &self.org_b,
             resource_key_id: "org-b-root",
             actor: self.actor(),
-            expected_revocation_challenge: CHALLENGE,
+            expected_revocation_challenge: &self.challenge,
             resource_policy_hash: "sha256:org-b-policy",
             effect_id: &bundle.effect_id,
             effect_idempotency_key: &bundle.effect_key,
@@ -1285,4 +1287,132 @@ async fn preauth_fails_closed_for_revoked_mandate_and_stale_holder_epoch() {
         .unwrap_err();
     assert_eq!(error, ErrorCode::IdKeyEpochStale);
     assert!(runtime.preauth_audits().is_empty());
+}
+
+#[tokio::test]
+async fn preauth_queries_all_four_concurrently_and_preserves_challenge_on_mandate_failure() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::time::{Duration, Instant};
+
+    struct ConcurrentMandateOracle<'a> {
+        fixture: &'a Fixture,
+        mandate_id: &'a str,
+        fail_mandate: AtomicBool,
+        active: AtomicUsize,
+        max_active: AtomicUsize,
+    }
+
+    #[async_trait]
+    impl OnlineRevocationOracle for ConcurrentMandateOracle<'_> {
+        async fn query_revocation_proof(
+            &self,
+            issuer_org_id: &str,
+            subject_id: &str,
+            subject_type: RevocationSubjectType,
+            challenge: &str,
+        ) -> Result<RevocationProof, ErrorCode> {
+            let current = self.active.fetch_add(1, Ordering::SeqCst) + 1;
+            self.max_active.fetch_max(current, Ordering::SeqCst);
+            tokio::time::sleep(Duration::from_millis(80)).await;
+            self.active.fetch_sub(1, Ordering::SeqCst);
+
+            let status =
+                if subject_id == self.mandate_id && self.fail_mandate.load(Ordering::SeqCst) {
+                    SubjectStatus::Revoked
+                } else {
+                    SubjectStatus::Active
+                };
+            let signing_key = if issuer_org_id == "org-a" {
+                &self.fixture.org_a
+            } else {
+                &self.fixture.org_b
+            };
+            let mut proof = RevocationProof {
+                record_type: "RevocationProof".into(),
+                proof_id: format!("proof-{issuer_org_id}-{subject_id}"),
+                network_id: NETWORK.into(),
+                issuer_org_id: issuer_org_id.into(),
+                subject_type,
+                subject_id: subject_id.into(),
+                status,
+                revocation_epoch: 1,
+                as_of: ISSUED.into(),
+                expires_at: EXPIRES.into(),
+                nonce: challenge.into(),
+                signature: empty_signature(&format!("{issuer_org_id}-root")),
+            };
+            proof.signature = sign_excluding(
+                &proof,
+                &["signature"],
+                signing_key,
+                &format!("{issuer_org_id}-root"),
+            );
+            Ok(proof)
+        }
+    }
+
+    let fixture = Fixture::new();
+    let bundle = preauth_bundle(&fixture, "preauth-concurrent-4", "10.50");
+    let mandate = mandate_for(&fixture, &bundle, "100", EXPIRES);
+    let oracle = ConcurrentMandateOracle {
+        fixture: &fixture,
+        mandate_id: &mandate.preauth_id,
+        fail_mandate: AtomicBool::new(true),
+        active: AtomicUsize::new(0),
+        max_active: AtomicUsize::new(0),
+    };
+    let mut guard = PrecommitRevocationGuard::default();
+    let challenge = RevocationChallenge::new("preauth-concurrent-4-challenge").unwrap();
+
+    let started = Instant::now();
+    let err = guard
+        .authorize_preauthorized(
+            &bundle.grant,
+            &mandate,
+            &oracle,
+            &challenge,
+            NOW,
+            &fixture.keyring,
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(err, ErrorCode::CapRevoked);
+    assert!(
+        oracle.max_active.load(Ordering::SeqCst) >= 4,
+        "all 4 preauth queries must join concurrently, got max_active={}",
+        oracle.max_active.load(Ordering::SeqCst)
+    );
+    assert!(
+        started.elapsed() < Duration::from_millis(240),
+        "single join_all of 80ms queries must not serialize sequentially"
+    );
+
+    // Because the 4th mandate query failed, the challenge must NOT be consumed yet.
+    oracle.fail_mandate.store(false, Ordering::SeqCst);
+    guard
+        .authorize_preauthorized(
+            &bundle.grant,
+            &mandate,
+            &oracle,
+            &challenge,
+            NOW,
+            &fixture.keyring,
+        )
+        .await
+        .expect("challenge must remain unconsumed after mandate failure");
+    // Now that all 4 succeeded, replaying the same challenge must fail closed.
+    assert_eq!(
+        guard
+            .authorize_preauthorized(
+                &bundle.grant,
+                &mandate,
+                &oracle,
+                &challenge,
+                NOW,
+                &fixture.keyring,
+            )
+            .await
+            .unwrap_err(),
+        ErrorCode::IdRevocationStateStale
+    );
 }
