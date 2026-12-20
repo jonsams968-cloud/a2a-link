@@ -1089,6 +1089,16 @@ fn blind_relay_routes_light_header_without_parsing_envelope_body() {
         relay.route_frame(&malformed_header).unwrap_err(),
         ErrorCode::EnvPayloadInvalid
     );
+    assert!(a2a_transport::encode_routed_frame("org-b", &[]).is_err());
+    let empty_wire_header = b"A2RH\x00\x05org-b".to_vec();
+    assert_eq!(
+        relay.route_frame(&empty_wire_header).unwrap_err(),
+        ErrorCode::EnvPayloadInvalid
+    );
+    assert_eq!(
+        a2a_transport::decode_routed_frame(&empty_wire_header).unwrap_err(),
+        ErrorCode::EnvPayloadInvalid
+    );
 
     let signing_key = SigningKey::from_bytes(&[11; 32]);
     let recipient = hpke_generate_keypair();
@@ -1154,6 +1164,48 @@ fn delivery_cache_two_phase_admission_blocks_concurrent_duplicates() {
             assert!(receipt.cached);
         }
         a2a_transport::DeliveryLookup::Fresh(_) => panic!("persisted delivery must be cached"),
+    }
+
+    // RAII guard: dropping without finish/abort releases the in-flight slot.
+    let guarded = std::sync::Mutex::new(DeliveryCache::with_limits(16, 3600));
+    let (guard_wire, guard_verified, guard_ticket) = {
+        let envelope = fixture(
+            &signing_key,
+            &recipient.public_key,
+            "message-guard",
+            "nonce-guard",
+            "idem-guard",
+            b"guard",
+        );
+        let wire = encode_envelope(&envelope).unwrap();
+        let verified = decode_envelope(&wire, &signing_key.verifying_key(), NOW).unwrap();
+        let ticket = match guarded
+            .lock()
+            .unwrap()
+            .begin_preverified(&wire, &verified, b"guard", NOW)
+            .unwrap()
+        {
+            a2a_transport::DeliveryLookup::Fresh(ticket) => ticket,
+            a2a_transport::DeliveryLookup::Cached(_) => panic!("first admission must be fresh"),
+        };
+        (wire, verified, ticket)
+    };
+    {
+        let guard = a2a_transport::DeliveryInflightGuard::new(&guarded, &guard_ticket);
+        drop(guard);
+    }
+    let retried = guarded
+        .lock()
+        .unwrap()
+        .begin_preverified(&guard_wire, &guard_verified, b"guard", NOW)
+        .unwrap();
+    match retried {
+        a2a_transport::DeliveryLookup::Fresh(ticket) => {
+            guarded.lock().unwrap().abort_preverified(ticket);
+        }
+        a2a_transport::DeliveryLookup::Cached(_) => {
+            panic!("dropped guard must release the in-flight admission")
+        }
     }
 }
 

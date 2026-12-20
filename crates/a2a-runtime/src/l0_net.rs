@@ -26,7 +26,7 @@ use a2a_protocol::{
 };
 use a2a_transport::{
     decode_envelope, encode_envelope, open_envelope, parse_envelope, seal_and_sign_envelope,
-    verify_envelope, DeliveryCache, DeliveryLookup,
+    verify_envelope, DeliveryCache, DeliveryInflightGuard, DeliveryLookup,
 };
 use ed25519_dalek::{SigningKey, VerifyingKey};
 use serde::{Deserialize, Serialize};
@@ -986,6 +986,7 @@ impl NodeServer {
             }
         };
 
+        let guard = DeliveryInflightGuard::new(&self.delivery_cache, &ticket);
         let executed = {
             let mut gateway = self.gateway.lock().expect("gateway lock");
             execute_remote_request(
@@ -1005,11 +1006,7 @@ impl NodeServer {
         };
         match executed {
             Ok(result) => {
-                let persisted = self
-                    .delivery_cache
-                    .lock()
-                    .expect("delivery cache lock")
-                    .finish_preverified(ticket, &result);
+                let persisted = guard.finish(ticket, &result);
                 if let Err(code) = persisted {
                     return Err(WireError {
                         code,
@@ -1023,10 +1020,7 @@ impl NodeServer {
                 Ok(result.into_bytes())
             }
             Err(code) => {
-                self.delivery_cache
-                    .lock()
-                    .expect("delivery cache lock")
-                    .abort_preverified(ticket);
+                guard.abort(ticket);
                 let message = if code == ErrorCode::PolicyRiskEscalationDenied {
                     "refusing non-A-class operation: L0 only executes A-class `resource.read`; B/C operations require the L1 dual-human approval path".to_string()
                 } else {

@@ -185,21 +185,39 @@ pub fn x25519_generate_keypair() -> X25519KeyPair {
 }
 
 /// Sender-side X25519 handshake: derive the shared secret and the ephemeral
-/// public key that the peer must mix into its own DH computation.
-pub fn x25519_encap(recipient_public_key: &[u8; 32]) -> (X25519KeyPair, [u8; 32]) {
+/// public key that the peer must mix into its own DH computation. Rejects
+/// low-order peer points whose DH output is the non-contributory all-zero
+/// shared secret (RFC 7748 §6.1).
+pub fn x25519_encap(
+    recipient_public_key: &[u8; 32],
+) -> Result<(X25519KeyPair, [u8; 32]), CryptoError> {
     let ephemeral = x25519_generate_keypair();
     let peer = x25519_dalek::PublicKey::from(*recipient_public_key);
     let secret = x25519_dalek::StaticSecret::from(ephemeral.private_key);
     let shared = secret.diffie_hellman(&peer);
-    (ephemeral, shared.to_bytes())
+    if !shared.was_contributory() {
+        return Err(CryptoError::InvalidInput(
+            "low-order X25519 public key".into(),
+        ));
+    }
+    Ok((ephemeral, shared.to_bytes()))
 }
 
 /// Recipient-side X25519 handshake: derive the same shared secret from the
-/// sender's ephemeral public key.
-pub fn x25519_decap(recipient_private_key: &[u8; 32], sender_public_key: &[u8; 32]) -> [u8; 32] {
+/// sender's ephemeral public key, rejecting low-order points.
+pub fn x25519_decap(
+    recipient_private_key: &[u8; 32],
+    sender_public_key: &[u8; 32],
+) -> Result<[u8; 32], CryptoError> {
     let secret = x25519_dalek::StaticSecret::from(*recipient_private_key);
     let sender = x25519_dalek::PublicKey::from(*sender_public_key);
-    secret.diffie_hellman(&sender).to_bytes()
+    let shared = secret.diffie_hellman(&sender);
+    if !shared.was_contributory() {
+        return Err(CryptoError::InvalidInput(
+            "low-order X25519 public key".into(),
+        ));
+    }
+    Ok(shared.to_bytes())
 }
 
 /// HKDF-SHA256 expansion used to split a shared secret into directional keys.

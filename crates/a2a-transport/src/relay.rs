@@ -233,7 +233,9 @@ fn persist_relay_pins(path: &Path, pins: &HashMap<String, VerifyingKey>) -> Resu
             std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;
         }
     }
-    let tmp = path.with_extension("json.tmp");
+    let mut tmp_name = path.as_os_str().to_os_string();
+    tmp_name.push(".tmp");
+    let tmp = PathBuf::from(tmp_name);
     std::fs::write(&tmp, bytes).map_err(|error| error.to_string())?;
     std::fs::rename(&tmp, path).map_err(|error| error.to_string())?;
     Ok(())
@@ -291,8 +293,10 @@ fn verify_registration_proof(
             ));
         }
     }
-    let inserted = {
-        let mut pinned = state.pinned_org_keys.lock().expect("relay pin lock");
+    // Fast path: already-persisted pins never take the write serialization
+    // lock and perform no disk I/O.
+    {
+        let pinned = state.pinned_org_keys.lock().expect("relay pin lock");
         if let Some(existing) = pinned.get(expected_org) {
             if *existing != key {
                 return Err((
@@ -300,29 +304,54 @@ fn verify_registration_proof(
                     format!("org `{expected_org}` is pinned to a different registration key"),
                 ));
             }
-            false
-        } else {
-            pinned.insert(expected_org.to_string(), key);
-            true
+            return Ok(());
         }
-    };
-    if inserted {
-        if let Some(path) = &state.pin_path {
-            // Serialize pin-file writes with a dedicated lock, but never hold
-            // the in-memory pin map lock across synchronous disk I/O.
+    }
+    match &state.pin_path {
+        Some(path) => {
+            // First-time TOFU slow path: hold the dedicated write lock, then
+            // re-check memory before snapshotting. Memory is not mutated until
+            // the new pin file has been durably replaced, so a failed write
+            // leaves no partial in-memory pin and never needs a rollback that
+            // could delete a concurrently persisted entry.
             let _write_guard = state.pin_write.lock().expect("relay pin write lock");
-            let snapshot = state
+            let next_pins = {
+                let pinned = state.pinned_org_keys.lock().expect("relay pin lock");
+                if let Some(existing) = pinned.get(expected_org) {
+                    if *existing != key {
+                        return Err((
+                            "UNTRUSTED_ORG_KEY",
+                            format!(
+                                "org `{expected_org}` is pinned to a different registration key"
+                            ),
+                        ));
+                    }
+                    return Ok(());
+                }
+                let mut next = pinned.clone();
+                next.insert(expected_org.to_string(), key);
+                next
+            };
+            if let Err(message) = persist_relay_pins(path, &next_pins) {
+                return Err(("RELAY_PIN_WRITE_FAILED", message));
+            }
+            state
                 .pinned_org_keys
                 .lock()
                 .expect("relay pin lock")
-                .clone();
-            if let Err(message) = persist_relay_pins(path, &snapshot) {
-                state
-                    .pinned_org_keys
-                    .lock()
-                    .expect("relay pin lock")
-                    .remove(expected_org);
-                return Err(("RELAY_PIN_WRITE_FAILED", message));
+                .insert(expected_org.to_string(), key);
+        }
+        None => {
+            let mut pinned = state.pinned_org_keys.lock().expect("relay pin lock");
+            if let Some(existing) = pinned.get(expected_org) {
+                if *existing != key {
+                    return Err((
+                        "UNTRUSTED_ORG_KEY",
+                        format!("org `{expected_org}` is pinned to a different registration key"),
+                    ));
+                }
+            } else {
+                pinned.insert(expected_org.to_string(), key);
             }
         }
     }
@@ -688,5 +717,94 @@ mod tests {
                 .0,
             "UNTRUSTED_ORG_KEY"
         );
+    }
+
+    #[test]
+    fn concurrent_first_registration_serializes_and_persists_pin() {
+        use std::sync::{Arc, Barrier};
+        use std::thread;
+
+        let dir =
+            std::env::temp_dir().join(format!("a2a-relay-pins-concurrent-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let pin_path = dir.join("relay-pins.json");
+        let mut state = test_state(HashMap::new());
+        state.pin_path = Some(pin_path.clone());
+        let state = Arc::new(state);
+        let (signing, public_hex) = keypair(17);
+        let expected_key = parse_org_key_hex(&public_hex).unwrap();
+        let registration = proof(&signing, &public_hex, "org-race", "nonce-race");
+        let barrier = Arc::new(Barrier::new(8));
+        let handles: Vec<_> = (0..8)
+            .map(|_| {
+                let state = Arc::clone(&state);
+                let barrier = Arc::clone(&barrier);
+                let registration = registration.clone();
+                thread::spawn(move || {
+                    barrier.wait();
+                    verify_registration_proof(&state, &registration, "org-race", "nonce-race")
+                })
+            })
+            .collect();
+        for handle in handles {
+            handle.join().unwrap().unwrap();
+        }
+        let persisted = load_relay_pins(&pin_path).unwrap();
+        assert_eq!(persisted.get("org-race"), Some(&expected_key));
+        assert_eq!(
+            state
+                .pinned_org_keys
+                .lock()
+                .unwrap()
+                .get("org-race")
+                .copied(),
+            Some(expected_key)
+        );
+        let (other_signing, other_public) = keypair(19);
+        let swapped = proof(&other_signing, &other_public, "org-race", "nonce-next");
+        assert_eq!(
+            verify_registration_proof(&state, &swapped, "org-race", "nonce-next")
+                .unwrap_err()
+                .0,
+            "UNTRUSTED_ORG_KEY"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn failed_pin_persist_does_not_pollute_or_delete_existing_pins() {
+        let dir =
+            std::env::temp_dir().join(format!("a2a-relay-pins-failure-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let pin_path = dir.join("relay-pins.json");
+        let mut state = test_state(HashMap::new());
+        state.pin_path = Some(pin_path.clone());
+        let (first_signing, first_public) = keypair(23);
+        let first_key = parse_org_key_hex(&first_public).unwrap();
+        let first = proof(&first_signing, &first_public, "org-a", "nonce-a");
+        verify_registration_proof(&state, &first, "org-a", "nonce-a").unwrap();
+
+        // Force the next write to fail by making the pin path a directory.
+        let blocked = dir.join("blocked-pins");
+        std::fs::create_dir_all(&blocked).unwrap();
+        state.pin_path = Some(blocked);
+        let (second_signing, second_public) = keypair(29);
+        let second = proof(&second_signing, &second_public, "org-b", "nonce-b");
+        assert_eq!(
+            verify_registration_proof(&state, &second, "org-b", "nonce-b")
+                .unwrap_err()
+                .0,
+            "RELAY_PIN_WRITE_FAILED"
+        );
+        let in_memory = state.pinned_org_keys.lock().unwrap();
+        assert_eq!(in_memory.get("org-a"), Some(&first_key));
+        assert!(!in_memory.contains_key("org-b"));
+        drop(in_memory);
+        let persisted = load_relay_pins(&pin_path).unwrap();
+        assert_eq!(persisted.get("org-a"), Some(&first_key));
+        assert!(!persisted.contains_key("org-b"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

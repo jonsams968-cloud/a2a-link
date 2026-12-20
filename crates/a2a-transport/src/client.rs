@@ -39,6 +39,12 @@ pub fn encode_routed_frame(org_id: &str, wire: &[u8]) -> io::Result<Vec<u8>> {
             "route header org_id must be 1..=256 bytes",
         ));
     }
+    if wire.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "route header wire must not be empty",
+        ));
+    }
     let mut frame = Vec::with_capacity(4 + 2 + org.len() + wire.len());
     frame.extend_from_slice(ROUTE_HEADER_MAGIC);
     frame.extend_from_slice(&(org.len() as u16).to_be_bytes());
@@ -64,7 +70,11 @@ pub fn decode_routed_frame(frame: &[u8]) -> Result<Option<(String, &[u8])>, Erro
     if org.trim().is_empty() {
         return Err(ErrorCode::EnvPayloadInvalid);
     }
-    Ok(Some((org.to_string(), &frame[6 + len..])))
+    let wire = &frame[6 + len..];
+    if wire.is_empty() {
+        return Err(ErrorCode::EnvPayloadInvalid);
+    }
+    Ok(Some((org.to_string(), wire)))
 }
 
 type PooledSocket = WebSocketStream<MaybeTlsStream<TcpStream>>;
@@ -93,14 +103,19 @@ impl ConnectionPool {
         })
     }
 
-    async fn take_or_connect(&self) -> io::Result<PooledSocket> {
-        if let Some(socket) = self.idle.lock().expect("pool lock").pop() {
-            return Ok(socket);
-        }
+    async fn connect_fresh(&self) -> io::Result<PooledSocket> {
         let (socket, _) = tokio_tungstenite::connect_async(&self.url)
             .await
             .map_err(io::Error::other)?;
         Ok(socket)
+    }
+
+    /// Returns the socket plus whether it came from the idle pool (recycled).
+    async fn take_or_connect(&self) -> io::Result<(PooledSocket, bool)> {
+        if let Some(socket) = self.idle.lock().expect("pool lock").pop() {
+            return Ok((socket, true));
+        }
+        Ok((self.connect_fresh().await?, false))
     }
 
     fn recycle(&self, socket: PooledSocket) {
@@ -115,34 +130,35 @@ impl ConnectionPool {
     }
 
     /// Send one request frame and wait for its response. Reuses an idle
-    /// connection when available and retries once on a fresh connection if a
-    /// recycled connection had gone stale.
+    /// connection when available and retries exactly once on a brand-new
+    /// connection only if a *recycled* connection failed. A freshly opened
+    /// connection that fails is reported directly without a duplicate send.
     pub async fn send(&self, frame: Vec<u8>) -> io::Result<Vec<u8>> {
         let _ = self.config;
-        let mut last_error = None;
-        for attempt in 0..2 {
-            let mut socket = match self.take_or_connect().await {
-                Ok(socket) => socket,
-                Err(error) => {
-                    last_error = Some(error);
-                    continue;
+        let (mut socket, recycled) = self.take_or_connect().await?;
+        match request_once(&mut socket, frame.clone()).await {
+            Ok(response) => {
+                self.recycle(socket);
+                Ok(response)
+            }
+            Err(error) => {
+                let _ = socket.close(None).await;
+                if !recycled {
+                    return Err(error);
                 }
-            };
-            match request_once(&mut socket, frame.clone()).await {
-                Ok(response) => {
-                    self.recycle(socket);
-                    return Ok(response);
-                }
-                Err(error) => {
-                    let _ = socket.close(None).await;
-                    last_error = Some(error);
-                    if attempt == 1 {
-                        break;
+                let (mut fresh, _) = (self.connect_fresh().await?, false);
+                match request_once(&mut fresh, frame).await {
+                    Ok(response) => {
+                        self.recycle(fresh);
+                        Ok(response)
+                    }
+                    Err(error) => {
+                        let _ = fresh.close(None).await;
+                        Err(error)
                     }
                 }
             }
         }
-        Err(last_error.unwrap_or_else(|| io::Error::other("pooled request failed")))
     }
 
     /// Send an envelope carrying a lightweight routing header.

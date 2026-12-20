@@ -320,20 +320,14 @@ fn run() -> Result<(), (u8, String)> {
             // Persist TOFU pins inside the node state directory by default so
             // launching the relay from another working directory cannot
             // silently reset trust.
-            let pin_file = options.get("pin-file").cloned().unwrap_or_else(|| {
-                state_dir
-                    .join("relay-pins.json")
-                    .to_string_lossy()
-                    .into_owned()
-            });
+            let pin_file: PathBuf = options
+                .get("pin-file")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| state_dir.join("relay-pins.json"));
             futures_block_multi(async move {
-                let bound = bind_blind_relay_with_pins(
-                    listen,
-                    trusted_org_keys,
-                    Some(PathBuf::from(pin_file)),
-                )
-                .await
-                .map_err(|error| (1, format!("failed to bind relay on {listen}: {error}")))?;
+                let bound = bind_blind_relay_with_pins(listen, trusted_org_keys, Some(pin_file))
+                    .await
+                    .map_err(|error| (1, format!("failed to bind relay on {listen}: {error}")))?;
                 let addr = bound.local_addr();
                 println!(
                     "{}",

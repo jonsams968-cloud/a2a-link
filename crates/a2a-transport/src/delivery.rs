@@ -104,7 +104,8 @@ fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), ErrorCode> {
 
 /// A delivery admitted for execution by `begin_preverified`; the caller must
 /// finish it (persist the result) or abort it (release the in-flight slot).
-#[derive(Debug, Clone)]
+/// Linear on purpose: cloning would permit double completion.
+#[derive(Debug)]
 pub struct DeliveryTicket {
     delivery_key: String,
     nonce_key: String,
@@ -114,7 +115,52 @@ pub struct DeliveryTicket {
     inserted_at: OffsetDateTime,
 }
 
-#[derive(Debug, Clone)]
+/// RAII guard that releases an in-flight delivery if execution unwinds.
+/// `finish` or `abort` disarm it; dropping without either cleans up the
+/// non-expiring in-flight sets so a panic cannot wedge a key permanently.
+pub struct DeliveryInflightGuard<'a> {
+    cache: &'a std::sync::Mutex<DeliveryCache>,
+    delivery_key: String,
+    nonce_key: String,
+    active: bool,
+}
+
+impl<'a> DeliveryInflightGuard<'a> {
+    pub fn new(cache: &'a std::sync::Mutex<DeliveryCache>, ticket: &DeliveryTicket) -> Self {
+        Self {
+            cache,
+            delivery_key: ticket.delivery_key.clone(),
+            nonce_key: ticket.nonce_key.clone(),
+            active: true,
+        }
+    }
+
+    pub fn finish(mut self, ticket: DeliveryTicket, result: &str) -> Result<(), ErrorCode> {
+        let mut cache = self.cache.lock().map_err(|_| ErrorCode::AuditWriteFailed)?;
+        let outcome = cache.finish_preverified(ticket, result);
+        self.active = false;
+        outcome
+    }
+
+    pub fn abort(mut self, ticket: DeliveryTicket) {
+        if let Ok(mut cache) = self.cache.lock() {
+            cache.abort_preverified(ticket);
+        }
+        self.active = false;
+    }
+}
+
+impl Drop for DeliveryInflightGuard<'_> {
+    fn drop(&mut self) {
+        if self.active {
+            if let Ok(mut cache) = self.cache.lock() {
+                cache.release_inflight(&self.delivery_key, &self.nonce_key);
+            }
+        }
+    }
+}
+
+#[derive(Debug)]
 pub enum DeliveryLookup {
     Cached(DeliveryReceipt),
     Fresh(DeliveryTicket),
@@ -585,8 +631,12 @@ impl DeliveryCache {
 
     /// Release an in-flight slot when execution failed before persisting.
     pub fn abort_preverified(&mut self, ticket: DeliveryTicket) {
-        self.inflight_deliveries.remove(&ticket.delivery_key);
-        self.inflight_nonces.remove(&ticket.nonce_key);
+        self.release_inflight(&ticket.delivery_key, &ticket.nonce_key);
+    }
+
+    fn release_inflight(&mut self, delivery_key: &str, nonce_key: &str) {
+        self.inflight_deliveries.remove(delivery_key);
+        self.inflight_nonces.remove(nonce_key);
     }
 
     pub fn try_deliver_preverified<F>(
@@ -606,11 +656,17 @@ impl DeliveryCache {
             DeliveryLookup::Fresh(ticket) => ticket,
         };
         let message_id = ticket.message_id.clone();
-        let result = match handle(envelope, plaintext) {
-            Ok(result) => result,
-            Err(error) => {
+        let result = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            handle(envelope, plaintext)
+        })) {
+            Ok(Ok(result)) => result,
+            Ok(Err(error)) => {
                 self.abort_preverified(ticket);
                 return Err(error);
+            }
+            Err(payload) => {
+                self.abort_preverified(ticket);
+                std::panic::resume_unwind(payload);
             }
         };
         self.finish_preverified(ticket, &result)?;

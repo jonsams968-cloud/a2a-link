@@ -18,7 +18,9 @@ pub use codec::{
     decode_envelope, encode_envelope, open_envelope, parse_envelope, seal_and_sign_envelope,
     verify_envelope, VerifiedEnvelope, HPKE_SUITE, MAX_ENVELOPE_BYTES,
 };
-pub use delivery::{DeliveryCache, DeliveryLookup, DeliveryReceipt, DeliveryTicket};
+pub use delivery::{
+    DeliveryCache, DeliveryInflightGuard, DeliveryLookup, DeliveryReceipt, DeliveryTicket,
+};
 pub use outbox::{EncryptedOutbox, PendingEnvelope, StoredEnvelope};
 pub use relay::{
     bind_blind_relay, bind_blind_relay_with_pins, bind_blind_relay_with_trust, BlindRelay,

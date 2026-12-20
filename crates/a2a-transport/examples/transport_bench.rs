@@ -5,8 +5,7 @@
 //! Usage: cargo run --release -p a2a-transport --example transport_bench -- [baseline_n] [pooled_n] [concurrency]
 
 use a2a_transport::{
-    send_envelope_with_config, ClientConfig, ConnectionPool, SessionHello, SessionInitiator,
-    SessionResponder,
+    send_envelope_with_config, ClientConfig, ConnectionPool, SessionInitiator, SessionResponder,
 };
 use futures_util::{SinkExt, StreamExt};
 use std::sync::Arc;
@@ -64,18 +63,18 @@ async fn spawn_echo_server() -> std::io::Result<(String, tokio::task::JoinHandle
 }
 
 fn session_pair() -> (a2a_transport::SessionCipher, a2a_transport::SessionCipher) {
-    let responder = SessionResponder::new();
-    let initiator = SessionInitiator::new();
-    let responder_public = SessionHello::parse(&serde_json::to_string(&responder.hello()).unwrap())
-        .unwrap()
-        .0;
-    let initiator_public = SessionHello::parse(&serde_json::to_string(&initiator.hello()).unwrap())
-        .unwrap()
-        .0;
-    (
-        initiator.establish(&responder_public).unwrap(),
-        responder.accept(&initiator_public).unwrap(),
-    )
+    let (in_sig, in_ver) = a2a_crypto::ed25519_generate_keypair();
+    let (re_sig, re_ver) = a2a_crypto::ed25519_generate_keypair();
+    let responder = SessionResponder::new("bench-responder");
+    let initiator = SessionInitiator::new("bench-initiator");
+    let initiator_hello = initiator.hello(&in_sig).unwrap();
+    let (responder_hello, responder_cipher) = responder
+        .accept(&re_sig, &initiator_hello, &in_ver, "bench-initiator")
+        .unwrap();
+    let initiator_cipher = initiator
+        .establish(&responder_hello, &re_ver, "bench-responder")
+        .unwrap();
+    (initiator_cipher, responder_cipher)
 }
 
 #[tokio::main]
