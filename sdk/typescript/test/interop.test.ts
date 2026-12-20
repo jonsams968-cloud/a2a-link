@@ -114,6 +114,7 @@ test("TS SDK <-> Rust a2a-node blind relay E2E interop (positive + tampered AAD/
   const workDir = mkdtempSync(path.join(tmpdir(), "a2a-ts-interop-"));
   const rustDir = path.join(workDir, "rust-org-b");
   const relayWorkDir = path.join(workDir, "relay-empty");
+  const relayStateDir = path.join(workDir, "relay-state");
 
   const children: ChildProcessByStdio<null, Readable, Readable>[] = [];
   try {
@@ -153,8 +154,12 @@ test("TS SDK <-> Rust a2a-node blind relay E2E interop (positive + tampered AAD/
     assert.equal(imported.imported_org, "org-ts");
 
     // 3. Start Rust blind relay and Rust outbound `serve`.
-    execFileSync("mkdir", ["-p", relayWorkDir]);
-    const relay = await spawnReady(bin, ["relay", "--listen", "127.0.0.1:0"], relayWorkDir);
+    execFileSync("mkdir", ["-p", relayWorkDir, relayStateDir]);
+    const relay = await spawnReady(
+      bin,
+      ["--state-dir", relayStateDir, "relay", "--listen", "127.0.0.1:0"],
+      relayWorkDir,
+    );
     children.push(relay.child);
     assert.equal(relay.ready.status, "listening");
     const wsUrl = relay.ready.ws_url as string;

@@ -10,7 +10,8 @@ use a2a_runtime::{
 };
 use a2a_transport::{
     bind_blind_relay, decode_envelope, encode_envelope, open_envelope, seal_and_sign_envelope,
-    send_envelope_with_config, serve_outbound_relay, BlindRelay, ClientConfig, RelayRegistration,
+    send_envelope_with_config, serve_outbound_relay, BlindRelay, ClientConfig, ConnectionPool,
+    RelayRegistration,
 };
 use ed25519_dalek::SigningKey;
 use serde::Serialize;
@@ -20,7 +21,7 @@ use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 static COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -153,9 +154,12 @@ fn setup_two_orgs(label: &str) -> (PathBuf, PathBuf) {
 fn two_nodes_complete_hpke_encrypted_a_class_call_via_blind_relay() {
     let (dir_a, dir_b) = setup_two_orgs("e2e");
     let relay_workdir = temp_dir("relay-empty-workdir");
+    let relay_state = temp_dir("relay-state");
 
     let mut relay_child = Command::new(bin())
         .current_dir(&relay_workdir)
+        .arg("--state-dir")
+        .arg(&relay_state)
         .args(["relay", "--listen", "127.0.0.1:0"])
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -178,6 +182,12 @@ fn two_nodes_complete_hpke_encrypted_a_class_call_via_blind_relay() {
     let _serve_guard = ChildGuard(serve_child);
     assert_eq!(serve_ready["status"], "connected");
     assert_eq!(serve_ready["org_id"], "org-b");
+    // Default pin file lands in the configured state dir, not the CWD.
+    assert!(
+        relay_state.join("relay-pins.json").exists(),
+        "relay pins must default to the state directory"
+    );
+    assert!(!relay_workdir.join("relay-pins.json").exists());
 
     let peer_cards = run_ok(&dir_a, &["find", "--peers", "--format", "json"]);
     assert_eq!(peer_cards.as_array().unwrap().len(), 2);
@@ -465,7 +475,7 @@ async fn blind_relay_sees_only_ciphertext_and_provider_rejects_crafted_bc_reques
         let _ = bound.run().await;
     });
 
-    let server = Arc::new(Mutex::new(NodeServer::load(&dir_b).unwrap()));
+    let server = Arc::new(NodeServer::load(&dir_b).unwrap());
     let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
     let mut ready_tx = Some(ready_tx);
     let serve_url = ws_url.clone();
@@ -488,7 +498,7 @@ async fn blind_relay_sees_only_ciphertext_and_provider_rejects_crafted_bc_reques
             },
             move |incoming| {
                 let server = Arc::clone(&server);
-                async move { server.lock().unwrap().handle_wire(&incoming, now) }
+                async move { server.handle_wire(&incoming, now) }
             },
         )
         .await
@@ -599,7 +609,7 @@ fn missing_and_tampered_caller_grants_are_rejected() {
         .unwrap(),
     )
     .unwrap();
-    let mut server = NodeServer::load(&dir_b).unwrap();
+    let server = NodeServer::load(&dir_b).unwrap();
     let legacy_reply = server.handle_wire(&legacy_wire, now);
     let legacy_error = decode_call_reply(&legacy_reply, now, &peer_b, &enc_priv_a);
     assert!(
@@ -624,7 +634,7 @@ fn missing_and_tampered_caller_grants_are_rejected() {
         .unwrap(),
     )
     .unwrap();
-    let mut server = NodeServer::load(&dir_b).unwrap();
+    let server = NodeServer::load(&dir_b).unwrap();
     let tampered_reply = server.handle_wire(&tampered_wire, now);
     let tampered_error = decode_call_reply(&tampered_reply, now, &peer_b, &enc_priv_a);
     assert_eq!(tampered_error["code"], "CapInvalidSignature");
@@ -651,7 +661,7 @@ fn delivery_cache_survives_node_server_restart() {
     );
 
     let first_reply = {
-        let mut server = NodeServer::load(&dir_b).unwrap();
+        let server = NodeServer::load(&dir_b).unwrap();
         server.handle_wire(&prepared.envelope_wire, now)
     };
     let first = decode_call_reply(&first_reply, now, &peer_b, &enc_priv_a);
@@ -659,7 +669,7 @@ fn delivery_cache_survives_node_server_restart() {
     assert!(dir_b.join("delivery-cache.wal").exists());
 
     let second_reply = {
-        let mut server = NodeServer::load(&dir_b).unwrap();
+        let server = NodeServer::load(&dir_b).unwrap();
         server.handle_wire(&prepared.envelope_wire, now)
     };
     let second = decode_call_reply(&second_reply, now, &peer_b, &enc_priv_a);
@@ -823,7 +833,7 @@ fn provider_serve_hot_path_p50_p95_benchmark() {
             .unwrap()
             .trim(),
     );
-    let mut server = NodeServer::load(&dir_b).unwrap();
+    let server = NodeServer::load(&dir_b).unwrap();
     let mut durations = Vec::new();
     for index in 0..100 {
         let prepared = prepare_remote_call(
@@ -857,4 +867,122 @@ fn provider_serve_hot_path_p50_p95_benchmark() {
     eprintln!(
         "provider_serve_hot_path samples={samples} cache_entries=100 p50={p50:?} p95={p95:?} mean={mean:?}"
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn pooled_routed_client_reuses_connection_and_node_server_handles_concurrent_requests() {
+    let now = "2026-12-16T10:00:00Z";
+    let (dir_a, dir_b, _peer_a, peer_b) = init_import_pair("wave2a-concurrent", now);
+    let enc_priv_a = hex_to_bytes(
+        fs::read_to_string(dir_a.join("keys/encryption.key"))
+            .unwrap()
+            .trim(),
+    );
+    let shared = Arc::new(NodeServer::load(&dir_b).unwrap());
+    let mut tasks = Vec::new();
+    for index in 0..8 {
+        let prepared = prepare_remote_call(
+            &dir_a,
+            Some("org-b"),
+            "cap-org-b-harness-b",
+            "resource.read",
+            "a2a://org-b.local",
+            &format!(r#"{{"secret":"concurrent-{index}"}}"#),
+            now,
+        )
+        .unwrap();
+        let server = Arc::clone(&shared);
+        let peer_b = peer_b.clone();
+        let enc_priv_a = enc_priv_a.clone();
+        tasks.push(tokio::task::spawn_blocking(move || {
+            let reply = server.handle_wire(&prepared.envelope_wire, now);
+            let decoded = decode_call_reply(&reply, now, &peer_b, &enc_priv_a);
+            assert_eq!(decoded["receipt"]["task_state"], "succeeded");
+            decoded["result"]["parameters"]["secret"].clone()
+        }));
+    }
+    for (index, task) in tasks.into_iter().enumerate() {
+        assert_eq!(task.await.unwrap(), json!(format!("concurrent-{index}")));
+    }
+    let (audit_b, _) = audit(&dir_b, true).unwrap();
+    assert!(audit_b.verified);
+    assert_eq!(audit_b.events, 16);
+
+    // Pooled long-lived client over a real blind relay with light routing headers.
+    let (dir_c, dir_d, _peer_c, peer_d) = init_import_pair("wave2a-pool", now);
+    let enc_priv_c = hex_to_bytes(
+        fs::read_to_string(dir_c.join("keys/encryption.key"))
+            .unwrap()
+            .trim(),
+    );
+    let bound = bind_blind_relay("127.0.0.1:0").await.unwrap();
+    let ws_url = format!("ws://{}", bound.local_addr());
+    let relay_task = tokio::spawn(async move {
+        let _ = bound.run().await;
+    });
+    let org_d_key = read_signing_key(&dir_d.join("keys/org.key"));
+    let provider = Arc::new(NodeServer::load(&dir_d).unwrap());
+    let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
+    let mut ready_tx = Some(ready_tx);
+    let serve_url = ws_url.clone();
+    let serve_task = tokio::spawn(async move {
+        serve_outbound_relay(
+            &serve_url,
+            RelayRegistration {
+                org_id: "org-b",
+                key_id: "org-b-root",
+                signing_key: &org_d_key,
+            },
+            ClientConfig {
+                allow_insecure_loopback: true,
+            },
+            None,
+            move || {
+                if let Some(tx) = ready_tx.take() {
+                    let _ = tx.send(());
+                }
+            },
+            move |incoming| {
+                let provider = Arc::clone(&provider);
+                async move { provider.handle_wire(&incoming, now) }
+            },
+        )
+        .await
+        .unwrap();
+    });
+    ready_rx.await.unwrap();
+
+    let pool = ConnectionPool::new(
+        &ws_url,
+        ClientConfig {
+            allow_insecure_loopback: true,
+        },
+        4,
+    )
+    .unwrap();
+    for index in 0..3 {
+        let prepared = prepare_remote_call(
+            &dir_c,
+            Some("org-b"),
+            "cap-org-b-harness-b",
+            "resource.read",
+            "a2a://org-b.local",
+            &format!(r#"{{"secret":"pooled-{index}"}}"#),
+            now,
+        )
+        .unwrap();
+        let reply = pool
+            .send_routed("org-b", prepared.envelope_wire)
+            .await
+            .unwrap();
+        let decoded = decode_call_reply(&reply, now, &peer_d, &enc_priv_c);
+        assert_eq!(decoded["receipt"]["task_state"], "succeeded");
+        assert_eq!(
+            decoded["result"]["parameters"]["secret"],
+            json!(format!("pooled-{index}"))
+        );
+    }
+    assert_eq!(pool.idle_count(), 1);
+    serve_task.abort();
+    relay_task.abort();
 }
