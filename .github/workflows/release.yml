@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag name (must start with v, e.g. v0.2.1-m1)"
+        description: "Release tag name (must start with v, e.g. v0.3.0)"
         required: true
         type: string
 
@@ -126,6 +126,7 @@ jobs:
           cp "target/${TARGET}/release/a2a-node" "$STAGE/a2a-node"
           cp "target/${TARGET}/release/a2a-mcp" "$STAGE/a2a-mcp"
           cp README.md "$STAGE/README.md"
+          cp LICENSE "$STAGE/LICENSE"
           chmod 0755 "$STAGE/a2a-node" "$STAGE/a2a-mcp"
           tar -C stage -czf "dist/a2a-link-${TAG}-${ARCH}.tar.gz" "a2a-link-${TAG}-${ARCH}"
 

@@ -65,7 +65,7 @@ fn version_reports_protocol_and_crate_versions() {
     let output = Command::new(bin()).arg("--version").output().unwrap();
     assert!(output.status.success());
     let text = String::from_utf8_lossy(&output.stdout);
-    assert!(text.contains("a2a-node 0.2.1"));
+    assert!(text.contains(concat!("a2a-node ", env!("CARGO_PKG_VERSION"))));
     assert!(text.contains("protocol 0.2.1"));
 }
 
