@@ -35,13 +35,20 @@ pub struct SurfaceDescriptor {
 
 impl SurfaceDescriptor {
     pub fn validate(&self) -> Result<(), ErrorCode> {
+        let valid_descriptor_id = !self.descriptor_id.is_empty()
+            && self.descriptor_id.len() <= 256
+            && self.descriptor_id.bytes().all(|byte| {
+                byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b':' | b'-')
+            });
+        let valid_resource = self.resource.strip_prefix("a2a://").is_some_and(|rest| {
+            !rest.is_empty() && !rest.contains('*') && !rest.chars().any(char::is_whitespace)
+        });
         if self.spec_version != SURFACE_SPEC_VERSION
             || self.record_type != "SurfaceDescriptor"
-            || self.descriptor_id.trim().is_empty()
+            || !valid_descriptor_id
             || self.network_id.trim().is_empty()
             || self.org_id.trim().is_empty()
-            || self.resource.trim().is_empty()
-            || !self.resource.starts_with("a2a://")
+            || !valid_resource
             || self.max_output_bytes == 0
             || self.max_output_bytes > 4 * 1024 * 1024
             || self.timeout_ms == 0

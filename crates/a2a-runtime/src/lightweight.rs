@@ -204,7 +204,7 @@ impl LightweightGateway {
             &execution.grant.constraints.data_scope,
             execution.proof_provenance,
             &execution.grant.network_id,
-            &execution.grant.revocation_epochs.resource_org.org_id,
+            &execution.grant.subject.org_id,
             &execution.grant.operation_digest,
             execution.now,
             execution.keyring,

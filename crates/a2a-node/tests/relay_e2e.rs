@@ -2,12 +2,13 @@ use a2a_crypto::{sha256_jcs, sign_jcs};
 use a2a_identity_policy::{public_key_bytes, signature_value};
 use a2a_protocol::{
     Action, DecimalString, DecisionRequest, EncryptedPayload, EndpointRef, Envelope, Hop,
-    HpkeEncryption, IdentityChain, KeyRotation, RotationReason, Signature, TraceBudget,
+    HpkeEncryption, IdentityChain, KeyRotation, ProofGrade, RotationReason, Signature, TraceBudget,
     SPEC_VERSION,
 };
 use a2a_runtime::{
     audit, export_peer, import_peer, init, load_peers, load_stored_keys, prepare_remote_call,
-    prepare_remote_call_with_epochs, NodeServer, OracleClientConfig, PeerBundle,
+    prepare_remote_call_with_epochs, prepare_remote_call_with_proof, NodeServer,
+    OracleClientConfig, PeerBundle,
 };
 use a2a_transport::{
     bind_blind_relay, decode_envelope, encode_envelope, open_envelope, seal_and_sign_envelope,
@@ -1219,10 +1220,11 @@ async fn serve_runs_oracle_without_holding_gateway_lock_and_advances_epoch() {
     let (dir_a, dir_b, _peer_a, peer_b) = init_import_pair("wave2b-oracle-e2e", now);
     let enc_priv_a = enc_private(&dir_a);
     let oracle = TestOracle::new(&[("org-a", &dir_a), ("org-b", &dir_b)]);
-    oracle.set_delay_ms(150);
+    oracle.set_delay_ms(1000);
 
     // 1. Verify NodeServer does not hold gateway/revocation_guard locks across remote Oracle I/O.
     let shared = Arc::new(load_node(&dir_b, oracle.url()));
+    let start_barrier = Arc::new(tokio::sync::Barrier::new(4));
     let prepared_requests: Vec<_> = (0..4)
         .map(|index| {
             prepare_remote_call(
@@ -1243,7 +1245,9 @@ async fn serve_runs_oracle_without_holding_gateway_lock_and_advances_epoch() {
         let server = Arc::clone(&shared);
         let peer_b = peer_b.clone();
         let enc_priv_a = enc_priv_a.clone();
+        let start_barrier = Arc::clone(&start_barrier);
         handles.push(tokio::spawn(async move {
+            start_barrier.wait().await;
             let reply = server.handle_wire(&prepared.envelope_wire, now).await;
             let decoded = decode_call_reply(&reply, now, &peer_b, &enc_priv_a);
             assert_eq!(decoded["receipt"]["task_state"], "succeeded");
@@ -1258,8 +1262,8 @@ async fn serve_runs_oracle_without_holding_gateway_lock_and_advances_epoch() {
         oracle.max_active()
     );
     assert!(
-        started.elapsed() < Duration::from_millis(500),
-        "NodeServer serialized 4x 150ms oracle calls: {:?}",
+        started.elapsed() < Duration::from_millis(3000),
+        "NodeServer serialized 4x 1000ms oracle calls: {:?}",
         started.elapsed()
     );
 
@@ -1364,6 +1368,81 @@ async fn serve_runs_oracle_without_holding_gateway_lock_and_advances_epoch() {
 
     serve_task.abort();
     relay_task.abort();
+}
+
+#[test]
+fn remote_high_sensitivity_execution_requires_trusted_external_attestation() {
+    let now = "2026-12-16T00:00:00Z";
+    let (dir_a, dir_b, _peer_a, peer_b) = init_import_pair("wave3-remote-proof", now);
+    let oracle = TestOracle::new(&[("org-a", &dir_a), ("org-b", &dir_b)]);
+    let auditor = SigningKey::from_bytes(&[41; 32]);
+    let rogue = SigningKey::from_bytes(&[42; 32]);
+    let mut provider = load_node(&dir_b, oracle.url());
+    provider.insert_attestation_key("org-auditor", "auditor-root", auditor.verifying_key());
+    provider.insert_attestation_key("org-rogue", "rogue-root", rogue.verifying_key());
+    provider.set_remote_data_scope("high_sensitivity:read");
+    let provider = Arc::new(provider);
+
+    let call =
+        |grade: Option<ProofGrade>, signer: Option<(&SigningKey, &str, &str)>, params: &str| {
+            let request = prepare_remote_call_with_proof(
+                &dir_a,
+                Some("org-b"),
+                "cap-org-b-harness-b",
+                "resource.read",
+                "a2a://org-b.local",
+                params,
+                now,
+                1,
+                1,
+                Some("high_sensitivity:read"),
+                grade,
+                signer,
+            )
+            .unwrap();
+            let reply = block_on(provider.handle_wire(&request.envelope_wire, now));
+            decode_call_reply(&reply, now, &peer_b, &enc_private(&dir_a))
+        };
+
+    // Missing provenance is rejected for a high-sensitivity scope.
+    let missing = call(None, None, r#"{"case":"missing-proof"}"#);
+    assert_eq!(missing["code"], "PolicyDenied");
+
+    // A self-signed `claimed` declaration is not sufficient evidence.
+    let claimed = call(
+        Some(ProofGrade::Claimed),
+        None,
+        r#"{"case":"claimed-only"}"#,
+    );
+    assert_eq!(claimed["code"], "PolicyDenied");
+
+    // A valid attestation signed by the injected external root is accepted.
+    let attested = call(
+        Some(ProofGrade::Attested),
+        Some((&auditor, "auditor-root", "org-auditor")),
+        r#"{"case":"attested"}"#,
+    );
+    assert_eq!(attested["receipt"]["task_state"], "succeeded");
+    assert_eq!(attested["result"]["parameters"]["case"], "attested");
+
+    // A key id registered under another verifier cannot be borrowed.
+    let cross_key = call(
+        Some(ProofGrade::Attested),
+        Some((&rogue, "rogue-root", "org-auditor")),
+        r#"{"case":"cross-verifier-key"}"#,
+    );
+    assert_eq!(cross_key["code"], "IdCrossOrgAuthorityDenied");
+
+    // Impersonating a trusted auditor with the wrong key fails signature checks.
+    let wrong_auditor = call(
+        Some(ProofGrade::Attested),
+        Some((&rogue, "auditor-root", "org-auditor")),
+        r#"{"case":"impersonated-auditor"}"#,
+    );
+    assert_eq!(wrong_auditor["code"], "EnvInvalidSignature");
+
+    let (audit_b, _) = audit(&dir_b, true).unwrap();
+    assert!(audit_b.verified);
 }
 
 fn crafted_commit_wire(dir_a: &Path, peer_b: &PeerBundle, now: &str, secret: &str) -> Vec<u8> {
@@ -1490,6 +1569,7 @@ fn surface_gateway_reads_sandboxed_files_and_fails_closed_on_escapes_and_bc() {
     symlink(&outside_secret_path, surface_root.join("escape.txt")).unwrap();
     symlink(dir_b.join("keys"), surface_root.join("keys-link")).unwrap();
     fs::write(surface_root.join("large.txt"), "A".repeat(8 * 1024)).unwrap();
+    fs::write(surface_root.join("near-limit.txt"), "B".repeat(4000)).unwrap();
 
     let oracle = TestOracle::new(&[("org-a", &dir_a), ("org-b", &dir_b)]);
     let relay_workdir = temp_dir("surface-relay-workdir");
@@ -1626,6 +1706,22 @@ fn surface_gateway_reads_sandboxed_files_and_fails_closed_on_escapes_and_bc() {
     let nested: Value = serde_json::from_slice(&nested.stdout).unwrap();
     assert_eq!(nested["result"]["data"]["content"], "todo\n");
 
+    let near_limit = call(r#"{"op":"read","path":"near-limit.txt"}"#);
+    assert!(
+        near_limit.status.success(),
+        "near-limit file failed: {}",
+        String::from_utf8_lossy(&near_limit.stderr)
+    );
+    let near_limit: Value = serde_json::from_slice(&near_limit.stdout).unwrap();
+    assert_eq!(near_limit["receipt"]["task_state"], "succeeded");
+    assert_eq!(
+        near_limit["result"]["data"]["content"]
+            .as_str()
+            .unwrap()
+            .len(),
+        4000
+    );
+
     for params in [
         r#"{"op":"read","path":"../outside-secret.txt"}"#.to_string(),
         format!(
@@ -1657,7 +1753,7 @@ fn surface_gateway_reads_sandboxed_files_and_fails_closed_on_escapes_and_bc() {
     assert_eq!(audit_summary["verified"], true);
     assert!(audit_summary["events"].as_u64().unwrap() >= 3);
     let receipts = fs::read_to_string(dir_b.join("receipts.jsonl")).unwrap();
-    assert_eq!(receipts.lines().count(), 3);
+    assert_eq!(receipts.lines().count(), 4);
 
     let peer_b = load_peers(&dir_a)
         .unwrap()
@@ -1693,6 +1789,6 @@ fn surface_gateway_reads_sandboxed_files_and_fails_closed_on_escapes_and_bc() {
             .unwrap()
             .lines()
             .count(),
-        3
+        4
     );
 }

@@ -42,10 +42,8 @@ fn verify_attestation(
     }
     require_live(now, &attestation.issued_at, &attestation.expires_at)
         .map_err(|_| ErrorCode::PolicyDenied)?;
-    let verifying_key = keyring
-        .attestation_keys
-        .get(&attestation.signature.key_id)
-        .ok_or(ErrorCode::PolicyDenied)?;
+    let verifying_key =
+        keyring.attestation_key_for(&attestation.verified_by, &attestation.signature.key_id)?;
     verify_record(
         attestation,
         &attestation.signature,

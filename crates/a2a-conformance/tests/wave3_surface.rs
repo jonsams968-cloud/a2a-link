@@ -51,8 +51,8 @@ fn keyring() -> (Keyring, SigningKey, SigningKey, SigningKey) {
     let rogue = key(4);
     let mut keyring = Keyring::default();
     keyring.insert_org_key(ORG_B, "org-b-root", subject.verifying_key());
-    keyring.insert_attestation_key("auditor-root", auditor.verifying_key());
-    keyring.insert_attestation_key("rogue-root", rogue.verifying_key());
+    keyring.insert_attestation_key(ORG_A, "auditor-root", auditor.verifying_key());
+    keyring.insert_attestation_key(ORG_C, "rogue-root", rogue.verifying_key());
     (keyring, subject, auditor, rogue)
 }
 
@@ -233,6 +233,60 @@ fn proof_claimed_and_attested_grades_are_explicit_and_fail_closed() {
 }
 
 #[test]
+fn attestation_roots_are_isolated_by_verified_by_and_key_id() {
+    let (ring, subject, _auditor, rogue) = keyring();
+
+    // `rogue-root` exists globally, but only under ORG_C. Claiming ORG_A as
+    // the verifier with that key id must fail as cross-authority, not verify.
+    let cross_key_id = provenance(
+        ProofGrade::Attested,
+        "attested:read",
+        &subject,
+        Some((&rogue, "rogue-root", ORG_A)),
+    );
+    assert_eq!(
+        enforce_proof_provenance(
+            "attested:read",
+            Some(&cross_key_id),
+            NETWORK,
+            ORG_B,
+            "sha256:statement",
+            NOW,
+            &ring,
+        ),
+        Err(ErrorCode::IdCrossOrgAuthorityDenied)
+    );
+
+    // Subject self-signs an attestation, then rewrites verified_by to a
+    // different registered verifier: the signature must fail closed.
+    let mut rewritten = provenance(
+        ProofGrade::Attested,
+        "attested:read",
+        &subject,
+        Some((&subject, "auditor-root", ORG_B)),
+    );
+    rewritten.attestation.as_mut().unwrap().verified_by = ORG_A.into();
+    rewritten.statement_signature = sign_object(
+        &rewritten,
+        &["statement_signature", "attestation"],
+        &subject,
+        "org-b-root",
+    );
+    assert_eq!(
+        enforce_proof_provenance(
+            "attested:read",
+            Some(&rewritten),
+            NETWORK,
+            ORG_B,
+            "sha256:statement",
+            NOW,
+            &ring,
+        ),
+        Err(ErrorCode::EnvInvalidSignature)
+    );
+}
+
+#[test]
 fn surface_descriptor_signs_verifies_and_links_by_join_key() {
     let (mut ring, _subject, _auditor, _rogue) = keyring();
     let org_b = key(2);
@@ -321,4 +375,39 @@ fn standalone_surface_schema_is_independent_and_has_twelve_fields() {
         schema["properties"]["record_type"]["const"],
         json!("SurfaceDescriptor")
     );
+}
+
+#[test]
+fn surface_descriptor_validation_matches_independent_schema_bounds() {
+    let valid = SurfaceDescriptor {
+        spec_version: SURFACE_SPEC_VERSION.into(),
+        record_type: "SurfaceDescriptor".into(),
+        descriptor_id: "surface_org-b:1.2-beta".into(),
+        network_id: NETWORK.into(),
+        org_id: ORG_B.into(),
+        resource: "a2a://org-b.example/data".into(),
+        mode: SurfaceMode::ReadOnlyData,
+        max_output_bytes: 4096,
+        timeout_ms: 500,
+        issued_at: ISSUED.into(),
+        expires_at: EXPIRES.into(),
+        signature: empty_signature("org-b-root"),
+    };
+    valid.validate().unwrap();
+
+    for descriptor_id in ["", "has space", "star*id", &"a".repeat(257)] {
+        let mut invalid = valid.clone();
+        invalid.descriptor_id = descriptor_id.into();
+        assert_eq!(invalid.validate(), Err(ErrorCode::EnvPayloadInvalid));
+    }
+    for resource in [
+        "",
+        "a2a://",
+        "a2a://org-b.example/*",
+        "a2a://org-b.example/a b",
+    ] {
+        let mut invalid = valid.clone();
+        invalid.resource = resource.into();
+        assert_eq!(invalid.validate(), Err(ErrorCode::EnvPayloadInvalid));
+    }
 }

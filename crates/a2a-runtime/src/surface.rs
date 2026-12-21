@@ -10,6 +10,8 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 pub const SURFACE_DESCRIPTOR_FILE: &str = "surface-descriptor.json";
+const MAX_SURFACE_ENTRIES: usize = 10_000;
+const SURFACE_RESPONSE_WRAPPER_BYTES: u64 = 2048;
 
 #[derive(Debug, Clone)]
 pub struct SurfaceConfig {
@@ -138,10 +140,27 @@ impl SurfaceRuntime {
                 _ => SurfaceError::WorkerFailed(message.to_string()),
             });
         }
-        response
+        let data = response
             .get("data")
             .cloned()
-            .ok_or_else(|| SurfaceError::WorkerFailed("worker response missing data".into()))
+            .ok_or_else(|| SurfaceError::WorkerFailed("worker response missing data".into()))?;
+        if op == "read"
+            && data
+                .get("content")
+                .and_then(Value::as_str)
+                .is_some_and(|content| content.len() as u64 > self.max_output_bytes)
+        {
+            return Err(SurfaceError::OutputTooLarge);
+        }
+        if op == "list"
+            && data
+                .get("entries")
+                .and_then(Value::as_array)
+                .is_some_and(|entries| entries.len() > MAX_SURFACE_ENTRIES)
+        {
+            return Err(SurfaceError::OutputTooLarge);
+        }
+        Ok(data)
     }
 
     async fn run_worker(&self, request: &[u8]) -> Result<Vec<u8>, SurfaceError> {
@@ -202,6 +221,7 @@ fn run_worker_blocking(
         .arg(root)
         .arg("--max-output-bytes")
         .arg(max_output_bytes.to_string())
+        .current_dir(root)
         .env_clear()
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -222,8 +242,10 @@ fn run_worker_blocking(
         .ok_or_else(|| SurfaceError::WorkerFailed("missing worker stderr".into()))?;
     let (sender, receiver) = mpsc::channel();
     let stdout_sender = sender.clone();
-    let stdout_thread =
-        thread::spawn(move || read_stream(stdout, max_output_bytes as usize, true, stdout_sender));
+    let stdout_cap =
+        usize::try_from(max_output_bytes.saturating_add(SURFACE_RESPONSE_WRAPPER_BYTES))
+            .unwrap_or(usize::MAX);
+    let stdout_thread = thread::spawn(move || read_stream(stdout, stdout_cap, true, stdout_sender));
     let stderr_thread = thread::spawn(move || read_stream(stderr, 8 * 1024, false, sender));
 
     let write_result = stdin.write_all(request).and_then(|_| stdin.flush());
@@ -398,6 +420,8 @@ pub fn run_worker_stdio(args: &[String]) -> Result<(), (u8, String)> {
 }
 
 fn worker_request(root: &Path, max: u64, input: &str) -> Result<Value, (&'static str, String)> {
+    let env_vars_seen = std::env::vars_os().count();
+    let env_cleared = env_vars_seen == 0;
     let request: WorkerRequest = serde_json::from_str(input).map_err(|_| {
         (
             "SURFACE_INVALID_PATH",
@@ -434,6 +458,7 @@ fn worker_request(root: &Path, max: u64, input: &str) -> Result<Value, (&'static
                 ));
             }
             let mut entries = Vec::new();
+            let mut entries_seen = 0usize;
             for entry in fs::read_dir(&canonical).map_err(|_| {
                 (
                     "SURFACE_REQUEST_REJECTED",
@@ -446,12 +471,19 @@ fn worker_request(root: &Path, max: u64, input: &str) -> Result<Value, (&'static
                         "cannot read directory".to_string(),
                     )
                 })?;
+                entries_seen += 1;
+                if entries_seen > MAX_SURFACE_ENTRIES {
+                    return Err((
+                        "SURFACE_OUTPUT_TOO_LARGE",
+                        "surface directory has too many entries".to_string(),
+                    ));
+                }
                 let name = entry.file_name().to_string_lossy().into_owned();
                 let file_type = entry
                     .file_type()
                     .map_err(|_| ("SURFACE_REQUEST_REJECTED", "cannot stat entry".to_string()))?;
-                // Never advertise symlink entries through the read-only data surface.
-                if file_type.is_symlink() {
+                // Never advertise links or special files through the read-only data surface.
+                if !file_type.is_dir() && !file_type.is_file() {
                     continue;
                 }
                 entries.push(json!({
@@ -469,9 +501,9 @@ fn worker_request(root: &Path, max: u64, input: &str) -> Result<Value, (&'static
                 "path": request.path,
                 "entries": entries,
                 "sandbox": {
-                    "env_cleared": true,
+                    "env_cleared": env_cleared,
                     "isolated_process": true,
-                    "env_vars_seen": 0,
+                    "env_vars_seen": env_vars_seen,
                 },
             }))
         }
@@ -500,6 +532,26 @@ fn worker_request(root: &Path, max: u64, input: &str) -> Result<Value, (&'static
                     "cannot open surface file".to_string(),
                 )
             })?;
+            let opened = file.metadata().map_err(|_| {
+                (
+                    "SURFACE_REQUEST_REJECTED",
+                    "cannot stat opened surface file".to_string(),
+                )
+            })?;
+            if !opened.is_file() || opened.len() > max {
+                return Err((
+                    if opened.is_file() {
+                        "SURFACE_OUTPUT_TOO_LARGE"
+                    } else {
+                        "SURFACE_REQUEST_REJECTED"
+                    },
+                    if opened.is_file() {
+                        "surface file exceeds max_output_bytes".to_string()
+                    } else {
+                        "read requires a regular file".to_string()
+                    },
+                ));
+            }
             let mut bytes = Vec::new();
             std::io::Read::take(file, max + 1)
                 .read_to_end(&mut bytes)
@@ -526,9 +578,9 @@ fn worker_request(root: &Path, max: u64, input: &str) -> Result<Value, (&'static
                 "path": request.path,
                 "content": content,
                 "sandbox": {
-                    "env_cleared": true,
+                    "env_cleared": env_cleared,
                     "isolated_process": true,
-                    "env_vars_seen": 0,
+                    "env_vars_seen": env_vars_seen,
                 },
             }))
         }
@@ -557,18 +609,29 @@ pub fn persist_surface_descriptor(
     let path = surface_descriptor_path(state_dir);
     let bytes = serde_json::to_vec_pretty(descriptor)
         .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
-    let temporary = state_dir.join(format!(".{SURFACE_DESCRIPTOR_FILE}.tmp"));
+    let temporary = state_dir.join(format!(
+        ".{SURFACE_DESCRIPTOR_FILE}.{}.{:016x}.tmp",
+        std::process::id(),
+        rand08::random::<u64>()
+    ));
     let mut options = fs::OpenOptions::new();
-    options.create(true).truncate(true).write(true);
+    options.create_new(true).write(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
         options.mode(0o600);
     }
     let mut file = options.open(&temporary)?;
-    std::io::Write::write_all(&mut file, &bytes)?;
-    file.sync_all()?;
-    fs::rename(&temporary, &path)?;
+    if let Err(error) = std::io::Write::write_all(&mut file, &bytes).and_then(|_| file.sync_all()) {
+        drop(file);
+        let _ = fs::remove_file(&temporary);
+        return Err(error);
+    }
+    drop(file);
+    if let Err(error) = fs::rename(&temporary, &path) {
+        let _ = fs::remove_file(&temporary);
+        return Err(error);
+    }
     Ok(())
 }
 
@@ -666,6 +729,145 @@ mod tests {
         assert!(validate_relative_path("a/../../secret").is_err());
         assert!(validate_relative_path("a/file.txt").is_ok());
         assert!(validate_relative_path(".").is_ok());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn concurrent_reads_do_not_block_each_other() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir =
+            std::env::temp_dir().join(format!("a2a-surface-concurrent-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let root = dir.join("root");
+        fs::create_dir_all(&root).unwrap();
+        fs::write(root.join("file.txt"), "hello").unwrap();
+        let worker = dir.join("slow-ok-worker.sh");
+        fs::write(
+            &worker,
+            "#!/bin/sh\nsleep 0.15\nprintf '{\"ok\":true,\"data\":{\"content\":\"x\"}}'\n",
+        )
+        .unwrap();
+        fs::set_permissions(&worker, fs::Permissions::from_mode(0o755)).unwrap();
+        let runtime = SurfaceRuntime::new(&SurfaceConfig::new(
+            root,
+            1024,
+            Duration::from_millis(400),
+            worker,
+        ))
+        .unwrap();
+        let started = Instant::now();
+        let (left, right) = tokio::join!(
+            runtime.execute("read", "file.txt"),
+            runtime.execute("read", "file.txt")
+        );
+        assert!(left.is_ok(), "{left:?}");
+        assert!(right.is_ok(), "{right:?}");
+        assert!(
+            started.elapsed() < Duration::from_millis(300),
+            "concurrent reads serialized: {:?}",
+            started.elapsed()
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn worker_rejects_fifo_and_symlink_escape_variants() {
+        use std::os::unix::fs::symlink;
+        let dir = std::env::temp_dir().join(format!("a2a-surface-guards-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let root = dir.join("root");
+        let root_prefix_sibling = dir.join("root2");
+        let outside = dir.join("outside");
+        fs::create_dir_all(&root).unwrap();
+        fs::create_dir_all(&root_prefix_sibling).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        fs::write(root_prefix_sibling.join("secret.txt"), "prefix-secret").unwrap();
+        fs::write(outside.join("secret.txt"), "outside-secret").unwrap();
+        symlink(
+            root_prefix_sibling.join("secret.txt"),
+            root.join("prefix-escape.txt"),
+        )
+        .unwrap();
+        symlink(&outside, root.join("linked-dir")).unwrap();
+
+        let fifo = root.join("pipe.fifo");
+        let status = std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .expect("mkfifo available");
+        assert!(status.success());
+        assert_eq!(
+            worker_request(&root, 1024, r#"{"op":"read","path":"pipe.fifo"}"#)
+                .unwrap_err()
+                .0,
+            "SURFACE_REQUEST_REJECTED"
+        );
+        let listed = worker_request(&root, 4096, r#"{"op":"list","path":"."}"#).unwrap();
+        let names: Vec<&str> = listed["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|entry| entry["name"].as_str())
+            .collect();
+        assert!(!names.contains(&"pipe.fifo"));
+        assert!(!names.contains(&"linked-dir"));
+
+        assert_eq!(
+            worker_request(&root, 1024, r#"{"op":"read","path":"prefix-escape.txt"}"#)
+                .unwrap_err()
+                .0,
+            "SURFACE_PATH_ESCAPE"
+        );
+        assert_eq!(
+            worker_request(
+                &root,
+                1024,
+                r#"{"op":"read","path":"linked-dir/secret.txt"}"#
+            )
+            .unwrap_err()
+            .0,
+            "SURFACE_PATH_ESCAPE"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn persist_surface_descriptor_uses_unique_temporary_files() {
+        let dir = std::env::temp_dir().join(format!(
+            "a2a-surface-persist-{}-{:016x}",
+            std::process::id(),
+            rand08::random::<u64>()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let descriptor = new_surface_descriptor(
+            "net-test",
+            "org-test",
+            "a2a://org-test.local",
+            1024,
+            500,
+            "2026-12-21T00:00:00Z",
+            "2026-12-22T00:00:00Z",
+            a2a_protocol::Signature {
+                key_id: "org-test-root".into(),
+                algorithm: "Ed25519".into(),
+                value: "AAAA".into(),
+            },
+        );
+        std::thread::scope(|scope| {
+            for _ in 0..2 {
+                scope.spawn(|| persist_surface_descriptor(&dir, &descriptor).unwrap());
+            }
+        });
+        assert_eq!(load_surface_descriptor(&dir).unwrap(), Some(descriptor));
+        let leftovers: Vec<_> = fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|entry| entry.file_name().to_string_lossy().ends_with(".tmp"))
+            .collect();
+        assert!(leftovers.is_empty());
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[cfg(unix)]

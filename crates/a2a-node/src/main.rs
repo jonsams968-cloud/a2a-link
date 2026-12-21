@@ -42,7 +42,7 @@ USAGE:
   a2a-node [--state-dir <path>] peer export [--out <path>]
   a2a-node [--state-dir <path>] peer import --file <path>
   a2a-node relay [--listen <addr>] [--org-keys org=hex,...] [--pin-file <path>]
-  a2a-node [--state-dir <path>] serve --relay <url> --revocation-oracle <url> [--surface-root <dir>] [--surface-max-output-bytes <n>] [--surface-timeout-ms <ms>] [--allow-insecure-loopback] [--once]
+  a2a-node [--state-dir <path>] serve --relay <url> --revocation-oracle <url> [--surface-root <dir>] [--surface-max-output-bytes <n>] [--surface-timeout-ms <ms>] [--data-scope <scope>] [--allow-insecure-loopback] [--once]
   a2a-node surface-worker --surface-root <dir> --max-output-bytes <n>
 
 All state-loading commands read the private-key passphrase from $A2A_KEY_PASSPHRASE by default.
@@ -455,13 +455,19 @@ fn run() -> Result<(), (u8, String)> {
                 }
                 None => None,
             };
-            let server = NodeServer::load_with_revocation_and_surface(
+            let mut server = NodeServer::load_with_revocation_and_surface(
                 &state_dir,
                 &oracle_endpoint,
                 oracle_config,
                 surface_config,
             )
             .map_err(to_exit)?;
+            if let Some(scope) = options.get("data-scope") {
+                if scope.trim().is_empty() {
+                    return Err((2, "--data-scope must not be empty".to_string()));
+                }
+                server.set_remote_data_scope(scope.clone());
+            }
             let org_id = server.org_id().to_string();
             let relay_key_id = server.relay_key_id().to_string();
             let relay_signing_key = server.relay_signing_key();

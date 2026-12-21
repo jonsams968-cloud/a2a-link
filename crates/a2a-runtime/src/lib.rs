@@ -31,8 +31,8 @@ pub use l0::{
 };
 pub use l0_net::{
     complete_remote_call, export_peer, find_with_peers, import_peer, load_peers,
-    prepare_remote_call, prepare_remote_call_with_epochs, NodeServer, PeerBundle,
-    RemoteCallRequest,
+    prepare_remote_call, prepare_remote_call_with_epochs, prepare_remote_call_with_proof,
+    NodeServer, PeerBundle, RemoteCallRequest,
 };
 pub use revocation::{
     HttpRevocationOracle, OracleClientConfig, DEFAULT_ORACLE_CACHE_TTL,
