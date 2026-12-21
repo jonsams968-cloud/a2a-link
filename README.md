@@ -34,12 +34,14 @@ harness A ── a2a-node ─┐                      ┌─ a2a-node ── har
 | `a2a-identity-policy` | ownership chains, rotation/recovery, revocation, capability cards/grants, A vs B/C policy |
 | `a2a-adapter` | dangerous-adapter contract (prepare/commit/query/compensate/fence) |
 | `a2a-adapter-postgres` | reference adapter: PostgreSQL conditional-write fencing + linear memory mirror |
-| `a2a-runtime` | A-class lightweight gateway + B/C dangerous runtime, recovery, reconciliation |
-| `a2a-transport` | strict I-JSON codec, outbound WSS transport, challenge-authenticated blind relay (`--org-keys`/`--pin-file`), O(1) WAL delivery cache, encrypted outbox |
-| `a2a-node` | runnable node, `--self-check` demo, L0 `init/find/call/audit` CLI (O(1) `audit.tail.json`), pinned `peer`, `relay`, `serve` |
+| `a2a-runtime` | A-class lightweight gateway + B/C dangerous runtime, 4-way HTTP(S) online revocation (`join_all`), scrypt/ChaCha20-Poly1305 encrypted keystore (`keys migrate`/`keys rotate`), `surface-worker` sandbox |
+| `a2a-transport` | strict I-JSON codec, outbound WSS transport + `ConnectionPool`, authenticated session AEAD (`a2a-session-aead-v1`), `A2RH` light routing, challenge-authenticated blind relay (`--org-keys`/`--pin-file`), O(1) WAL delivery cache, encrypted outbox |
+| `a2a-node` | runnable node, `--self-check` demo, L0 CLI (`init/find/call/audit`, `keys migrate/rotate`), pinned `peer`, `relay`, `serve --revocation-oracle [--surface-root]` / `surface-worker` |
 | `a2a-mcp` | thin stdio MCP server exposing `a2a_find` / `a2a_call` / `a2a_audit` |
-| `a2a-conformance` | 82-vector conformance matrix (73 live + 9 M3 deferred) and digest/identity vectors |
+| `a2a-conformance` | 82-vector conformance matrix (73 live + 9 M3 deferred), digest/identity vectors, and Wave 3 surface/attestation tests |
 | `sdk/typescript` | Zero-runtime-dep TypeScript SDK (V-21a–h, Ed25519/HPKE, `assertPeerContinuity`, `buildRelayRegistrationProof`, Rust relay interop) |
+
+Extension schemas outside the frozen core: `spec/m2/bounded-preauth-v0.2.json` and `spec/surface/surface-descriptor-v0.1.json`.
 
 ## Quick start
 
@@ -47,13 +49,14 @@ harness A ── a2a-node ─┐                      ┌─ a2a-node ── har
 # Toolchain used by the release cross-build (see scripts/).
 rustup target add aarch64-unknown-linux-musl
 
-# Six gates
+# Seven gates (169/169 tests passing on main@6d30434: 148 Rust + 21 TypeScript)
 python3 spec/v0.2.1/a2a-v0.2-verify.py
-cargo test --workspace
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
 cargo run -p a2a-node -- --self-check
 docker compose config --quiet
+(cd sdk/typescript && npm ci && npm run typecheck && npm test)
 
 # Local PostgreSQL adapter tests (optional; requires Docker)
 docker compose up -d postgres
@@ -78,6 +81,14 @@ export A2A_KEY_PASSPHRASE='choose-a-local-passphrase'
 
 # 1) Create an identity, keys, signed records and a discovery card.
 cargo run -p a2a-node -- init --org org-a --principal alice --harness harness-a
+
+# (If upgrading a pre-Wave-2B directory with plaintext keys/*.key files:)
+cargo run -p a2a-node -- keys migrate
+
+# (Rotate the keystore passphrase at any time with a fresh random salt & nonce:)
+export A2A_KEY_PASSPHRASE_NEW='choose-another-passphrase'
+cargo run -p a2a-node -- keys rotate --new-passphrase-env A2A_KEY_PASSPHRASE_NEW
+export A2A_KEY_PASSPHRASE="$A2A_KEY_PASSPHRASE_NEW"
 
 # 2) Verify and inspect the registered capability (JSON or A2A Agent Card view).
 cargo run -p a2a-node -- find --format a2a-agent-card
@@ -157,6 +168,16 @@ a2a-node --state-dir /tmp/org-a audit --verify
 a2a-node --state-dir /tmp/org-b audit --verify
 ```
 
+### Transport concurrency & production hardening (Wave 2A & Wave 2B)
+
+- **Wave 2A (`d87333b`) — Connection Pool, Authenticated Session AEAD & Lock-Free Concurrency**:
+  - `ConnectionPool` reuses outbound WS sockets; extension namespace `a2a-session-aead-v1` performs mutually Ed25519-authenticated X25519+HKDF+ChaCha20-Poly1305 framing with a 64-entry replay window committed only after AEAD verification (`ZeroizeOnDrop`, low-order X25519 rejection).
+  - `BlindRelay` routes `A2RH`-prefixed frames by `recipient.org_id` header without parsing envelopes (`--pin-file` defaults to `<state_dir>/relay-pins.json`). `NodeServer` uses fine-grained/non-blocking locks.
+  - Run the reproducible release benchmark: `./scripts/bench-wave2a.sh` (up to **17.5×** throughput vs short-conn baseline).
+- **Wave 2B (`033d229`) — Online HTTP(S) Revocation & Encrypted Keystore**:
+  - `a2a-node serve` requires `--revocation-oracle <https-url>` (or `A2A_REVOCATION_ORACLE_URL`; plaintext `http://` restricted to loopback IP literals with `--allow-insecure-loopback`), executes 4-way concurrent `join_all` revocation lookups without holding `gateway` locks across remote I/O, and binds + Ed25519-verifies responses before advancing `verified_epochs`, cache, or circuit-breaker resets.
+  - Private keys are stored encrypted in `keys/keystore.json` (`0600`, scrypt + ChaCha20-Poly1305 + AAD). Any residual `keys/*.key` file fails closed until `keys migrate` verifies and cleans it; `keys rotate --new-passphrase-env <VAR>` re-encrypts keys atomically.
+
 ### Read-only surface gateway (Wave 3)
 
 Adding `--surface-root <dir>` to `serve` derives a signed `SurfaceDescriptor`
@@ -167,12 +188,17 @@ descriptor is written to `<state_dir>/surface-descriptor.json` and projected in
 Without `--surface-root`, `serve` and existing clients behave exactly as before.
 
 ```bash
+export A2A_KEY_PASSPHRASE='choose-a-local-passphrase'
+mkdir -p /srv/org-b-surface/reports && echo "wave3 ok" > /srv/org-b-surface/reports/summary.txt
+
 # Serve a read-only data directory through the isolated surface worker.
 a2a-node --state-dir /tmp/org-b serve --relay ws://127.0.0.1:9000 \
   --revocation-oracle http://127.0.0.1:8080/revocation/query \
   --allow-insecure-loopback \
   --surface-root /srv/org-b-surface \
   --surface-max-output-bytes 65536 --surface-timeout-ms 1000
+# Optionally enforce attested provenance on high-sensitivity scopes:
+#   --data-scope attested:surface.read
 
 # Caller lists the directory or reads one UTF-8 file (within the root only).
 a2a-node --state-dir /tmp/org-a call --relay ws://127.0.0.1:9000 \
@@ -209,7 +235,7 @@ Push a `v*` tag or run the **Release** workflow manually (`workflow_dispatch` wi
 
 ## TypeScript SDK (`sdk/typescript`)
 
-Requires Node.js >= 22 (zero runtime dependencies; uses built-in `node:crypto` and `WebSocket`; 21/21 unit & cross-implementation tests passing on `main@87ea24f`):
+Requires Node.js >= 22 (zero runtime dependencies; uses built-in `node:crypto` and `WebSocket`; 21/21 unit & cross-implementation tests passing on `main@6d30434`):
 
 ```bash
 cargo build -p a2a-node

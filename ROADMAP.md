@@ -1,6 +1,6 @@
 # A2A-Link Execution Roadmap
 
-This document tracks the vertical-slice delivery plan for **A2A-Link** (Rust reference implementation, `a2a-protocol/v0.2.1`). M0 + M1 (W1–W8) + M2 (M2-1/2/3) + **Wave 1** (`PR #12`) are merged on `main` (`87ea24f`, 99 Rust + 21 TypeScript = 120/120 tests passing), while `spec/v0.2.1/` remains strictly frozen.
+This document tracks the vertical-slice delivery plan for **A2A-Link** (Rust reference implementation, `a2a-protocol/v0.2.1`). M0 + M1 (W1–W8) + M2 (M2-1/2/3) + **Wave 1–3** (`PR #12` / `PR #14` / `PR #15` / `PR #16`) are all merged on `main` (`6d30434`, 148 Rust + 21 TypeScript = 169/169 tests passing), while `spec/v0.2.1/` remains strictly frozen.
 
 ## Current Baseline
 
@@ -19,9 +19,9 @@ This document tracks the vertical-slice delivery plan for **A2A-Link** (Rust ref
 | **M2-2** | `BoundedPreAuthorization` (`V-06a`, closing conformance to 73/82) + revocation propagation SLO benchmarks, loopback IP-literal and relay live-provider hardening | **Merged on `main`** | PR #9 (`33a2f97`) |
 | **M2-3** | Zero-runtime-dep TypeScript SDK (`sdk/typescript/`), byte-identical V-21a–h + RFC 9180 HPKE Base Mode + TS ↔ Rust `a2a-node` blind-relay interop + CI `sdk-interop` job + P1/P2 polish | **Merged on `main`** | PR #10 (`95ff8c6`), PR #11 (`3a1747c`) |
 | **Wave 1** | Caller-signed `CapabilityGrant`, Peer Pinning + `KeyRotation` (`assertPeerContinuity`), Relay nonce challenge (`--org-keys`/`--pin-file`, `buildRelayRegistrationProof`), O(1) WAL delivery cache + blobs, O(1) `audit.tail.json` sidecar, `VerifiedRequest` single-parse hot path | **Merged on `main`** | PR #12 (`87ea24f`) |
-| **Wave 2A** | Transport concurrency & speed: WebSocket connection pool, extension-layer session AEAD, lock-free/fine-grained `NodeServer` concurrency, lightweight relay routing headers + release benchmarks | **Next** | Planned |
-| **Wave 2B** | Production security anchors: real HTTP(S)/mTLS online revocation oracle client (`join_all` + TTL cache + `serve` hard gate), encrypted private key storage (Argon2id/scrypt + AEAD + `ZeroizeOnDrop`) | **Planned** | After Wave 2A |
-| **Wave 3** | Surface-scoped Harness Gateway: `SurfaceDescriptor v0.1` (≤12 required fields), `claimed` vs `attested` provenance, per-surface physical sandbox isolation (Scenario A read-only data surface → Scenario B GPU/compute surface) | **Implemented on `hardening/wave3-surface-gateway` (PR pending)** | After Wave 2B |
+| **Wave 2A** | Transport concurrency & speed: WebSocket connection pool, mutually authenticated extension session AEAD (`a2a-session-aead-v1`), lock-free/fine-grained `NodeServer` concurrency, lightweight `A2RH` relay routing headers + `./scripts/bench-wave2a.sh` release benchmarks (up to 17.5×) | **Merged on `main`** | PR #14 (`d87333b`) |
+| **Wave 2B** | Production security anchors: real HTTP(S) online revocation oracle client (4-way `join_all` + TTL/epoch verification + circuit breaker + `serve` gate), scrypt + ChaCha20-Poly1305 encrypted `keys/keystore.json` + `keys migrate` / `keys rotate` | **Merged on `main`** | PR #15 (`033d229`) |
+| **Wave 3** | Surface-scoped Harness Gateway: `SurfaceDescriptor v0.1` (`spec/surface/surface-descriptor-v0.1.json`, 12 required fields), `claimed` vs `attested` provenance (`--data-scope`), sandboxed `surface-worker` read-only data surface (`serve --surface-root <dir>`) | **Merged on `main`** | PR #16 (`6d30434`) |
 
 ---
 
@@ -117,7 +117,7 @@ This document tracks the vertical-slice delivery plan for **A2A-Link** (Rust ref
 
 ---
 
-## Architecture Evolution & Hardening Waves (`main@87ea24f`)
+## Architecture Evolution & Hardening Waves (`main@6d30434`)
 
 ### Decided Evolution Principle: Hardware Substrate × Reachable Surfaces × Deterministic Guardrails
 
@@ -132,15 +132,16 @@ This document tracks the vertical-slice delivery plan for **A2A-Link** (Rust ref
   - **Peer Pinning & `KeyRotation`**: `peer import` persists `.pin` fingerprints atomically; key changes require a valid `KeyRotation` chain (`assertPeerContinuity` in TS). Pre-Wave-1 state dirs missing `.pin` fail closed until `peer import` is re-run.
   - **Challenge-Authenticated Relay**: `relay` issues one-time 32-byte nonces (`a2a-relay-register-v1`) verified against `--org-keys` or persistent `--pin-file` (`relay-pins.json`).
   - **O(1) WAL & Hot-Path Caching**: `DeliveryCache` uses append-only `delivery-cache.wal` + validated hex `.blob` files (reclaimed via `compact()`); `NodeServer` caches verified state/peers, parses each envelope once via `VerifiedRequest`, and maintains O(1) `audit.tail.json` (`audit --verify` remains full-chain).
-- **Wave 2A (Next — P1-2 Transport Speed & Multi-Core Concurrency)**:
-  - Client WebSocket connection pooling with reconnect; extension-namespace session AEAD (X25519 handshake + HKDF + monotonic nonce + sliding replay window, preserving single-shot HPKE compatibility).
-  - Remove `NodeServer` global `Mutex` bottleneck (lock-free/concurrent reads for state/peers, sharded or single-writer cache/audit).
-  - Relay header-only forwarding without full envelope parsing, unlock disk writes from `verify_registration_proof`, default `--pin-file` inside state dir, and publish reproducible release benchmarks.
-- **Wave 2B (Planned — P0-2 & P0-5 Production Security Anchors)**:
-  - Real HTTP(S)/mTLS online revocation oracle client (`join_all` parallel queries + timeout circuit breaker + TTL/epoch cache) wired as an unconditional `serve` gate (no empty-challenge bypass).
-  - Encrypted private key storage on disk (Argon2id/scrypt + AEAD with OS Keychain/key-agent abstraction), resident in memory with `ZeroizeOnDrop` plus migration guidance.
-- **Wave 3 (Planned — Minimal Surface-Scoped Gateway)**:
-  - Slim `SurfaceDescriptor v0.1` (≤12 required fields, near-zero config), explicit `claimed` vs `attested` provenance, and per-surface OS sandbox isolation (separate process/low-privilege UID/`egress_policy: none`), starting with **Scenario A (restricted read-only data surface)** across two physical devices followed by **Scenario B (local GPU/compute surface)**.
+- **Wave 2A (PR #14 — `d87333b`, Merged on `main`)**:
+  - Client WebSocket `ConnectionPool` with reconnect; extension-namespace `a2a-session-aead-v1` mutually Ed25519-authenticated X25519+HKDF+ChaCha20-Poly1305 session AEAD with monotonic nonces, `allows → aead_open → record` 64-entry replay window, low-order X25519 rejection, and `ZeroizeOnDrop` (single-shot HPKE preserved).
+  - Removed `NodeServer` global `Mutex` bottleneck; `DeliveryInflightGuard` RAII + lock-free/double-checked TOFU relay pin persistence (`--pin-file` defaults inside `--state-dir`); `A2RH` light routing header forwarding + `./scripts/bench-wave2a.sh` release benchmark (up to **17.5×** throughput).
+- **Wave 2B (PR #15 — `033d229`, Merged on `main`)**:
+  - Real HTTP(S) online revocation oracle client (`--revocation-oracle` / `A2A_REVOCATION_ORACLE_URL`, loopback-only `http://` with `--allow-insecure-loopback`, IPv6 literal & chunked HTTP support), 4-way `join_all` concurrent checks (`PrecommitRevocationGuard` bounded FIFO), strict binding + Ed25519 signature verification before `verified_epochs`/cache/circuit-breaker updates, and lock-free `NodeServer` oracle I/O.
+  - Encrypted private keys at rest in `keys/keystore.json` (`0600`, scrypt + random salt/nonce + ChaCha20-Poly1305 + AAD, `Zeroizing` key buffers), failing closed on any residual plaintext `keys/*.key` with crash-safe `keys migrate` and passphrase rotation `keys rotate --new-passphrase-env <VAR>`.
+- **Wave 3 (PR #16 — `6d30434`, Merged on `main`)**:
+  - Standalone 12-field `SurfaceDescriptor v0.1` (`spec/surface/surface-descriptor-v0.1.json`, `a2a-surface/v0.1`) signed with Ed25519 JCS and projected into `A2A Agent Card` (`x-a2a-link.surface`, `discoveryOnly: true`); near-zero config via `a2a-node serve --surface-root <dir>` (with `--surface-max-output-bytes`, `--surface-timeout-ms`, `--data-scope`).
+  - Explicit `claimed` vs `attested` `ProofProvenance` (`ProofAttestation` + `attestation_ref`): `attested:` / `high_sensitivity:` scopes fail closed without valid third-party attestation.
+  - Scenario A restricted read-only data surface (`a2a-node surface-worker`) executing every `list`/`read` in an `env_clear()` child process with canonicalized root confinement, symlink/traversal rejection, output cap, and timeout kill; Scenario B (local GPU/compute surface) remains the next hardware extension target.
 
 ---
 
