@@ -735,38 +735,42 @@ mod tests {
     #[tokio::test]
     async fn concurrent_reads_do_not_block_each_other() {
         use std::os::unix::fs::PermissionsExt;
-        let dir =
-            std::env::temp_dir().join(format!("a2a-surface-concurrent-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!(
+            "a2a-surface-concurrent-{}-{:016x}",
+            std::process::id(),
+            rand08::random::<u64>()
+        ));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         let root = dir.join("root");
         fs::create_dir_all(&root).unwrap();
         fs::write(root.join("file.txt"), "hello").unwrap();
-        let worker = dir.join("slow-ok-worker.sh");
-        fs::write(
-            &worker,
-            "#!/bin/sh\nsleep 0.15\nprintf '{\"ok\":true,\"data\":{\"content\":\"x\"}}'\n",
-        )
-        .unwrap();
+        let markers = dir.join("markers");
+        fs::create_dir_all(&markers).unwrap();
+        let worker = dir.join("rendezvous-worker.sh");
+        let script = format!(
+            "#!/bin/sh\nmarkers='{}'\ntouch \"$markers/marker-$$\"\ni=0\nwhile [ \"$(ls \"$markers\"/marker-* 2>/dev/null | wc -l)\" -lt 2 ]; do\n  i=$((i+1))\n  if [ \"$i\" -gt 400 ]; then exit 1; fi\n  sleep 0.005\ndone\nprintf '{{\"ok\":true,\"data\":{{\"content\":\"x\"}}}}'\n",
+            markers.display()
+        );
+        fs::write(&worker, script).unwrap();
         fs::set_permissions(&worker, fs::Permissions::from_mode(0o755)).unwrap();
         let runtime = SurfaceRuntime::new(&SurfaceConfig::new(
             root,
             1024,
-            Duration::from_millis(400),
+            Duration::from_millis(2000),
             worker,
         ))
         .unwrap();
-        let started = Instant::now();
         let (left, right) = tokio::join!(
             runtime.execute("read", "file.txt"),
             runtime.execute("read", "file.txt")
         );
-        assert!(left.is_ok(), "{left:?}");
-        assert!(right.is_ok(), "{right:?}");
-        assert!(
-            started.elapsed() < Duration::from_millis(300),
-            "concurrent reads serialized: {:?}",
-            started.elapsed()
+        assert!(left.is_ok(), "first concurrent read failed: {left:?}");
+        assert!(right.is_ok(), "second concurrent read failed: {right:?}");
+        assert_eq!(
+            fs::read_dir(&markers).unwrap().count(),
+            2,
+            "both workers must have reached the rendezvous marker"
         );
         let _ = fs::remove_dir_all(&dir);
     }

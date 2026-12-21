@@ -18,13 +18,13 @@ use a2a_transport::{
 use ed25519_dalek::SigningKey;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Once};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex, Once};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
@@ -377,11 +377,71 @@ struct OracleQuery {
     challenge: String,
 }
 
+#[derive(Default)]
+struct OracleConcurrencyGate {
+    in_flight: Mutex<BTreeSet<String>>,
+    released: Condvar,
+    required: AtomicUsize,
+    max_distinct: AtomicUsize,
+}
+
+impl OracleConcurrencyGate {
+    fn require_concurrent_challenges(&self, count: usize) {
+        let mut in_flight = self.in_flight.lock().expect("oracle gate lock");
+        in_flight.clear();
+        self.max_distinct.store(0, Ordering::SeqCst);
+        self.required.store(count, Ordering::SeqCst);
+    }
+
+    fn enter(&self, challenge: &str) {
+        let mut in_flight = self.in_flight.lock().expect("oracle gate lock");
+        in_flight.insert(challenge.to_string());
+        self.max_distinct
+            .fetch_max(in_flight.len(), Ordering::SeqCst);
+        if self.required.load(Ordering::SeqCst) == 0 {
+            return;
+        }
+        let deadline = std::time::Instant::now() + Duration::from_millis(1500);
+        loop {
+            let required = self.required.load(Ordering::SeqCst);
+            if required == 0 || in_flight.len() >= required {
+                if required > 0 {
+                    self.required.store(0, Ordering::SeqCst);
+                    self.released.notify_all();
+                }
+                break;
+            }
+            let now = std::time::Instant::now();
+            if now >= deadline {
+                self.required.store(0, Ordering::SeqCst);
+                self.released.notify_all();
+                break;
+            }
+            let (guard, _) = self
+                .released
+                .wait_timeout(in_flight, deadline - now)
+                .expect("oracle gate wait");
+            in_flight = guard;
+        }
+    }
+
+    fn leave(&self, challenge: &str) {
+        self.in_flight
+            .lock()
+            .expect("oracle gate lock")
+            .remove(challenge);
+    }
+
+    fn max_distinct_challenges(&self) -> usize {
+        self.max_distinct.load(Ordering::SeqCst)
+    }
+}
+
 struct TestOracle {
     url: String,
     epoch: Arc<AtomicU64>,
-    delay_ms: Arc<AtomicU64>,
     max_active: Arc<std::sync::atomic::AtomicUsize>,
+    concurrency: Arc<OracleConcurrencyGate>,
     stop: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
 }
@@ -398,32 +458,32 @@ impl TestOracle {
         let url = format!("http://{}/revocation/query", listener.local_addr().unwrap());
         let stop = Arc::new(AtomicBool::new(false));
         let epoch = Arc::new(AtomicU64::new(1));
-        let delay_ms = Arc::new(AtomicU64::new(0));
         let active = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let max_active = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let concurrency = Arc::new(OracleConcurrencyGate::default());
         let thread_stop = Arc::clone(&stop);
         let thread_epoch = Arc::clone(&epoch);
-        let thread_delay = Arc::clone(&delay_ms);
         let thread_active = Arc::clone(&active);
         let thread_max_active = Arc::clone(&max_active);
+        let thread_concurrency = Arc::clone(&concurrency);
         let thread = std::thread::spawn(move || {
             while !thread_stop.load(Ordering::SeqCst) {
                 match listener.accept() {
                     Ok((mut stream, _)) => {
                         let keys = keys.clone();
                         let epoch = Arc::clone(&thread_epoch);
-                        let delay_ms = Arc::clone(&thread_delay);
                         let active = Arc::clone(&thread_active);
                         let max_active = Arc::clone(&thread_max_active);
+                        let concurrency = Arc::clone(&thread_concurrency);
                         std::thread::spawn(move || {
                             let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
                             let _ = handle_oracle_stream(
                                 &mut stream,
                                 &keys,
                                 &epoch,
-                                &delay_ms,
                                 &active,
                                 &max_active,
+                                &concurrency,
                             );
                         });
                     }
@@ -437,8 +497,8 @@ impl TestOracle {
         Self {
             url,
             epoch,
-            delay_ms,
             max_active,
+            concurrency,
             stop,
             thread: Some(thread),
         }
@@ -452,8 +512,12 @@ impl TestOracle {
         self.epoch.store(epoch, Ordering::SeqCst);
     }
 
-    fn set_delay_ms(&self, delay_ms: u64) {
-        self.delay_ms.store(delay_ms, Ordering::SeqCst);
+    fn require_concurrent_challenges(&self, count: usize) {
+        self.concurrency.require_concurrent_challenges(count);
+    }
+
+    fn max_distinct_challenges(&self) -> usize {
+        self.concurrency.max_distinct_challenges()
     }
 
     fn max_active(&self) -> usize {
@@ -474,16 +538,12 @@ fn handle_oracle_stream(
     stream: &mut std::net::TcpStream,
     keys: &BTreeMap<String, SigningKey>,
     epoch: &AtomicU64,
-    delay_ms: &AtomicU64,
     active: &std::sync::atomic::AtomicUsize,
     max_active: &std::sync::atomic::AtomicUsize,
+    concurrency: &OracleConcurrencyGate,
 ) -> std::io::Result<()> {
     let cur = active.fetch_add(1, Ordering::SeqCst) + 1;
     max_active.fetch_max(cur, Ordering::SeqCst);
-    let delay = delay_ms.load(Ordering::SeqCst);
-    if delay > 0 {
-        std::thread::sleep(Duration::from_millis(delay));
-    }
     let mut buffer = Vec::new();
     let mut chunk = [0u8; 2048];
     let header_end = loop {
@@ -523,6 +583,7 @@ fn handle_oracle_stream(
     let Some(key) = keys.get(&query.issuer_org_id) else {
         return write_oracle_response(stream, "404 Not Found", b"unknown issuer");
     };
+    concurrency.enter(&query.challenge);
     let key_id = format!("{}-root", query.issuer_org_id);
     let mut proof = a2a_protocol::RevocationProof {
         record_type: "RevocationProof".into(),
@@ -538,7 +599,7 @@ fn handle_oracle_stream(
         revocation_epoch: epoch.load(Ordering::SeqCst),
         as_of: "2026-12-16T00:00:00Z".into(),
         expires_at: "2030-01-01T00:00:00Z".into(),
-        nonce: query.challenge,
+        nonce: query.challenge.clone(),
         signature: Signature {
             key_id: key_id.clone(),
             algorithm: "Ed25519".into(),
@@ -548,6 +609,7 @@ fn handle_oracle_stream(
     proof.signature = sign_excluding(&proof, &["signature"], key, &key_id);
     let response = serde_json::to_vec(&proof).unwrap();
     let res = write_oracle_response(stream, "200 OK", &response);
+    concurrency.leave(&query.challenge);
     active.fetch_sub(1, Ordering::SeqCst);
     res
 }
@@ -1220,7 +1282,7 @@ async fn serve_runs_oracle_without_holding_gateway_lock_and_advances_epoch() {
     let (dir_a, dir_b, _peer_a, peer_b) = init_import_pair("wave2b-oracle-e2e", now);
     let enc_priv_a = enc_private(&dir_a);
     let oracle = TestOracle::new(&[("org-a", &dir_a), ("org-b", &dir_b)]);
-    oracle.set_delay_ms(1000);
+    oracle.require_concurrent_challenges(4);
 
     // 1. Verify NodeServer does not hold gateway/revocation_guard locks across remote Oracle I/O.
     let shared = Arc::new(load_node(&dir_b, oracle.url()));
@@ -1239,7 +1301,6 @@ async fn serve_runs_oracle_without_holding_gateway_lock_and_advances_epoch() {
             .unwrap()
         })
         .collect();
-    let started = std::time::Instant::now();
     let mut handles = Vec::new();
     for prepared in prepared_requests {
         let server = Arc::clone(&shared);
@@ -1257,19 +1318,18 @@ async fn serve_runs_oracle_without_holding_gateway_lock_and_advances_epoch() {
         handle.await.unwrap();
     }
     assert!(
+        oracle.max_distinct_challenges() >= 4,
+        "NodeServer must have 4 distinct request challenges concurrently in flight, max={}",
+        oracle.max_distinct_challenges()
+    );
+    assert!(
         oracle.max_active() >= 4,
         "NodeServer concurrent calls must hit oracle concurrently, max_active={}",
         oracle.max_active()
     );
-    assert!(
-        started.elapsed() < Duration::from_millis(3000),
-        "NodeServer serialized 4x 1000ms oracle calls: {:?}",
-        started.elapsed()
-    );
 
     // 2. Verify live `serve` over blind relay rejects epoch=1 after oracle advances to epoch=2,
     //    and accepts a fresh epoch=2 grant.
-    oracle.set_delay_ms(0);
     let bound = bind_blind_relay("127.0.0.1:0").await.unwrap();
     let ws_url = format!("ws://{}", bound.local_addr());
     let relay_task = tokio::spawn(async move {
