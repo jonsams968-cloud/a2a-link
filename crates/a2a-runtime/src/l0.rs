@@ -16,7 +16,9 @@ use a2a_crypto::{
     ed25519_generate_keypair, hpke_generate_keypair, operation_digest, sha256_jcs, sign_jcs,
 };
 use a2a_identity_policy::RevocationChallenge;
-use a2a_identity_policy::{public_key_bytes, signature_value, verify_record, Keyring};
+use a2a_identity_policy::{
+    public_key_bytes, signature_value, verify_record, verify_surface_descriptor, Keyring,
+};
 use a2a_protocol::{
     A2aAgentCard, Action, AuditEvent, CapabilityCard, CapabilityGrant, CapabilityLease,
     DecimalString, DecisionRequest, EncryptedPayload, EndpointRef, Envelope, FenceMode,
@@ -786,13 +788,24 @@ pub fn find(dir: &Path, format: L0CardFormat) -> L0Result<String> {
             &org_verifying,
         )?;
     }
+    let keyring = state.keyring();
+    let now = OffsetDateTime::now_utc()
+        .format(&Rfc3339)
+        .map_err(|_| L0Error::State("failed to read clock".into()))?;
+    let surface = match crate::surface::load_surface_descriptor(dir)? {
+        Some(descriptor) => {
+            verify_surface_descriptor(&descriptor, &now, &keyring)?;
+            Some(descriptor)
+        }
+        None => None,
+    };
     let value = match format {
         L0CardFormat::Json => serde_json::to_value(&state.cards)?,
         L0CardFormat::A2aAgentCard => {
             let views: Vec<A2aAgentCard> = state
                 .cards
                 .iter()
-                .map(A2aAgentCard::from_capability_card)
+                .map(|card| A2aAgentCard::from_capability_card_with_surface(card, surface.as_ref()))
                 .collect();
             if views.len() == 1 {
                 serde_json::to_value(&views[0])?
@@ -1077,6 +1090,7 @@ pub fn call(
             parent: None,
             resource_policy: &resource_policy,
             now,
+            proof_provenance: None,
         },
         &oracle,
         &mut revocation,

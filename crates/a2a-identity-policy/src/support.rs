@@ -15,6 +15,7 @@ pub struct Keyring {
     pub organization_keys: BTreeMap<String, VerifyingKey>,
     pub organization_keys_by_org: BTreeMap<String, BTreeMap<String, VerifyingKey>>,
     pub human_keys: BTreeMap<String, VerifyingKey>,
+    pub attestation_keys: BTreeMap<String, VerifyingKey>,
     principal_organizations: BTreeMap<String, String>,
 }
 
@@ -46,6 +47,11 @@ impl Keyring {
         self.human_keys.insert(principal_id.into(), key);
         self.principal_organizations
             .insert(principal_id.into(), org_id.into());
+    }
+
+    /// Register an external/third-party trust root allowed to countersign claims.
+    pub fn insert_attestation_key(&mut self, key_id: &str, key: VerifyingKey) {
+        self.attestation_keys.insert(key_id.into(), key);
     }
 
     pub fn principal_organization(&self, principal_id: &str) -> Result<&str, ErrorCode> {

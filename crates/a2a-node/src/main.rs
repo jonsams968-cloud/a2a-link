@@ -2,11 +2,14 @@
 
 mod selfcheck;
 
-use a2a_protocol::SPEC_PACKAGE_VERSION;
+use a2a_protocol::{
+    DEFAULT_SURFACE_MAX_OUTPUT_BYTES, DEFAULT_SURFACE_TIMEOUT_MS, SPEC_PACKAGE_VERSION,
+};
 use a2a_runtime::{
     audit, call, complete_remote_call, default_state_dir, export_peer, find_with_peers,
     import_peer, init, migrate_legacy_keys, prepare_remote_call, rotate_keystore_passphrase,
-    L0CardFormat, L0Error, NodeServer, OracleClientConfig, PeerBundle, PASSPHRASE_ENV_SELECTOR,
+    L0CardFormat, L0Error, NodeServer, OracleClientConfig, PeerBundle, SurfaceConfig,
+    PASSPHRASE_ENV_SELECTOR,
 };
 use a2a_transport::{
     bind_blind_relay_with_pins, send_envelope_with_config, serve_outbound_relay,
@@ -39,7 +42,8 @@ USAGE:
   a2a-node [--state-dir <path>] peer export [--out <path>]
   a2a-node [--state-dir <path>] peer import --file <path>
   a2a-node relay [--listen <addr>] [--org-keys org=hex,...] [--pin-file <path>]
-  a2a-node [--state-dir <path>] serve --relay <url> --revocation-oracle <url> [--allow-insecure-loopback] [--once]
+  a2a-node [--state-dir <path>] serve --relay <url> --revocation-oracle <url> [--surface-root <dir>] [--surface-max-output-bytes <n>] [--surface-timeout-ms <ms>] [--allow-insecure-loopback] [--once]
+  a2a-node surface-worker --surface-root <dir> --max-output-bytes <n>
 
 All state-loading commands read the private-key passphrase from $A2A_KEY_PASSPHRASE by default.
 Use --passphrase-env <VAR> to select another environment variable; never pass a passphrase on the command line.
@@ -113,7 +117,8 @@ fn run() -> Result<(), (u8, String)> {
                 print!("{HELP}");
                 return Ok(());
             }
-            "init" | "find" | "call" | "audit" | "keys" | "peer" | "relay" | "serve" => break,
+            "init" | "find" | "call" | "audit" | "keys" | "peer" | "relay" | "serve"
+            | "surface-worker" => break,
             other => {
                 return Err((
                     2,
@@ -146,6 +151,9 @@ fn run() -> Result<(), (u8, String)> {
             return Err((2, format!("invalid --passphrase-env `{var}`")));
         }
         std::env::set_var(PASSPHRASE_ENV_SELECTOR, var);
+    }
+    if subcommand == "surface-worker" {
+        return a2a_runtime::run_worker_stdio(&args[index + 1..]);
     }
     let now = OffsetDateTime::now_utc()
         .format(&Rfc3339)
@@ -429,9 +437,31 @@ fn run() -> Result<(), (u8, String)> {
                 cache_ttl: millis_option(&options, "revocation-cache-ttl-ms", 5000)?,
                 ..OracleClientConfig::default()
             };
-            let server =
-                NodeServer::load_with_revocation(&state_dir, &oracle_endpoint, oracle_config)
-                    .map_err(to_exit)?;
+            let surface_config = match options.get("surface-root") {
+                Some(root) => {
+                    let worker_program = std::env::current_exe().map_err(|error| {
+                        (1, format!("cannot resolve a2a-node executable: {error}"))
+                    })?;
+                    Some(SurfaceConfig::new(
+                        PathBuf::from(root),
+                        positive_u64_option(
+                            &options,
+                            "surface-max-output-bytes",
+                            DEFAULT_SURFACE_MAX_OUTPUT_BYTES as u64,
+                        )?,
+                        millis_option(&options, "surface-timeout-ms", DEFAULT_SURFACE_TIMEOUT_MS)?,
+                        worker_program,
+                    ))
+                }
+                None => None,
+            };
+            let server = NodeServer::load_with_revocation_and_surface(
+                &state_dir,
+                &oracle_endpoint,
+                oracle_config,
+                surface_config,
+            )
+            .map_err(to_exit)?;
             let org_id = server.org_id().to_string();
             let relay_key_id = server.relay_key_id().to_string();
             let relay_signing_key = server.relay_signing_key();
@@ -497,6 +527,21 @@ fn millis_option(
                     format!("--{key} must be a positive integer milliseconds"),
                 )
             }),
+    }
+}
+
+fn positive_u64_option(
+    options: &BTreeMap<String, String>,
+    key: &str,
+    default_value: u64,
+) -> Result<u64, (u8, String)> {
+    match options.get(key) {
+        None => Ok(default_value),
+        Some(raw) => raw
+            .parse::<u64>()
+            .ok()
+            .filter(|value| *value > 0)
+            .ok_or_else(|| (2, format!("--{key} must be a positive integer"))),
     }
 }
 

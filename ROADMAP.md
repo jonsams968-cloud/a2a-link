@@ -21,7 +21,7 @@ This document tracks the vertical-slice delivery plan for **A2A-Link** (Rust ref
 | **Wave 1** | Caller-signed `CapabilityGrant`, Peer Pinning + `KeyRotation` (`assertPeerContinuity`), Relay nonce challenge (`--org-keys`/`--pin-file`, `buildRelayRegistrationProof`), O(1) WAL delivery cache + blobs, O(1) `audit.tail.json` sidecar, `VerifiedRequest` single-parse hot path | **Merged on `main`** | PR #12 (`87ea24f`) |
 | **Wave 2A** | Transport concurrency & speed: WebSocket connection pool, extension-layer session AEAD, lock-free/fine-grained `NodeServer` concurrency, lightweight relay routing headers + release benchmarks | **Next** | Planned |
 | **Wave 2B** | Production security anchors: real HTTP(S)/mTLS online revocation oracle client (`join_all` + TTL cache + `serve` hard gate), encrypted private key storage (Argon2id/scrypt + AEAD + `ZeroizeOnDrop`) | **Planned** | After Wave 2A |
-| **Wave 3** | Surface-scoped Harness Gateway: `SurfaceDescriptor v0.1` (≤12 required fields), `claimed` vs `attested` provenance, per-surface physical sandbox isolation (Scenario A read-only data surface → Scenario B GPU/compute surface) | **Planned** | After Wave 2B |
+| **Wave 3** | Surface-scoped Harness Gateway: `SurfaceDescriptor v0.1` (≤12 required fields), `claimed` vs `attested` provenance, per-surface physical sandbox isolation (Scenario A read-only data surface → Scenario B GPU/compute surface) | **Implemented on `hardening/wave3-surface-gateway` (PR pending)** | After Wave 2B |
 
 ---
 

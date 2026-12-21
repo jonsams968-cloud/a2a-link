@@ -6,7 +6,10 @@
 //! the exact operation digest. Every export carries `discovery_only = true` and
 //! an explicit notice so downstream agents cannot mistake it for a grant.
 
-use crate::{Action, CapabilityCard, EndpointRef, RiskClass, SideEffect, SPEC_PACKAGE_VERSION};
+use crate::{
+    Action, CapabilityCard, EndpointRef, RiskClass, SideEffect, SurfaceDescriptor, SurfaceMode,
+    SPEC_PACKAGE_VERSION,
+};
 use serde::{Deserialize, Serialize};
 
 /// The A2A Agent Card discovery contract, with an `x-a2a-link` extension.
@@ -61,6 +64,23 @@ pub struct A2aLinkExtension {
     pub lease_epoch: u64,
     pub lease_expires_at: String,
     pub provider_key_id: String,
+    pub discovery_only: bool,
+    pub notice: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub surface: Option<A2aSurfaceExtension>,
+}
+
+/// Discovery-only projection of a verified [`SurfaceDescriptor`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct A2aSurfaceExtension {
+    pub spec_version: String,
+    pub descriptor_id: String,
+    pub org_id: String,
+    pub resource: String,
+    pub mode: SurfaceMode,
+    pub max_output_bytes: u64,
+    pub timeout_ms: u64,
     pub discovery_only: bool,
     pub notice: String,
 }
@@ -129,8 +149,32 @@ impl A2aAgentCard {
                 provider_key_id: card.provider_key_id.clone(),
                 discovery_only: true,
                 notice: DISCOVERY_ONLY_NOTICE.into(),
+                surface: None,
             },
         }
+    }
+
+    /// Project a signed capability card and optionally link a verified surface
+    /// descriptor by its `(network_id, org_id, resource)` join key.
+    pub fn from_capability_card_with_surface(
+        card: &CapabilityCard,
+        surface: Option<&SurfaceDescriptor>,
+    ) -> Self {
+        let mut view = Self::from_capability_card(card);
+        if let Some(descriptor) = surface.filter(|descriptor| descriptor.matches_card(card)) {
+            view.x_a2a_link.surface = Some(A2aSurfaceExtension {
+                spec_version: descriptor.spec_version.clone(),
+                descriptor_id: descriptor.descriptor_id.clone(),
+                org_id: descriptor.org_id.clone(),
+                resource: descriptor.resource.clone(),
+                mode: descriptor.mode,
+                max_output_bytes: descriptor.max_output_bytes,
+                timeout_ms: descriptor.timeout_ms,
+                discovery_only: true,
+                notice: "Surface descriptor is discovery-only metadata; execution still requires a freshly signed CapabilityGrant.".into(),
+            });
+        }
+        view
     }
 }
 

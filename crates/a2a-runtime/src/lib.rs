@@ -7,6 +7,7 @@ mod l0_net;
 mod lightweight;
 mod recovery;
 mod revocation;
+pub mod surface;
 
 pub use recovery::{
     commit_failure_outcome, counter_sign_receipt, reconcile_receipt, recover_commit_unknown,
@@ -37,6 +38,11 @@ pub use revocation::{
     HttpRevocationOracle, OracleClientConfig, DEFAULT_ORACLE_CACHE_TTL,
     DEFAULT_ORACLE_CIRCUIT_BREAKER_COOLDOWN, DEFAULT_ORACLE_CIRCUIT_BREAKER_THRESHOLD,
     DEFAULT_ORACLE_TIMEOUT,
+};
+pub use surface::{
+    load_surface_descriptor, new_surface_descriptor, persist_surface_descriptor, run_worker_stdio,
+    surface_descriptor_path, validate_relative_path, SurfaceConfig, SurfaceError, SurfaceRuntime,
+    SURFACE_DESCRIPTOR_FILE,
 };
 
 pub use lightweight::{

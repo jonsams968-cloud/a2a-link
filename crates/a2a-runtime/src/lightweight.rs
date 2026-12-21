@@ -1,14 +1,14 @@
 use crate::recovery::{OnlineRevocationOracle, PrecommitRevocationGuard};
 use a2a_crypto::{operation_digest, sha256_jcs, sign_jcs};
 use a2a_identity_policy::{
-    detect_loop, evaluate_policy, signature_value, validate_causal_child, validate_delegation,
-    validate_envelope_domain, verify_ownership_chain, verify_record, verifying_key, Keyring,
-    PolicyEvaluation, RevocationChallenge,
+    detect_loop, enforce_proof_provenance, evaluate_policy, signature_value, validate_causal_child,
+    validate_delegation, validate_envelope_domain, verify_ownership_chain, verify_record,
+    verifying_key, Keyring, PolicyEvaluation, RevocationChallenge,
 };
 use a2a_protocol::{
     Action, AuditEvent, CapabilityGrant, Decision, DecisionRequest, Envelope, ErrorCode,
     HarnessRecord, IdentityChain, InstanceLease, OperationDigestInput, PrincipalRecord,
-    ReconciliationState, RiskClass, SideEffect, TaskReceipt, TaskState,
+    ProofProvenance, ReconciliationState, RiskClass, SideEffect, TaskReceipt, TaskState,
 };
 use a2a_transport::{decode_envelope, open_envelope, BlindRelay};
 use ed25519_dalek::{SigningKey, VerifyingKey};
@@ -80,6 +80,8 @@ pub struct LightweightExecution<'a> {
     pub parent: Option<DelegationParent<'a>>,
     pub resource_policy: &'a SignedResourcePolicy,
     pub now: &'a str,
+    /// Optional explicit proof provenance (`claimed` vs `attested`).
+    pub proof_provenance: Option<&'a ProofProvenance>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -198,6 +200,15 @@ impl LightweightGateway {
             .resource_policy
             .allows(&causal_edge(&envelope, &request));
         self.validate_loop(&envelope, &request, callback_allowed)?;
+        enforce_proof_provenance(
+            &execution.grant.constraints.data_scope,
+            execution.proof_provenance,
+            &execution.grant.network_id,
+            &execution.grant.revocation_epochs.resource_org.org_id,
+            &execution.grant.operation_digest,
+            execution.now,
+            execution.keyring,
+        )?;
 
         let decision = evaluate_policy(
             PolicyEvaluation {
