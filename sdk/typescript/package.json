@@ -1,8 +1,8 @@
 {
   "name": "@a2a-link/sdk",
-  "version": "0.2.1",
+  "version": "0.3.0",
   "description": "Zero-runtime-dependency TypeScript SDK for A2A-Link (a2a-protocol/v0.2.1)",
-  "license": "Apache-2.0",
+  "license": "SEE LICENSE IN LICENSE",
   "type": "module",
   "main": "./dist/src/index.js",
   "types": "./dist/src/index.d.ts",

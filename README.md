@@ -228,8 +228,8 @@ a trusted attestation root.
 
 Push a `v*` tag or run the **Release** workflow manually (`workflow_dispatch` with a `v*` tag input) in `.github/workflows/release.yml` to build and publish:
 
-- `a2a-link-<tag>-linux-x86_64.tar.gz` (`a2a-node`, `a2a-mcp`, `README.md`)
-- `a2a-link-<tag>-linux-aarch64.tar.gz` (`a2a-node`, `a2a-mcp`, `README.md`)
+- `a2a-link-<tag>-linux-x86_64.tar.gz` (`a2a-node`, `a2a-mcp`, `README.md`, `LICENSE`)
+- `a2a-link-<tag>-linux-aarch64.tar.gz` (`a2a-node`, `a2a-mcp`, `README.md`, `LICENSE`)
 - `a2a-link-<tag>-spec-v0.2.1.tar.gz` (`spec/v0.2.1/`)
 - `SHA256SUMS.txt`
 
@@ -262,3 +262,10 @@ fails closed when the query is stale, unreachable, or reports a revoked subject 
 capability. `commit_unknown` is resolved only from the authoritative adapter
 (`committed` / `not_committed`), and otherwise fails closed to `manual_required`.
 Reconciliation state is stored independently and never rewrites a committed effect.
+
+## License
+
+Licensed under the **MIT + NO CLAUDE License (`MITNC-1.0`)**
+(`LicenseRef-MITNC-1.0`) — see [`LICENSE`](LICENSE). Permissive MIT-style terms
+for everyone except Anthropic, PBC and its affiliates as defined in Section 2
+of `LICENSE`.
