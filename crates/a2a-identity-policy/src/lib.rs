@@ -3,7 +3,9 @@
 mod capability;
 mod identity;
 mod policy;
+mod proof;
 mod support;
+mod surface;
 
 use a2a_protocol::{RiskClass, SideEffect};
 pub use capability::*;
@@ -13,10 +15,12 @@ pub use policy::{
     BoundedPreAuthValidation, PolicyEvaluation, PreAuthorizationContext,
     PreAuthorizedPolicyOutcome, RevocationChallenge,
 };
+pub use proof::enforce_proof_provenance;
 pub use support::{
     public_key_bytes, signature_value, verify_record, verifying_key, verifying_key_from_bytes,
     Keyring,
 };
+pub use surface::{sign_surface_descriptor, verify_surface_descriptor};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ExecutionProfile {

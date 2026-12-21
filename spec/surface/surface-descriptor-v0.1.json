@@ -1,0 +1,88 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://a2a-link.dev/spec/surface/surface-descriptor-v0.1.json",
+  "title": "A2A-Link SurfaceDescriptor v0.1",
+  "description": "Independent Wave 3 read-only harness surface descriptor. Exactly 12 fields; links to CapabilityCard / A2A Agent Card by (network_id, org_id, resource). It is discovery metadata, never an execution grant.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "spec_version",
+    "record_type",
+    "descriptor_id",
+    "network_id",
+    "org_id",
+    "resource",
+    "mode",
+    "max_output_bytes",
+    "timeout_ms",
+    "issued_at",
+    "expires_at",
+    "signature"
+  ],
+  "properties": {
+    "spec_version": {
+      "const": "a2a-surface/v0.1"
+    },
+    "record_type": {
+      "const": "SurfaceDescriptor"
+    },
+    "descriptor_id": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 256,
+      "pattern": "^[A-Za-z0-9._:-]+$"
+    },
+    "network_id": {
+      "type": "string",
+      "minLength": 1
+    },
+    "org_id": {
+      "type": "string",
+      "minLength": 1
+    },
+    "resource": {
+      "type": "string",
+      "format": "uri",
+      "pattern": "^a2a://[^*\\s]+$"
+    },
+    "mode": {
+      "enum": ["read_only_data"]
+    },
+    "max_output_bytes": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 4194304
+    },
+    "timeout_ms": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 60000
+    },
+    "issued_at": {
+      "type": "string",
+      "format": "date-time"
+    },
+    "expires_at": {
+      "type": "string",
+      "format": "date-time"
+    },
+    "signature": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["key_id", "algorithm", "value"],
+      "properties": {
+        "key_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "algorithm": {
+          "const": "Ed25519"
+        },
+        "value": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_-]+$"
+        }
+      }
+    }
+  }
+}

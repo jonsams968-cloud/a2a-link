@@ -6,9 +6,9 @@ use a2a_protocol::{
     Action, CapabilityGrant, DecimalString, DecisionRequest, EncryptedPayload, EndpointRef,
     Envelope, ErrorCode, HarnessRecord, Hop, HpkeEncryption, IdentityChain, InstanceLease,
     NormalizedConstraints, OidcSubject, OperationDigestInput, OwnerAttestation, OwnerSignerType,
-    PrincipalRecord, RateLimit, RevocationEpoch, RevocationEpochPair, RevocationProof,
-    RevocationSubjectType, RiskClass, SideEffect, Signature, SubjectStatus, TaskState, TraceBudget,
-    DIGEST_DOMAIN, SPEC_VERSION,
+    PrincipalRecord, ProofAttestation, ProofGrade, ProofProvenance, RateLimit, RevocationEpoch,
+    RevocationEpochPair, RevocationProof, RevocationSubjectType, RiskClass, SideEffect, Signature,
+    SubjectStatus, TaskState, TraceBudget, DIGEST_DOMAIN, PROOF_SPEC_VERSION, SPEC_VERSION,
 };
 use a2a_runtime::{
     envelope_hash, CallbackRule, DelegationParent, LightweightExecution, LightweightGateway,
@@ -436,6 +436,19 @@ impl Fixture {
         callback: bool,
         sender_key: &SigningKey,
     ) -> Result<LightweightOutcome, ErrorCode> {
+        self.execute_with_proof(gateway, node, parent, callback, sender_key, None)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn execute_with_proof(
+        &self,
+        gateway: &mut LightweightGateway,
+        node: &Node,
+        parent: Option<DelegationParent<'_>>,
+        callback: bool,
+        sender_key: &SigningKey,
+        proof_provenance: Option<&ProofProvenance>,
+    ) -> Result<LightweightOutcome, ErrorCode> {
         let org = &node.envelope.recipient.org_id;
         let actor = IdentityChain {
             org_id: org.clone(),
@@ -491,6 +504,7 @@ impl Fixture {
                 parent,
                 resource_policy: &resource_policy,
                 now: NOW,
+                proof_provenance,
             },
             &oracle,
             &mut revocation,
@@ -833,6 +847,7 @@ fn w5_local_policy_and_rate_limit_reject_before_revocation_oracle() {
                 parent: None,
                 resource_policy: &policy,
                 now: NOW,
+                proof_provenance: None,
             },
             &counting,
             &mut guard,
@@ -873,6 +888,7 @@ fn w5_local_policy_and_rate_limit_reject_before_revocation_oracle() {
                 parent: None,
                 resource_policy: &policy,
                 now: NOW,
+                proof_provenance: None,
             },
             &counting,
             &mut guard,
@@ -885,5 +901,94 @@ fn w5_local_policy_and_rate_limit_reject_before_revocation_oracle() {
         counting.queries.load(Ordering::SeqCst),
         0,
         "rate limit must fail before querying revocation oracle"
+    );
+}
+
+fn attested_provenance(
+    subject_key: &SigningKey,
+    scope: &str,
+    statement_hash: &str,
+    signer: &SigningKey,
+    key_id: &str,
+    verified_by: &str,
+) -> ProofProvenance {
+    let mut attestation = ProofAttestation {
+        record_type: "ProofAttestation".into(),
+        spec_version: PROOF_SPEC_VERSION.into(),
+        attestation_id: "att-high-1".into(),
+        network_id: NETWORK.into(),
+        subject_org_id: "org-a".into(),
+        scope: scope.into(),
+        statement_hash: statement_hash.into(),
+        verified_by: verified_by.into(),
+        issued_at: ISSUED.into(),
+        expires_at: EXPIRES.into(),
+        signature: empty_signature(key_id),
+    };
+    attestation.signature = sign_excluding(&attestation, &["signature"], signer, key_id);
+    let mut provenance = ProofProvenance {
+        grade: ProofGrade::Attested,
+        network_id: NETWORK.into(),
+        subject_org_id: "org-a".into(),
+        scope: scope.into(),
+        statement_hash: statement_hash.into(),
+        issued_at: ISSUED.into(),
+        expires_at: EXPIRES.into(),
+        attestation_ref: Some(attestation.attestation_id.clone()),
+        attestation: Some(attestation),
+        statement_signature: empty_signature("org-a-root"),
+    };
+    provenance.statement_signature = sign_excluding(
+        &provenance,
+        &["statement_signature", "attestation"],
+        subject_key,
+        "org-a-root",
+    );
+    provenance
+}
+
+#[test]
+fn lightweight_high_sensitivity_scope_checks_proof_against_caller_subject() {
+    let mut fixture = Fixture::new();
+    let auditor = key(41);
+    fixture
+        .keyring
+        .insert_attestation_key("org-auditor", "auditor-root", auditor.verifying_key());
+    let mut node = fixture.node("org-b", "91", 0, "100", 5, None);
+    node.grant.constraints.data_scope = "high_sensitivity:read".into();
+    node.digest_input.normalized_constraints.data_scope = "high_sensitivity:read".into();
+    let digest = operation_digest(&node.digest_input).unwrap();
+    node.grant.operation_digest = digest.clone();
+    node.grant.issuer_signature = sign_excluding(
+        &node.grant,
+        &["issuer_signature"],
+        &fixture.org_keys["org-b"],
+        "org-b-root",
+    );
+    let attested = attested_provenance(
+        &fixture.org_keys["org-a"],
+        "high_sensitivity:read",
+        &digest,
+        &auditor,
+        "auditor-root",
+        "org-auditor",
+    );
+    let mut gateway = LightweightGateway::new("org-b");
+    let outcome = fixture
+        .execute_with_proof(
+            &mut gateway,
+            &node,
+            None,
+            false,
+            &fixture.sender_key,
+            Some(&attested),
+        )
+        .unwrap();
+    assert_eq!(outcome.receipt.task_state, TaskState::Succeeded);
+
+    let mut gateway = LightweightGateway::new("org-b");
+    assert_eq!(
+        fixture.execute_with_proof(&mut gateway, &node, None, false, &fixture.sender_key, None),
+        Err(ErrorCode::PolicyDenied)
     );
 }

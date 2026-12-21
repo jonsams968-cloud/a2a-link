@@ -2,12 +2,13 @@ use a2a_crypto::{sha256_jcs, sign_jcs};
 use a2a_identity_policy::{public_key_bytes, signature_value};
 use a2a_protocol::{
     Action, DecimalString, DecisionRequest, EncryptedPayload, EndpointRef, Envelope, Hop,
-    HpkeEncryption, IdentityChain, KeyRotation, RotationReason, Signature, TraceBudget,
+    HpkeEncryption, IdentityChain, KeyRotation, ProofGrade, RotationReason, Signature, TraceBudget,
     SPEC_VERSION,
 };
 use a2a_runtime::{
     audit, export_peer, import_peer, init, load_peers, load_stored_keys, prepare_remote_call,
-    prepare_remote_call_with_epochs, NodeServer, OracleClientConfig, PeerBundle,
+    prepare_remote_call_with_epochs, prepare_remote_call_with_proof, NodeServer,
+    OracleClientConfig, PeerBundle,
 };
 use a2a_transport::{
     bind_blind_relay, decode_envelope, encode_envelope, open_envelope, seal_and_sign_envelope,
@@ -17,13 +18,13 @@ use a2a_transport::{
 use ed25519_dalek::SigningKey;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Once};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex, Once};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
@@ -376,11 +377,71 @@ struct OracleQuery {
     challenge: String,
 }
 
+#[derive(Default)]
+struct OracleConcurrencyGate {
+    in_flight: Mutex<BTreeSet<String>>,
+    released: Condvar,
+    required: AtomicUsize,
+    max_distinct: AtomicUsize,
+}
+
+impl OracleConcurrencyGate {
+    fn require_concurrent_challenges(&self, count: usize) {
+        let mut in_flight = self.in_flight.lock().expect("oracle gate lock");
+        in_flight.clear();
+        self.max_distinct.store(0, Ordering::SeqCst);
+        self.required.store(count, Ordering::SeqCst);
+    }
+
+    fn enter(&self, challenge: &str) {
+        let mut in_flight = self.in_flight.lock().expect("oracle gate lock");
+        in_flight.insert(challenge.to_string());
+        self.max_distinct
+            .fetch_max(in_flight.len(), Ordering::SeqCst);
+        if self.required.load(Ordering::SeqCst) == 0 {
+            return;
+        }
+        let deadline = std::time::Instant::now() + Duration::from_millis(1500);
+        loop {
+            let required = self.required.load(Ordering::SeqCst);
+            if required == 0 || in_flight.len() >= required {
+                if required > 0 {
+                    self.required.store(0, Ordering::SeqCst);
+                    self.released.notify_all();
+                }
+                break;
+            }
+            let now = std::time::Instant::now();
+            if now >= deadline {
+                self.required.store(0, Ordering::SeqCst);
+                self.released.notify_all();
+                break;
+            }
+            let (guard, _) = self
+                .released
+                .wait_timeout(in_flight, deadline - now)
+                .expect("oracle gate wait");
+            in_flight = guard;
+        }
+    }
+
+    fn leave(&self, challenge: &str) {
+        self.in_flight
+            .lock()
+            .expect("oracle gate lock")
+            .remove(challenge);
+    }
+
+    fn max_distinct_challenges(&self) -> usize {
+        self.max_distinct.load(Ordering::SeqCst)
+    }
+}
+
 struct TestOracle {
     url: String,
     epoch: Arc<AtomicU64>,
-    delay_ms: Arc<AtomicU64>,
     max_active: Arc<std::sync::atomic::AtomicUsize>,
+    concurrency: Arc<OracleConcurrencyGate>,
     stop: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
 }
@@ -397,32 +458,32 @@ impl TestOracle {
         let url = format!("http://{}/revocation/query", listener.local_addr().unwrap());
         let stop = Arc::new(AtomicBool::new(false));
         let epoch = Arc::new(AtomicU64::new(1));
-        let delay_ms = Arc::new(AtomicU64::new(0));
         let active = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let max_active = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let concurrency = Arc::new(OracleConcurrencyGate::default());
         let thread_stop = Arc::clone(&stop);
         let thread_epoch = Arc::clone(&epoch);
-        let thread_delay = Arc::clone(&delay_ms);
         let thread_active = Arc::clone(&active);
         let thread_max_active = Arc::clone(&max_active);
+        let thread_concurrency = Arc::clone(&concurrency);
         let thread = std::thread::spawn(move || {
             while !thread_stop.load(Ordering::SeqCst) {
                 match listener.accept() {
                     Ok((mut stream, _)) => {
                         let keys = keys.clone();
                         let epoch = Arc::clone(&thread_epoch);
-                        let delay_ms = Arc::clone(&thread_delay);
                         let active = Arc::clone(&thread_active);
                         let max_active = Arc::clone(&thread_max_active);
+                        let concurrency = Arc::clone(&thread_concurrency);
                         std::thread::spawn(move || {
                             let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
                             let _ = handle_oracle_stream(
                                 &mut stream,
                                 &keys,
                                 &epoch,
-                                &delay_ms,
                                 &active,
                                 &max_active,
+                                &concurrency,
                             );
                         });
                     }
@@ -436,8 +497,8 @@ impl TestOracle {
         Self {
             url,
             epoch,
-            delay_ms,
             max_active,
+            concurrency,
             stop,
             thread: Some(thread),
         }
@@ -451,8 +512,12 @@ impl TestOracle {
         self.epoch.store(epoch, Ordering::SeqCst);
     }
 
-    fn set_delay_ms(&self, delay_ms: u64) {
-        self.delay_ms.store(delay_ms, Ordering::SeqCst);
+    fn require_concurrent_challenges(&self, count: usize) {
+        self.concurrency.require_concurrent_challenges(count);
+    }
+
+    fn max_distinct_challenges(&self) -> usize {
+        self.concurrency.max_distinct_challenges()
     }
 
     fn max_active(&self) -> usize {
@@ -473,16 +538,12 @@ fn handle_oracle_stream(
     stream: &mut std::net::TcpStream,
     keys: &BTreeMap<String, SigningKey>,
     epoch: &AtomicU64,
-    delay_ms: &AtomicU64,
     active: &std::sync::atomic::AtomicUsize,
     max_active: &std::sync::atomic::AtomicUsize,
+    concurrency: &OracleConcurrencyGate,
 ) -> std::io::Result<()> {
     let cur = active.fetch_add(1, Ordering::SeqCst) + 1;
     max_active.fetch_max(cur, Ordering::SeqCst);
-    let delay = delay_ms.load(Ordering::SeqCst);
-    if delay > 0 {
-        std::thread::sleep(Duration::from_millis(delay));
-    }
     let mut buffer = Vec::new();
     let mut chunk = [0u8; 2048];
     let header_end = loop {
@@ -522,6 +583,7 @@ fn handle_oracle_stream(
     let Some(key) = keys.get(&query.issuer_org_id) else {
         return write_oracle_response(stream, "404 Not Found", b"unknown issuer");
     };
+    concurrency.enter(&query.challenge);
     let key_id = format!("{}-root", query.issuer_org_id);
     let mut proof = a2a_protocol::RevocationProof {
         record_type: "RevocationProof".into(),
@@ -537,7 +599,7 @@ fn handle_oracle_stream(
         revocation_epoch: epoch.load(Ordering::SeqCst),
         as_of: "2026-12-16T00:00:00Z".into(),
         expires_at: "2030-01-01T00:00:00Z".into(),
-        nonce: query.challenge,
+        nonce: query.challenge.clone(),
         signature: Signature {
             key_id: key_id.clone(),
             algorithm: "Ed25519".into(),
@@ -547,6 +609,7 @@ fn handle_oracle_stream(
     proof.signature = sign_excluding(&proof, &["signature"], key, &key_id);
     let response = serde_json::to_vec(&proof).unwrap();
     let res = write_oracle_response(stream, "200 OK", &response);
+    concurrency.leave(&query.challenge);
     active.fetch_sub(1, Ordering::SeqCst);
     res
 }
@@ -1219,10 +1282,11 @@ async fn serve_runs_oracle_without_holding_gateway_lock_and_advances_epoch() {
     let (dir_a, dir_b, _peer_a, peer_b) = init_import_pair("wave2b-oracle-e2e", now);
     let enc_priv_a = enc_private(&dir_a);
     let oracle = TestOracle::new(&[("org-a", &dir_a), ("org-b", &dir_b)]);
-    oracle.set_delay_ms(150);
+    oracle.require_concurrent_challenges(4);
 
     // 1. Verify NodeServer does not hold gateway/revocation_guard locks across remote Oracle I/O.
     let shared = Arc::new(load_node(&dir_b, oracle.url()));
+    let start_barrier = Arc::new(tokio::sync::Barrier::new(4));
     let prepared_requests: Vec<_> = (0..4)
         .map(|index| {
             prepare_remote_call(
@@ -1237,13 +1301,14 @@ async fn serve_runs_oracle_without_holding_gateway_lock_and_advances_epoch() {
             .unwrap()
         })
         .collect();
-    let started = std::time::Instant::now();
     let mut handles = Vec::new();
     for prepared in prepared_requests {
         let server = Arc::clone(&shared);
         let peer_b = peer_b.clone();
         let enc_priv_a = enc_priv_a.clone();
+        let start_barrier = Arc::clone(&start_barrier);
         handles.push(tokio::spawn(async move {
+            start_barrier.wait().await;
             let reply = server.handle_wire(&prepared.envelope_wire, now).await;
             let decoded = decode_call_reply(&reply, now, &peer_b, &enc_priv_a);
             assert_eq!(decoded["receipt"]["task_state"], "succeeded");
@@ -1253,19 +1318,18 @@ async fn serve_runs_oracle_without_holding_gateway_lock_and_advances_epoch() {
         handle.await.unwrap();
     }
     assert!(
+        oracle.max_distinct_challenges() >= 4,
+        "NodeServer must have 4 distinct request challenges concurrently in flight, max={}",
+        oracle.max_distinct_challenges()
+    );
+    assert!(
         oracle.max_active() >= 4,
         "NodeServer concurrent calls must hit oracle concurrently, max_active={}",
         oracle.max_active()
     );
-    assert!(
-        started.elapsed() < Duration::from_millis(500),
-        "NodeServer serialized 4x 150ms oracle calls: {:?}",
-        started.elapsed()
-    );
 
     // 2. Verify live `serve` over blind relay rejects epoch=1 after oracle advances to epoch=2,
     //    and accepts a fresh epoch=2 grant.
-    oracle.set_delay_ms(0);
     let bound = bind_blind_relay("127.0.0.1:0").await.unwrap();
     let ws_url = format!("ws://{}", bound.local_addr());
     let relay_task = tokio::spawn(async move {
@@ -1364,4 +1428,427 @@ async fn serve_runs_oracle_without_holding_gateway_lock_and_advances_epoch() {
 
     serve_task.abort();
     relay_task.abort();
+}
+
+#[test]
+fn remote_high_sensitivity_execution_requires_trusted_external_attestation() {
+    let now = "2026-12-16T00:00:00Z";
+    let (dir_a, dir_b, _peer_a, peer_b) = init_import_pair("wave3-remote-proof", now);
+    let oracle = TestOracle::new(&[("org-a", &dir_a), ("org-b", &dir_b)]);
+    let auditor = SigningKey::from_bytes(&[41; 32]);
+    let rogue = SigningKey::from_bytes(&[42; 32]);
+    let mut provider = load_node(&dir_b, oracle.url());
+    provider.insert_attestation_key("org-auditor", "auditor-root", auditor.verifying_key());
+    provider.insert_attestation_key("org-rogue", "rogue-root", rogue.verifying_key());
+    provider.set_remote_data_scope("high_sensitivity:read");
+    let provider = Arc::new(provider);
+
+    let call =
+        |grade: Option<ProofGrade>, signer: Option<(&SigningKey, &str, &str)>, params: &str| {
+            let request = prepare_remote_call_with_proof(
+                &dir_a,
+                Some("org-b"),
+                "cap-org-b-harness-b",
+                "resource.read",
+                "a2a://org-b.local",
+                params,
+                now,
+                1,
+                1,
+                Some("high_sensitivity:read"),
+                grade,
+                signer,
+            )
+            .unwrap();
+            let reply = block_on(provider.handle_wire(&request.envelope_wire, now));
+            decode_call_reply(&reply, now, &peer_b, &enc_private(&dir_a))
+        };
+
+    // Missing provenance is rejected for a high-sensitivity scope.
+    let missing = call(None, None, r#"{"case":"missing-proof"}"#);
+    assert_eq!(missing["code"], "PolicyDenied");
+
+    // A self-signed `claimed` declaration is not sufficient evidence.
+    let claimed = call(
+        Some(ProofGrade::Claimed),
+        None,
+        r#"{"case":"claimed-only"}"#,
+    );
+    assert_eq!(claimed["code"], "PolicyDenied");
+
+    // A valid attestation signed by the injected external root is accepted.
+    let attested = call(
+        Some(ProofGrade::Attested),
+        Some((&auditor, "auditor-root", "org-auditor")),
+        r#"{"case":"attested"}"#,
+    );
+    assert_eq!(attested["receipt"]["task_state"], "succeeded");
+    assert_eq!(attested["result"]["parameters"]["case"], "attested");
+
+    // A key id registered under another verifier cannot be borrowed.
+    let cross_key = call(
+        Some(ProofGrade::Attested),
+        Some((&rogue, "rogue-root", "org-auditor")),
+        r#"{"case":"cross-verifier-key"}"#,
+    );
+    assert_eq!(cross_key["code"], "IdCrossOrgAuthorityDenied");
+
+    // Impersonating a trusted auditor with the wrong key fails signature checks.
+    let wrong_auditor = call(
+        Some(ProofGrade::Attested),
+        Some((&rogue, "auditor-root", "org-auditor")),
+        r#"{"case":"impersonated-auditor"}"#,
+    );
+    assert_eq!(wrong_auditor["code"], "EnvInvalidSignature");
+
+    let (audit_b, _) = audit(&dir_b, true).unwrap();
+    assert!(audit_b.verified);
+}
+
+fn crafted_commit_wire(dir_a: &Path, peer_b: &PeerBundle, now: &str, secret: &str) -> Vec<u8> {
+    let keys_a = load_keys(dir_a);
+    let human_a = keys_a.human_key();
+    let instance_a = keys_a.instance_key();
+    let enc_pub_b = hex_to_bytes(&peer_b.encryption_public_key);
+    let parsed_now =
+        time::OffsetDateTime::parse(now, &time::format_description::well_known::Rfc3339).unwrap();
+    let format = time::format_description::well_known::Rfc3339;
+    let issued = (parsed_now - time::Duration::minutes(1))
+        .format(&format)
+        .unwrap();
+    let expires = (parsed_now + time::Duration::minutes(5))
+        .format(&format)
+        .unwrap();
+    let deadline = (parsed_now + time::Duration::minutes(4))
+        .format(&format)
+        .unwrap();
+
+    let mut budget = TraceBudget {
+        budget_hash: "sha256:surface-craft-budget".into(),
+        max_cost: DecimalString::new("10").unwrap(),
+        currency: None,
+        max_effect_count: 1,
+        max_affected_upper_bound: 1,
+        impact_scope: "a2a://org-b.local".into(),
+        root_signature: Signature {
+            key_id: "alice-key".into(),
+            algorithm: "Ed25519".into(),
+            value: String::new(),
+        },
+    };
+    budget.root_signature = sign_excluding(&budget, &["root_signature"], &human_a, "alice-key");
+
+    let crafted = DecisionRequest {
+        record_type: "DecisionRequest".into(),
+        network_id: peer_b.network_id.clone(),
+        task_id: "task-surface-crafted-bc".into(),
+        trace_id: "trace-surface-crafted-bc".into(),
+        requester: IdentityChain {
+            org_id: "org-a".into(),
+            principal_id: "alice".into(),
+            harness_id: "harness-a".into(),
+            instance_id: "instance-harness-a".into(),
+            key_epoch: 1,
+        },
+        resource_org_id: "org-b".into(),
+        resource: "a2a://org-b.local".into(),
+        operation: Action::Commit,
+        parameters: json!({"secret": secret}),
+        trace_budget: budget,
+        impact_checkpoint: None,
+        parent_capability_id: None,
+    };
+    let envelope = Envelope {
+        spec_version: SPEC_VERSION.into(),
+        network_id: peer_b.network_id.clone(),
+        constitution_hash: peer_b.constitution_hash.clone(),
+        message_id: "msg-surface-crafted-bc".into(),
+        message_type: "task.offer".into(),
+        trace_id: "trace-surface-crafted-bc".into(),
+        causation_id: None,
+        parent_envelope_hash: None,
+        sender: crafted.requester.clone(),
+        recipient: EndpointRef {
+            org_id: "org-b".into(),
+            harness_id: "harness-b".into(),
+            instance_id: "instance-harness-b".into(),
+        },
+        issued_at: issued,
+        expires_at: expires,
+        deadline,
+        nonce: "nonce-surface-crafted-bc".into(),
+        idempotency_key: "idem-surface-crafted-bc".into(),
+        hop: Hop {
+            remaining: 4,
+            path_hash: vec![],
+        },
+        capability_id: Some("grant-surface-crafted-bc".into()),
+        payload: EncryptedPayload {
+            media_type: String::new(),
+            encryption: HpkeEncryption {
+                algorithm: String::new(),
+                suite: String::new(),
+                recipient_key_id: "org-b-encryption".into(),
+                encapsulated_key: String::new(),
+                aad_hash: String::new(),
+            },
+            ciphertext: String::new(),
+            plaintext_hash: String::new(),
+        },
+        critical_extensions: vec![],
+        signature: Signature {
+            key_id: "harness-a-instance".into(),
+            algorithm: "Ed25519".into(),
+            value: String::new(),
+        },
+    };
+    let sealed = seal_and_sign_envelope(
+        envelope,
+        &serde_json::to_vec(&crafted).unwrap(),
+        &enc_pub_b,
+        &instance_a,
+        "harness-a-instance",
+    )
+    .unwrap();
+    encode_envelope(&sealed).unwrap()
+}
+
+#[cfg(unix)]
+#[test]
+fn surface_gateway_reads_sandboxed_files_and_fails_closed_on_escapes_and_bc() {
+    use std::os::unix::fs::symlink;
+
+    let (dir_a, dir_b) = setup_two_orgs("surface");
+    let surface_root = temp_dir("surface-root");
+    let outside_root = temp_dir("surface-outside");
+    fs::write(surface_root.join("hello.txt"), "hello sandboxed surface\n").unwrap();
+    fs::create_dir(surface_root.join("notes")).unwrap();
+    fs::write(surface_root.join("notes/todo.txt"), "todo\n").unwrap();
+    let outside_secret_path = outside_root.join("outside-secret.txt");
+    fs::write(&outside_secret_path, "OUTSIDE_SECRET_DO_NOT_LEAK").unwrap();
+    symlink(&outside_secret_path, surface_root.join("escape.txt")).unwrap();
+    symlink(dir_b.join("keys"), surface_root.join("keys-link")).unwrap();
+    fs::write(surface_root.join("large.txt"), "A".repeat(8 * 1024)).unwrap();
+    fs::write(surface_root.join("near-limit.txt"), "B".repeat(4000)).unwrap();
+
+    let oracle = TestOracle::new(&[("org-a", &dir_a), ("org-b", &dir_b)]);
+    let relay_workdir = temp_dir("surface-relay-workdir");
+    let relay_state = temp_dir("surface-relay-state");
+    let mut relay_child = Command::new(bin())
+        .current_dir(&relay_workdir)
+        .arg("--state-dir")
+        .arg(&relay_state)
+        .args(["relay", "--listen", "127.0.0.1:0"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn relay");
+    let ready = read_ready_line(&mut relay_child, "relay");
+    let _relay_guard = ChildGuard(relay_child);
+    let ws_url = ready["ws_url"].as_str().unwrap().to_string();
+
+    let surface_root_arg = surface_root.to_str().unwrap().to_string();
+    let mut serve_child = Command::new(bin())
+        .env("A2A_KEY_PASSPHRASE", TEST_PASSPHRASE)
+        .env("SURFACE_HOST_SECRET_MARKER", "HOST_ENV_MUST_NOT_LEAK")
+        .arg("--state-dir")
+        .arg(&dir_b)
+        .args([
+            "serve",
+            "--relay",
+            &ws_url,
+            "--revocation-oracle",
+            oracle.url(),
+            "--surface-root",
+            &surface_root_arg,
+            "--surface-max-output-bytes",
+            "4096",
+            "--surface-timeout-ms",
+            "500",
+            "--allow-insecure-loopback",
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn surface serve");
+    let serve_ready = read_ready_line(&mut serve_child, "serve");
+    let _serve_guard = ChildGuard(serve_child);
+    assert_eq!(serve_ready["status"], "connected");
+    assert_eq!(serve_ready["org_id"], "org-b");
+
+    let descriptor_path = dir_b.join("surface-descriptor.json");
+    let descriptor: Value =
+        serde_json::from_str(&fs::read_to_string(&descriptor_path).unwrap()).unwrap();
+    assert_eq!(descriptor.as_object().unwrap().len(), 12);
+    assert_eq!(descriptor["spec_version"], "a2a-surface/v0.1");
+    assert_eq!(descriptor["record_type"], "SurfaceDescriptor");
+    assert_eq!(descriptor["org_id"], "org-b");
+    assert_eq!(descriptor["mode"], "read_only_data");
+    assert_eq!(descriptor["max_output_bytes"], 4096);
+    let descriptor_id = descriptor["descriptor_id"].as_str().unwrap().to_string();
+
+    let card = run_ok(&dir_b, &["find", "--format", "a2a-agent-card"]);
+    assert_eq!(
+        card["x-a2a-link"]["surface"]["descriptorId"],
+        descriptor_id.as_str()
+    );
+    assert_eq!(card["x-a2a-link"]["surface"]["discoveryOnly"], true);
+    assert_eq!(card["x-a2a-link"]["discoveryOnly"], true);
+
+    let call = |params: &str| -> std::process::Output {
+        Command::new(bin())
+            .env("A2A_KEY_PASSPHRASE", TEST_PASSPHRASE)
+            .arg("--state-dir")
+            .arg(&dir_a)
+            .args([
+                "call",
+                "--relay",
+                &ws_url,
+                "--allow-insecure-loopback",
+                "--capability",
+                "cap-org-b-harness-b",
+                "--operation",
+                "resource.read",
+                "--resource",
+                "a2a://org-b.local",
+                "--params",
+                params,
+            ])
+            .output()
+            .expect("run surface call")
+    };
+
+    let listed = call(r#"{"op":"list","path":"."}"#);
+    assert!(
+        listed.status.success(),
+        "list failed: {}",
+        String::from_utf8_lossy(&listed.stderr)
+    );
+    let listed: Value = serde_json::from_slice(&listed.stdout).unwrap();
+    assert_eq!(listed["receipt"]["task_state"], "succeeded");
+    let entries = listed["result"]["data"]["entries"].as_array().unwrap();
+    let names: Vec<&str> = entries
+        .iter()
+        .filter_map(|entry| entry["name"].as_str())
+        .collect();
+    assert!(names.contains(&"hello.txt"));
+    assert!(names.contains(&"notes"));
+    assert!(!names.contains(&"escape.txt"));
+    assert!(!names.contains(&"keys-link"));
+    assert_eq!(listed["result"]["data"]["sandbox"]["env_cleared"], true);
+    assert_eq!(
+        listed["result"]["data"]["sandbox"]["isolated_process"],
+        true
+    );
+    assert_eq!(listed["result"]["data"]["sandbox"]["env_vars_seen"], 0);
+
+    let read = call(r#"{"op":"read","path":"hello.txt"}"#);
+    assert!(
+        read.status.success(),
+        "read failed: {}",
+        String::from_utf8_lossy(&read.stderr)
+    );
+    let read_text = String::from_utf8_lossy(&read.stdout).to_string();
+    assert!(!read_text.contains(TEST_PASSPHRASE));
+    assert!(!read_text.contains("HOST_ENV_MUST_NOT_LEAK"));
+    let read: Value = serde_json::from_str(&read_text).unwrap();
+    assert_eq!(read["receipt"]["task_state"], "succeeded");
+    assert_eq!(
+        read["result"]["data"]["content"],
+        "hello sandboxed surface\n"
+    );
+    assert_eq!(read["result"]["data"]["sandbox"]["env_cleared"], true);
+    assert_eq!(read["result"]["data"]["sandbox"]["isolated_process"], true);
+    assert_eq!(read["result"]["data"]["sandbox"]["env_vars_seen"], 0);
+
+    let nested = call(r#"{"op":"read","path":"notes/todo.txt"}"#);
+    assert!(nested.status.success());
+    let nested: Value = serde_json::from_slice(&nested.stdout).unwrap();
+    assert_eq!(nested["result"]["data"]["content"], "todo\n");
+
+    let near_limit = call(r#"{"op":"read","path":"near-limit.txt"}"#);
+    assert!(
+        near_limit.status.success(),
+        "near-limit file failed: {}",
+        String::from_utf8_lossy(&near_limit.stderr)
+    );
+    let near_limit: Value = serde_json::from_slice(&near_limit.stdout).unwrap();
+    assert_eq!(near_limit["receipt"]["task_state"], "succeeded");
+    assert_eq!(
+        near_limit["result"]["data"]["content"]
+            .as_str()
+            .unwrap()
+            .len(),
+        4000
+    );
+
+    for params in [
+        r#"{"op":"read","path":"../outside-secret.txt"}"#.to_string(),
+        format!(
+            r#"{{"op":"read","path":{}}}"#,
+            serde_json::to_string(outside_secret_path.to_str().unwrap()).unwrap()
+        ),
+        r#"{"op":"read","path":"escape.txt"}"#.to_string(),
+        r#"{"op":"read","path":"keys-link/keystore.json"}"#.to_string(),
+        r#"{"op":"read","path":"large.txt"}"#.to_string(),
+    ] {
+        let rejected = call(&params);
+        assert!(
+            !rejected.status.success(),
+            "surface request should fail closed: {params}"
+        );
+        let combined = format!(
+            "{}{}",
+            String::from_utf8_lossy(&rejected.stdout),
+            String::from_utf8_lossy(&rejected.stderr)
+        );
+        assert!(!combined.contains("OUTSIDE_SECRET_DO_NOT_LEAK"));
+        assert!(!combined.contains("AAAA"));
+        assert!(!combined.contains(TEST_PASSPHRASE));
+        assert!(!combined.contains("ciphertext"));
+        assert!(!combined.contains("keystore.json\""));
+    }
+
+    let audit_summary = run_ok(&dir_b, &["audit", "--verify"]);
+    assert_eq!(audit_summary["verified"], true);
+    assert!(audit_summary["events"].as_u64().unwrap() >= 3);
+    let receipts = fs::read_to_string(dir_b.join("receipts.jsonl")).unwrap();
+    assert_eq!(receipts.lines().count(), 4);
+
+    let peer_b = load_peers(&dir_a)
+        .unwrap()
+        .into_iter()
+        .find(|peer| peer.org_id == "org-b")
+        .unwrap();
+    let enc_priv_a = enc_private(&dir_a);
+    let now = time::OffsetDateTime::now_utc()
+        .format(&time::format_description::well_known::Rfc3339)
+        .unwrap();
+    let crafted = crafted_commit_wire(&dir_a, &peer_b, &now, "SURFACE_CRAFTED_BC_SECRET");
+    let response_wire = block_on(send_envelope_with_config(
+        &ws_url,
+        crafted,
+        ClientConfig {
+            allow_insecure_loopback: true,
+        },
+    ))
+    .unwrap();
+    let reply = decode_call_reply(&response_wire, &now, &peer_b, &enc_priv_a);
+    assert_eq!(reply["code"], "PolicyRiskEscalationDenied");
+    assert!(reply["message"]
+        .as_str()
+        .unwrap()
+        .contains("L1 dual-human approval path"));
+    assert!(!serde_json::to_string(&reply)
+        .unwrap()
+        .contains("SURFACE_CRAFTED_BC_SECRET"));
+    let audit_after = run_ok(&dir_b, &["audit", "--verify"]);
+    assert_eq!(audit_after["events"], audit_summary["events"]);
+    assert_eq!(
+        fs::read_to_string(dir_b.join("receipts.jsonl"))
+            .unwrap()
+            .lines()
+            .count(),
+        4
+    );
 }

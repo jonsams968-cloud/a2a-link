@@ -157,6 +157,47 @@ a2a-node --state-dir /tmp/org-a audit --verify
 a2a-node --state-dir /tmp/org-b audit --verify
 ```
 
+### Read-only surface gateway (Wave 3)
+
+Adding `--surface-root <dir>` to `serve` derives a signed `SurfaceDescriptor`
+(`spec/surface/surface-descriptor-v0.1.json`, 12 required fields,
+`spec_version: "a2a-surface/v0.1"`) for the provider's capability card. The
+descriptor is written to `<state_dir>/surface-descriptor.json` and projected in
+`find --format a2a-agent-card` as `x-a2a-link.surface` with `discoveryOnly: true`.
+Without `--surface-root`, `serve` and existing clients behave exactly as before.
+
+```bash
+# Serve a read-only data directory through the isolated surface worker.
+a2a-node --state-dir /tmp/org-b serve --relay ws://127.0.0.1:9000 \
+  --revocation-oracle http://127.0.0.1:8080/revocation/query \
+  --allow-insecure-loopback \
+  --surface-root /srv/org-b-surface \
+  --surface-max-output-bytes 65536 --surface-timeout-ms 1000
+
+# Caller lists the directory or reads one UTF-8 file (within the root only).
+a2a-node --state-dir /tmp/org-a call --relay ws://127.0.0.1:9000 \
+  --allow-insecure-loopback --capability cap-org-b-harness-b \
+  --operation resource.read --resource a2a://org-b.local \
+  --params '{"op":"list","path":"."}'
+a2a-node --state-dir /tmp/org-a call --relay ws://127.0.0.1:9000 \
+  --allow-insecure-loopback --capability cap-org-b-harness-b \
+  --operation resource.read --resource a2a://org-b.local \
+  --params '{"op":"read","path":"reports/summary.txt"}'
+```
+
+Every read/list executes in a separate `a2a-node surface-worker` process with
+`env_clear()` (no `A2A_KEY_PASSPHRASE`, private-key paths, or host secrets).
+Paths are canonicalized under the root; absolute paths, `..`, and symlink
+escapes are rejected. Output size and per-request timeout are enforced with a
+hard kill, and successful surface results still receive signed receipts and
+audit-chain events. B/C operations remain fail-closed.
+
+Proof provenance is explicit: `claimed` is a self-signed declaration, while
+`attested` requires an external/third-party `ProofAttestation` countersignature
+referenced by `attestation_ref`. Policy scopes prefixed with `attested:` or
+`high_sensitivity:` fail closed unless valid attested evidence verifies against
+a trusted attestation root.
+
 ## Releases
 
 Push a `v*` tag or run the **Release** workflow manually (`workflow_dispatch` with a `v*` tag input) in `.github/workflows/release.yml` to build and publish:

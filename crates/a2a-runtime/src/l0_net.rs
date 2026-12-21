@@ -16,15 +16,17 @@ use crate::{
 };
 use a2a_crypto::{operation_digest, sha256_jcs};
 use a2a_identity_policy::{
-    public_key_bytes, validate_key_rotation, verify_record, verifying_key,
-    verifying_key_from_bytes, Keyring, RevocationChallenge,
+    public_key_bytes, sign_surface_descriptor, validate_key_rotation, verify_record,
+    verify_surface_descriptor, verifying_key, verifying_key_from_bytes, Keyring,
+    RevocationChallenge,
 };
 use a2a_protocol::{
     A2aAgentCard, Action, AuditEvent, CapabilityCard, CapabilityGrant, DecisionRequest,
     EncryptedPayload, EndpointRef, Envelope, ErrorCode, HarnessRecord, Hop, HpkeEncryption,
-    InstanceLease, KeyRotation, OperationDigestInput, PrincipalRecord, RevocationEpoch,
-    RevocationEpochPair, RiskClass, SideEffect, TaskReceipt, TaskState, TraceBudget, DIGEST_DOMAIN,
-    SPEC_PACKAGE_VERSION, SPEC_VERSION,
+    InstanceLease, KeyRotation, OperationDigestInput, PrincipalRecord, ProofAttestation,
+    ProofGrade, ProofProvenance, RevocationEpoch, RevocationEpochPair, RiskClass, SideEffect,
+    TaskReceipt, TaskState, TraceBudget, DIGEST_DOMAIN, PROOF_SPEC_VERSION, SPEC_PACKAGE_VERSION,
+    SPEC_VERSION,
 };
 use a2a_transport::{
     decode_envelope, encode_envelope, open_envelope, parse_envelope, seal_and_sign_envelope,
@@ -36,7 +38,8 @@ use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
+use time::{format_description::well_known::Rfc3339, OffsetDateTime};
 
 /// Public identity, keys and discovery cards exported by a node for cross-org
 /// A-class calls. Never contains private key material.
@@ -73,6 +76,8 @@ struct RemoteRequestPayload {
     extension: String,
     request: DecisionRequest,
     capability_grant: CapabilityGrant,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    proof_provenance: Option<ProofProvenance>,
 }
 
 /// Prepared encrypted request awaiting transport over a blind relay.
@@ -427,12 +432,22 @@ pub fn find_with_peers(dir: &Path, format: L0CardFormat, include_peers: bool) ->
             all_cards.extend(peer.cards);
         }
     }
+    let now = OffsetDateTime::now_utc()
+        .format(&Rfc3339)
+        .map_err(|_| L0Error::State("failed to read clock".into()))?;
+    let surface = match crate::surface::load_surface_descriptor(dir)? {
+        Some(descriptor) => {
+            verify_surface_descriptor(&descriptor, &now, &state.keyring())?;
+            Some(descriptor)
+        }
+        None => None,
+    };
     let value = match format {
         L0CardFormat::Json => serde_json::to_value(&all_cards)?,
         L0CardFormat::A2aAgentCard => {
             let views: Vec<A2aAgentCard> = all_cards
                 .iter()
-                .map(A2aAgentCard::from_capability_card)
+                .map(|card| A2aAgentCard::from_capability_card_with_surface(card, surface.as_ref()))
                 .collect();
             if views.len() == 1 {
                 serde_json::to_value(&views[0])?
@@ -501,6 +516,39 @@ pub fn prepare_remote_call_with_epochs(
     now: &str,
     caller_epoch: u64,
     resource_epoch: u64,
+) -> L0Result<RemoteCallRequest> {
+    prepare_remote_call_with_proof(
+        dir,
+        peer_org,
+        capability,
+        operation,
+        resource,
+        params,
+        now,
+        caller_epoch,
+        resource_epoch,
+        None,
+        None,
+        None,
+    )
+}
+
+/// Build a remote call whose caller grant uses an explicit data scope and,
+/// optionally, explicit proof provenance countersigned by an external root.
+#[allow(clippy::too_many_arguments)]
+pub fn prepare_remote_call_with_proof(
+    dir: &Path,
+    peer_org: Option<&str>,
+    capability: &str,
+    operation: &str,
+    resource: &str,
+    params: &str,
+    now: &str,
+    caller_epoch: u64,
+    resource_epoch: u64,
+    data_scope: Option<&str>,
+    proof_grade: Option<ProofGrade>,
+    attestation_signer: Option<(&SigningKey, &str, &str)>,
 ) -> L0Result<RemoteCallRequest> {
     let state = load_state(dir)?;
     let action = parse_action(operation)?;
@@ -575,7 +623,10 @@ pub fn prepare_remote_call_with_epochs(
         parent_capability_id: None,
     };
 
-    let constraints = default_a_constraints(&card.resource)?;
+    let mut constraints = default_a_constraints(&card.resource)?;
+    if let Some(scope) = data_scope {
+        constraints.data_scope = scope.to_string();
+    }
     let executor = EndpointRef {
         org_id: peer.org_id.clone(),
         harness_id: peer.harness_id.clone(),
@@ -614,10 +665,10 @@ pub fn prepare_remote_call_with_epochs(
         operation: Action::Read,
         risk_class: RiskClass::A,
         side_effect: SideEffect::None,
-        constraints,
+        constraints: constraints.clone(),
         task_id: task_id.clone(),
         trace_budget_hash: request.trace_budget.budget_hash.clone(),
-        operation_digest: digest,
+        operation_digest: digest.clone(),
         approval_refs: vec![],
         dual_control_group_id: None,
         revocation_epochs: RevocationEpochPair {
@@ -645,10 +696,59 @@ pub fn prepare_remote_call_with_epochs(
         &state.org_key,
         &state.config.org_key_id,
     )?;
+    let proof_provenance = proof_grade
+        .map(|grade| {
+            let scope = constraints.data_scope.clone();
+            let attestation = (grade == ProofGrade::Attested).then(|| {
+                let (signer, key_id, verified_by) = attestation_signer.ok_or_else(|| {
+                    L0Error::State("attested proof grading requires an external root".into())
+                })?;
+                let mut attestation = ProofAttestation {
+                    record_type: "ProofAttestation".into(),
+                    spec_version: PROOF_SPEC_VERSION.into(),
+                    attestation_id: format!("att-{unique}"),
+                    network_id: state.config.network_id.clone(),
+                    subject_org_id: state.config.org_id.clone(),
+                    scope: scope.clone(),
+                    statement_hash: digest.clone(),
+                    verified_by: verified_by.to_string(),
+                    issued_at: not_before.clone(),
+                    expires_at: expires_at.clone(),
+                    signature: empty_signature(key_id),
+                };
+                attestation.signature =
+                    sign_excluding(&attestation, &["signature"], signer, key_id)?;
+                Ok::<_, L0Error>(attestation)
+            });
+            let mut attestation = attestation.transpose()?;
+            let mut provenance = ProofProvenance {
+                grade,
+                network_id: state.config.network_id.clone(),
+                subject_org_id: state.config.org_id.clone(),
+                scope: scope.clone(),
+                statement_hash: digest.clone(),
+                issued_at: not_before.clone(),
+                expires_at: expires_at.clone(),
+                attestation_ref: attestation
+                    .as_ref()
+                    .map(|value| value.attestation_id.clone()),
+                attestation: attestation.take(),
+                statement_signature: empty_signature(&state.config.org_key_id),
+            };
+            provenance.statement_signature = sign_excluding(
+                &provenance,
+                &["statement_signature", "attestation"],
+                &state.org_key,
+                &state.config.org_key_id,
+            )?;
+            Ok::<_, L0Error>(provenance)
+        })
+        .transpose()?;
     let payload = RemoteRequestPayload {
         extension: CALLER_GRANT_EXTENSION.into(),
         request,
         capability_grant,
+        proof_provenance,
     };
 
     let envelope = Envelope {
@@ -821,6 +921,10 @@ pub struct NodeServer {
     revocation_guard: Mutex<PrecommitRevocationGuard>,
     delivery_cache: Mutex<DeliveryCache>,
     peers: RwLock<BTreeMap<String, CachedPeer>>,
+    surface: Option<Arc<crate::surface::SurfaceRuntime>>,
+    surface_descriptor: Option<a2a_protocol::SurfaceDescriptor>,
+    attestation_keys: BTreeMap<String, BTreeMap<String, VerifyingKey>>,
+    remote_data_scope: Option<String>,
 }
 
 #[derive(Clone)]
@@ -880,6 +984,18 @@ impl NodeServer {
         endpoint: &str,
         config: OracleClientConfig,
     ) -> L0Result<Self> {
+        Self::load_with_revocation_and_surface(dir, endpoint, config, None)
+    }
+
+    /// Load a provider with an optional sandboxed read-only surface. The
+    /// signed SurfaceDescriptor is persisted in the provider state dir and
+    /// linked to the first capability card by `(network_id, org_id, resource)`.
+    pub fn load_with_revocation_and_surface(
+        dir: &Path,
+        endpoint: &str,
+        config: OracleClientConfig,
+        surface_config: Option<crate::surface::SurfaceConfig>,
+    ) -> L0Result<Self> {
         let state = load_state(dir)?;
         let revocation =
             HttpRevocationOracle::with_config(endpoint, state.config.network_id.clone(), config)
@@ -891,6 +1007,36 @@ impl NodeServer {
         let cache_path = dir.join("delivery-cache.wal");
         let delivery_cache = DeliveryCache::load_from(&cache_path, 10_000, 3600)
             .map_err(|error| L0Error::State(format!("invalid delivery cache: {error}")))?;
+        let (surface, surface_descriptor) = match surface_config {
+            Some(surface_config) => {
+                let card = state.cards.first().ok_or_else(|| {
+                    L0Error::State("cannot derive surface without a capability card".into())
+                })?;
+                let runtime = crate::surface::SurfaceRuntime::new(&surface_config)
+                    .map_err(|error| L0Error::State(error.to_string()))?;
+                let issued_at = OffsetDateTime::now_utc()
+                    .format(&Rfc3339)
+                    .map_err(|_| L0Error::State("failed to read clock".into()))?;
+                let expires_at = offset(&issued_at, 30 * 24 * 60 * 60)?;
+                let mut descriptor = crate::surface::new_surface_descriptor(
+                    &state.config.network_id,
+                    &state.config.org_id,
+                    &card.resource,
+                    surface_config.max_output_bytes,
+                    u64::try_from(surface_config.timeout.as_millis()).unwrap_or(60_000),
+                    &issued_at,
+                    &expires_at,
+                    empty_signature(&state.config.org_key_id),
+                );
+                sign_surface_descriptor(&mut descriptor, &state.org_key, &state.config.org_key_id)?;
+                verify_surface_descriptor(&descriptor, &issued_at, &state.keyring())?;
+                crate::surface::persist_surface_descriptor(dir, &descriptor).map_err(|error| {
+                    L0Error::State(format!("persist SurfaceDescriptor: {error}"))
+                })?;
+                (Some(Arc::new(runtime)), Some(descriptor))
+            }
+            None => (None, None),
+        };
         Ok(Self {
             dir: dir.to_path_buf(),
             org_id: state.config.org_id.clone(),
@@ -900,7 +1046,31 @@ impl NodeServer {
             revocation_guard: Mutex::new(PrecommitRevocationGuard::default()),
             delivery_cache: Mutex::new(delivery_cache),
             peers: RwLock::new(BTreeMap::new()),
+            surface,
+            surface_descriptor,
+            attestation_keys: BTreeMap::new(),
+            remote_data_scope: None,
         })
+    }
+
+    /// Inject an external proof root, scoped to the attesting organization and
+    /// key id, for validating `attested:` and `high_sensitivity:` grants.
+    pub fn insert_attestation_key(&mut self, verified_by: &str, key_id: &str, key: VerifyingKey) {
+        self.attestation_keys
+            .entry(verified_by.into())
+            .or_default()
+            .insert(key_id.into(), key);
+    }
+
+    /// Configure the local policy data scope enforced for remote grants.
+    /// Callers must present matching proof provenance for `attested:` or
+    /// `high_sensitivity:` scopes.
+    pub fn set_remote_data_scope(&mut self, scope: impl Into<String>) {
+        self.remote_data_scope = Some(scope.into());
+    }
+
+    pub fn surface_descriptor(&self) -> Option<&a2a_protocol::SurfaceDescriptor> {
+        self.surface_descriptor.as_ref()
     }
 
     pub fn revocation_oracle(&self) -> &HttpRevocationOracle {
@@ -1068,6 +1238,9 @@ impl NodeServer {
             &self.revocation,
             &self.revocation_guard,
             &challenge,
+            self.surface.as_deref(),
+            &self.attestation_keys,
+            self.remote_data_scope.as_deref(),
         )
         .await;
         match executed {
@@ -1122,6 +1295,9 @@ async fn execute_remote_request(
     oracle: &HttpRevocationOracle,
     revocation_guard: &Mutex<PrecommitRevocationGuard>,
     challenge: &RevocationChallenge,
+    surface: Option<&crate::surface::SurfaceRuntime>,
+    attestation_keys: &BTreeMap<String, BTreeMap<String, VerifyingKey>>,
+    remote_data_scope: Option<&str>,
 ) -> Result<String, ErrorCode> {
     let payload: RemoteRequestPayload = match serde_json::from_slice(plaintext) {
         Ok(payload) => payload,
@@ -1161,7 +1337,11 @@ async fn execute_remote_request(
         &state.org_key.verifying_key(),
     )?;
 
-    let constraints = default_a_constraints(&card.resource).map_err(|_| ErrorCode::PolicyDenied)?;
+    let mut constraints =
+        default_a_constraints(&card.resource).map_err(|_| ErrorCode::PolicyDenied)?;
+    if let Some(scope) = remote_data_scope {
+        constraints.data_scope = scope.to_string();
+    }
     let digest_input = OperationDigestInput {
         digest_domain: DIGEST_DOMAIN.into(),
         normalization_version: "postgres-ledger/v1.0.0".into(),
@@ -1240,6 +1420,11 @@ async fn execute_remote_request(
     let mut keyring = state.keyring();
     keyring.insert_org_key(&peer.org_id, &peer.org_key_id, peer_org_key);
     keyring.insert_human_key(&peer.principal_id, &peer.org_id, peer_human_key);
+    for (verified_by, keys) in attestation_keys {
+        for (key_id, key) in keys {
+            keyring.insert_attestation_key(verified_by, key_id, *key);
+        }
+    }
 
     let execution = LightweightExecution {
         wire,
@@ -1264,6 +1449,7 @@ async fn execute_remote_request(
         parent: None,
         resource_policy: &resource_policy,
         now,
+        proof_provenance: payload.proof_provenance.as_ref(),
     };
 
     // Release `gateway` and `revocation_guard` locks before awaiting remote
@@ -1281,14 +1467,45 @@ async fn execute_remote_request(
         &keyring,
     )
     .await?;
+    let response_capability = card.card_id.clone();
+    let response_resource = request.resource.clone();
+    let surface_result = if let Some(surface) = surface {
+        let op = request
+            .parameters
+            .get("op")
+            .and_then(Value::as_str)
+            .unwrap_or("list");
+        let path = request
+            .parameters
+            .get("path")
+            .and_then(Value::as_str)
+            .unwrap_or(if op == "list" { "." } else { "" });
+        let data = surface
+            .execute(op, path)
+            .await
+            .map_err(|error| error.code())?;
+        Some(json!({
+            "status": "ok",
+            "capability": response_capability,
+            "operation": "resource.read",
+            "resource": response_resource,
+            "data": data,
+        }))
+    } else {
+        None
+    };
     let outcome = {
         let mut guard = gateway.lock().map_err(|_| ErrorCode::PolicyDenied)?;
-        let outcome = guard.commit_prepared(&execution, prepared, |parameters| {
+        let surface_result = surface_result.clone();
+        let outcome = guard.commit_prepared(&execution, prepared, move |parameters| {
+            if let Some(result) = surface_result.clone() {
+                return Ok(result);
+            }
             Ok(json!({
                 "status": "ok",
-                "capability": card.card_id,
+                "capability": response_capability,
                 "operation": "resource.read",
-                "resource": request.resource,
+                "resource": response_resource,
                 "parameters": parameters,
             }))
         })?;
