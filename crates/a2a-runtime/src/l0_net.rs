@@ -126,7 +126,7 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> L0Result<()> {
     tmp_name.push(".tmp");
     let tmp = PathBuf::from(tmp_name);
     fs::write(&tmp, bytes)?;
-    fs::rename(&tmp, path)?;
+    crate::l0::replace_file(&tmp, path)?;
     Ok(())
 }
 

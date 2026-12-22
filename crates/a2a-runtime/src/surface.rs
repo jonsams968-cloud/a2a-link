@@ -215,14 +215,21 @@ fn run_worker_blocking(
     timeout: Duration,
     request: &[u8],
 ) -> Result<Vec<u8>, SurfaceError> {
-    let mut child = Command::new(worker_program)
+    let mut command = Command::new(worker_program);
+    command
         .arg("surface-worker")
         .arg("--surface-root")
         .arg(root)
         .arg("--max-output-bytes")
         .arg(max_output_bytes.to_string())
         .current_dir(root)
-        .env_clear()
+        .env_clear();
+    #[cfg(windows)]
+    command.env(
+        "SystemRoot",
+        std::env::var_os("SystemRoot").unwrap_or_else(|| std::ffi::OsString::from(r"C:\Windows")),
+    );
+    let mut child = command
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -420,7 +427,11 @@ pub fn run_worker_stdio(args: &[String]) -> Result<(), (u8, String)> {
 }
 
 fn worker_request(root: &Path, max: u64, input: &str) -> Result<Value, (&'static str, String)> {
-    let env_vars_seen = std::env::vars_os().count();
+    let env_vars_seen = std::env::vars_os()
+        .filter(|(key, _)| {
+            !(cfg!(windows) && key.to_string_lossy().eq_ignore_ascii_case("SystemRoot"))
+        })
+        .count();
     let env_cleared = env_vars_seen == 0;
     let request: WorkerRequest = serde_json::from_str(input).map_err(|_| {
         (
@@ -628,7 +639,7 @@ pub fn persist_surface_descriptor(
         return Err(error);
     }
     drop(file);
-    if let Err(error) = fs::rename(&temporary, &path) {
+    if let Err(error) = crate::l0::replace_file(&temporary, &path) {
         let _ = fs::remove_file(&temporary);
         return Err(error);
     }

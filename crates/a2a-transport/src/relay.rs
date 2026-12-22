@@ -237,8 +237,32 @@ fn persist_relay_pins(path: &Path, pins: &HashMap<String, VerifyingKey>) -> Resu
     tmp_name.push(".tmp");
     let tmp = PathBuf::from(tmp_name);
     std::fs::write(&tmp, bytes).map_err(|error| error.to_string())?;
-    std::fs::rename(&tmp, path).map_err(|error| error.to_string())?;
+    replace_file(&tmp, path).map_err(|error| error.to_string())?;
     Ok(())
+}
+
+fn replace_file(source: &Path, target: &Path) -> std::io::Result<()> {
+    match std::fs::rename(source, target) {
+        Ok(()) => Ok(()),
+        Err(error) => {
+            #[cfg(windows)]
+            {
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::AlreadyExists | std::io::ErrorKind::PermissionDenied
+                ) {
+                    match std::fs::remove_file(target) {
+                        Ok(()) => {}
+                        Err(remove_error)
+                            if remove_error.kind() == std::io::ErrorKind::NotFound => {}
+                        Err(remove_error) => return Err(remove_error),
+                    }
+                    return std::fs::rename(source, target);
+                }
+            }
+            Err(error)
+        }
+    }
 }
 
 fn verify_registration_proof(

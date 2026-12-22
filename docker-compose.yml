@@ -6,7 +6,20 @@
 #
 # All image tags are pinned (no floating `latest`) so `docker compose config`
 # and `up` resolve deterministically.
+#
+# Demo stack (one command):
+#   docker compose up --build demo-relay demo-oracle demo-serve
+# It initializes org-a/org-b, starts a blind relay, the reference revocation
+# oracle, and an org-b surface provider sharing the gateway's loopback network
+# namespace (plaintext ws/http is accepted only for loopback IP literals).
 services:
+  demo-gateway:
+    image: alpine:3.20
+    command: ["sleep", "2147483647"]
+    ports:
+      - "127.0.0.1:9000:9000"
+      - "127.0.0.1:8787:8787"
+
   postgres:
     image: postgres:16-alpine
     environment:
@@ -33,13 +46,6 @@ services:
     environment:
       A2A_ORG_ID: org-a
       A2A_TEST_DATABASE_URL: postgres://${A2A_PG_USER:-a2a}:${A2A_PG_PASSWORD:-a2a-local-only}@postgres:5432/${A2A_PG_DB:-a2a_link}
-      # Native (non-cross) build inside the container so the repo's aarch64
-      # cross linker / Zig wrapper is not used. Override A2A_CARGO_TARGET on an
-      # aarch64 host (e.g. aarch64-unknown-linux-gnu).
-      CARGO_BUILD_TARGET: ${A2A_CARGO_TARGET:-x86_64-unknown-linux-gnu}
-      CC: ${A2A_CARGO_TARGET_CC:-cc}
-      CXX: ${A2A_CARGO_TARGET_CXX:-c++}
-      HOST_CC: ${A2A_CARGO_TARGET_CC:-cc}
     command: cargo run -p a2a-node -- --self-check
     depends_on:
       postgres:
@@ -55,17 +61,107 @@ services:
     environment:
       A2A_ORG_ID: org-b
       A2A_TEST_DATABASE_URL: postgres://${A2A_PG_USER:-a2a}:${A2A_PG_PASSWORD:-a2a-local-only}@postgres:5432/${A2A_PG_DB:-a2a_link}
-      # See node-org-a: native build, no aarch64 Zig cross toolchain.
-      CARGO_BUILD_TARGET: ${A2A_CARGO_TARGET:-x86_64-unknown-linux-gnu}
-      CC: ${A2A_CARGO_TARGET_CC:-cc}
-      CXX: ${A2A_CARGO_TARGET_CXX:-c++}
-      HOST_CC: ${A2A_CARGO_TARGET_CC:-cc}
     command: cargo run -p a2a-node -- --self-check
     depends_on:
       postgres:
         condition: service_healthy
 
+  demo-init:
+    image: rust:1.85-bookworm
+    working_dir: /workspace
+    volumes:
+      - .:/workspace
+      - cargo-registry:/usr/local/cargo/registry
+      - cargo-target:/workspace/target
+      - a2a-demo-data:/demo
+    environment:
+      A2A_KEY_PASSPHRASE: ${A2A_DEMO_PASSPHRASE:-a2a-demo-local-passphrase}
+    command: ["sh", "/workspace/scripts/compose-demo-init.sh"]
+
+  demo-relay:
+    image: rust:1.85-bookworm
+    working_dir: /demo
+    network_mode: "service:demo-gateway"
+    depends_on:
+      demo-gateway:
+        condition: service_started
+      demo-init:
+        condition: service_completed_successfully
+    volumes:
+      - a2a-demo-data:/demo
+    environment:
+      A2A_KEY_PASSPHRASE: ${A2A_DEMO_PASSPHRASE:-a2a-demo-local-passphrase}
+    command: ["/demo/bin/a2a-node", "--state-dir", "/demo/state/relay", "relay", "--listen", "0.0.0.0:9000"]
+    healthcheck:
+      test: ["CMD", "bash", "-c", "echo >/dev/tcp/127.0.0.1/9000"]
+      interval: 2s
+      timeout: 2s
+      retries: 30
+      start_period: 2s
+
+  demo-oracle:
+    image: rust:1.85-bookworm
+    working_dir: /demo
+    network_mode: "service:demo-gateway"
+    depends_on:
+      demo-gateway:
+        condition: service_started
+      demo-init:
+        condition: service_completed_successfully
+    volumes:
+      - a2a-demo-data:/demo
+    environment:
+      A2A_KEY_PASSPHRASE: ${A2A_DEMO_PASSPHRASE:-a2a-demo-local-passphrase}
+      A2A_DEMO_ORACLE_ADMIN_TOKEN: ${A2A_DEMO_ORACLE_ADMIN_TOKEN:-a2a-demo-admin-token}
+    command:
+      - /demo/bin/a2a-node
+      - --state-dir
+      - /demo/state/org-a
+      - oracle
+      - --listen
+      - 0.0.0.0:8787
+      - --issuer
+      - org-b=/demo/state/org-b
+      - --admin-token-env
+      - A2A_DEMO_ORACLE_ADMIN_TOKEN
+    healthcheck:
+      test: ["CMD", "bash", "-c", "echo >/dev/tcp/127.0.0.1/8787"]
+      interval: 2s
+      timeout: 2s
+      retries: 30
+      start_period: 2s
+
+  demo-serve:
+    image: rust:1.85-bookworm
+    working_dir: /demo
+    network_mode: "service:demo-gateway"
+    depends_on:
+      demo-gateway:
+        condition: service_started
+      demo-relay:
+        condition: service_healthy
+      demo-oracle:
+        condition: service_healthy
+    volumes:
+      - a2a-demo-data:/demo
+    environment:
+      A2A_KEY_PASSPHRASE: ${A2A_DEMO_PASSPHRASE:-a2a-demo-local-passphrase}
+    command:
+      - /demo/bin/a2a-node
+      - --state-dir
+      - /demo/state/org-b
+      - serve
+      - --relay
+      - ws://127.0.0.1:9000
+      - --revocation-oracle
+      - http://127.0.0.1:8787/revocation/query
+      - --surface-root
+      - /demo/surface
+      - --allow-insecure-loopback
+    restart: on-failure
+
 volumes:
   a2a-postgres-data:
   cargo-registry:
   cargo-target:
+  a2a-demo-data:

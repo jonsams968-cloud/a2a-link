@@ -14,22 +14,10 @@ concurrency:
 
 jobs:
   gates:
-    name: Six gates
+    name: Linux gates
     runs-on: ubuntu-latest
-    env:
-      # The workspace defaults to an aarch64-musl cross build for release
-      # artifacts; CI runs the host GNU target so no Zig cross toolchain is
-      # required. Both `CC` and `HOST_CC` are overridden here and per-target so
-      # cc-rs never falls back to the repo's Zig wrapper.
-      CARGO_BUILD_TARGET: x86_64-unknown-linux-gnu
-      CC: cc
-      CXX: c++
-      HOST_CC: cc
-      CC_x86_64_unknown_linux_gnu: cc
-      CXX_x86_64_unknown_linux_gnu: c++
-      HOST_CC_x86_64_unknown_linux_gnu: cc
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
@@ -45,13 +33,33 @@ jobs:
         run: cargo clippy --workspace --all-targets -- -D warnings
 
       - name: Workspace tests
-        run: cargo test --workspace
+        run: cargo test --workspace --locked
 
       - name: Node self-check
-        run: cargo run -p a2a-node -- --self-check
+        run: cargo run -p a2a-node --locked -- --self-check
 
       - name: Compose config
         run: docker compose config --quiet
+
+  windows:
+    name: Windows build and tests
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Workspace tests (Windows)
+        run: cargo test --workspace --locked
+
+      - name: Release build (Windows)
+        run: cargo build --release --locked -p a2a-node -p a2a-mcp
+
+      - name: Release self-check (Windows)
+        run: |
+          .\target\release\a2a-node.exe --version
+          .\target\release\a2a-node.exe --self-check
+          .\target\release\a2a-mcp.exe --version
 
   postgres-integration:
     name: PostgreSQL integration
@@ -71,45 +79,30 @@ jobs:
           --health-timeout 3s
           --health-retries 20
     env:
-      CARGO_BUILD_TARGET: x86_64-unknown-linux-gnu
-      CC: cc
-      CXX: c++
-      HOST_CC: cc
-      CC_x86_64_unknown_linux_gnu: cc
-      CXX_x86_64_unknown_linux_gnu: c++
-      HOST_CC_x86_64_unknown_linux_gnu: cc
       A2A_TEST_DATABASE_URL: postgres://a2a:a2a-local-only@127.0.0.1:5432/a2a_link
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
 
       - name: Real PostgreSQL migration, idempotency and fencing
-        run: cargo test -p a2a-adapter-postgres -- --nocapture
+        run: cargo test --locked -p a2a-adapter-postgres -- --nocapture
 
   sdk-interop:
     name: TypeScript SDK & Rust interop
     runs-on: ubuntu-latest
-    env:
-      CARGO_BUILD_TARGET: x86_64-unknown-linux-gnu
-      CC: cc
-      CXX: c++
-      HOST_CC: cc
-      CC_x86_64_unknown_linux_gnu: cc
-      CXX_x86_64_unknown_linux_gnu: c++
-      HOST_CC_x86_64_unknown_linux_gnu: cc
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with:
           node-version: "22"
           cache: "npm"
           cache-dependency-path: sdk/typescript/package-lock.json
 
       - name: Build Rust a2a-node
-        run: cargo build -p a2a-node
+        run: cargo build --locked -p a2a-node
 
       - name: Install TypeScript SDK devDependencies
         working-directory: sdk/typescript
@@ -122,5 +115,5 @@ jobs:
       - name: TypeScript V-21a-h unit tests and TS-to-Rust blind relay interop
         working-directory: sdk/typescript
         env:
-          A2A_NODE_BIN: ${{ github.workspace }}/target/x86_64-unknown-linux-gnu/debug/a2a-node
+          A2A_NODE_BIN: ${{ github.workspace }}/target/debug/a2a-node
         run: npm test

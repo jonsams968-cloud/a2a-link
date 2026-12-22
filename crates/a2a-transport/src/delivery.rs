@@ -98,8 +98,32 @@ fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), ErrorCode> {
             .map_err(|_| ErrorCode::AuditWriteFailed)?;
         file.flush().map_err(|_| ErrorCode::AuditWriteFailed)?;
     }
-    fs::rename(&tmp, path).map_err(|_| ErrorCode::AuditWriteFailed)?;
+    replace_file(&tmp, path).map_err(|_| ErrorCode::AuditWriteFailed)?;
     Ok(())
+}
+
+fn replace_file(source: &Path, target: &Path) -> std::io::Result<()> {
+    match fs::rename(source, target) {
+        Ok(()) => Ok(()),
+        Err(error) => {
+            #[cfg(windows)]
+            {
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::AlreadyExists | std::io::ErrorKind::PermissionDenied
+                ) {
+                    match fs::remove_file(target) {
+                        Ok(()) => {}
+                        Err(remove_error)
+                            if remove_error.kind() == std::io::ErrorKind::NotFound => {}
+                        Err(remove_error) => return Err(remove_error),
+                    }
+                    return fs::rename(source, target);
+                }
+            }
+            Err(error)
+        }
+    }
 }
 
 /// A delivery admitted for execution by `begin_preverified`; the caller must

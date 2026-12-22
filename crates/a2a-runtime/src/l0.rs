@@ -140,6 +140,14 @@ pub fn default_state_dir() -> PathBuf {
         return PathBuf::from(dir);
     }
     let home = std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .or_else(|| {
+            let drive = std::env::var_os("HOMEDRIVE")?;
+            let path = std::env::var_os("HOMEPATH")?;
+            let mut combined = drive;
+            combined.push(path);
+            Some(combined)
+        })
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("."));
     home.join(".a2a-link")
@@ -1216,8 +1224,34 @@ fn write_audit_tail(dir: &Path, tail: &AuditTail) -> L0Result<()> {
     let path = audit_tail_path(dir);
     let tmp = path.with_extension("json.tmp");
     fs::write(&tmp, bytes)?;
-    fs::rename(&tmp, &path)?;
+    replace_file(&tmp, &path)?;
     Ok(())
+}
+
+/// Replace `target` with `source`, tolerating Windows sharing violations and
+/// non-replacing rename semantics. On Unix this is a single atomic rename.
+pub(crate) fn replace_file(source: &Path, target: &Path) -> std::io::Result<()> {
+    match fs::rename(source, target) {
+        Ok(()) => Ok(()),
+        Err(error) => {
+            #[cfg(windows)]
+            {
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::AlreadyExists | std::io::ErrorKind::PermissionDenied
+                ) {
+                    match fs::remove_file(target) {
+                        Ok(()) => {}
+                        Err(remove_error)
+                            if remove_error.kind() == std::io::ErrorKind::NotFound => {}
+                        Err(remove_error) => return Err(remove_error),
+                    }
+                    return fs::rename(source, target);
+                }
+            }
+            Err(error)
+        }
+    }
 }
 
 /// Append one signed audit event and update the constant-time tail pointer.
@@ -1439,6 +1473,23 @@ mod tests {
         eprintln!(
             "audit_10k append={append_elapsed:?} tail_resume={resume_elapsed:?} full_scan={scan_elapsed:?}"
         );
+        let _ = fs::remove_dir_all(&dir);
+    }
+    #[test]
+    fn replace_file_overwrites_existing_target() {
+        let dir = std::env::temp_dir().join(format!(
+            "a2a-replace-file-{}-{:016x}",
+            std::process::id(),
+            rand08::random::<u64>()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let target = dir.join("target.json");
+        let source = dir.join("source.tmp");
+        fs::write(&target, b"old").unwrap();
+        fs::write(&source, b"new").unwrap();
+        replace_file(&source, &target).unwrap();
+        assert_eq!(fs::read(&target).unwrap(), b"new");
+        assert!(!source.exists());
         let _ = fs::remove_dir_all(&dir);
     }
 }

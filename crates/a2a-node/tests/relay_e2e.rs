@@ -1616,8 +1616,6 @@ fn crafted_commit_wire(dir_a: &Path, peer_b: &PeerBundle, now: &str, secret: &st
 #[cfg(unix)]
 #[test]
 fn surface_gateway_reads_sandboxed_files_and_fails_closed_on_escapes_and_bc() {
-    use std::os::unix::fs::symlink;
-
     let (dir_a, dir_b) = setup_two_orgs("surface");
     let surface_root = temp_dir("surface-root");
     let outside_root = temp_dir("surface-outside");
@@ -1626,8 +1624,12 @@ fn surface_gateway_reads_sandboxed_files_and_fails_closed_on_escapes_and_bc() {
     fs::write(surface_root.join("notes/todo.txt"), "todo\n").unwrap();
     let outside_secret_path = outside_root.join("outside-secret.txt");
     fs::write(&outside_secret_path, "OUTSIDE_SECRET_DO_NOT_LEAK").unwrap();
-    symlink(&outside_secret_path, surface_root.join("escape.txt")).unwrap();
-    symlink(dir_b.join("keys"), surface_root.join("keys-link")).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+        symlink(&outside_secret_path, surface_root.join("escape.txt")).unwrap();
+        symlink(dir_b.join("keys"), surface_root.join("keys-link")).unwrap();
+    }
     fs::write(surface_root.join("large.txt"), "A".repeat(8 * 1024)).unwrap();
     fs::write(surface_root.join("near-limit.txt"), "B".repeat(4000)).unwrap();
 
@@ -1733,8 +1735,11 @@ fn surface_gateway_reads_sandboxed_files_and_fails_closed_on_escapes_and_bc() {
         .collect();
     assert!(names.contains(&"hello.txt"));
     assert!(names.contains(&"notes"));
-    assert!(!names.contains(&"escape.txt"));
-    assert!(!names.contains(&"keys-link"));
+    #[cfg(unix)]
+    {
+        assert!(!names.contains(&"escape.txt"));
+        assert!(!names.contains(&"keys-link"));
+    }
     assert_eq!(listed["result"]["data"]["sandbox"]["env_cleared"], true);
     assert_eq!(
         listed["result"]["data"]["sandbox"]["isolated_process"],
@@ -1782,16 +1787,20 @@ fn surface_gateway_reads_sandboxed_files_and_fails_closed_on_escapes_and_bc() {
         4000
     );
 
-    for params in [
+    let mut rejected_params = vec![
         r#"{"op":"read","path":"../outside-secret.txt"}"#.to_string(),
         format!(
             r#"{{"op":"read","path":{}}}"#,
             serde_json::to_string(outside_secret_path.to_str().unwrap()).unwrap()
         ),
-        r#"{"op":"read","path":"escape.txt"}"#.to_string(),
-        r#"{"op":"read","path":"keys-link/keystore.json"}"#.to_string(),
         r#"{"op":"read","path":"large.txt"}"#.to_string(),
-    ] {
+    ];
+    #[cfg(unix)]
+    {
+        rejected_params.push(r#"{"op":"read","path":"escape.txt"}"#.to_string());
+        rejected_params.push(r#"{"op":"read","path":"keys-link/keystore.json"}"#.to_string());
+    }
+    for params in rejected_params {
         let rejected = call(&params);
         assert!(
             !rejected.status.success(),
@@ -1850,5 +1859,268 @@ fn surface_gateway_reads_sandboxed_files_and_fails_closed_on_escapes_and_bc() {
             .lines()
             .count(),
         4
+    );
+}
+
+fn http_json(method: &str, url: &str, body: Option<&str>, token: Option<&str>) -> (u16, Value) {
+    let rest = url.strip_prefix("http://").expect("http url");
+    let (address, path) = match rest.find('/') {
+        Some(index) => (&rest[..index], &rest[index..]),
+        None => (rest, "/"),
+    };
+    let mut stream = std::net::TcpStream::connect(address).expect("connect oracle");
+    let body = body.unwrap_or("");
+    let mut request = format!(
+        "{method} {path} HTTP/1.1\r\nHost: {address}\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n",
+        body.len()
+    );
+    if let Some(token) = token {
+        request.push_str(&format!("Authorization: Bearer {token}\r\n"));
+    }
+    request.push_str("\r\n");
+    request.push_str(body);
+    stream.write_all(request.as_bytes()).unwrap();
+    let mut response = Vec::new();
+    stream.read_to_end(&mut response).unwrap();
+    let text = String::from_utf8(response).unwrap();
+    let (head, body) = text.split_once("\r\n\r\n").expect("http response");
+    let status = head
+        .split_whitespace()
+        .nth(1)
+        .and_then(|value| value.parse::<u16>().ok())
+        .expect("status code");
+    let value = if body.trim().is_empty() {
+        Value::Null
+    } else {
+        serde_json::from_str(body).expect("json response")
+    };
+    (status, value)
+}
+
+#[test]
+fn reference_oracle_cli_gates_surface_reads_and_supports_revoke_epoch_demo() {
+    let (dir_a, dir_b) = setup_two_orgs("oracle-cli");
+    let surface_root = temp_dir("oracle-surface-root");
+    for index in 0..4 {
+        fs::write(
+            surface_root.join(format!("hello-{index}.txt")),
+            format!("hello through reference oracle {index}\n"),
+        )
+        .unwrap();
+    }
+    let admin_token = "oracle-admin-token";
+    let issuer_spec = format!("org-b={}", dir_b.display());
+
+    let mut oracle_child = Command::new(bin())
+        .env("A2A_KEY_PASSPHRASE", TEST_PASSPHRASE)
+        .env("A2A_ORACLE_TEST_ADMIN_TOKEN", admin_token)
+        .arg("--state-dir")
+        .arg(&dir_a)
+        .args([
+            "oracle",
+            "--listen",
+            "127.0.0.1:0",
+            "--issuer",
+            &issuer_spec,
+            "--admin-token-env",
+            "A2A_ORACLE_TEST_ADMIN_TOKEN",
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn reference oracle");
+    let oracle_ready = read_ready_line(&mut oracle_child, "oracle");
+    let _oracle_guard = ChildGuard(oracle_child);
+    assert_eq!(oracle_ready["status"], "listening");
+    let oracle_url = oracle_ready["url"].as_str().unwrap().to_string();
+    let admin_base = oracle_url
+        .strip_suffix("/revocation/query")
+        .unwrap()
+        .to_string();
+    assert_eq!(oracle_ready["network_id"], "a2a-l0-local");
+    let issuers: Vec<&str> = oracle_ready["issuers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert_eq!(issuers, vec!["org-a", "org-b"]);
+
+    let (status, health) = http_json("GET", &format!("{admin_base}/healthz"), None, None);
+    assert_eq!(status, 200);
+    assert_eq!(health["status"], "ok");
+
+    let relay_workdir = temp_dir("oracle-relay-workdir");
+    let relay_state = temp_dir("oracle-relay-state");
+    let mut relay_child = Command::new(bin())
+        .current_dir(&relay_workdir)
+        .arg("--state-dir")
+        .arg(&relay_state)
+        .args(["relay", "--listen", "127.0.0.1:0"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn relay");
+    let relay_ready = read_ready_line(&mut relay_child, "relay");
+    let _relay_guard = ChildGuard(relay_child);
+    let ws_url = relay_ready["ws_url"].as_str().unwrap().to_string();
+
+    let mut serve_child = Command::new(bin())
+        .env("A2A_KEY_PASSPHRASE", TEST_PASSPHRASE)
+        .arg("--state-dir")
+        .arg(&dir_b)
+        .args([
+            "serve",
+            "--relay",
+            &ws_url,
+            "--revocation-oracle",
+            &oracle_url,
+            "--surface-root",
+            surface_root.to_str().unwrap(),
+            "--allow-insecure-loopback",
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn serve");
+    let serve_ready = read_ready_line(&mut serve_child, "serve");
+    let _serve_guard = ChildGuard(serve_child);
+    assert_eq!(serve_ready["status"], "connected");
+
+    let call = |path: &str| -> std::process::Output {
+        let params = format!(r#"{{"op":"read","path":"{path}"}}"#);
+        Command::new(bin())
+            .env("A2A_KEY_PASSPHRASE", TEST_PASSPHRASE)
+            .arg("--state-dir")
+            .arg(&dir_a)
+            .args([
+                "call",
+                "--relay",
+                &ws_url,
+                "--allow-insecure-loopback",
+                "--capability",
+                "cap-org-b-harness-b",
+                "--operation",
+                "resource.read",
+                "--resource",
+                "a2a://org-b.local",
+                "--params",
+                &params,
+            ])
+            .output()
+            .expect("run call")
+    };
+
+    let allowed = call("hello-0.txt");
+    assert!(
+        allowed.status.success(),
+        "initial call failed: {}",
+        String::from_utf8_lossy(&allowed.stderr)
+    );
+    let allowed: Value = serde_json::from_slice(&allowed.stdout).unwrap();
+    assert_eq!(allowed["receipt"]["task_state"], "succeeded");
+    assert_eq!(
+        allowed["result"]["data"]["content"],
+        "hello through reference oracle 0\n"
+    );
+
+    let (status, unauthorized) = http_json(
+        "POST",
+        &format!("{admin_base}/revocation/admin/revoke"),
+        Some(
+            r#"{"issuer_org_id":"org-b","subject_type":"organization","subject_id":"org-b","revoked":true}"#,
+        ),
+        None,
+    );
+    assert_eq!(status, 401);
+    assert!(unauthorized["error"].is_string());
+
+    let (status, revoked) = http_json(
+        "POST",
+        &format!("{admin_base}/revocation/admin/revoke"),
+        Some(
+            r#"{"issuer_org_id":"org-b","subject_type":"organization","subject_id":"org-b","revoked":true}"#,
+        ),
+        Some(admin_token),
+    );
+    assert_eq!(status, 200);
+    assert_eq!(revoked["status"], "revoked");
+    assert_eq!(revoked["revocation_epoch"], 1);
+
+    let denied = call("hello-1.txt");
+    assert!(
+        !denied.status.success(),
+        "revoked capability must fail closed"
+    );
+    let denied_stderr = String::from_utf8_lossy(&denied.stderr);
+    assert!(
+        denied_stderr.contains("IdSubjectRevoked"),
+        "expected IdSubjectRevoked, got: {denied_stderr}"
+    );
+
+    let (status, restored) = http_json(
+        "POST",
+        &format!("{admin_base}/revocation/admin/revoke"),
+        Some(
+            r#"{"issuer_org_id":"org-b","subject_type":"organization","subject_id":"org-b","revoked":false}"#,
+        ),
+        Some(admin_token),
+    );
+    assert_eq!(status, 200);
+    assert_eq!(restored["status"], "active");
+    assert_eq!(restored["revocation_epoch"], 1);
+    let allowed_again = call("hello-2.txt");
+    assert!(
+        allowed_again.status.success(),
+        "reactivated capability failed: {}",
+        String::from_utf8_lossy(&allowed_again.stderr)
+    );
+
+    let (status, advanced) = http_json(
+        "POST",
+        &format!("{admin_base}/revocation/admin/epoch"),
+        Some(r#"{"issuer_org_id":"org-b","advance":2}"#),
+        Some(admin_token),
+    );
+    assert_eq!(status, 200);
+    assert_eq!(advanced["revocation_epoch"], 3);
+
+    let (status, rolled_back) = http_json(
+        "POST",
+        &format!("{admin_base}/revocation/admin/epoch"),
+        Some(r#"{"issuer_org_id":"org-b","epoch":1}"#),
+        Some(admin_token),
+    );
+    assert_eq!(status, 409);
+    assert!(rolled_back["error"].is_string());
+
+    let (status, state) = http_json(
+        "GET",
+        &format!("{admin_base}/revocation/admin/state"),
+        None,
+        Some(admin_token),
+    );
+    assert_eq!(status, 200);
+    assert_eq!(state["network_id"], "a2a-l0-local");
+    let org_b = state["issuers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|issuer| issuer["issuer_org_id"] == "org-b")
+        .unwrap();
+    assert_eq!(org_b["revocation_epoch"], 3);
+    assert_eq!(org_b["subjects"][0]["status"], "active");
+    assert_eq!(org_b["subjects"][0]["subject_type"], "organization");
+    assert_eq!(org_b["subjects"][0]["subject_id"], "org-b");
+
+    let stale_epoch = call("hello-3.txt");
+    assert!(
+        !stale_epoch.status.success(),
+        "epoch advance must invalidate grants pinned to the old epoch"
+    );
+    let stale_stderr = String::from_utf8_lossy(&stale_epoch.stderr);
+    assert!(
+        stale_stderr.contains("CapRevocationEpochStale"),
+        "expected CapRevocationEpochStale, got: {stale_stderr}"
     );
 }
