@@ -21,11 +21,21 @@ use std::fs;
 use std::io::Write;
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::time::Duration;
 use time::{format_description::well_known::Rfc3339, OffsetDateTime};
 
 type Options = BTreeMap<String, String>;
-type ParsedOptions = (Options, Vec<String>);
+type MultiOptions = BTreeMap<String, Vec<String>>;
+struct ParsedOptions {
+    single: Options,
+    multi: MultiOptions,
+    positionals: Vec<String>,
+}
+
+const SERVE_RECONNECT_INITIAL: Duration = Duration::from_secs(1);
+const SERVE_RECONNECT_MAX: Duration = Duration::from_secs(30);
 
 const HELP: &str = "\
 a2a-node - A2A-Link node and L0 local CLI
@@ -43,7 +53,7 @@ USAGE:
   a2a-node [--state-dir <path>] peer import --file <path>
   a2a-node relay [--listen <addr>] [--org-keys org=hex,...] [--pin-file <path>]
   a2a-node [--state-dir <path>] oracle [--listen <addr>] [--issuer org=state-dir,...] [--issuer-key org=file-or-env:VAR,...] [--network-id <id>] [--proof-ttl-seconds <n>] [--admin-token-env <VAR>] [--allow-non-loopback]
-  a2a-node [--state-dir <path>] serve --relay <url> --revocation-oracle <url> [--surface-root <dir>] [--surface-max-output-bytes <n>] [--surface-timeout-ms <ms>] [--data-scope <scope>] [--allow-insecure-loopback] [--once]
+  a2a-node [--state-dir <path>] serve --relay <url> --revocation-oracle <url-or-org=url,...> [--revocation-oracle <org=url> ...] [--surface-root <dir>] [--surface-max-output-bytes <n>] [--surface-timeout-ms <ms>] [--data-scope <scope>] [--allow-insecure-loopback] [--once]
   a2a-node surface-worker --surface-root <dir> --max-output-bytes <n>
 
 All state-loading commands read the private-key passphrase from $A2A_KEY_PASSPHRASE by default.
@@ -53,6 +63,7 @@ Legacy plaintext keys fail closed with migration guidance; migrate with `keys mi
 Default state directory: $A2A_STATE_DIR or ~/.a2a-link.
 Relay transport requires wss:// unless --allow-insecure-loopback is passed for ws://127.0.0.1 / [::1] IP literals.
 Serve requires an https:// revocation oracle (plaintext http:// only for loopback IP literals with --allow-insecure-loopback).
+Serve accepts repeated `--revocation-oracle` flags and/or comma-separated `org=url` mappings (plus an optional default `<url>`), and auto-reconnects with bounded exponential backoff unless `--once` is set.
 The reference oracle serves HTTP on loopback by default and keeps revocation state in memory; use it only for local demos and trials.
 Oracle admin endpoints stay disabled unless --admin-token-env <VAR> is set; non-loopback listeners require --allow-non-loopback.
 Oracle --issuer-key accepts a key file path or env:VAR, never bare hex on the command line.
@@ -137,7 +148,10 @@ fn run() -> Result<(), (u8, String)> {
         return Err((2, "missing subcommand; use --help".into()));
     }
     let subcommand = args[index].as_str();
-    let (options, positionals) = parse_options(&args[index + 1..])?;
+    let parsed = parse_options(&args[index + 1..])?;
+    let options = parsed.single;
+    let multi_options = parsed.multi;
+    let positionals = parsed.positionals;
     if !matches!(subcommand, "peer" | "keys") && !positionals.is_empty() {
         return Err((2, format!("unexpected argument `{}`", positionals[0])));
     }
@@ -555,19 +569,20 @@ fn run() -> Result<(), (u8, String)> {
                 allow_insecure_loopback,
             };
             validate_gateway_url(&relay_url, config).map_err(|error| (2, error.to_string()))?;
-            let max_requests = options.contains_key("once").then_some(1);
-            let oracle_endpoint = options
-                .get("revocation-oracle")
-                .cloned()
-                .or_else(|| std::env::var("A2A_REVOCATION_ORACLE_URL").ok())
-                .filter(|value| !value.trim().is_empty())
-                .ok_or_else(|| {
-                    (
-                        2,
-                        "serve requires --revocation-oracle <https-url> or A2A_REVOCATION_ORACLE_URL (fail closed)"
-                            .to_string(),
-                    )
-                })?;
+            let once = options.contains_key("once");
+            let oracle_endpoints: Vec<String> = match multi_options.get("revocation-oracle") {
+                Some(values) if !values.is_empty() => values.clone(),
+                _ => match std::env::var("A2A_REVOCATION_ORACLE_URL") {
+                    Ok(value) if !value.trim().is_empty() => vec![value],
+                    _ => {
+                        return Err((
+                            2,
+                            "serve requires --revocation-oracle <https-url> (or <org>=<https-url>) or A2A_REVOCATION_ORACLE_URL (fail closed)"
+                                .to_string(),
+                        ))
+                    }
+                },
+            };
             let oracle_config = OracleClientConfig {
                 allow_insecure_loopback,
                 timeout: millis_option(&options, "revocation-timeout-ms", 2000)?,
@@ -592,9 +607,9 @@ fn run() -> Result<(), (u8, String)> {
                 }
                 None => None,
             };
-            let mut server = NodeServer::load_with_revocation_and_surface(
+            let mut server = NodeServer::load_with_revocation_routes_and_surface(
                 &state_dir,
-                &oracle_endpoint,
+                &oracle_endpoints,
                 oracle_config,
                 surface_config,
             )
@@ -611,40 +626,18 @@ fn run() -> Result<(), (u8, String)> {
             let shared = Arc::new(server);
 
             futures_block_multi(async move {
-                let ready_org = org_id.clone();
-                let ready_relay = relay_url.clone();
-                serve_outbound_relay(
+                run_serve_with_reconnect(
                     &relay_url,
-                    RelayRegistration {
-                        org_id: &org_id,
-                        key_id: &relay_key_id,
-                        signing_key: &relay_signing_key,
-                    },
+                    &org_id,
+                    &relay_key_id,
+                    &relay_signing_key,
                     config,
-                    max_requests,
-                    move || {
-                        println!(
-                            "{}",
-                            json!({
-                                "status": "connected",
-                                "org_id": ready_org,
-                                "relay": ready_relay,
-                            })
-                        );
-                        let _ = std::io::stdout().flush();
-                    },
-                    move |wire| {
-                        let shared = Arc::clone(&shared);
-                        async move {
-                            let req_now = OffsetDateTime::now_utc()
-                                .format(&Rfc3339)
-                                .unwrap_or_else(|_| "1970-01-01T00:00:00Z".into());
-                            shared.handle_wire(&wire, &req_now).await
-                        }
-                    },
+                    once,
+                    SERVE_RECONNECT_INITIAL,
+                    SERVE_RECONNECT_MAX,
+                    shared,
                 )
                 .await
-                .map_err(|error| (1, format!("serve relay error: {error}")))
             })?;
         }
         _ => unreachable!(),
@@ -697,14 +690,19 @@ fn required<'a>(options: &'a BTreeMap<String, String>, key: &str) -> Result<&'a 
 }
 
 fn parse_options(args: &[String]) -> Result<ParsedOptions, (u8, String)> {
-    let mut options = BTreeMap::new();
+    let mut single = BTreeMap::new();
+    let mut multi: MultiOptions = BTreeMap::new();
     let mut positionals = Vec::new();
     let mut index = 0;
     while index < args.len() {
         let token = &args[index];
         if let Some(flag) = token.strip_prefix("--") {
             if let Some((key, value)) = flag.split_once('=') {
-                options.insert(key.to_string(), value.to_string());
+                single.insert(key.to_string(), value.to_string());
+                multi
+                    .entry(key.to_string())
+                    .or_default()
+                    .push(value.to_string());
                 index += 1;
                 continue;
             }
@@ -712,17 +710,32 @@ fn parse_options(args: &[String]) -> Result<ParsedOptions, (u8, String)> {
                 flag,
                 "verify" | "allow-insecure-loopback" | "once" | "peers" | "allow-non-loopback"
             ) {
-                options.insert(flag.into(), "true".into());
+                single.insert(flag.into(), "true".into());
+                multi.entry(flag.into()).or_default().push("true".into());
                 index += 1;
                 continue;
             }
             match args.get(index + 1) {
                 Some(value) if !value.starts_with("--") => {
-                    options.insert(flag.to_string(), value.clone());
+                    single.insert(flag.to_string(), value.clone());
+                    multi
+                        .entry(flag.to_string())
+                        .or_default()
+                        .push(value.clone());
                     index += 2;
                 }
                 _ => {
-                    options.insert(flag.to_string(), "true".into());
+                    if flag == "revocation-oracle" {
+                        return Err((
+                            2,
+                            "--revocation-oracle requires <url> or <org>=<url>".into(),
+                        ));
+                    }
+                    single.insert(flag.to_string(), "true".into());
+                    multi
+                        .entry(flag.to_string())
+                        .or_default()
+                        .push("true".into());
                     index += 1;
                 }
             }
@@ -731,7 +744,161 @@ fn parse_options(args: &[String]) -> Result<ParsedOptions, (u8, String)> {
             index += 1;
         }
     }
-    Ok((options, positionals))
+    Ok(ParsedOptions {
+        single,
+        multi,
+        positionals,
+    })
+}
+
+fn is_fatal_relay_error(error: &std::io::Error) -> bool {
+    match error.kind() {
+        std::io::ErrorKind::InvalidInput => true,
+        std::io::ErrorKind::PermissionDenied => {
+            // `ORG_ALREADY_REGISTERED` can occur transiently if an ungraceful
+            // TCP drop has not yet cleared on the relay; key/proof mismatches
+            // are fatal configuration errors.
+            !error.to_string().contains("ORG_ALREADY_REGISTERED")
+        }
+        _ => false,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_serve_with_reconnect(
+    relay_url: &str,
+    org_id: &str,
+    relay_key_id: &str,
+    relay_signing_key: &ed25519_dalek::SigningKey,
+    config: ClientConfig,
+    once: bool,
+    initial_backoff: Duration,
+    max_backoff: Duration,
+    shared: Arc<NodeServer>,
+) -> Result<(), (u8, String)> {
+    let ready_org = org_id.to_string();
+    let ready_relay = relay_url.to_string();
+    let retry_org = org_id.to_string();
+    let retry_relay = relay_url.to_string();
+    run_serve_loop_with(
+        once,
+        initial_backoff,
+        max_backoff,
+        |on_ready| {
+            let shared = Arc::clone(&shared);
+            async move {
+                serve_outbound_relay(
+                    relay_url,
+                    RelayRegistration {
+                        org_id,
+                        key_id: relay_key_id,
+                        signing_key: relay_signing_key,
+                    },
+                    config,
+                    once.then_some(1),
+                    on_ready,
+                    move |wire| {
+                        let shared = Arc::clone(&shared);
+                        async move {
+                            let req_now = OffsetDateTime::now_utc()
+                                .format(&Rfc3339)
+                                .unwrap_or_else(|_| "1970-01-01T00:00:00Z".into());
+                            shared.handle_wire(&wire, &req_now).await
+                        }
+                    },
+                )
+                .await
+            }
+        },
+        move |attempt| {
+            let payload = if attempt == 0 {
+                json!({
+                    "status": "connected",
+                    "org_id": ready_org,
+                    "relay": ready_relay,
+                })
+            } else {
+                json!({
+                    "status": "connected",
+                    "reconnected": true,
+                    "attempt": attempt,
+                    "org_id": ready_org,
+                    "relay": ready_relay,
+                })
+            };
+            println!("{payload}");
+            let _ = std::io::stdout().flush();
+        },
+        move |attempt, backoff, reason| {
+            eprintln!(
+                "{}",
+                json!({
+                    "status": "reconnecting",
+                    "org_id": retry_org,
+                    "relay": retry_relay,
+                    "attempt": attempt,
+                    "backoff_ms": backoff.as_millis(),
+                    "reason": reason,
+                })
+            );
+        },
+    )
+    .await
+}
+
+async fn run_serve_loop_with<F, Fut, OnConnected, OnRetry>(
+    once: bool,
+    initial_backoff: Duration,
+    max_backoff: Duration,
+    mut run_once: F,
+    on_connected: OnConnected,
+    mut on_retry: OnRetry,
+) -> Result<(), (u8, String)>
+where
+    F: FnMut(Box<dyn FnOnce() + Send>) -> Fut,
+    Fut: std::future::Future<Output = std::io::Result<()>>,
+    OnConnected: Fn(u32) + Send + Sync + 'static,
+    OnRetry: FnMut(u32, Duration, &str),
+{
+    let on_connected = Arc::new(on_connected);
+    if once {
+        let on_connected_cb = Arc::clone(&on_connected);
+        return run_once(Box::new(move || on_connected_cb(0)))
+            .await
+            .map_err(|error| (1, format!("serve relay error: {error}")));
+    }
+
+    let mut attempt: u32 = 0;
+    let mut backoff = initial_backoff;
+    loop {
+        let ready = Arc::new(AtomicBool::new(false));
+        let ready_flag = Arc::clone(&ready);
+        let on_connected_cb = Arc::clone(&on_connected);
+        let current_attempt = attempt;
+        let result = run_once(Box::new(move || {
+            ready_flag.store(true, Ordering::SeqCst);
+            on_connected_cb(current_attempt);
+        }))
+        .await;
+
+        if ready.load(Ordering::SeqCst) {
+            backoff = initial_backoff;
+            attempt = 0;
+        }
+        if let Err(ref error) = result {
+            if is_fatal_relay_error(error) {
+                return Err((1, format!("serve relay error: {error}")));
+            }
+        }
+        attempt = attempt.saturating_add(1);
+        let reason = match &result {
+            Ok(()) => "relay closed connection".to_string(),
+            Err(error) => error.to_string(),
+        };
+        on_retry(attempt, backoff, &reason);
+        tokio::time::sleep(backoff).await;
+        backoff = backoff.saturating_mul(2).min(max_backoff);
+    }
 }
 
 fn to_exit(error: L0Error) -> (u8, String) {
@@ -752,4 +919,131 @@ fn futures_block_multi<F: std::future::Future>(future: F) -> F::Output {
         .build()
         .expect("runtime")
         .block_on(future)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Mutex;
+
+    #[test]
+    fn parse_options_collects_repeated_revocation_oracles() {
+        let args: Vec<String> = [
+            "--relay",
+            "wss://relay.example.com",
+            "--revocation-oracle",
+            "org-a=https://a.example.com/q",
+            "--revocation-oracle=org-b=https://b.example.com/q",
+            "--once",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
+        let parsed = parse_options(&args).unwrap();
+        assert_eq!(
+            parsed.multi.get("revocation-oracle").unwrap(),
+            &vec![
+                "org-a=https://a.example.com/q".to_string(),
+                "org-b=https://b.example.com/q".to_string(),
+            ]
+        );
+        assert!(parsed.single.contains_key("once"));
+    }
+
+    #[tokio::test]
+    async fn serve_reconnect_loop_backs_off_resets_after_connect_and_stops_on_fatal_error() {
+        let outcomes = Arc::new(Mutex::new(std::collections::VecDeque::from([
+            (
+                true,
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::ConnectionReset,
+                    "drop-1",
+                )),
+            ),
+            (
+                false,
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::ConnectionRefused,
+                    "down-2",
+                )),
+            ),
+            (
+                false,
+                Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "down-3")),
+            ),
+            (
+                false,
+                Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "down-4")),
+            ),
+            (true, Ok(())),
+            (
+                false,
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "relay rejected registration: UNTRUSTED_ORG_KEY: bad key",
+                )),
+            ),
+        ])));
+        let connected = Arc::new(Mutex::new(Vec::new()));
+        let connected_log = Arc::clone(&connected);
+        let mut retries = Vec::new();
+
+        let err = run_serve_loop_with(
+            false,
+            Duration::from_millis(10),
+            Duration::from_millis(40),
+            |on_ready| {
+                let outcomes = Arc::clone(&outcomes);
+                async move {
+                    let (should_ready, result) = outcomes.lock().unwrap().pop_front().unwrap();
+                    if should_ready {
+                        on_ready();
+                    }
+                    result
+                }
+            },
+            move |attempt| {
+                connected_log.lock().unwrap().push(attempt);
+            },
+            |attempt, backoff, _reason| {
+                retries.push((attempt, backoff));
+            },
+        )
+        .await
+        .unwrap_err();
+
+        assert_eq!(err.0, 1);
+        assert!(err.1.contains("UNTRUSTED_ORG_KEY"));
+        assert_eq!(*connected.lock().unwrap(), vec![0, 4]);
+        assert_eq!(
+            retries,
+            vec![
+                (1, Duration::from_millis(10)),
+                (2, Duration::from_millis(20)),
+                (3, Duration::from_millis(40)),
+                (4, Duration::from_millis(40)),
+                (1, Duration::from_millis(10)),
+            ]
+        );
+
+        // `--once` mode runs exactly once without sleeping/retrying.
+        let mut once_retries = 0usize;
+        let once_err = run_serve_loop_with(
+            true,
+            Duration::from_secs(1),
+            Duration::from_secs(30),
+            |_on_ready| async {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::ConnectionReset,
+                    "once-drop",
+                ))
+            },
+            |_| {},
+            |_, _, _| once_retries += 1,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(once_retries, 0);
+        assert!(once_err.1.contains("once-drop"));
+    }
 }

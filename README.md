@@ -146,6 +146,13 @@ a2a-node --state-dir /tmp/org-b serve \
   --surface-max-output-bytes 65536 \
   --surface-timeout-ms 1000 \
   --allow-insecure-loopback
+# For cross-machine setups where each org keeps its own oracle private key,
+# route per org via repeated flags or comma-separated `org=url` mappings (plus
+# an optional default `<url>`):
+#   --revocation-oracle org-a=https://oracle-a.example.com/revocation/query \
+#   --revocation-oracle org-b=http://127.0.0.1:8082/revocation/query
+# `serve` sends WebSocket Ping keepalives every 25s and auto-reconnects with
+# bounded exponential backoff (1s..30s) on transient disconnects unless `--once` is passed.
 # Require external third-party ProofAttestation for high-sensitivity scopes:
 #   --data-scope attested:surface.read
 

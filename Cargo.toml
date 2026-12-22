@@ -45,7 +45,8 @@ sqlx = { version = "0.8", default-features = false, features = ["macros", "migra
 thiserror = "2"
 time = { version = "0.3", features = ["parsing", "formatting"] }
 tokio = { version = "1", features = ["io-util", "macros", "net", "rt-multi-thread", "sync", "time"] }
-tokio-tungstenite = "0.28"
+rustls = { version = "0.23", default-features = false, features = ["std", "ring", "tls12"] }
+tokio-tungstenite = { version = "0.28", features = ["rustls-tls-webpki-roots"] }
 unicode-normalization = "0.1"
 url = "2"
 x25519-dalek = { version = "2", features = ["static_secrets"] }

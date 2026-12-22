@@ -560,6 +560,13 @@ async fn serve_provider_socket(
         .map_err(io::Error::other)?;
 
     let mut pending: HashMap<u64, oneshot::Sender<Result<Vec<u8>, String>>> = HashMap::new();
+    let heartbeat_period = std::time::Duration::from_secs(25);
+    let mut heartbeat = tokio::time::interval_at(
+        tokio::time::Instant::now() + heartbeat_period,
+        heartbeat_period,
+    );
+    heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut awaiting_pong = false;
     loop {
         tokio::select! {
             forward = rx.recv() => {
@@ -577,6 +584,7 @@ async fn serve_provider_socket(
                 pending.insert(request_id, forward.reply_tx);
             }
             incoming = socket.next() => {
+                awaiting_pong = false;
                 match incoming {
                     Some(Ok(Message::Binary(frame))) => {
                         if frame.len() < 8 {
@@ -597,6 +605,15 @@ async fn serve_provider_socket(
                     Some(Ok(Message::Close(_))) | Some(Err(_)) | None => break,
                     Some(Ok(_)) => {}
                 }
+            }
+            _ = heartbeat.tick() => {
+                if awaiting_pong {
+                    break;
+                }
+                if socket.send(Message::Ping(Default::default())).await.is_err() {
+                    break;
+                }
+                awaiting_pong = true;
             }
         }
     }
