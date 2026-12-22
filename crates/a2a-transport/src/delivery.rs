@@ -89,17 +89,94 @@ fn is_valid_blob_file(name: &str) -> bool {
 }
 
 fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), ErrorCode> {
-    let mut tmp_name = path.as_os_str().to_os_string();
-    tmp_name.push(".tmp");
-    let tmp = PathBuf::from(tmp_name);
-    {
-        let mut file = fs::File::create(&tmp).map_err(|_| ErrorCode::AuditWriteFailed)?;
-        file.write_all(bytes)
-            .map_err(|_| ErrorCode::AuditWriteFailed)?;
-        file.flush().map_err(|_| ErrorCode::AuditWriteFailed)?;
+    write_atomic_file(path, bytes).map_err(|_| ErrorCode::AuditWriteFailed)
+}
+
+fn write_atomic_file(target: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let parent = target
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let name = target
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("state");
+    let temporary = parent.join(format!(
+        ".{name}.{}.{:016x}.tmp",
+        std::process::id(),
+        rand08::random::<u64>()
+    ));
+    let result = (|| {
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temporary)?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        drop(file);
+        replace_file(&temporary, target)
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&temporary);
     }
-    fs::rename(&tmp, path).map_err(|_| ErrorCode::AuditWriteFailed)?;
-    Ok(())
+    result
+}
+
+fn replace_file(source: &Path, target: &Path) -> std::io::Result<()> {
+    match fs::rename(source, target) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+            if !fs::metadata(target).is_ok_and(|metadata| metadata.is_file()) {
+                return Err(error);
+            }
+            replace_file_with_backup(source, target)
+        }
+        #[cfg(windows)]
+        Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {
+            let mut last_error = error;
+            for attempt in 1..=20u64 {
+                std::thread::sleep(std::time::Duration::from_millis(5 * attempt));
+                match fs::rename(source, target) {
+                    Ok(()) => return Ok(()),
+                    Err(retry_error)
+                        if retry_error.kind() == std::io::ErrorKind::PermissionDenied =>
+                    {
+                        last_error = retry_error;
+                    }
+                    Err(retry_error) => return Err(retry_error),
+                }
+            }
+            Err(last_error)
+        }
+        Err(error) => Err(error),
+    }
+}
+
+fn replace_file_with_backup(source: &Path, target: &Path) -> std::io::Result<()> {
+    let parent = target
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let name = target
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("state");
+    let backup = parent.join(format!(
+        ".{name}.{}.{:016x}.bak",
+        std::process::id(),
+        rand08::random::<u64>()
+    ));
+    fs::rename(target, &backup)?;
+    match fs::rename(source, target) {
+        Ok(()) => {
+            let _ = fs::remove_file(&backup);
+            Ok(())
+        }
+        Err(error) => {
+            let _ = fs::rename(&backup, target);
+            Err(error)
+        }
+    }
 }
 
 /// A delivery admitted for execution by `begin_preverified`; the caller must

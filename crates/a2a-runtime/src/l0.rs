@@ -140,6 +140,14 @@ pub fn default_state_dir() -> PathBuf {
         return PathBuf::from(dir);
     }
     let home = std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .or_else(|| {
+            let drive = std::env::var_os("HOMEDRIVE")?;
+            let path = std::env::var_os("HOMEPATH")?;
+            let mut combined = drive;
+            combined.push(path);
+            Some(combined)
+        })
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("."));
     home.join(".a2a-link")
@@ -1213,11 +1221,103 @@ fn audit_tail_path(dir: &Path) -> PathBuf {
 
 fn write_audit_tail(dir: &Path, tail: &AuditTail) -> L0Result<()> {
     let bytes = serde_json::to_vec(tail)?;
-    let path = audit_tail_path(dir);
-    let tmp = path.with_extension("json.tmp");
-    fs::write(&tmp, bytes)?;
-    fs::rename(&tmp, &path)?;
+    write_atomic_file(&audit_tail_path(dir), &bytes)?;
     Ok(())
+}
+
+/// Write `bytes` to a uniquely named sibling temp file, fsync it, then replace
+/// `target` atomically. The temp file is removed on any failure.
+pub(crate) fn write_atomic_file(target: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    let parent = target
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let name = target
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("state");
+    let temporary = parent.join(format!(
+        ".{name}.{}.{:016x}.tmp",
+        std::process::id(),
+        rand08::random::<u64>()
+    ));
+    let result = (|| {
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temporary)?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        drop(file);
+        replace_file(&temporary, target)
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&temporary);
+    }
+    result
+}
+
+/// Replace `target` with `source`. On Unix this is a single atomic rename. On
+/// Windows, sharing violations are retried with backoff and the existing
+/// target is never removed before the replacement is ready: the fallback for
+/// non-replacing filesystems renames the old target to a unique backup, moves
+/// the new file in, and rolls the backup back on failure.
+pub(crate) fn replace_file(source: &Path, target: &Path) -> std::io::Result<()> {
+    match fs::rename(source, target) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+            if !fs::metadata(target).is_ok_and(|metadata| metadata.is_file()) {
+                return Err(error);
+            }
+            replace_file_with_backup(source, target)
+        }
+        #[cfg(windows)]
+        Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {
+            let mut last_error = error;
+            for attempt in 1..=20u64 {
+                std::thread::sleep(std::time::Duration::from_millis(5 * attempt));
+                match fs::rename(source, target) {
+                    Ok(()) => return Ok(()),
+                    Err(retry_error)
+                        if retry_error.kind() == std::io::ErrorKind::PermissionDenied =>
+                    {
+                        last_error = retry_error;
+                    }
+                    Err(retry_error) => return Err(retry_error),
+                }
+            }
+            Err(last_error)
+        }
+        Err(error) => Err(error),
+    }
+}
+
+fn replace_file_with_backup(source: &Path, target: &Path) -> std::io::Result<()> {
+    let parent = target
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let name = target
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("state");
+    let backup = parent.join(format!(
+        ".{name}.{}.{:016x}.bak",
+        std::process::id(),
+        rand08::random::<u64>()
+    ));
+    fs::rename(target, &backup)?;
+    match fs::rename(source, target) {
+        Ok(()) => {
+            let _ = fs::remove_file(&backup);
+            Ok(())
+        }
+        Err(error) => {
+            let _ = fs::rename(&backup, target);
+            Err(error)
+        }
+    }
 }
 
 /// Append one signed audit event and update the constant-time tail pointer.
@@ -1439,6 +1539,67 @@ mod tests {
         eprintln!(
             "audit_10k append={append_elapsed:?} tail_resume={resume_elapsed:?} full_scan={scan_elapsed:?}"
         );
+        let _ = fs::remove_dir_all(&dir);
+    }
+    #[test]
+    fn replace_file_overwrites_existing_target() {
+        let dir = std::env::temp_dir().join(format!(
+            "a2a-replace-file-{}-{:016x}",
+            std::process::id(),
+            rand08::random::<u64>()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let target = dir.join("target.json");
+        let source = dir.join("source.tmp");
+        fs::write(&target, b"old").unwrap();
+        fs::write(&source, b"new").unwrap();
+        replace_file(&source, &target).unwrap();
+        assert_eq!(fs::read(&target).unwrap(), b"new");
+        assert!(!source.exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn write_atomic_file_uses_unique_temp_and_cleans_up() {
+        let dir = std::env::temp_dir().join(format!(
+            "a2a-write-atomic-{}-{:016x}",
+            std::process::id(),
+            rand08::random::<u64>()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let target = dir.join("state.json");
+        fs::write(&target, b"old").unwrap();
+        write_atomic_file(&target, b"new").unwrap();
+        assert_eq!(fs::read(&target).unwrap(), b"new");
+        let leftovers: Vec<_> = fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .map(|entry| entry.file_name())
+            .filter(|name| name != "state.json")
+            .collect();
+        assert!(leftovers.is_empty(), "leftover temp files: {leftovers:?}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn replace_file_backup_fallback_restores_target_on_failure() {
+        let dir = std::env::temp_dir().join(format!(
+            "a2a-replace-backup-{}-{:016x}",
+            std::process::id(),
+            rand08::random::<u64>()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let target = dir.join("state.json");
+        let missing_source = dir.join("missing.tmp");
+        fs::write(&target, b"old").unwrap();
+        assert!(replace_file_with_backup(&missing_source, &target).is_err());
+        assert_eq!(fs::read(&target).unwrap(), b"old");
+        let leftovers: Vec<_> = fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .map(|entry| entry.file_name())
+            .collect();
+        assert_eq!(leftovers, vec![std::ffi::OsString::from("state.json")]);
         let _ = fs::remove_dir_all(&dir);
     }
 }

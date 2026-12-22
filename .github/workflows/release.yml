@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag name (must start with v, e.g. v0.3.0)"
+        description: "Release tag name (must start with v, e.g. v0.4.0)"
         required: true
         type: string
 
@@ -23,7 +23,7 @@ jobs:
     name: Verify and package spec/v0.2.1
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Verify frozen v0.2.1 spec corpus
         run: python3 spec/v0.2.1/a2a-v0.2-verify.py
@@ -48,7 +48,7 @@ jobs:
           mkdir -p dist
           tar -czf "dist/a2a-link-${TAG}-spec-v0.2.1.tar.gz" spec/v0.2.1
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: release-spec
           path: dist/*.tar.gz
@@ -56,34 +56,38 @@ jobs:
 
   build:
     name: Build (${{ matrix.artifact_arch }})
-    runs-on: ubuntu-latest
+    runs-on: ${{ matrix.os }}
     strategy:
-      fail-fast: true
+      fail-fast: false
       matrix:
         include:
-          - target: x86_64-unknown-linux-gnu
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
             artifact_arch: linux-x86_64
+            archive: tar.gz
             cross: false
-          - target: aarch64-unknown-linux-gnu
+          - os: ubuntu-latest
+            target: aarch64-unknown-linux-gnu
             artifact_arch: linux-aarch64
+            archive: tar.gz
             cross: true
-    env:
-      # Override `.cargo/config.toml` host Zig wrappers so cc-rs uses the
-      # runner's native compiler for host build scripts and the target C
-      # toolchain for target crates.
-      CARGO_BUILD_TARGET: ${{ matrix.target }}
-      CC: cc
-      CXX: c++
-      HOST_CC: cc
-      CC_x86_64_unknown_linux_gnu: cc
-      CXX_x86_64_unknown_linux_gnu: c++
-      HOST_CC_x86_64_unknown_linux_gnu: cc
-      CC_aarch64_unknown_linux_gnu: aarch64-linux-gnu-gcc
-      CXX_aarch64_unknown_linux_gnu: aarch64-linux-gnu-g++
-      HOST_CC_aarch64_unknown_linux_gnu: cc
-      CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: aarch64-linux-gnu-gcc
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            artifact_arch: windows-x86_64
+            archive: zip
+            cross: false
+          - os: macos-15
+            target: aarch64-apple-darwin
+            artifact_arch: macos-arm64
+            archive: tar.gz
+            cross: false
+          - os: macos-15-intel
+            target: x86_64-apple-darwin
+            artifact_arch: macos-x86_64
+            archive: tar.gz
+            cross: false
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Install aarch64 cross-compiler
         if: matrix.cross
@@ -102,17 +106,33 @@ jobs:
         with:
           prefix-key: release-${{ matrix.target }}
 
-      - name: Build release binaries
+      - name: Build release binaries (native)
+        if: ${{ !matrix.cross }}
+        run: cargo build --release --locked --target "${{ matrix.target }}" -p a2a-node -p a2a-mcp
+
+      - name: Build release binaries (cross)
+        if: matrix.cross
+        env:
+          CC_aarch64_unknown_linux_gnu: aarch64-linux-gnu-gcc
+          CXX_aarch64_unknown_linux_gnu: aarch64-linux-gnu-g++
+          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: aarch64-linux-gnu-gcc
         run: cargo build --release --locked --target "${{ matrix.target }}" -p a2a-node -p a2a-mcp
 
       - name: Smoke check native release binaries
         if: ${{ !matrix.cross }}
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
         run: |
-          "target/${{ matrix.target }}/release/a2a-node" --version
-          "target/${{ matrix.target }}/release/a2a-node" --self-check
-          "target/${{ matrix.target }}/release/a2a-mcp" --version
+          EXT=""
+          if [ "${{ matrix.archive }}" = "zip" ]; then EXT=".exe"; fi
+          "target/${TARGET}/release/a2a-node${EXT}" --version
+          "target/${TARGET}/release/a2a-node${EXT}" --self-check
+          "target/${TARGET}/release/a2a-mcp${EXT}" --version
 
-      - name: Package release archive
+      - name: Package release archive (tar.gz)
+        if: matrix.archive == 'tar.gz'
+        shell: bash
         env:
           INPUT_TAG: ${{ inputs.tag }}
           REF_NAME: ${{ github.ref_name }}
@@ -133,10 +153,32 @@ jobs:
           chmod 0755 "$STAGE/a2a-node" "$STAGE/a2a-mcp"
           tar -C stage -czf "dist/a2a-link-${TAG}-${ARCH}.tar.gz" "a2a-link-${TAG}-${ARCH}"
 
-      - uses: actions/upload-artifact@v4
+      - name: Package release archive (zip)
+        if: matrix.archive == 'zip'
+        shell: pwsh
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+          REF_NAME: ${{ github.ref_name }}
+          TARGET: ${{ matrix.target }}
+          ARCH: ${{ matrix.artifact_arch }}
+        run: |
+          $tag = if ($env:INPUT_TAG) { $env:INPUT_TAG } else { $env:REF_NAME }
+          if (-not $tag.StartsWith("v")) {
+            Write-Error "Release tag must start with 'v' (got '$tag')"
+            exit 1
+          }
+          $stage = "stage/a2a-link-$tag-$($env:ARCH)"
+          New-Item -ItemType Directory -Force -Path $stage, dist | Out-Null
+          Copy-Item "target/$($env:TARGET)/release/a2a-node.exe" "$stage/a2a-node.exe"
+          Copy-Item "target/$($env:TARGET)/release/a2a-mcp.exe" "$stage/a2a-mcp.exe"
+          Copy-Item README.md "$stage/README.md"
+          Copy-Item LICENSE "$stage/LICENSE"
+          Compress-Archive -Path $stage -DestinationPath "dist/a2a-link-$tag-$($env:ARCH).zip" -Force
+
+      - uses: actions/upload-artifact@v7
         with:
           name: release-${{ matrix.artifact_arch }}
-          path: dist/*.tar.gz
+          path: dist/*
           if-no-files-found: error
 
   release:
@@ -146,7 +188,7 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           path: dist
           merge-multiple: true
@@ -154,7 +196,9 @@ jobs:
       - name: Generate SHA256SUMS.txt
         run: |
           cd dist
-          sha256sum ./*.tar.gz | sed 's|^\([0-9a-f]*\)  \./|\1  |' > SHA256SUMS.txt
+          shopt -s nullglob
+          files=(./*.tar.gz ./*.zip)
+          sha256sum "${files[@]}" | sed 's|^\([0-9a-f]*\)  \./|\1  |' > SHA256SUMS.txt
           sha256sum -c SHA256SUMS.txt
           cat SHA256SUMS.txt
 

@@ -1,3 +1,5 @@
+# Optional aarch64 musl cross-build configuration used by scripts/bootstrap-aarch64.sh.
+# Kept out of `.cargo/config.toml` so a plain `cargo build` always targets the host.
 [build]
 target = "aarch64-unknown-linux-musl"
 

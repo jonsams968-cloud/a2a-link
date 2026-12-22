@@ -10,4 +10,4 @@ if [ ! -x "$ZIG_DIR/zig" ]; then
   tar -xJf "$ROOT/toolchain/zig.tar.xz" -C "$ROOT/toolchain"
 fi
 chmod +x "$ROOT/scripts/zig-cc.sh" "$ROOT/scripts/rust-lld.sh"
-printf '%s\n' 'Bootstrap complete. Run cargo test --workspace as a non-root user.'
+printf '%s\n' 'Bootstrap complete. Native builds use the host target; for optional aarch64-musl cross builds copy .cargo/config.musl.toml to .cargo/config.toml.'

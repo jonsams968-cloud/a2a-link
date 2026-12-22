@@ -8,8 +8,8 @@ use a2a_protocol::{
 use a2a_runtime::{
     audit, call, complete_remote_call, default_state_dir, export_peer, find_with_peers,
     import_peer, init, migrate_legacy_keys, prepare_remote_call, rotate_keystore_passphrase,
-    L0CardFormat, L0Error, NodeServer, OracleClientConfig, PeerBundle, SurfaceConfig,
-    PASSPHRASE_ENV_SELECTOR,
+    L0CardFormat, L0Error, NodeServer, OracleClientConfig, OracleIssuer, PeerBundle,
+    ReferenceOracle, ReferenceOracleConfig, SurfaceConfig, PASSPHRASE_ENV_SELECTOR,
 };
 use a2a_transport::{
     bind_blind_relay_with_pins, send_envelope_with_config, serve_outbound_relay,
@@ -42,6 +42,7 @@ USAGE:
   a2a-node [--state-dir <path>] peer export [--out <path>]
   a2a-node [--state-dir <path>] peer import --file <path>
   a2a-node relay [--listen <addr>] [--org-keys org=hex,...] [--pin-file <path>]
+  a2a-node [--state-dir <path>] oracle [--listen <addr>] [--issuer org=state-dir,...] [--issuer-key org=file-or-env:VAR,...] [--network-id <id>] [--proof-ttl-seconds <n>] [--admin-token-env <VAR>] [--allow-non-loopback]
   a2a-node [--state-dir <path>] serve --relay <url> --revocation-oracle <url> [--surface-root <dir>] [--surface-max-output-bytes <n>] [--surface-timeout-ms <ms>] [--data-scope <scope>] [--allow-insecure-loopback] [--once]
   a2a-node surface-worker --surface-root <dir> --max-output-bytes <n>
 
@@ -52,6 +53,9 @@ Legacy plaintext keys fail closed with migration guidance; migrate with `keys mi
 Default state directory: $A2A_STATE_DIR or ~/.a2a-link.
 Relay transport requires wss:// unless --allow-insecure-loopback is passed for ws://127.0.0.1 / [::1] IP literals.
 Serve requires an https:// revocation oracle (plaintext http:// only for loopback IP literals with --allow-insecure-loopback).
+The reference oracle serves HTTP on loopback by default and keeps revocation state in memory; use it only for local demos and trials.
+Oracle admin endpoints stay disabled unless --admin-token-env <VAR> is set; non-loopback listeners require --allow-non-loopback.
+Oracle --issuer-key accepts a key file path or env:VAR, never bare hex on the command line.
 L0 only executes A-class resource.read; B/C must use the L1 dual-human approval path.
 ";
 
@@ -96,6 +100,7 @@ fn run() -> Result<(), (u8, String)> {
     }
 
     let mut state_dir = default_state_dir();
+    let mut state_dir_explicit = false;
     let mut index = 0;
     while index < args.len() {
         match args[index].as_str() {
@@ -104,6 +109,7 @@ fn run() -> Result<(), (u8, String)> {
                     .get(index + 1)
                     .ok_or((2, "--state-dir requires a path".to_string()))?;
                 state_dir = PathBuf::from(value);
+                state_dir_explicit = true;
                 index += 2;
             }
             "--version" | "-V" => {
@@ -117,7 +123,7 @@ fn run() -> Result<(), (u8, String)> {
                 print!("{HELP}");
                 return Ok(());
             }
-            "init" | "find" | "call" | "audit" | "keys" | "peer" | "relay" | "serve"
+            "init" | "find" | "call" | "audit" | "keys" | "peer" | "relay" | "oracle" | "serve"
             | "surface-worker" => break,
             other => {
                 return Err((
@@ -411,6 +417,137 @@ fn run() -> Result<(), (u8, String)> {
                     .map_err(|error| (1, format!("relay failed: {error}")))
             })?;
         }
+        "oracle" => {
+            let listen = options
+                .get("listen")
+                .map(String::as_str)
+                .unwrap_or("127.0.0.1:8787");
+            let mut issuers = Vec::new();
+            let mut issuer_specs: Vec<(String, PathBuf)> = Vec::new();
+            if let Some(raw) = options.get("issuer") {
+                for item in raw.split(',').filter(|item| !item.trim().is_empty()) {
+                    let (org, dir) = item
+                        .split_once('=')
+                        .ok_or((2, "--issuer expects org=state-dir,...".to_string()))?;
+                    let (org, dir) = (org.trim(), dir.trim());
+                    if org.is_empty() || dir.is_empty() {
+                        return Err((2, "--issuer expects non-empty org=state-dir pairs".into()));
+                    }
+                    if issuer_specs.iter().any(|(existing, _)| existing == org) {
+                        return Err((2, format!("duplicate --issuer entry for `{org}`")));
+                    }
+                    issuer_specs.push((org.to_string(), PathBuf::from(dir)));
+                }
+            }
+            let has_explicit_issuer =
+                !issuer_specs.is_empty() || options.contains_key("issuer-key");
+            if (state_dir_explicit || !has_explicit_issuer)
+                && state_dir.join("config.json").exists()
+            {
+                let issuer = OracleIssuer::from_state_dir(&state_dir).map_err(to_exit)?;
+                issuers.push(issuer);
+            }
+            for (org, dir) in &issuer_specs {
+                let issuer = OracleIssuer::from_state_dir(dir).map_err(|error| {
+                    (
+                        1,
+                        format!(
+                            "failed to load issuer `{org}` from {}: {error}",
+                            dir.display()
+                        ),
+                    )
+                })?;
+                if issuer.org_id() != org {
+                    return Err((
+                        2,
+                        format!(
+                            "--issuer `{org}` state directory belongs to `{}`",
+                            issuer.org_id()
+                        ),
+                    ));
+                }
+                if issuers
+                    .iter()
+                    .any(|existing: &OracleIssuer| existing.org_id() == org)
+                {
+                    return Err((2, format!("duplicate oracle issuer `{org}`")));
+                }
+                issuers.push(issuer);
+            }
+            if let Some(raw) = options.get("issuer-key") {
+                for item in raw.split(',').filter(|item| !item.trim().is_empty()) {
+                    let (org, material) = item.split_once('=').ok_or((
+                        2,
+                        "--issuer-key expects org=file-or-env:VAR,...".to_string(),
+                    ))?;
+                    let (org, material) = (org.trim(), material.trim());
+                    if org.is_empty() || material.is_empty() {
+                        return Err((
+                            2,
+                            "--issuer-key expects non-empty org=file-or-env:VAR pairs".into(),
+                        ));
+                    }
+                    if issuers.iter().any(|existing| existing.org_id() == org) {
+                        return Err((2, format!("duplicate oracle issuer `{org}`")));
+                    }
+                    let issuer =
+                        OracleIssuer::from_key_material(org, format!("{org}-root"), material)
+                            .map_err(|error| {
+                                (1, format!("invalid --issuer-key for `{org}`: {error}"))
+                            })?;
+                    issuers.push(issuer);
+                }
+            }
+            let admin_token = match options.get("admin-token-env") {
+                Some(var) => {
+                    if var.is_empty()
+                        || !var
+                            .chars()
+                            .all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
+                    {
+                        return Err((2, format!("invalid --admin-token-env `{var}`")));
+                    }
+                    let token = std::env::var(var).map_err(|_| {
+                        (
+                            2,
+                            format!("--admin-token-env `{var}` is not set in the environment"),
+                        )
+                    })?;
+                    if token.trim().is_empty() {
+                        return Err((2, format!("--admin-token-env `{var}` is empty")));
+                    }
+                    Some(token)
+                }
+                None => None,
+            };
+            let config = ReferenceOracleConfig {
+                listen: listen.to_string(),
+                network_id: options.get("network-id").cloned(),
+                issuers,
+                proof_ttl_seconds: positive_u64_option(&options, "proof-ttl-seconds", 60)?,
+                admin_token,
+                allow_non_loopback: options.contains_key("allow-non-loopback"),
+            };
+            let oracle = ReferenceOracle::new(config).map_err(to_exit)?;
+            let issuer_list: Vec<String> = oracle.issuer_orgs().map(str::to_string).collect();
+            let network_id = oracle.network_id().to_string();
+            futures_block_multi(async move {
+                let bound = oracle.bind(listen).await.map_err(to_exit)?;
+                let addr = bound.local_addr();
+                println!(
+                    "{}",
+                    json!({
+                        "status": "listening",
+                        "listen": addr.to_string(),
+                        "url": bound.query_url(),
+                        "network_id": network_id,
+                        "issuers": issuer_list,
+                    })
+                );
+                let _ = std::io::stdout().flush();
+                bound.run().await.map_err(to_exit)
+            })?;
+        }
         "serve" => {
             let relay_url = required(&options, "relay")?.to_string();
             let allow_insecure_loopback = options.contains_key("allow-insecure-loopback");
@@ -573,7 +710,7 @@ fn parse_options(args: &[String]) -> Result<ParsedOptions, (u8, String)> {
             }
             if matches!(
                 flag,
-                "verify" | "allow-insecure-loopback" | "once" | "peers"
+                "verify" | "allow-insecure-loopback" | "once" | "peers" | "allow-non-loopback"
             ) {
                 options.insert(flag.into(), "true".into());
                 index += 1;

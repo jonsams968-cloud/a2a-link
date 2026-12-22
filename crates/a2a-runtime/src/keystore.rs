@@ -388,7 +388,7 @@ fn write_atomic_private(tmp: &Path, final_path: &Path, bytes: &[u8]) -> L0Result
             return Err(error.into());
         }
     }
-    if let Err(error) = fs::rename(tmp, final_path) {
+    if let Err(error) = crate::l0::replace_file(tmp, final_path) {
         let _ = fs::remove_file(tmp);
         return Err(error.into());
     }

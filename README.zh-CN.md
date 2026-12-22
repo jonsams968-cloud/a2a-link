@@ -89,7 +89,19 @@ echo "hello from a2a surface" > /tmp/org-b-surface/reports/summary.txt
 # 3) 终端 1：启动无状态盲转 Relay（默认持久化 Pin 到 <state_dir>/relay-pins.json）
 a2a-node --state-dir /tmp/relay relay --listen 127.0.0.1:9000
 
-# 4) 终端 2：启动 Org B 面网关，绑定在线撤销 Oracle 与独立子进程数据面
+# 4) 终端 2：启动参考撤销 Oracle（内存态；HTTP 仅用于本机回环联调）
+A2A_ORACLE_ADMIN_TOKEN='choose-an-admin-token' a2a-node --state-dir /tmp/org-a oracle \
+  --listen 127.0.0.1:8080 --issuer org-b=/tmp/org-b \
+  --admin-token-env A2A_ORACLE_ADMIN_TOKEN
+# 未配置 --admin-token-env 时管理端点默认关闭；仅在显式需要非回环监听时追加 --allow-non-loopback。
+# 撤销/恢复主体或推进 epoch：
+#   curl -s -X POST -H "Authorization: Bearer $A2A_ORACLE_ADMIN_TOKEN" -H 'Content-Type: application/json' \
+#     -d '{"issuer_org_id":"org-b","subject_type":"organization","subject_id":"org-b","revoked":true}' \
+#     http://127.0.0.1:8080/revocation/admin/revoke
+#   curl -s -X POST -H "Authorization: Bearer $A2A_ORACLE_ADMIN_TOKEN" -H 'Content-Type: application/json' \
+#     -d '{"issuer_org_id":"org-b","advance":1}' http://127.0.0.1:8080/revocation/admin/epoch
+
+# 5) 终端 3：启动 Org B 面网关，绑定在线撤销 Oracle 与独立子进程数据面
 a2a-node --state-dir /tmp/org-b serve \
   --relay ws://127.0.0.1:9000 \
   --revocation-oracle http://127.0.0.1:8080/revocation/query \
@@ -99,7 +111,7 @@ a2a-node --state-dir /tmp/org-b serve \
   --allow-insecure-loopback
 # 若需对高敏 scope 强制第三方证明会签，可追加：--data-scope attested:surface.read
 
-# 5) 终端 3：查看面描述符投影，经盲转 Relay 列目录/读文件并核验双方审计链
+# 6) 终端 4：查看面描述符投影，经盲转 Relay 列目录/读文件并核验双方审计链
 a2a-node --state-dir /tmp/org-b find --format a2a-agent-card
 a2a-node --state-dir /tmp/org-a call \
   --relay ws://127.0.0.1:9000 --allow-insecure-loopback \
@@ -115,6 +127,14 @@ a2a-node --state-dir /tmp/org-a audit --verify
 a2a-node --state-dir /tmp/org-b audit --verify
 ```
 
+一键容器联调（relay + oracle + Org B 面网关）：
+
+```bash
+docker compose up --build demo-relay demo-oracle demo-serve
+# 宿主机回环：relay ws://127.0.0.1:9000，oracle http://127.0.0.1:8787/revocation/query
+# 演示默认管理令牌：a2a-demo-admin-token（可用 A2A_DEMO_ORACLE_ADMIN_TOKEN 覆盖）
+```
+
 ## MCP 接入与 TypeScript SDK
 
 - **MCP Server（`a2a-mcp`）**：标准 stdio JSON-RPC 2.0，默认锁定启动 `--state-dir` 防越权切目录；通过环境变量注入 `$A2A_KEY_PASSPHRASE` 后启动 `a2a-mcp --state-dir ~/.a2a-link`。
@@ -122,16 +142,16 @@ a2a-node --state-dir /tmp/org-b audit --verify
 
 ## 本地开发与全量验证（Development & Verification）
 
-```bash
-# Release 交叉构建所需的 musl target（可选）
-rustup target add aarch64-unknown-linux-musl
+`cargo build` / `cargo test` 在 Linux、macOS 与 Windows 上默认直接构建宿主原生目标；可选的
+aarch64-musl 交叉构建配置已移至 `.cargo/config.musl.toml`，运行 `scripts/bootstrap-aarch64.sh` 后仅在显式交叉构建时复制为 `.cargo/config.toml`。
 
-# 全量七门禁（169/169 测试通过：148 Rust + 21 TypeScript）
+```bash
+# 全量七门禁（179/179 测试通过：158 Rust + 21 TypeScript）
 python3 spec/v0.2.1/a2a-v0.2-verify.py
 cargo fmt --all -- --check
-cargo clippy --workspace --all-targets -- -D warnings
+cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo test --workspace --locked
-cargo run -p a2a-node -- --self-check
+cargo run -p a2a-node --locked -- --self-check
 docker compose config --quiet
 (cd sdk/typescript && npm ci && npm run typecheck && npm test)
 

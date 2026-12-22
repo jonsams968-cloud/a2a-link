@@ -126,7 +126,19 @@ echo "hello from a2a surface" > /tmp/org-b-surface/reports/summary.txt
 # 3) Terminal 1: Start blind relay (defaults to <state_dir>/relay-pins.json; optional --org-keys org=hex,...)
 a2a-node --state-dir /tmp/relay relay --listen 127.0.0.1:9000
 
-# 4) Terminal 2: Start Org B provider bound to an online revocation oracle & isolated surface worker
+# 4) Terminal 2: Start the reference revocation oracle (in-memory; HTTP is for loopback demos only)
+A2A_ORACLE_ADMIN_TOKEN='choose-an-admin-token' a2a-node --state-dir /tmp/org-a oracle \
+  --listen 127.0.0.1:8080 --issuer org-b=/tmp/org-b \
+  --admin-token-env A2A_ORACLE_ADMIN_TOKEN
+# Admin endpoints stay disabled unless --admin-token-env is set; add --allow-non-loopback only for explicit non-loopback exposure.
+# Revoke/reactivate a subject or advance an epoch:
+#   curl -s -X POST -H "Authorization: Bearer $A2A_ORACLE_ADMIN_TOKEN" -H 'Content-Type: application/json' \
+#     -d '{"issuer_org_id":"org-b","subject_type":"organization","subject_id":"org-b","revoked":true}' \
+#     http://127.0.0.1:8080/revocation/admin/revoke
+#   curl -s -X POST -H "Authorization: Bearer $A2A_ORACLE_ADMIN_TOKEN" -H 'Content-Type: application/json' \
+#     -d '{"issuer_org_id":"org-b","advance":1}' http://127.0.0.1:8080/revocation/admin/epoch
+
+# 5) Terminal 3: Start Org B provider bound to the oracle & isolated surface worker
 a2a-node --state-dir /tmp/org-b serve \
   --relay ws://127.0.0.1:9000 \
   --revocation-oracle http://127.0.0.1:8080/revocation/query \
@@ -137,7 +149,7 @@ a2a-node --state-dir /tmp/org-b serve \
 # Require external third-party ProofAttestation for high-sensitivity scopes:
 #   --data-scope attested:surface.read
 
-# 5) Terminal 3: Inspect surface projection and run caller-signed list/read via the blind relay
+# 6) Terminal 4: Inspect surface projection and run caller-signed list/read via the blind relay
 a2a-node --state-dir /tmp/org-b find --format a2a-agent-card
 a2a-node --state-dir /tmp/org-a call \
   --relay ws://127.0.0.1:9000 --allow-insecure-loopback \
@@ -151,6 +163,14 @@ a2a-node --state-dir /tmp/org-a call \
   --params '{"op":"read","path":"reports/summary.txt"}'
 a2a-node --state-dir /tmp/org-a audit --verify
 a2a-node --state-dir /tmp/org-b audit --verify
+```
+
+One-command container demo (relay + oracle + Org B surface provider):
+
+```bash
+docker compose up --build demo-relay demo-oracle demo-serve
+# Host loopback: relay ws://127.0.0.1:9000, oracle http://127.0.0.1:8787/revocation/query
+# Default demo admin token: a2a-demo-admin-token (override A2A_DEMO_ORACLE_ADMIN_TOKEN)
 ```
 
 Every `list`/`read` runs in an isolated `a2a-node surface-worker` subprocess with `env_clear()` (zero access to `$A2A_KEY_PASSPHRASE` or key paths), canonicalized root confinement (`..`, absolute paths, symlinks, and FIFOs rejected), output byte limits, and hard timeout enforcement. Without `--surface-root`, `serve` runs the standard lightweight A-class handler. B/C operations fail closed.
@@ -178,16 +198,17 @@ printf '%s\n' \
 
 ## Development & Verification
 
-```bash
-# Optional cross-compilation target used by musl release builds (see scripts/)
-rustup target add aarch64-unknown-linux-musl
+`cargo build` / `cargo test` target the host natively on Linux, macOS and Windows. The optional
+aarch64-musl cross-build configuration lives in `.cargo/config.musl.toml`; after running
+`scripts/bootstrap-aarch64.sh`, copy it to `.cargo/config.toml` only for an explicit cross build.
 
-# Full verification suite (169/169 tests: 148 Rust + 21 TypeScript)
+```bash
+# Full verification suite (179/179 tests: 158 Rust + 21 TypeScript)
 python3 spec/v0.2.1/a2a-v0.2-verify.py
 cargo fmt --all -- --check
-cargo clippy --workspace --all-targets -- -D warnings
+cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo test --workspace --locked
-cargo run -p a2a-node -- --self-check
+cargo run -p a2a-node --locked -- --self-check
 docker compose config --quiet
 (cd sdk/typescript && npm ci && npm run typecheck && npm test)
 
@@ -200,8 +221,11 @@ cargo test -p a2a-adapter-postgres
 Release artifacts are built by `.github/workflows/release.yml` when pushing a `v*` tag or running `workflow_dispatch`:
 - `a2a-link-<tag>-linux-x86_64.tar.gz` (`a2a-node`, `a2a-mcp`, `README.md`, `LICENSE`)
 - `a2a-link-<tag>-linux-aarch64.tar.gz` (`a2a-node`, `a2a-mcp`, `README.md`, `LICENSE`)
+- `a2a-link-<tag>-windows-x86_64.zip` (`a2a-node.exe`, `a2a-mcp.exe`, `README.md`, `LICENSE`)
+- `a2a-link-<tag>-macos-arm64.tar.gz` (`a2a-node`, `a2a-mcp`, `README.md`, `LICENSE`)
+- `a2a-link-<tag>-macos-x86_64.tar.gz` (`a2a-node`, `a2a-mcp`, `README.md`, `LICENSE`)
 - `a2a-link-<tag>-spec-v0.2.1.tar.gz` (`spec/v0.2.1/`)
-- `SHA256SUMS.txt`
+- `SHA256SUMS.txt` (all release archives)
 
 ## Documentation
 

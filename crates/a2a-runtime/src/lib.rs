@@ -5,6 +5,7 @@ mod keystore;
 mod l0;
 mod l0_net;
 mod lightweight;
+mod oracle;
 mod recovery;
 mod revocation;
 pub mod surface;
@@ -34,6 +35,7 @@ pub use l0_net::{
     prepare_remote_call, prepare_remote_call_with_epochs, prepare_remote_call_with_proof,
     NodeServer, PeerBundle, RemoteCallRequest,
 };
+pub use oracle::{BoundReferenceOracle, OracleIssuer, ReferenceOracle, ReferenceOracleConfig};
 pub use revocation::{
     HttpRevocationOracle, OracleClientConfig, DEFAULT_ORACLE_CACHE_TTL,
     DEFAULT_ORACLE_CIRCUIT_BREAKER_COOLDOWN, DEFAULT_ORACLE_CIRCUIT_BREAKER_THRESHOLD,
