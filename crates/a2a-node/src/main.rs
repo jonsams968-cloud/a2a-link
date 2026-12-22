@@ -42,7 +42,7 @@ USAGE:
   a2a-node [--state-dir <path>] peer export [--out <path>]
   a2a-node [--state-dir <path>] peer import --file <path>
   a2a-node relay [--listen <addr>] [--org-keys org=hex,...] [--pin-file <path>]
-  a2a-node [--state-dir <path>] oracle [--listen <addr>] [--issuer org=state-dir,...] [--issuer-key org=hex-or-file,...] [--network-id <id>] [--proof-ttl-seconds <n>] [--admin-token-env <VAR>]
+  a2a-node [--state-dir <path>] oracle [--listen <addr>] [--issuer org=state-dir,...] [--issuer-key org=file-or-env:VAR,...] [--network-id <id>] [--proof-ttl-seconds <n>] [--admin-token-env <VAR>] [--allow-non-loopback]
   a2a-node [--state-dir <path>] serve --relay <url> --revocation-oracle <url> [--surface-root <dir>] [--surface-max-output-bytes <n>] [--surface-timeout-ms <ms>] [--data-scope <scope>] [--allow-insecure-loopback] [--once]
   a2a-node surface-worker --surface-root <dir> --max-output-bytes <n>
 
@@ -54,6 +54,8 @@ Default state directory: $A2A_STATE_DIR or ~/.a2a-link.
 Relay transport requires wss:// unless --allow-insecure-loopback is passed for ws://127.0.0.1 / [::1] IP literals.
 Serve requires an https:// revocation oracle (plaintext http:// only for loopback IP literals with --allow-insecure-loopback).
 The reference oracle serves HTTP on loopback by default and keeps revocation state in memory; use it only for local demos and trials.
+Oracle admin endpoints stay disabled unless --admin-token-env <VAR> is set; non-loopback listeners require --allow-non-loopback.
+Oracle --issuer-key accepts a key file path or env:VAR, never bare hex on the command line.
 L0 only executes A-class resource.read; B/C must use the L1 dual-human approval path.
 ";
 
@@ -98,6 +100,7 @@ fn run() -> Result<(), (u8, String)> {
     }
 
     let mut state_dir = default_state_dir();
+    let mut state_dir_explicit = false;
     let mut index = 0;
     while index < args.len() {
         match args[index].as_str() {
@@ -106,6 +109,7 @@ fn run() -> Result<(), (u8, String)> {
                     .get(index + 1)
                     .ok_or((2, "--state-dir requires a path".to_string()))?;
                 state_dir = PathBuf::from(value);
+                state_dir_explicit = true;
                 index += 2;
             }
             "--version" | "-V" => {
@@ -435,7 +439,11 @@ fn run() -> Result<(), (u8, String)> {
                     issuer_specs.push((org.to_string(), PathBuf::from(dir)));
                 }
             }
-            if state_dir.join("config.json").exists() {
+            let has_explicit_issuer =
+                !issuer_specs.is_empty() || options.contains_key("issuer-key");
+            if (state_dir_explicit || !has_explicit_issuer)
+                && state_dir.join("config.json").exists()
+            {
                 let issuer = OracleIssuer::from_state_dir(&state_dir).map_err(to_exit)?;
                 issuers.push(issuer);
             }
@@ -468,14 +476,15 @@ fn run() -> Result<(), (u8, String)> {
             }
             if let Some(raw) = options.get("issuer-key") {
                 for item in raw.split(',').filter(|item| !item.trim().is_empty()) {
-                    let (org, material) = item
-                        .split_once('=')
-                        .ok_or((2, "--issuer-key expects org=hex-or-file,...".to_string()))?;
+                    let (org, material) = item.split_once('=').ok_or((
+                        2,
+                        "--issuer-key expects org=file-or-env:VAR,...".to_string(),
+                    ))?;
                     let (org, material) = (org.trim(), material.trim());
                     if org.is_empty() || material.is_empty() {
                         return Err((
                             2,
-                            "--issuer-key expects non-empty org=hex-or-file pairs".into(),
+                            "--issuer-key expects non-empty org=file-or-env:VAR pairs".into(),
                         ));
                     }
                     if issuers.iter().any(|existing| existing.org_id() == org) {
@@ -517,6 +526,7 @@ fn run() -> Result<(), (u8, String)> {
                 issuers,
                 proof_ttl_seconds: positive_u64_option(&options, "proof-ttl-seconds", 60)?,
                 admin_token,
+                allow_non_loopback: options.contains_key("allow-non-loopback"),
             };
             let oracle = ReferenceOracle::new(config).map_err(to_exit)?;
             let issuer_list: Vec<String> = oracle.issuer_orgs().map(str::to_string).collect();
@@ -700,7 +710,7 @@ fn parse_options(args: &[String]) -> Result<ParsedOptions, (u8, String)> {
             }
             if matches!(
                 flag,
-                "verify" | "allow-insecure-loopback" | "once" | "peers"
+                "verify" | "allow-insecure-loopback" | "once" | "peers" | "allow-non-loopback"
             ) {
                 options.insert(flag.into(), "true".into());
                 index += 1;

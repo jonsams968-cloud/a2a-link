@@ -13,8 +13,10 @@ cargo build --locked -p a2a-node
 BIN="$ROOT/target/debug/a2a-node"
 
 mkdir -p "$STATE_DIR" "$SURFACE_DIR" "$BIN_DIR"
-cp "$BIN" "$BIN_DIR/a2a-node"
-chmod 0755 "$BIN_DIR/a2a-node"
+TMP_BIN="$BIN_DIR/.a2a-node.$$.tmp"
+cp "$BIN" "$TMP_BIN"
+chmod 0755 "$TMP_BIN"
+mv -f "$TMP_BIN" "$BIN_DIR/a2a-node"
 for org in org-a org-b; do
   if [ ! -f "$STATE_DIR/$org/config.json" ]; then
     if [ "$org" = "org-a" ]; then

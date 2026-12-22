@@ -21,11 +21,16 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use time::{format_description::well_known::Rfc3339, OffsetDateTime};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::Semaphore;
+use zeroize::Zeroizing;
 
 const MAX_HEADER_BYTES: usize = 16 * 1024;
 const MAX_BODY_BYTES: usize = 64 * 1024;
+const MAX_CONCURRENT_CONNECTIONS: usize = 64;
+const MAX_SUBJECTS_PER_ISSUER: usize = 4096;
+const MAX_ISSUER_KEY_FILE_BYTES: u64 = 4096;
 const CONNECTION_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Clone)]
@@ -60,22 +65,72 @@ impl OracleIssuer {
     pub fn from_key_material(
         org_id: impl Into<String>,
         key_id: impl Into<String>,
-        encoded: &str,
+        source: &str,
     ) -> L0Result<Self> {
-        let trimmed = encoded.trim();
-        let material = if trimmed.len() == 64 && trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
-            trimmed.to_string()
+        use std::io::Read;
+        let trimmed = source.trim();
+        if trimmed.is_empty() {
+            return Err(crate::L0Error::State(
+                "issuer signing key source must not be empty".into(),
+            ));
+        }
+        let material: Zeroizing<String> = if let Some(var) = trimmed.strip_prefix("env:") {
+            if var.is_empty()
+                || !var
+                    .chars()
+                    .all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
+            {
+                return Err(crate::L0Error::State(format!(
+                    "invalid issuer key environment variable `{var}`"
+                )));
+            }
+            Zeroizing::new(std::env::var(var).map_err(|_| {
+                crate::L0Error::State(format!(
+                    "issuer key environment variable `{var}` is not set"
+                ))
+            })?)
         } else {
-            std::fs::read_to_string(trimmed).map_err(|error| {
+            if trimmed.starts_with("0x")
+                || (trimmed.len() == 64 && trimmed.bytes().all(|b| b.is_ascii_hexdigit()))
+            {
+                return Err(crate::L0Error::State(
+                    "bare hex issuer keys are not accepted; pass a key file path or env:VAR".into(),
+                ));
+            }
+            let metadata = std::fs::metadata(trimmed).map_err(|error| {
                 crate::L0Error::State(format!("failed to read issuer key `{trimmed}`: {error}"))
-            })?
+            })?;
+            if !metadata.is_file() || metadata.len() > MAX_ISSUER_KEY_FILE_BYTES {
+                return Err(crate::L0Error::State(format!(
+                    "issuer key file `{trimmed}` must be a regular file of at most {MAX_ISSUER_KEY_FILE_BYTES} bytes"
+                )));
+            }
+            let file = std::fs::File::open(trimmed).map_err(|error| {
+                crate::L0Error::State(format!("failed to read issuer key `{trimmed}`: {error}"))
+            })?;
+            let mut buffer = String::new();
+            file.take(MAX_ISSUER_KEY_FILE_BYTES + 1)
+                .read_to_string(&mut buffer)
+                .map_err(|error| {
+                    crate::L0Error::State(format!("failed to read issuer key `{trimmed}`: {error}"))
+                })?;
+            if buffer.len() as u64 > MAX_ISSUER_KEY_FILE_BYTES {
+                return Err(crate::L0Error::State(format!(
+                    "issuer key file `{trimmed}` exceeds {MAX_ISSUER_KEY_FILE_BYTES} bytes"
+                )));
+            }
+            Zeroizing::new(buffer)
         };
-        let cleaned = material.trim().trim_start_matches("0x");
-        let bytes = hex_decode(cleaned)?;
-        let seed: [u8; 32] = bytes.try_into().map_err(|_| {
-            crate::L0Error::State("issuer signing key must be exactly 32 bytes of hex".into())
-        })?;
-        Ok(Self::from_seed(org_id, key_id, seed))
+        let trimmed_material = material.trim();
+        let cleaned = trimmed_material
+            .strip_prefix("0x")
+            .unwrap_or(trimmed_material);
+        let bytes = Zeroizing::new(hex_decode(cleaned)?);
+        let seed: Zeroizing<[u8; 32]> =
+            Zeroizing::new(bytes.as_slice().try_into().map_err(|_| {
+                crate::L0Error::State("issuer signing key must be exactly 32 bytes of hex".into())
+            })?);
+        Ok(Self::from_seed(org_id, key_id, *seed))
     }
 
     pub fn org_id(&self) -> &str {
@@ -95,6 +150,9 @@ pub struct ReferenceOracleConfig {
     pub issuers: Vec<OracleIssuer>,
     pub proof_ttl_seconds: u64,
     pub admin_token: Option<String>,
+    /// Required to bind a non-loopback listener. Admin endpoints stay
+    /// disabled unless `admin_token` is set.
+    pub allow_non_loopback: bool,
 }
 
 #[derive(Clone)]
@@ -106,6 +164,7 @@ struct OracleInner {
     network_id: String,
     proof_ttl_seconds: u64,
     admin_token: Option<String>,
+    allow_non_loopback: bool,
     issuers: BTreeMap<String, OracleIssuer>,
     state: Mutex<OracleState>,
 }
@@ -134,13 +193,32 @@ impl OracleState {
             .copied()
             .unwrap_or(SubjectStatus::Active)
     }
+
+    fn has_subject(
+        &self,
+        issuer: &str,
+        subject_type: RevocationSubjectType,
+        subject_id: &str,
+    ) -> bool {
+        self.subjects
+            .get(issuer)
+            .and_then(|types| types.get(subject_type_key(subject_type)))
+            .is_some_and(|subjects| subjects.contains_key(subject_id))
+    }
+
+    fn subject_count(&self, issuer: &str) -> usize {
+        self.subjects
+            .get(issuer)
+            .map(|types| types.values().map(BTreeMap::len).sum())
+            .unwrap_or(0)
+    }
 }
 
 impl ReferenceOracle {
     pub fn new(config: ReferenceOracleConfig) -> L0Result<Self> {
         if config.issuers.is_empty() {
             return Err(crate::L0Error::State(
-                "reference oracle requires at least one issuer (--issuer org=state-dir or --issuer-key org=hex-or-file)"
+                "reference oracle requires at least one issuer (--issuer org=state-dir or --issuer-key org=file-or-env:VAR)"
                     .into(),
             ));
         }
@@ -211,6 +289,7 @@ impl ReferenceOracle {
                 network_id,
                 proof_ttl_seconds: config.proof_ttl_seconds,
                 admin_token: config.admin_token,
+                allow_non_loopback: config.allow_non_loopback,
                 issuers,
                 state: Mutex::new(OracleState::default()),
             }),
@@ -232,9 +311,15 @@ impl ReferenceOracle {
         let addr = listener.local_addr().map_err(|error| {
             crate::L0Error::State(format!("failed to read oracle address: {error}"))
         })?;
+        if !addr.ip().is_loopback() && !self.inner.allow_non_loopback {
+            return Err(crate::L0Error::State(format!(
+                "refusing to listen on non-loopback address {addr} without --allow-non-loopback"
+            )));
+        }
         Ok(BoundReferenceOracle {
             listener,
             addr,
+            semaphore: Arc::new(Semaphore::new(MAX_CONCURRENT_CONNECTIONS)),
             oracle: self,
         })
     }
@@ -243,6 +328,7 @@ impl ReferenceOracle {
 pub struct BoundReferenceOracle {
     listener: TcpListener,
     addr: SocketAddr,
+    semaphore: Arc<Semaphore>,
     oracle: ReferenceOracle,
 }
 
@@ -257,15 +343,33 @@ impl BoundReferenceOracle {
 
     pub async fn run(self) -> L0Result<()> {
         loop {
-            let (stream, _) =
-                self.listener.accept().await.map_err(|error| {
-                    crate::L0Error::State(format!("oracle accept failed: {error}"))
-                })?;
+            let (stream, _) = match self.listener.accept().await {
+                Ok(accepted) => accepted,
+                Err(_) => {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                    continue;
+                }
+            };
+            let Ok(permit) = self.semaphore.clone().try_acquire_owned() else {
+                drop(stream);
+                continue;
+            };
             let oracle = self.oracle.clone();
             tokio::spawn(async move {
+                let _permit = permit;
                 let _ = handle_connection(stream, oracle).await;
             });
         }
+    }
+}
+
+async fn write_bounded(stream: &mut TcpStream, status: u16, body: &Value) -> std::io::Result<()> {
+    match tokio::time::timeout(CONNECTION_TIMEOUT, write_response(stream, status, body)).await {
+        Ok(result) => result,
+        Err(_) => Err(std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            "response write timed out",
+        )),
     }
 }
 
@@ -273,18 +377,19 @@ async fn handle_connection(mut stream: TcpStream, oracle: ReferenceOracle) -> st
     let request = match tokio::time::timeout(CONNECTION_TIMEOUT, read_request(&mut stream)).await {
         Ok(Ok(request)) => request,
         Ok(Err(response)) => {
-            write_response(&mut stream, response.0, &response.1).await?;
+            let _ = write_bounded(&mut stream, response.0, &response.1).await;
             return Ok(());
         }
         Err(_) => {
-            write_response(&mut stream, 408, &error_body("request timeout")).await?;
+            let _ = write_bounded(&mut stream, 408, &error_body("request timeout")).await;
             return Ok(());
         }
     };
     let (status, body) = route(&oracle, &request);
-    write_response(&mut stream, status, &body).await
+    write_bounded(&mut stream, status, &body).await
 }
 
+#[derive(Debug)]
 struct HttpRequest {
     method: String,
     path: String,
@@ -292,11 +397,14 @@ struct HttpRequest {
     body: Vec<u8>,
 }
 
-async fn read_request(stream: &mut TcpStream) -> Result<HttpRequest, (u16, Value)> {
+async fn read_request<R: AsyncRead + Unpin>(stream: &mut R) -> Result<HttpRequest, (u16, Value)> {
     let mut buffer = Vec::new();
     let mut chunk = [0u8; 4096];
     let header_end = loop {
         if let Some(position) = find_header_end(&buffer) {
+            if position > MAX_HEADER_BYTES {
+                return Err((431, error_body("request headers too large")));
+            }
             break position;
         }
         if buffer.len() > MAX_HEADER_BYTES {
@@ -334,7 +442,14 @@ async fn read_request(stream: &mut TcpStream) -> Result<HttpRequest, (u16, Value
         let (name, value) = line
             .split_once(':')
             .ok_or_else(|| (400, error_body("malformed header")))?;
-        headers.insert(name.trim().to_ascii_lowercase(), value.trim().to_string());
+        let name = name.trim().to_ascii_lowercase();
+        if name == "transfer-encoding" {
+            return Err((501, error_body("Transfer-Encoding is not supported")));
+        }
+        if name == "content-length" && headers.contains_key("content-length") {
+            return Err((400, error_body("duplicate Content-Length")));
+        }
+        headers.insert(name, value.trim().to_string());
     }
     let content_length = headers
         .get("content-length")
@@ -372,17 +487,42 @@ fn find_header_end(buffer: &[u8]) -> Option<usize> {
     buffer.windows(4).position(|window| window == b"\r\n\r\n")
 }
 
+fn require_json_content_type(request: &HttpRequest) -> Result<(), (u16, Value)> {
+    let content_type = request
+        .headers
+        .get("content-type")
+        .map(String::as_str)
+        .unwrap_or("");
+    let media_type = content_type.split(';').next().unwrap_or("").trim();
+    if media_type.eq_ignore_ascii_case("application/json") {
+        Ok(())
+    } else {
+        Err((415, error_body("Content-Type must be application/json")))
+    }
+}
+
 fn route(oracle: &ReferenceOracle, request: &HttpRequest) -> (u16, Value) {
     match (request.method.as_str(), request.path.as_str()) {
         ("GET", "/healthz") => (200, json!({"status": "ok", "service": "a2a-node-oracle"})),
-        ("POST", "/revocation/query") => query_proof(oracle, &request.body),
+        ("POST", "/revocation/query") => {
+            if let Err(response) = require_json_content_type(request) {
+                return response;
+            }
+            query_proof(oracle, &request.body)
+        }
         ("POST", "/revocation/admin/revoke") => {
+            if let Err(response) = require_json_content_type(request) {
+                return response;
+            }
             if let Err(response) = authorize_admin(oracle, request) {
                 return response;
             }
             admin_revoke(oracle, &request.body)
         }
         ("POST", "/revocation/admin/epoch") => {
+            if let Err(response) = require_json_content_type(request) {
+                return response;
+            }
             if let Err(response) = authorize_admin(oracle, request) {
                 return response;
             }
@@ -405,7 +545,12 @@ fn route(oracle: &ReferenceOracle, request: &HttpRequest) -> (u16, Value) {
 
 fn authorize_admin(oracle: &ReferenceOracle, request: &HttpRequest) -> Result<(), (u16, Value)> {
     let Some(expected) = oracle.inner.admin_token.as_deref() else {
-        return Ok(());
+        return Err((
+            401,
+            error_body(
+                "admin endpoints are disabled; start the oracle with --admin-token-env <VAR>",
+            ),
+        ));
     };
     let bearer = request
         .headers
@@ -455,7 +600,7 @@ fn query_proof(oracle: &ReferenceOracle, body: &[u8]) -> (u16, Value) {
     if query.network_id != oracle.inner.network_id {
         return (400, error_body("network_id does not match this oracle"));
     }
-    if query.subject_id.is_empty()
+    if query.subject_id.trim().is_empty()
         || query.subject_id.len() > 256
         || query.challenge.is_empty()
         || query.challenge.trim().is_empty()
@@ -532,7 +677,7 @@ fn admin_revoke(oracle: &ReferenceOracle, body: &[u8]) -> (u16, Value) {
         Ok(request) => request,
         Err(_) => return (400, error_body("invalid revoke request JSON")),
     };
-    if request.subject_id.is_empty() || request.subject_id.len() > 256 {
+    if request.subject_id.trim().is_empty() || request.subject_id.len() > 256 {
         return (400, error_body("invalid subject_id"));
     }
     if request.status.is_some() == request.revoked.is_some() {
@@ -559,6 +704,14 @@ fn admin_revoke(oracle: &ReferenceOracle, body: &[u8]) -> (u16, Value) {
         &request.subject_id,
     );
     if current != status {
+        if !state.has_subject(
+            &request.issuer_org_id,
+            request.subject_type,
+            &request.subject_id,
+        ) && state.subject_count(&request.issuer_org_id) >= MAX_SUBJECTS_PER_ISSUER
+        {
+            return (409, error_body("oracle subject capacity exceeded"));
+        }
         state
             .subjects
             .entry(request.issuer_org_id.clone())
@@ -694,7 +847,9 @@ async fn write_response(stream: &mut TcpStream, status: u16, body: &Value) -> st
         408 => "Request Timeout",
         409 => "Conflict",
         413 => "Payload Too Large",
+        415 => "Unsupported Media Type",
         431 => "Request Header Fields Too Large",
+        501 => "Not Implemented",
         _ => "Internal Server Error",
     };
     let bytes = serde_json::to_vec(body).unwrap_or_else(|_| b"{}".to_vec());
@@ -710,7 +865,6 @@ async fn write_response(stream: &mut TcpStream, status: u16, body: &Value) -> st
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::l0::hex_encode;
     use crate::recovery::OnlineRevocationOracle;
     use crate::HttpRevocationOracle;
     use a2a_identity_policy::{verify_revocation_proof, Keyring};
@@ -719,14 +873,14 @@ mod tests {
     async fn explicit_seed_issuer_signs_verifiable_bound_proofs() {
         let seed = [7u8; 32];
         let signing_key = SigningKey::from_bytes(&seed);
-        let issuer =
-            OracleIssuer::from_key_material("org-x", "org-x-root", &hex_encode(&seed)).unwrap();
+        let issuer = OracleIssuer::from_seed("org-x", "org-x-root", seed);
         let oracle = ReferenceOracle::new(ReferenceOracleConfig {
             listen: "127.0.0.1:0".into(),
             network_id: None,
             issuers: vec![issuer],
             proof_ttl_seconds: 60,
             admin_token: None,
+            allow_non_loopback: false,
         })
         .unwrap();
         let bound = oracle.bind("127.0.0.1:0").await.unwrap();
@@ -763,5 +917,212 @@ mod tests {
         )
         .unwrap();
         task.abort();
+    }
+
+    fn test_oracle(admin_token: Option<&str>, allow_non_loopback: bool) -> ReferenceOracle {
+        ReferenceOracle::new(ReferenceOracleConfig {
+            listen: "127.0.0.1:0".into(),
+            network_id: None,
+            issuers: vec![OracleIssuer::from_seed("org-x", "org-x-root", [9u8; 32])],
+            proof_ttl_seconds: 60,
+            admin_token: admin_token.map(str::to_string),
+            allow_non_loopback,
+        })
+        .unwrap()
+    }
+
+    fn request(method: &str, path: &str, content_type: Option<&str>, body: &str) -> HttpRequest {
+        let mut headers = BTreeMap::new();
+        if let Some(content_type) = content_type {
+            headers.insert("content-type".into(), content_type.into());
+        }
+        HttpRequest {
+            method: method.into(),
+            path: path.into(),
+            headers,
+            body: body.as_bytes().to_vec(),
+        }
+    }
+
+    #[test]
+    fn admin_endpoints_fail_closed_and_post_requires_json_content_type() {
+        let no_token = test_oracle(None, false);
+        let revoke_body = r#"{"issuer_org_id":"org-x","subject_type":"organization","subject_id":"org-x","revoked":true}"#;
+        let revoke = request(
+            "POST",
+            "/revocation/admin/revoke",
+            Some("application/json"),
+            revoke_body,
+        );
+        assert_eq!(route(&no_token, &revoke).0, 401);
+        assert_eq!(
+            route(
+                &no_token,
+                &request("GET", "/revocation/admin/state", None, "")
+            )
+            .0,
+            401
+        );
+
+        let with_token = test_oracle(Some("secret"), false);
+        assert_eq!(
+            route(
+                &with_token,
+                &request("POST", "/revocation/admin/revoke", None, revoke_body)
+            )
+            .0,
+            415
+        );
+        assert_eq!(
+            route(
+                &with_token,
+                &request(
+                    "POST",
+                    "/revocation/admin/revoke",
+                    Some("text/plain; charset=utf-8"),
+                    revoke_body
+                )
+            )
+            .0,
+            415
+        );
+        let query_body = r#"{"record_type":"RevocationQuery","network_id":"a2a-l0-local","issuer_org_id":"org-x","subject_id":"principal-1","subject_type":"principal","challenge":"c1"}"#;
+        assert_eq!(
+            route(
+                &with_token,
+                &request("POST", "/revocation/query", Some("text/plain"), query_body)
+            )
+            .0,
+            415
+        );
+        let (status, _) = route(
+            &with_token,
+            &request(
+                "POST",
+                "/revocation/query",
+                Some("application/json; charset=utf-8"),
+                query_body,
+            ),
+        );
+        assert_eq!(status, 200);
+        let mut authorized = request(
+            "POST",
+            "/revocation/admin/revoke",
+            Some("application/json"),
+            revoke_body,
+        );
+        authorized
+            .headers
+            .insert("authorization".into(), "Bearer secret".into());
+        let (status, body) = route(&with_token, &authorized);
+        assert_eq!(status, 200);
+        assert_eq!(body["status"], "revoked");
+
+        let blank_subject = r#"{"issuer_org_id":"org-x","subject_type":"organization","subject_id":"   ","revoked":true}"#;
+        let mut blank = request(
+            "POST",
+            "/revocation/admin/revoke",
+            Some("application/json"),
+            blank_subject,
+        );
+        blank
+            .headers
+            .insert("authorization".into(), "Bearer secret".into());
+        assert_eq!(route(&with_token, &blank).0, 400);
+    }
+
+    #[tokio::test]
+    async fn non_loopback_bind_requires_explicit_opt_in() {
+        let denied = test_oracle(Some("secret"), false);
+        assert!(denied.bind("0.0.0.0:0").await.is_err());
+        let allowed = test_oracle(Some("secret"), true);
+        let bound = allowed.bind("0.0.0.0:0").await.unwrap();
+        assert!(!bound.local_addr().ip().is_loopback());
+    }
+
+    #[test]
+    fn admin_revoke_caps_subject_state() {
+        let oracle = test_oracle(Some("secret"), false);
+        {
+            let mut state = oracle.inner.state.lock().unwrap();
+            let subjects = state
+                .subjects
+                .entry("org-x".into())
+                .or_default()
+                .entry("organization".into())
+                .or_default();
+            for index in 0..MAX_SUBJECTS_PER_ISSUER {
+                subjects.insert(format!("subject-{index}"), SubjectStatus::Revoked);
+            }
+        }
+        let mut full = request(
+            "POST",
+            "/revocation/admin/revoke",
+            Some("application/json"),
+            r#"{"issuer_org_id":"org-x","subject_type":"organization","subject_id":"overflow","revoked":true}"#,
+        );
+        full.headers
+            .insert("authorization".into(), "Bearer secret".into());
+        assert_eq!(route(&oracle, &full).0, 409);
+
+        let mut existing = request(
+            "POST",
+            "/revocation/admin/revoke",
+            Some("application/json"),
+            r#"{"issuer_org_id":"org-x","subject_type":"organization","subject_id":"subject-0","revoked":false}"#,
+        );
+        existing
+            .headers
+            .insert("authorization".into(), "Bearer secret".into());
+        let (status, body) = route(&oracle, &existing);
+        assert_eq!(status, 200);
+        assert_eq!(body["status"], "active");
+    }
+
+    #[tokio::test]
+    async fn read_request_rejects_ambiguous_framing() {
+        let mut duplicate = tokio::io::duplex(4096);
+        duplicate
+            .0
+            .write_all(b"POST /revocation/query HTTP/1.1\r\nContent-Length: 2\r\nContent-Length: 2\r\n\r\n{}")
+            .await
+            .unwrap();
+        let error = read_request(&mut duplicate.1).await.unwrap_err();
+        assert_eq!(error.0, 400);
+
+        let mut chunked = tokio::io::duplex(4096);
+        chunked
+            .0
+            .write_all(
+                b"POST /revocation/query HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n",
+            )
+            .await
+            .unwrap();
+        let error = read_request(&mut chunked.1).await.unwrap_err();
+        assert_eq!(error.0, 501);
+    }
+
+    #[test]
+    fn issuer_key_material_rejects_bare_hex_and_oversized_files() {
+        let bare = "11".repeat(32);
+        assert!(OracleIssuer::from_key_material("org-x", "org-x-root", &bare).is_err());
+        assert!(
+            OracleIssuer::from_key_material("org-x", "org-x-root", &format!("0x{bare}")).is_err()
+        );
+        let path = std::env::temp_dir().join(format!(
+            "a2a-oracle-key-{}-{:016x}.txt",
+            std::process::id(),
+            rand08::random::<u64>()
+        ));
+        std::fs::write(&path, vec![b'a'; (MAX_ISSUER_KEY_FILE_BYTES + 1) as usize]).unwrap();
+        assert!(
+            OracleIssuer::from_key_material("org-x", "org-x-root", path.to_str().unwrap()).is_err()
+        );
+        let _ = std::fs::remove_file(&path);
+        std::fs::write(&path, format!("0x{bare}\n")).unwrap();
+        assert!(
+            OracleIssuer::from_key_material("org-x", "org-x-root", path.to_str().unwrap()).is_ok()
+        );
+        let _ = std::fs::remove_file(&path);
     }
 }

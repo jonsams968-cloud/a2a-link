@@ -34,9 +34,10 @@ function resolveA2aNodeBin(): string {
     return fromEnv;
   }
   const candidates = [
+    path.join(repoRoot, "target/debug/a2a-node"),
+    path.join(repoRoot, "target/debug/a2a-node.exe"),
     path.join(repoRoot, "target/aarch64-unknown-linux-musl/debug/a2a-node"),
     path.join(repoRoot, "target/x86_64-unknown-linux-gnu/debug/a2a-node"),
-    path.join(repoRoot, "target/debug/a2a-node"),
   ];
   for (const candidate of candidates) {
     if (existsSync(candidate)) {

@@ -93,6 +93,7 @@ a2a-node --state-dir /tmp/relay relay --listen 127.0.0.1:9000
 A2A_ORACLE_ADMIN_TOKEN='choose-an-admin-token' a2a-node --state-dir /tmp/org-a oracle \
   --listen 127.0.0.1:8080 --issuer org-b=/tmp/org-b \
   --admin-token-env A2A_ORACLE_ADMIN_TOKEN
+# 未配置 --admin-token-env 时管理端点默认关闭；仅在显式需要非回环监听时追加 --allow-non-loopback。
 # 撤销/恢复主体或推进 epoch：
 #   curl -s -X POST -H "Authorization: Bearer $A2A_ORACLE_ADMIN_TOKEN" -H 'Content-Type: application/json' \
 #     -d '{"issuer_org_id":"org-b","subject_type":"organization","subject_id":"org-b","revoked":true}' \
@@ -145,7 +146,7 @@ docker compose up --build demo-relay demo-oracle demo-serve
 aarch64-musl 交叉构建配置已移至 `.cargo/config.musl.toml`，运行 `scripts/bootstrap-aarch64.sh` 后仅在显式交叉构建时复制为 `.cargo/config.toml`。
 
 ```bash
-# 全量七门禁（172/172 测试通过：151 Rust + 21 TypeScript）
+# 全量七门禁（179/179 测试通过：158 Rust + 21 TypeScript）
 python3 spec/v0.2.1/a2a-v0.2-verify.py
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets --locked -- -D warnings

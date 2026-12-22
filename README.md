@@ -130,6 +130,7 @@ a2a-node --state-dir /tmp/relay relay --listen 127.0.0.1:9000
 A2A_ORACLE_ADMIN_TOKEN='choose-an-admin-token' a2a-node --state-dir /tmp/org-a oracle \
   --listen 127.0.0.1:8080 --issuer org-b=/tmp/org-b \
   --admin-token-env A2A_ORACLE_ADMIN_TOKEN
+# Admin endpoints stay disabled unless --admin-token-env is set; add --allow-non-loopback only for explicit non-loopback exposure.
 # Revoke/reactivate a subject or advance an epoch:
 #   curl -s -X POST -H "Authorization: Bearer $A2A_ORACLE_ADMIN_TOKEN" -H 'Content-Type: application/json' \
 #     -d '{"issuer_org_id":"org-b","subject_type":"organization","subject_id":"org-b","revoked":true}' \
@@ -202,7 +203,7 @@ aarch64-musl cross-build configuration lives in `.cargo/config.musl.toml`; after
 `scripts/bootstrap-aarch64.sh`, copy it to `.cargo/config.toml` only for an explicit cross build.
 
 ```bash
-# Full verification suite (172/172 tests: 151 Rust + 21 TypeScript)
+# Full verification suite (179/179 tests: 158 Rust + 21 TypeScript)
 python3 spec/v0.2.1/a2a-v0.2-verify.py
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets --locked -- -D warnings

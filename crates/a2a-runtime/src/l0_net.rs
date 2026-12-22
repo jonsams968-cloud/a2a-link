@@ -122,11 +122,7 @@ fn peer_key_fingerprint(bundle: &PeerBundle) -> L0Result<String> {
 }
 
 fn write_atomic(path: &Path, bytes: &[u8]) -> L0Result<()> {
-    let mut tmp_name = path.as_os_str().to_os_string();
-    tmp_name.push(".tmp");
-    let tmp = PathBuf::from(tmp_name);
-    fs::write(&tmp, bytes)?;
-    crate::l0::replace_file(&tmp, path)?;
+    crate::l0::write_atomic_file(path, bytes)?;
     Ok(())
 }
 

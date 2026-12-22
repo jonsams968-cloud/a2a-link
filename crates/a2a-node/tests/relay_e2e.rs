@@ -1613,7 +1613,6 @@ fn crafted_commit_wire(dir_a: &Path, peer_b: &PeerBundle, now: &str, secret: &st
     encode_envelope(&sealed).unwrap()
 }
 
-#[cfg(unix)]
 #[test]
 fn surface_gateway_reads_sandboxed_files_and_fails_closed_on_escapes_and_bc() {
     let (dir_a, dir_b) = setup_two_orgs("surface");

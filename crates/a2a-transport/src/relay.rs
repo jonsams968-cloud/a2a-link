@@ -233,33 +233,93 @@ fn persist_relay_pins(path: &Path, pins: &HashMap<String, VerifyingKey>) -> Resu
             std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;
         }
     }
-    let mut tmp_name = path.as_os_str().to_os_string();
-    tmp_name.push(".tmp");
-    let tmp = PathBuf::from(tmp_name);
-    std::fs::write(&tmp, bytes).map_err(|error| error.to_string())?;
-    replace_file(&tmp, path).map_err(|error| error.to_string())?;
+    write_atomic_file(path, &bytes).map_err(|error| error.to_string())?;
     Ok(())
+}
+
+fn write_atomic_file(target: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    let parent = target
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let name = target
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("state");
+    let temporary = parent.join(format!(
+        ".{name}.{}.{:016x}.tmp",
+        std::process::id(),
+        rand08::random::<u64>()
+    ));
+    let result = (|| {
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temporary)?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        drop(file);
+        replace_file(&temporary, target)
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&temporary);
+    }
+    result
 }
 
 fn replace_file(source: &Path, target: &Path) -> std::io::Result<()> {
     match std::fs::rename(source, target) {
         Ok(()) => Ok(()),
-        Err(error) => {
-            #[cfg(windows)]
-            {
-                if matches!(
-                    error.kind(),
-                    std::io::ErrorKind::AlreadyExists | std::io::ErrorKind::PermissionDenied
-                ) {
-                    match std::fs::remove_file(target) {
-                        Ok(()) => {}
-                        Err(remove_error)
-                            if remove_error.kind() == std::io::ErrorKind::NotFound => {}
-                        Err(remove_error) => return Err(remove_error),
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+            if !std::fs::metadata(target).is_ok_and(|metadata| metadata.is_file()) {
+                return Err(error);
+            }
+            replace_file_with_backup(source, target)
+        }
+        #[cfg(windows)]
+        Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {
+            let mut last_error = error;
+            for attempt in 1..=20u64 {
+                std::thread::sleep(std::time::Duration::from_millis(5 * attempt));
+                match std::fs::rename(source, target) {
+                    Ok(()) => return Ok(()),
+                    Err(retry_error)
+                        if retry_error.kind() == std::io::ErrorKind::PermissionDenied =>
+                    {
+                        last_error = retry_error;
                     }
-                    return std::fs::rename(source, target);
+                    Err(retry_error) => return Err(retry_error),
                 }
             }
+            Err(last_error)
+        }
+        Err(error) => Err(error),
+    }
+}
+
+fn replace_file_with_backup(source: &Path, target: &Path) -> std::io::Result<()> {
+    let parent = target
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let name = target
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("state");
+    let backup = parent.join(format!(
+        ".{name}.{}.{:016x}.bak",
+        std::process::id(),
+        rand08::random::<u64>()
+    ));
+    std::fs::rename(target, &backup)?;
+    match std::fs::rename(source, target) {
+        Ok(()) => {
+            let _ = std::fs::remove_file(&backup);
+            Ok(())
+        }
+        Err(error) => {
+            let _ = std::fs::rename(&backup, target);
             Err(error)
         }
     }
