@@ -2123,3 +2123,366 @@ fn reference_oracle_cli_gates_surface_reads_and_supports_revoke_epoch_demo() {
         "expected CapRevocationEpochStale, got: {stale_stderr}"
     );
 }
+
+#[test]
+fn multi_org_revocation_oracle_cli_isolates_keys_and_gates_calls() {
+    let (dir_a, dir_b) = setup_two_orgs("multi-oracle-cli");
+    let surface_root = temp_dir("multi-oracle-surface");
+    fs::write(surface_root.join("note.txt"), "multi-oracle ok\n").unwrap();
+
+    let admin_token = "multi-oracle-admin";
+    let oracle_a_state = temp_dir("oracle-a-isolated");
+    let oracle_b_state = temp_dir("oracle-b-isolated");
+    let issuer_a = format!("org-a={}", dir_a.display());
+    let issuer_b = format!("org-b={}", dir_b.display());
+
+    let mut oracle_a = Command::new(bin())
+        .env("A2A_KEY_PASSPHRASE", TEST_PASSPHRASE)
+        .env("A2A_ORACLE_ADMIN_A", admin_token)
+        .arg("--state-dir")
+        .arg(&oracle_a_state)
+        .args([
+            "oracle",
+            "--listen",
+            "127.0.0.1:0",
+            "--issuer",
+            &issuer_a,
+            "--admin-token-env",
+            "A2A_ORACLE_ADMIN_A",
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn oracle-a");
+    let oracle_a_ready = read_ready_line(&mut oracle_a, "oracle-a");
+    let _oracle_a_guard = ChildGuard(oracle_a);
+    assert_eq!(oracle_a_ready["issuers"], json!(["org-a"]));
+    let oracle_a_url = oracle_a_ready["url"].as_str().unwrap().to_string();
+    let admin_a_base = oracle_a_url
+        .strip_suffix("/revocation/query")
+        .unwrap()
+        .to_string();
+
+    let mut oracle_b = Command::new(bin())
+        .env("A2A_KEY_PASSPHRASE", TEST_PASSPHRASE)
+        .env("A2A_ORACLE_ADMIN_B", admin_token)
+        .arg("--state-dir")
+        .arg(&oracle_b_state)
+        .args([
+            "oracle",
+            "--listen",
+            "127.0.0.1:0",
+            "--issuer",
+            &issuer_b,
+            "--admin-token-env",
+            "A2A_ORACLE_ADMIN_B",
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn oracle-b");
+    let oracle_b_ready = read_ready_line(&mut oracle_b, "oracle-b");
+    let _oracle_b_guard = ChildGuard(oracle_b);
+    assert_eq!(oracle_b_ready["issuers"], json!(["org-b"]));
+    let oracle_b_url = oracle_b_ready["url"].as_str().unwrap().to_string();
+    let admin_b_base = oracle_b_url
+        .strip_suffix("/revocation/query")
+        .unwrap()
+        .to_string();
+
+    let relay_state = temp_dir("multi-oracle-relay-state");
+    let mut relay_child = Command::new(bin())
+        .arg("--state-dir")
+        .arg(&relay_state)
+        .args(["relay", "--listen", "127.0.0.1:0"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn relay");
+    let relay_ready = read_ready_line(&mut relay_child, "relay");
+    let _relay_guard = ChildGuard(relay_child);
+    let ws_url = relay_ready["ws_url"].as_str().unwrap().to_string();
+
+    let call = || -> std::process::Output {
+        Command::new(bin())
+            .env("A2A_KEY_PASSPHRASE", TEST_PASSPHRASE)
+            .arg("--state-dir")
+            .arg(&dir_a)
+            .args([
+                "call",
+                "--relay",
+                &ws_url,
+                "--allow-insecure-loopback",
+                "--capability",
+                "cap-org-b-harness-b",
+                "--operation",
+                "resource.read",
+                "--resource",
+                "a2a://org-b.local",
+                "--params",
+                r#"{"op":"read","path":"note.txt"}"#,
+            ])
+            .output()
+            .expect("run call")
+    };
+
+    // 1. Comma-separated `--revocation-oracle org-a=...,org-b=...` allows call,
+    //    and missing org without default fails closed.
+    let comma_spec = format!("org-a={oracle_a_url},org-b={oracle_b_url}");
+    let mut serve_comma = Command::new(bin())
+        .env("A2A_KEY_PASSPHRASE", TEST_PASSPHRASE)
+        .arg("--state-dir")
+        .arg(&dir_b)
+        .args([
+            "serve",
+            "--relay",
+            &ws_url,
+            "--revocation-oracle",
+            &comma_spec,
+            "--surface-root",
+            surface_root.to_str().unwrap(),
+            "--allow-insecure-loopback",
+            "--once",
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn comma serve");
+    assert_eq!(
+        read_ready_line(&mut serve_comma, "serve-comma")["status"],
+        "connected"
+    );
+    let comma_out = call();
+    assert!(
+        comma_out.status.success(),
+        "comma-routed call failed: {}",
+        String::from_utf8_lossy(&comma_out.stderr)
+    );
+    assert!(serve_comma.wait().unwrap().success());
+
+    let mut serve_missing = Command::new(bin())
+        .env("A2A_KEY_PASSPHRASE", TEST_PASSPHRASE)
+        .arg("--state-dir")
+        .arg(&dir_b)
+        .args([
+            "serve",
+            "--relay",
+            &ws_url,
+            "--revocation-oracle",
+            &format!("org-a={oracle_a_url}"),
+            "--surface-root",
+            surface_root.to_str().unwrap(),
+            "--allow-insecure-loopback",
+            "--once",
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn unmapped serve");
+    assert_eq!(
+        read_ready_line(&mut serve_missing, "serve-missing")["status"],
+        "connected"
+    );
+    let missing_out = call();
+    assert!(!missing_out.status.success());
+    assert!(
+        String::from_utf8_lossy(&missing_out.stderr).contains("IdRevocationStateStale"),
+        "expected IdRevocationStateStale, got: {}",
+        String::from_utf8_lossy(&missing_out.stderr)
+    );
+    assert!(serve_missing.wait().unwrap().success());
+
+    // 2. Repeated `--revocation-oracle org-a=... --revocation-oracle org-b=...`
+    //    routes each side independently and enforces revocation & epoch advance.
+    let mut serve_repeated = Command::new(bin())
+        .env("A2A_KEY_PASSPHRASE", TEST_PASSPHRASE)
+        .arg("--state-dir")
+        .arg(&dir_b)
+        .args([
+            "serve",
+            "--relay",
+            &ws_url,
+            "--revocation-oracle",
+            &format!("org-a={oracle_a_url}"),
+            "--revocation-oracle",
+            &format!("org-b={oracle_b_url}"),
+            "--surface-root",
+            surface_root.to_str().unwrap(),
+            "--allow-insecure-loopback",
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn repeated serve");
+    assert_eq!(
+        read_ready_line(&mut serve_repeated, "serve-repeated")["status"],
+        "connected"
+    );
+    let _serve_guard = ChildGuard(serve_repeated);
+
+    let ok_out = call();
+    assert!(
+        ok_out.status.success(),
+        "repeated multi-oracle call failed: {}",
+        String::from_utf8_lossy(&ok_out.stderr)
+    );
+    let ok_json: Value = serde_json::from_slice(&ok_out.stdout).unwrap();
+    assert_eq!(ok_json["result"]["data"]["content"], "multi-oracle ok\n");
+
+    // Revoke caller principal on isolated oracle-a -> fails closed.
+    let (status, _) = http_json(
+        "POST",
+        &format!("{admin_a_base}/revocation/admin/revoke"),
+        Some(
+            r#"{"issuer_org_id":"org-a","subject_type":"principal","subject_id":"alice","revoked":true}"#,
+        ),
+        Some(admin_token),
+    );
+    assert_eq!(status, 200);
+    let revoked_out = call();
+    assert!(!revoked_out.status.success());
+    assert!(String::from_utf8_lossy(&revoked_out.stderr).contains("IdSubjectRevoked"));
+
+    // Restore caller principal on oracle-a -> succeeds again.
+    let (status, _) = http_json(
+        "POST",
+        &format!("{admin_a_base}/revocation/admin/revoke"),
+        Some(
+            r#"{"issuer_org_id":"org-a","subject_type":"principal","subject_id":"alice","revoked":false}"#,
+        ),
+        Some(admin_token),
+    );
+    assert_eq!(status, 200);
+    assert!(call().status.success());
+
+    // Advance epoch on isolated oracle-b -> fails closed with CapRevocationEpochStale.
+    let (status, _) = http_json(
+        "POST",
+        &format!("{admin_b_base}/revocation/admin/epoch"),
+        Some(r#"{"issuer_org_id":"org-b","advance":1}"#),
+        Some(admin_token),
+    );
+    assert_eq!(status, 200);
+    let stale_out = call();
+    assert!(!stale_out.status.success());
+    assert!(String::from_utf8_lossy(&stale_out.stderr).contains("CapRevocationEpochStale"));
+}
+
+#[test]
+fn serve_cli_auto_reconnects_after_relay_restart() {
+    let (dir_a, dir_b) = setup_two_orgs("serve-reconnect");
+    let oracle_state = temp_dir("reconnect-oracle-state");
+    let issuers = format!("org-a={},org-b={}", dir_a.display(), dir_b.display());
+    let mut oracle = Command::new(bin())
+        .env("A2A_KEY_PASSPHRASE", TEST_PASSPHRASE)
+        .arg("--state-dir")
+        .arg(&oracle_state)
+        .args(["oracle", "--listen", "127.0.0.1:0", "--issuer", &issuers])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn oracle");
+    let oracle_ready = read_ready_line(&mut oracle, "oracle");
+    let _oracle_guard = ChildGuard(oracle);
+    let oracle_url = oracle_ready["url"].as_str().unwrap().to_string();
+
+    let relay_state = temp_dir("reconnect-relay-state");
+    let mut relay_1 = Command::new(bin())
+        .arg("--state-dir")
+        .arg(&relay_state)
+        .args(["relay", "--listen", "127.0.0.1:0"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn relay-1");
+    let relay_1_ready = read_ready_line(&mut relay_1, "relay-1");
+    let listen_addr = relay_1_ready["listen"].as_str().unwrap().to_string();
+    let ws_url = relay_1_ready["ws_url"].as_str().unwrap().to_string();
+    let mut relay_1_guard = Some(ChildGuard(relay_1));
+
+    let mut serve = Command::new(bin())
+        .env("A2A_KEY_PASSPHRASE", TEST_PASSPHRASE)
+        .arg("--state-dir")
+        .arg(&dir_b)
+        .args([
+            "serve",
+            "--relay",
+            &ws_url,
+            "--revocation-oracle",
+            &oracle_url,
+            "--allow-insecure-loopback",
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn serve");
+    let first_ready = read_ready_line(&mut serve, "serve");
+    assert_eq!(first_ready["status"], "connected");
+
+    let stdout = serve.stdout.take().expect("serve stdout");
+    let (line_tx, line_rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut reader = BufReader::new(stdout);
+        let mut line = String::new();
+        while reader.read_line(&mut line).unwrap_or(0) > 0 {
+            let _ = line_tx.send(line.trim().to_string());
+            line.clear();
+        }
+    });
+    let _serve_guard = ChildGuard(serve);
+
+    let call = || -> std::process::Output {
+        Command::new(bin())
+            .env("A2A_KEY_PASSPHRASE", TEST_PASSPHRASE)
+            .arg("--state-dir")
+            .arg(&dir_a)
+            .args([
+                "call",
+                "--relay",
+                &ws_url,
+                "--allow-insecure-loopback",
+                "--capability",
+                "cap-org-b-harness-b",
+                "--operation",
+                "resource.read",
+                "--resource",
+                "a2a://org-b.local",
+                "--params",
+                r#"{"step":"reconnect"}"#,
+            ])
+            .output()
+            .expect("run call")
+    };
+
+    assert!(call().status.success(), "initial call should succeed");
+
+    // Kill relay-1 and restart relay-2 on the exact same address.
+    drop(relay_1_guard.take());
+    let mut relay_2 = Command::new(bin())
+        .arg("--state-dir")
+        .arg(&relay_state)
+        .args(["relay", "--listen", &listen_addr])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn relay-2");
+    assert_eq!(
+        read_ready_line(&mut relay_2, "relay-2")["status"],
+        "listening"
+    );
+    let _relay_2_guard = ChildGuard(relay_2);
+
+    let reconnected = line_rx
+        .recv_timeout(Duration::from_secs(10))
+        .expect("serve should emit reconnected line");
+    let reconnected_json: Value = serde_json::from_str(&reconnected).unwrap();
+    assert_eq!(reconnected_json["status"], "connected");
+    assert_eq!(reconnected_json["reconnected"], true);
+
+    let after_out = call();
+    assert!(
+        after_out.status.success(),
+        "call after reconnect failed: {}",
+        String::from_utf8_lossy(&after_out.stderr)
+    );
+}

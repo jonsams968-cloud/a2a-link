@@ -8,10 +8,48 @@ use serde::{Deserialize, Serialize};
 use std::future::Future;
 use std::io;
 use std::sync::Mutex;
+use std::time::Duration;
 use tokio::net::TcpStream;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
 use url::Url;
+
+pub const DEFAULT_RELAY_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(25);
+
+#[allow(deprecated)]
+fn ensure_rustls_provider() {
+    let _ = rustls::crypto::ring::default_provider().install_default();
+}
+
+#[cfg(test)]
+tokio::task_local! {
+    static TEST_TLS_ROOTS: std::sync::Arc<rustls::RootCertStore>;
+}
+
+async fn connect_ws(url: &str) -> io::Result<PooledSocket> {
+    ensure_rustls_provider();
+    #[cfg(test)]
+    if let Ok(roots) = TEST_TLS_ROOTS.try_with(std::sync::Arc::clone) {
+        let config = rustls::ClientConfig::builder()
+            .with_root_certificates((*roots).clone())
+            .with_no_client_auth();
+        let (socket, _) = tokio_tungstenite::connect_async_tls_with_config(
+            url,
+            None,
+            false,
+            Some(tokio_tungstenite::Connector::Rustls(std::sync::Arc::new(
+                config,
+            ))),
+        )
+        .await
+        .map_err(io::Error::other)?;
+        return Ok(socket);
+    }
+    let (socket, _) = tokio_tungstenite::connect_async(url)
+        .await
+        .map_err(io::Error::other)?;
+    Ok(socket)
+}
 
 #[derive(Debug, Clone, Copy, Default)]
 pub struct ClientConfig {
@@ -104,10 +142,7 @@ impl ConnectionPool {
     }
 
     async fn connect_fresh(&self) -> io::Result<PooledSocket> {
-        let (socket, _) = tokio_tungstenite::connect_async(&self.url)
-            .await
-            .map_err(io::Error::other)?;
-        Ok(socket)
+        connect_ws(&self.url).await
     }
 
     /// Returns the socket plus whether it came from the idle pool (recycled).
@@ -211,27 +246,12 @@ pub async fn send_envelope_with_config(
     config: ClientConfig,
 ) -> io::Result<Vec<u8>> {
     validate_gateway_url(url, config)?;
-    let (mut socket, _) = tokio_tungstenite::connect_async(url)
-        .await
-        .map_err(io::Error::other)?;
-    socket
-        .send(Message::Binary(wire.into()))
-        .await
-        .map_err(io::Error::other)?;
-    let response = socket
-        .next()
-        .await
-        .ok_or_else(|| io::Error::new(io::ErrorKind::UnexpectedEof, "gateway closed connection"))?
-        .map_err(io::Error::other)?;
-    socket.close(None).await.map_err(io::Error::other)?;
-    match response {
-        Message::Binary(bytes) => Ok(bytes.to_vec()),
-        Message::Text(text) => Ok(text.as_bytes().to_vec()),
-        _ => Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "gateway returned a non-data receipt",
-        )),
-    }
+    let mut socket = connect_ws(url).await?;
+    let response = request_once(&mut socket, wire).await;
+    let close_res = socket.close(None).await.map_err(io::Error::other);
+    let response = response?;
+    close_res?;
+    Ok(response)
 }
 
 pub async fn flush_outbox(url: &str, outbox: &mut EncryptedOutbox) -> io::Result<usize> {
@@ -316,6 +336,36 @@ pub async fn serve_outbound_relay<R, F, Fut>(
     config: ClientConfig,
     max_requests: Option<usize>,
     on_ready: R,
+    handler: F,
+) -> io::Result<()>
+where
+    R: FnOnce(),
+    F: FnMut(Vec<u8>) -> Fut,
+    Fut: Future<Output = Vec<u8>>,
+{
+    serve_outbound_relay_with_heartbeat(
+        url,
+        registration,
+        config,
+        max_requests,
+        Some(DEFAULT_RELAY_HEARTBEAT_INTERVAL),
+        on_ready,
+        handler,
+    )
+    .await
+}
+
+/// Connect outbound to a blind relay, register `org_id`, send periodic
+/// WebSocket Ping frames at `heartbeat_interval` (detecting missed Pong
+/// timeouts), and serve forwarded encrypted envelope frames until
+/// `max_requests` are processed or the socket closes.
+pub async fn serve_outbound_relay_with_heartbeat<R, F, Fut>(
+    url: &str,
+    registration: RelayRegistration<'_>,
+    config: ClientConfig,
+    max_requests: Option<usize>,
+    heartbeat_interval: Option<Duration>,
+    on_ready: R,
     mut handler: F,
 ) -> io::Result<()>
 where
@@ -331,9 +381,7 @@ where
             "org_id and key_id must not be empty",
         ));
     }
-    let (mut socket, _) = tokio_tungstenite::connect_async(url)
-        .await
-        .map_err(io::Error::other)?;
+    let mut socket = connect_ws(url).await?;
     let register = serde_json::to_string(&RegisterMessage {
         kind: "register".into(),
         org_id: org_id.to_string(),
@@ -431,39 +479,75 @@ where
     on_ready();
 
     let mut handled = 0usize;
-    while let Some(frame) = socket.next().await {
-        let message = frame.map_err(io::Error::other)?;
-        match message {
-            Message::Binary(bytes) => {
-                if bytes.len() < 8 {
+    let heartbeat_period = heartbeat_interval.filter(|period| !period.is_zero());
+    let mut heartbeat = heartbeat_period.map(|period| {
+        let mut interval = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        interval
+    });
+    let mut awaiting_pong = false;
+
+    loop {
+        tokio::select! {
+            incoming = socket.next() => {
+                let Some(frame) = incoming else {
+                    break;
+                };
+                let message = frame.map_err(io::Error::other)?;
+                awaiting_pong = false;
+                match message {
+                    Message::Binary(bytes) => {
+                        if bytes.len() < 8 {
+                            return Err(io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                "relay frame missing request correlation prefix",
+                            ));
+                        }
+                        let request_id = &bytes[..8];
+                        let wire = bytes[8..].to_vec();
+                        let response = handler(wire).await;
+                        let mut reply = Vec::with_capacity(8 + response.len());
+                        reply.extend_from_slice(request_id);
+                        reply.extend_from_slice(&response);
+                        socket
+                            .send(Message::Binary(reply.into()))
+                            .await
+                            .map_err(io::Error::other)?;
+                        handled += 1;
+                        if max_requests.is_some_and(|limit| handled >= limit) {
+                            break;
+                        }
+                    }
+                    Message::Ping(payload) => {
+                        socket
+                            .send(Message::Pong(payload))
+                            .await
+                            .map_err(io::Error::other)?;
+                    }
+                    Message::Close(_) => break,
+                    Message::Pong(_) | Message::Text(_) | Message::Frame(_) => {}
+                }
+            }
+            _ = async {
+                if let Some(interval) = heartbeat.as_mut() {
+                    interval.tick().await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            } => {
+                if awaiting_pong {
+                    let _ = socket.close(None).await;
                     return Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        "relay frame missing request correlation prefix",
+                        io::ErrorKind::TimedOut,
+                        "relay websocket heartbeat pong timeout",
                     ));
                 }
-                let request_id = &bytes[..8];
-                let wire = bytes[8..].to_vec();
-                let response = handler(wire).await;
-                let mut reply = Vec::with_capacity(8 + response.len());
-                reply.extend_from_slice(request_id);
-                reply.extend_from_slice(&response);
                 socket
-                    .send(Message::Binary(reply.into()))
+                    .send(Message::Ping(Default::default()))
                     .await
                     .map_err(io::Error::other)?;
-                handled += 1;
-                if max_requests.is_some_and(|limit| handled >= limit) {
-                    break;
-                }
+                awaiting_pong = true;
             }
-            Message::Ping(payload) => {
-                socket
-                    .send(Message::Pong(payload))
-                    .await
-                    .map_err(io::Error::other)?;
-            }
-            Message::Close(_) => break,
-            Message::Pong(_) | Message::Text(_) | Message::Frame(_) => {}
         }
     }
     let _ = socket.close(None).await;
@@ -490,5 +574,326 @@ fn is_loopback(url: &Url) -> bool {
         Some(url::Host::Ipv4(address)) => address.is_loopback(),
         Some(url::Host::Ipv6(address)) => address.is_loopback(),
         Some(url::Host::Domain(_)) | None => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+    use tokio::net::TcpListener;
+    use tokio_rustls::TlsAcceptor;
+
+    // Test Root CA + signed end-entity ECDSA P-256 cert (SAN=IP:127.0.0.1,
+    // BasicConstraints CA=false, EKU=serverAuth, valid 2025..2124) for local wss:// tests.
+    const TEST_CA_CERT_DER: &[u8] = &[
+        48, 130, 1, 63, 48, 129, 230, 160, 3, 2, 1, 2, 2, 1, 1, 48, 10, 6, 8, 42, 134, 72, 206, 61,
+        4, 3, 2, 48, 22, 49, 20, 48, 18, 6, 3, 85, 4, 3, 12, 11, 65, 50, 65, 32, 84, 101, 115, 116,
+        32, 67, 65, 48, 32, 23, 13, 50, 53, 48, 49, 48, 49, 48, 48, 48, 48, 48, 48, 90, 24, 15, 50,
+        49, 50, 52, 49, 50, 48, 56, 48, 48, 48, 48, 48, 48, 90, 48, 22, 49, 20, 48, 18, 6, 3, 85,
+        4, 3, 12, 11, 65, 50, 65, 32, 84, 101, 115, 116, 32, 67, 65, 48, 89, 48, 19, 6, 7, 42, 134,
+        72, 206, 61, 2, 1, 6, 8, 42, 134, 72, 206, 61, 3, 1, 7, 3, 66, 0, 4, 155, 40, 197, 25, 80,
+        26, 115, 96, 16, 199, 199, 88, 93, 196, 63, 71, 204, 180, 6, 171, 2, 32, 162, 178, 128, 86,
+        133, 8, 7, 213, 150, 29, 218, 170, 56, 93, 96, 225, 4, 57, 177, 37, 137, 16, 91, 14, 234,
+        61, 244, 161, 14, 5, 185, 12, 191, 167, 238, 75, 190, 31, 216, 115, 28, 99, 163, 35, 48,
+        33, 48, 15, 6, 3, 85, 29, 19, 1, 1, 255, 4, 5, 48, 3, 1, 1, 255, 48, 14, 6, 3, 85, 29, 15,
+        1, 1, 255, 4, 4, 3, 2, 2, 132, 48, 10, 6, 8, 42, 134, 72, 206, 61, 4, 3, 2, 3, 72, 0, 48,
+        69, 2, 33, 0, 188, 0, 104, 38, 13, 199, 216, 55, 191, 230, 211, 240, 201, 60, 113, 119,
+        120, 189, 221, 29, 181, 193, 74, 188, 28, 217, 211, 32, 226, 11, 65, 81, 2, 32, 80, 177,
+        121, 47, 210, 28, 204, 251, 4, 206, 184, 18, 141, 74, 132, 129, 148, 63, 231, 218, 173,
+        205, 215, 89, 200, 89, 102, 230, 63, 114, 124, 108,
+    ];
+    const TEST_LEAF_CERT_DER: &[u8] = &[
+        48, 130, 1, 81, 48, 129, 247, 160, 3, 2, 1, 2, 2, 1, 2, 48, 10, 6, 8, 42, 134, 72, 206, 61,
+        4, 3, 2, 48, 22, 49, 20, 48, 18, 6, 3, 85, 4, 3, 12, 11, 65, 50, 65, 32, 84, 101, 115, 116,
+        32, 67, 65, 48, 32, 23, 13, 50, 53, 48, 49, 48, 49, 48, 48, 48, 48, 48, 48, 90, 24, 15, 50,
+        49, 50, 52, 49, 50, 48, 56, 48, 48, 48, 48, 48, 48, 90, 48, 20, 49, 18, 48, 16, 6, 3, 85,
+        4, 3, 12, 9, 49, 50, 55, 46, 48, 46, 48, 46, 49, 48, 89, 48, 19, 6, 7, 42, 134, 72, 206,
+        61, 2, 1, 6, 8, 42, 134, 72, 206, 61, 3, 1, 7, 3, 66, 0, 4, 142, 215, 202, 235, 144, 161,
+        96, 145, 112, 166, 73, 213, 243, 42, 35, 101, 25, 202, 92, 180, 194, 123, 171, 49, 249,
+        105, 173, 132, 96, 36, 52, 212, 9, 228, 142, 105, 176, 165, 215, 133, 238, 212, 85, 173,
+        167, 135, 164, 44, 133, 39, 127, 101, 125, 74, 102, 57, 134, 237, 157, 120, 150, 64, 167,
+        93, 163, 54, 48, 52, 48, 12, 6, 3, 85, 29, 19, 1, 1, 255, 4, 2, 48, 0, 48, 15, 6, 3, 85,
+        29, 17, 4, 8, 48, 6, 135, 4, 127, 0, 0, 1, 48, 19, 6, 3, 85, 29, 37, 4, 12, 48, 10, 6, 8,
+        43, 6, 1, 5, 5, 7, 3, 1, 48, 10, 6, 8, 42, 134, 72, 206, 61, 4, 3, 2, 3, 73, 0, 48, 70, 2,
+        33, 0, 138, 63, 33, 51, 63, 224, 212, 180, 32, 19, 184, 228, 92, 213, 155, 190, 174, 2, 78,
+        47, 210, 75, 84, 92, 140, 6, 244, 3, 156, 224, 132, 247, 2, 33, 0, 201, 166, 163, 35, 72,
+        104, 196, 50, 149, 149, 88, 190, 81, 26, 131, 45, 251, 89, 99, 64, 190, 0, 227, 78, 30,
+        203, 120, 126, 75, 180, 6, 114,
+    ];
+    const TEST_LEAF_KEY_DER: &[u8] = &[
+        48, 129, 135, 2, 1, 0, 48, 19, 6, 7, 42, 134, 72, 206, 61, 2, 1, 6, 8, 42, 134, 72, 206,
+        61, 3, 1, 7, 4, 109, 48, 107, 2, 1, 1, 4, 32, 50, 50, 78, 159, 67, 93, 133, 196, 137, 220,
+        109, 148, 124, 24, 94, 75, 223, 161, 238, 210, 176, 250, 64, 5, 19, 159, 25, 217, 54, 79,
+        16, 250, 161, 68, 3, 66, 0, 4, 142, 215, 202, 235, 144, 161, 96, 145, 112, 166, 73, 213,
+        243, 42, 35, 101, 25, 202, 92, 180, 194, 123, 171, 49, 249, 105, 173, 132, 96, 36, 52, 212,
+        9, 228, 142, 105, 176, 165, 215, 133, 238, 212, 85, 173, 167, 135, 164, 44, 133, 39, 127,
+        101, 125, 74, 102, 57, 134, 237, 157, 120, 150, 64, 167, 93,
+    ];
+
+    fn test_tls_acceptor() -> TlsAcceptor {
+        ensure_rustls_provider();
+        let leaf = CertificateDer::from(TEST_LEAF_CERT_DER.to_vec());
+        let ca = CertificateDer::from(TEST_CA_CERT_DER.to_vec());
+        let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(TEST_LEAF_KEY_DER.to_vec()));
+        let config = rustls::ServerConfig::builder()
+            .with_no_client_auth()
+            .with_single_cert(vec![leaf, ca], key)
+            .expect("valid test TLS config");
+        TlsAcceptor::from(Arc::new(config))
+    }
+
+    fn test_root_store() -> Arc<rustls::RootCertStore> {
+        ensure_rustls_provider();
+        let mut roots = rustls::RootCertStore::empty();
+        roots
+            .add(CertificateDer::from(TEST_CA_CERT_DER.to_vec()))
+            .expect("add test CA cert");
+        Arc::new(roots)
+    }
+
+    #[tokio::test]
+    async fn wss_production_connect_enforces_tls_without_missing_tls_error() {
+        let acceptor = test_tls_acceptor();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let tls_attempted = Arc::new(AtomicBool::new(false));
+        let server_flag = Arc::clone(&tls_attempted);
+        let server = tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.unwrap();
+            server_flag.store(true, Ordering::SeqCst);
+            let _ = acceptor.accept(tcp).await;
+        });
+
+        let err = send_envelope_with_config(
+            &format!("wss://{addr}"),
+            b"ping".to_vec(),
+            ClientConfig::default(),
+        )
+        .await
+        .unwrap_err();
+        server.await.unwrap();
+        assert!(tls_attempted.load(Ordering::SeqCst));
+        assert!(
+            !err.to_string().contains("TLS support not compiled in"),
+            "unexpected missing TLS error: {err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn wss_roundtrip_works_for_send_pool_and_outbound_relay() {
+        let acceptor = test_tls_acceptor();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let wss_url = format!("wss://{addr}");
+        let signing = SigningKey::from_bytes(&[17u8; 32]);
+
+        let server = tokio::spawn(async move {
+            // Connection 1: send_envelope_with_config
+            let (tcp, _) = listener.accept().await.unwrap();
+            let tls = acceptor.accept(tcp).await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(tls).await.unwrap();
+            let frame = match ws.next().await.unwrap().unwrap() {
+                Message::Binary(bytes) => bytes.to_vec(),
+                other => panic!("unexpected frame: {other:?}"),
+            };
+            assert_eq!(frame, b"hello-wss");
+            ws.send(Message::Binary(b"ack-wss".to_vec().into()))
+                .await
+                .unwrap();
+            let _ = ws.close(None).await;
+
+            // Connection 2: ConnectionPool reuses one wss:// connection for 2 requests
+            let (tcp, _) = listener.accept().await.unwrap();
+            let tls = acceptor.accept(tcp).await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(tls).await.unwrap();
+            for expected in [b"pool-1".as_slice(), b"pool-2".as_slice()] {
+                let frame = match ws.next().await.unwrap().unwrap() {
+                    Message::Binary(bytes) => bytes.to_vec(),
+                    other => panic!("unexpected frame: {other:?}"),
+                };
+                assert_eq!(frame, expected);
+                ws.send(Message::Binary(frame.into())).await.unwrap();
+            }
+
+            // Connection 3: serve_outbound_relay over wss://
+            let (tcp, _) = listener.accept().await.unwrap();
+            let tls = acceptor.accept(tcp).await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(tls).await.unwrap();
+            let reg = match ws.next().await.unwrap().unwrap() {
+                Message::Text(text) => serde_json::from_str::<RegisterMessage>(&text).unwrap(),
+                other => panic!("expected register text, got {other:?}"),
+            };
+            assert_eq!(reg.org_id, "org-wss");
+            ws.send(Message::Text(
+                serde_json::to_string(&RelayChallengeMessage {
+                    kind: "challenge".into(),
+                    org_id: "org-wss".into(),
+                    nonce: "nonce-wss".into(),
+                })
+                .unwrap()
+                .into(),
+            ))
+            .await
+            .unwrap();
+            let proof = match ws.next().await.unwrap().unwrap() {
+                Message::Text(text) => serde_json::from_str::<RegisterProofMessage>(&text).unwrap(),
+                other => panic!("expected proof text, got {other:?}"),
+            };
+            assert_eq!(proof.nonce, "nonce-wss");
+            ws.send(Message::Text(
+                serde_json::to_string(&RegisteredMessage {
+                    kind: "registered".into(),
+                    org_id: "org-wss".into(),
+                })
+                .unwrap()
+                .into(),
+            ))
+            .await
+            .unwrap();
+            let mut forwarded = 1u64.to_be_bytes().to_vec();
+            forwarded.extend_from_slice(b"req-over-wss");
+            ws.send(Message::Binary(forwarded.into())).await.unwrap();
+            let reply = match ws.next().await.unwrap().unwrap() {
+                Message::Binary(bytes) => bytes.to_vec(),
+                other => panic!("expected reply binary, got {other:?}"),
+            };
+            assert_eq!(&reply[..8], &1u64.to_be_bytes());
+            assert_eq!(&reply[8..], b"resp-over-wss");
+        });
+
+        TEST_TLS_ROOTS
+            .scope(test_root_store(), async move {
+                let strict = ClientConfig {
+                    allow_insecure_loopback: false,
+                };
+                let reply = send_envelope_with_config(&wss_url, b"hello-wss".to_vec(), strict)
+                    .await
+                    .unwrap();
+                assert_eq!(reply, b"ack-wss");
+
+                let pool = ConnectionPool::new(&wss_url, strict, 2).unwrap();
+                assert_eq!(pool.send(b"pool-1".to_vec()).await.unwrap(), b"pool-1");
+                assert_eq!(pool.send(b"pool-2".to_vec()).await.unwrap(), b"pool-2");
+                assert_eq!(pool.idle_count(), 1);
+                drop(pool);
+
+                let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
+                let mut ready_tx = Some(ready_tx);
+                let serve_task = tokio::spawn({
+                    let wss_url = wss_url.clone();
+                    let roots = test_root_store();
+                    async move {
+                        TEST_TLS_ROOTS
+                            .scope(roots, async move {
+                                serve_outbound_relay_with_heartbeat(
+                                    &wss_url,
+                                    RelayRegistration {
+                                        org_id: "org-wss",
+                                        key_id: "org-wss-root",
+                                        signing_key: &signing,
+                                    },
+                                    strict,
+                                    Some(1),
+                                    Some(Duration::from_secs(5)),
+                                    move || {
+                                        if let Some(tx) = ready_tx.take() {
+                                            let _ = tx.send(());
+                                        }
+                                    },
+                                    |wire| async move {
+                                        assert_eq!(wire, b"req-over-wss");
+                                        b"resp-over-wss".to_vec()
+                                    },
+                                )
+                                .await
+                            })
+                            .await
+                    }
+                });
+                ready_rx.await.unwrap();
+                serve_task.await.unwrap().unwrap();
+            })
+            .await;
+
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn serve_outbound_relay_sends_periodic_pings_and_times_out_missing_pong() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let url = format!("ws://{addr}");
+        let signing = SigningKey::from_bytes(&[19u8; 32]);
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel::<()>();
+
+        let server = tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(tcp).await.unwrap();
+            let _ = ws.next().await.unwrap().unwrap();
+            ws.send(Message::Text(
+                serde_json::to_string(&RelayChallengeMessage {
+                    kind: "challenge".into(),
+                    org_id: "org-hb".into(),
+                    nonce: "nonce-hb".into(),
+                })
+                .unwrap()
+                .into(),
+            ))
+            .await
+            .unwrap();
+            let _ = ws.next().await.unwrap().unwrap();
+            ws.send(Message::Text(
+                serde_json::to_string(&RegisteredMessage {
+                    kind: "registered".into(),
+                    org_id: "org-hb".into(),
+                })
+                .unwrap()
+                .into(),
+            ))
+            .await
+            .unwrap();
+
+            // Receive 2 periodic Pings (tungstenite auto-flushes Pong while
+            // polled), then stop reading `ws` while holding the socket open so
+            // the client hits its heartbeat Pong timeout instead of EOF.
+            let mut pings_seen = 0usize;
+            while let Some(Ok(msg)) = ws.next().await {
+                if matches!(msg, Message::Ping(_)) {
+                    pings_seen += 1;
+                    if pings_seen >= 2 {
+                        break;
+                    }
+                }
+            }
+            let _ = done_rx.await;
+            drop(ws);
+            pings_seen
+        });
+
+        let err = serve_outbound_relay_with_heartbeat(
+            &url,
+            RelayRegistration {
+                org_id: "org-hb",
+                key_id: "org-hb-root",
+                signing_key: &signing,
+            },
+            ClientConfig {
+                allow_insecure_loopback: true,
+            },
+            None,
+            Some(Duration::from_millis(35)),
+            || {},
+            |wire| async move { wire },
+        )
+        .await
+        .unwrap_err();
+        let _ = done_tx.send(());
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+        assert!(err.to_string().contains("heartbeat pong timeout"));
+        let pings = server.await.unwrap();
+        assert!(pings >= 2, "expected at least 2 pings, got {pings}");
     }
 }

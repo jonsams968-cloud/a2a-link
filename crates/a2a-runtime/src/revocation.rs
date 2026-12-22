@@ -197,6 +197,213 @@ impl HttpRevocationOracle {
     }
 }
 
+/// Routes online revocation queries to per-organization [`HttpRevocationOracle`]
+/// instances, with an optional default fallback oracle for unmapped issuers.
+///
+/// Each configured URL is independently validated by [`HttpRevocationOracle`]
+/// (enforcing `https://`, or loopback IP literals only when
+/// `allow_insecure_loopback` is true). Unmapped organizations fail closed when
+/// no default oracle is configured.
+#[derive(Debug, Clone)]
+pub struct RevocationOracleRouter {
+    default: Option<HttpRevocationOracle>,
+    routes: BTreeMap<String, HttpRevocationOracle>,
+}
+
+impl RevocationOracleRouter {
+    pub fn single(oracle: HttpRevocationOracle) -> Self {
+        Self {
+            default: Some(oracle),
+            routes: BTreeMap::new(),
+        }
+    }
+
+    pub fn from_parts(
+        default: Option<HttpRevocationOracle>,
+        routes: BTreeMap<String, HttpRevocationOracle>,
+    ) -> L0Result<Self> {
+        for org_id in routes.keys() {
+            crate::l0::validate_identifier("org", org_id)?;
+        }
+        if default.is_none() && routes.is_empty() {
+            return Err(L0Error::State(
+                "online revocation oracle is required (pass --revocation-oracle <https-url> or <org>=<https-url>)".into(),
+            ));
+        }
+        Ok(Self { default, routes })
+    }
+
+    /// Parse one or more `--revocation-oracle` specifications (either `<url>`
+    /// for the default oracle, `<org>=<url>`, or comma-separated combinations)
+    /// and construct independently validated [`HttpRevocationOracle`] clients.
+    pub fn from_specs<'a, I>(
+        specs: I,
+        network_id: impl Into<String>,
+        config: OracleClientConfig,
+    ) -> L0Result<Self>
+    where
+        I: IntoIterator<Item = &'a str>,
+    {
+        let network_id = network_id.into();
+        let mut default: Option<HttpRevocationOracle> = None;
+        let mut routes: BTreeMap<String, HttpRevocationOracle> = BTreeMap::new();
+        let mut saw_any = false;
+        for raw in specs {
+            saw_any = true;
+            let trimmed_raw = raw.trim();
+            if trimmed_raw.is_empty() {
+                return Err(L0Error::State(
+                    "revocation oracle specification must not be empty".into(),
+                ));
+            }
+            for item in trimmed_raw.split(',') {
+                let item = item.trim();
+                if item.is_empty() {
+                    return Err(L0Error::State(
+                        "revocation oracle list must not contain empty entries".into(),
+                    ));
+                }
+                if let Some((org, url)) = split_org_oracle_mapping(item) {
+                    let org = org.trim();
+                    let url = url.trim();
+                    crate::l0::validate_identifier("org", org)?;
+                    if url.is_empty() {
+                        return Err(L0Error::State(format!(
+                            "revocation oracle URL for org `{org}` must not be empty"
+                        )));
+                    }
+                    if routes.contains_key(org) {
+                        return Err(L0Error::State(format!(
+                            "duplicate revocation oracle route for org `{org}`"
+                        )));
+                    }
+                    let oracle =
+                        HttpRevocationOracle::with_config(url, network_id.clone(), config)?;
+                    routes.insert(org.to_string(), oracle);
+                } else {
+                    if default.is_some() {
+                        return Err(L0Error::State(
+                            "duplicate default revocation oracle URL; pass at most one unmapped URL or map each org with <org>=<url>".into(),
+                        ));
+                    }
+                    let oracle =
+                        HttpRevocationOracle::with_config(item, network_id.clone(), config)?;
+                    default = Some(oracle);
+                }
+            }
+        }
+        if !saw_any {
+            return Err(L0Error::State(
+                "online revocation oracle is required (pass --revocation-oracle <https-url> or <org>=<https-url>)".into(),
+            ));
+        }
+        Self::from_parts(default, routes)
+    }
+
+    /// Resolve the oracle client responsible for `issuer_org_id`, failing
+    /// closed when neither an org-specific mapping nor a default URL matches.
+    pub fn resolve(&self, issuer_org_id: &str) -> L0Result<&HttpRevocationOracle> {
+        self.routes
+            .get(issuer_org_id)
+            .or(self.default.as_ref())
+            .ok_or_else(|| {
+                L0Error::State(format!(
+                    "no revocation oracle configured for org `{issuer_org_id}` and no default oracle URL set"
+                ))
+            })
+    }
+
+    pub fn default_endpoint(&self) -> Option<&str> {
+        self.default.as_ref().map(HttpRevocationOracle::endpoint)
+    }
+
+    pub fn routed_endpoints(&self) -> BTreeMap<&str, &str> {
+        self.routes
+            .iter()
+            .map(|(org, oracle)| (org.as_str(), oracle.endpoint()))
+            .collect()
+    }
+
+    pub fn push_epoch(&self, issuer_org_id: &str, epoch: u64) -> Result<(), ErrorCode> {
+        let oracle = self
+            .resolve(issuer_org_id)
+            .map_err(|_| ErrorCode::IdRevocationStateStale)?;
+        oracle.push_epoch(issuer_org_id, epoch)
+    }
+
+    pub fn invalidate_issuer(&self, issuer_org_id: &str) {
+        if let Ok(oracle) = self.resolve(issuer_org_id) {
+            oracle.invalidate_issuer(issuer_org_id);
+        }
+    }
+
+    pub fn invalidate_subject(
+        &self,
+        issuer_org_id: &str,
+        subject_id: &str,
+        subject_type: RevocationSubjectType,
+    ) {
+        if let Ok(oracle) = self.resolve(issuer_org_id) {
+            oracle.invalidate_subject(issuer_org_id, subject_id, subject_type);
+        }
+    }
+
+    pub fn invalidate_all(&self) {
+        if let Some(oracle) = &self.default {
+            oracle.invalidate_all();
+        }
+        for oracle in self.routes.values() {
+            oracle.invalidate_all();
+        }
+    }
+}
+
+fn split_org_oracle_mapping(item: &str) -> Option<(&str, &str)> {
+    let eq = item.find('=')?;
+    let scheme = item.find("://");
+    if scheme.is_some_and(|pos| eq > pos) {
+        None
+    } else {
+        Some((&item[..eq], &item[eq + 1..]))
+    }
+}
+
+#[async_trait]
+impl OnlineRevocationOracle for RevocationOracleRouter {
+    async fn query_revocation_proof(
+        &self,
+        issuer_org_id: &str,
+        subject_id: &str,
+        subject_type: RevocationSubjectType,
+        challenge: &str,
+    ) -> Result<RevocationProof, ErrorCode> {
+        let oracle = self
+            .resolve(issuer_org_id)
+            .map_err(|_| ErrorCode::IdRevocationStateStale)?;
+        oracle
+            .query_revocation_proof(issuer_org_id, subject_id, subject_type, challenge)
+            .await
+    }
+
+    fn record_verified_proof(&self, proof: &RevocationProof) {
+        if let Ok(oracle) = self.resolve(&proof.issuer_org_id) {
+            oracle.record_verified_proof(proof);
+        }
+    }
+
+    fn record_verification_failure(
+        &self,
+        issuer_org_id: &str,
+        subject_id: &str,
+        subject_type: RevocationSubjectType,
+        challenge: &str,
+    ) {
+        if let Ok(oracle) = self.resolve(issuer_org_id) {
+            oracle.record_verification_failure(issuer_org_id, subject_id, subject_type, challenge);
+        }
+    }
+}
+
 fn subject_type_key(subject_type: RevocationSubjectType) -> String {
     format!("{subject_type:?}")
 }
@@ -731,4 +938,114 @@ fn decode_chunked_body(raw: &[u8]) -> Result<Vec<u8>, String> {
         return Err("oracle HTTP response body is empty".into());
     }
     Ok(decoded)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn revocation_oracle_router_parses_routes_and_fails_closed() {
+        let strict = OracleClientConfig::default();
+        let loopback = OracleClientConfig {
+            allow_insecure_loopback: true,
+            ..OracleClientConfig::default()
+        };
+
+        // 1. Single default URL (including query string containing `=`).
+        let single = RevocationOracleRouter::from_specs(
+            ["https://oracle.example.com/revocation/query?v=1"],
+            "a2a-net",
+            strict,
+        )
+        .unwrap();
+        assert_eq!(
+            single.default_endpoint(),
+            Some("https://oracle.example.com/revocation/query?v=1")
+        );
+        assert_eq!(
+            single.resolve("org-any").unwrap().endpoint(),
+            "https://oracle.example.com/revocation/query?v=1"
+        );
+
+        // 2. Repeated + comma-separated per-org mappings plus optional default.
+        let routed = RevocationOracleRouter::from_specs(
+            [
+                "org-a=http://127.0.0.1:8081/revocation/query,org-b=https://oracle-b.example.com/revocation/query",
+                "https://default.example.com/revocation/query",
+            ],
+            "a2a-net",
+            loopback,
+        )
+        .unwrap();
+        assert_eq!(
+            routed.resolve("org-a").unwrap().endpoint(),
+            "http://127.0.0.1:8081/revocation/query"
+        );
+        assert_eq!(
+            routed.resolve("org-b").unwrap().endpoint(),
+            "https://oracle-b.example.com/revocation/query"
+        );
+        assert_eq!(
+            routed.resolve("org-other").unwrap().endpoint(),
+            "https://default.example.com/revocation/query"
+        );
+
+        // 3. No matching org and no default -> fail closed with explicit error.
+        let no_default = RevocationOracleRouter::from_specs(
+            [
+                "org-a=https://a.example.com/query",
+                "org-b=https://b.example.com/query",
+            ],
+            "a2a-net",
+            strict,
+        )
+        .unwrap();
+        let err = no_default.resolve("org-missing").unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("no revocation oracle configured for org `org-missing`"),
+            "unexpected error: {err}"
+        );
+        assert_eq!(
+            no_default
+                .query_revocation_proof(
+                    "org-missing",
+                    "org-missing",
+                    RevocationSubjectType::Organization,
+                    "c1",
+                )
+                .await
+                .unwrap_err(),
+            ErrorCode::IdRevocationStateStale
+        );
+
+        // 4. Reject invalid/duplicate org_ids, empty URLs, duplicate defaults, and insecure URLs.
+        for bad in [
+            vec![""],
+            vec!["org-a=https://a.example.com/q,"],
+            vec!["=https://a.example.com/q"],
+            vec!["org a=https://a.example.com/q"],
+            vec!["..=https://a.example.com/q"],
+            vec!["org-a="],
+            vec![
+                "org-a=https://a.example.com/q",
+                "org-a=https://b.example.com/q",
+            ],
+            vec!["https://a.example.com/q", "https://b.example.com/q"],
+            vec!["org-a=http://example.com/q"],
+        ] {
+            assert!(
+                RevocationOracleRouter::from_specs(bad.iter().copied(), "a2a-net", loopback)
+                    .is_err(),
+                "expected rejection for {bad:?}"
+            );
+        }
+        assert!(RevocationOracleRouter::from_specs(
+            ["org-a=http://127.0.0.1:8081/query"],
+            "a2a-net",
+            strict,
+        )
+        .is_err());
+    }
 }

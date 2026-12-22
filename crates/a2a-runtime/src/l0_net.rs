@@ -8,8 +8,8 @@ use crate::l0::{
     parse_action, principal_path, receipts_path, restrict_dir, sign_excluding, unique_suffix,
     validate_identifier, LoadedState,
 };
-use crate::recovery::{authorize_concurrent, PrecommitRevocationGuard};
-use crate::revocation::{HttpRevocationOracle, OracleClientConfig};
+use crate::recovery::{authorize_concurrent, OnlineRevocationOracle, PrecommitRevocationGuard};
+use crate::revocation::{OracleClientConfig, RevocationOracleRouter};
 use crate::{
     envelope_hash, L0CallSummary, L0CardFormat, L0Error, L0Result, LightweightExecution,
     LightweightGateway, OwnershipContext, SignedResourcePolicy, VerifiedRequest,
@@ -913,7 +913,7 @@ pub struct NodeServer {
     org_id: String,
     state: LoadedState,
     gateway: Mutex<LightweightGateway>,
-    revocation: HttpRevocationOracle,
+    revocation: RevocationOracleRouter,
     revocation_guard: Mutex<PrecommitRevocationGuard>,
     delivery_cache: Mutex<DeliveryCache>,
     peers: RwLock<BTreeMap<String, CachedPeer>>,
@@ -992,10 +992,28 @@ impl NodeServer {
         config: OracleClientConfig,
         surface_config: Option<crate::surface::SurfaceConfig>,
     ) -> L0Result<Self> {
+        Self::load_with_revocation_routes_and_surface(
+            dir,
+            &[endpoint.to_string()],
+            config,
+            surface_config,
+        )
+    }
+
+    /// Load a provider with per-organization (and/or default) revocation
+    /// oracle endpoints and an optional sandboxed read-only surface.
+    pub fn load_with_revocation_routes_and_surface(
+        dir: &Path,
+        endpoints: &[String],
+        config: OracleClientConfig,
+        surface_config: Option<crate::surface::SurfaceConfig>,
+    ) -> L0Result<Self> {
         let state = load_state(dir)?;
-        let revocation =
-            HttpRevocationOracle::with_config(endpoint, state.config.network_id.clone(), config)
-                .map_err(|error| L0Error::State(error.to_string()))?;
+        let revocation = RevocationOracleRouter::from_specs(
+            endpoints.iter().map(String::as_str),
+            state.config.network_id.clone(),
+            config,
+        )?;
         let mut gateway = LightweightGateway::new(state.config.org_id.clone());
         if let Some((hash, sequence)) = audit_resume(dir)? {
             gateway.resume_audit_chain(Some(hash), sequence);
@@ -1069,7 +1087,7 @@ impl NodeServer {
         self.surface_descriptor.as_ref()
     }
 
-    pub fn revocation_oracle(&self) -> &HttpRevocationOracle {
+    pub fn revocation_oracle(&self) -> &RevocationOracleRouter {
         &self.revocation
     }
 
@@ -1275,7 +1293,7 @@ impl NodeServer {
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn execute_remote_request(
+async fn execute_remote_request<O>(
     dir: &Path,
     gateway: &Mutex<LightweightGateway>,
     state: &LoadedState,
@@ -1288,13 +1306,16 @@ async fn execute_remote_request(
     verified_envelope: &Envelope,
     plaintext: &[u8],
     now: &str,
-    oracle: &HttpRevocationOracle,
+    oracle: &O,
     revocation_guard: &Mutex<PrecommitRevocationGuard>,
     challenge: &RevocationChallenge,
     surface: Option<&crate::surface::SurfaceRuntime>,
     attestation_keys: &BTreeMap<String, BTreeMap<String, VerifyingKey>>,
     remote_data_scope: Option<&str>,
-) -> Result<String, ErrorCode> {
+) -> Result<String, ErrorCode>
+where
+    O: OnlineRevocationOracle,
+{
     let payload: RemoteRequestPayload = match serde_json::from_slice(plaintext) {
         Ok(payload) => payload,
         Err(_) => {

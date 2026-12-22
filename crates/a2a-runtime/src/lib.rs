@@ -37,7 +37,7 @@ pub use l0_net::{
 };
 pub use oracle::{BoundReferenceOracle, OracleIssuer, ReferenceOracle, ReferenceOracleConfig};
 pub use revocation::{
-    HttpRevocationOracle, OracleClientConfig, DEFAULT_ORACLE_CACHE_TTL,
+    HttpRevocationOracle, OracleClientConfig, RevocationOracleRouter, DEFAULT_ORACLE_CACHE_TTL,
     DEFAULT_ORACLE_CIRCUIT_BREAKER_COOLDOWN, DEFAULT_ORACLE_CIRCUIT_BREAKER_THRESHOLD,
     DEFAULT_ORACLE_TIMEOUT,
 };

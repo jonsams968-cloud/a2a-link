@@ -109,6 +109,10 @@ a2a-node --state-dir /tmp/org-b serve \
   --surface-max-output-bytes 65536 \
   --surface-timeout-ms 1000 \
   --allow-insecure-loopback
+# 跨设备零私钥共享直连时，可通过重复传参或逗号分隔按组织路由多个 Oracle（可选配一个默认 `<url>`）：
+#   --revocation-oracle org-a=https://oracle-a.example.com/revocation/query \
+#   --revocation-oracle org-b=http://127.0.0.1:8082/revocation/query
+# `serve` 默认每 25 秒发送 WebSocket Ping 心跳保活，并在非 `--once` 模式下遇瞬时断连按 1s..30s 有界指数退避自动重连。
 # 若需对高敏 scope 强制第三方证明会签，可追加：--data-scope attested:surface.read
 
 # 6) 终端 4：查看面描述符投影，经盲转 Relay 列目录/读文件并核验双方审计链
