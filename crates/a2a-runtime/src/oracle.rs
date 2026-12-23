@@ -140,6 +140,10 @@ impl OracleIssuer {
     pub fn key_id(&self) -> &str {
         &self.key_id
     }
+
+    pub fn network_id(&self) -> Option<&str> {
+        self.network_id.as_deref()
+    }
 }
 
 pub struct ReferenceOracleConfig {

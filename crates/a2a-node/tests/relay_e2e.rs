@@ -2486,3 +2486,431 @@ fn serve_cli_auto_reconnects_after_relay_restart() {
         String::from_utf8_lossy(&after_out.stderr)
     );
 }
+
+#[cfg(unix)]
+fn write_mock_script(path: &Path, body: &str) {
+    use std::os::unix::fs::PermissionsExt;
+    fs::write(path, body).unwrap();
+    fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn agents_discover_select_and_custom_cli_workflow() {
+    let dir = temp_dir("agents-cli");
+    let state_dir = dir.join("state");
+    let bin_dir = dir.join("bin");
+    let workdir = dir.join("docs");
+    fs::create_dir_all(&state_dir).unwrap();
+    fs::create_dir_all(&bin_dir).unwrap();
+    fs::create_dir_all(&workdir).unwrap();
+
+    write_mock_script(
+        &bin_dir.join("codex"),
+        "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo \"codex-cli 0.9.0\"; exit 0; fi\n",
+    );
+    write_mock_script(
+        &bin_dir.join("qoder"),
+        "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo \"qoder 2.1.0\"; exit 0; fi\n",
+    );
+
+    let discover_out = Command::new(bin())
+        .env("A2A_KEY_PASSPHRASE", TEST_PASSPHRASE)
+        .env("A2A_AGENT_SEARCH_PATH", &bin_dir)
+        .arg("--state-dir")
+        .arg(&state_dir)
+        .args(["agents", "discover", "--json"])
+        .output()
+        .expect("run agents discover");
+    assert!(
+        discover_out.status.success(),
+        "agents discover failed: {}",
+        String::from_utf8_lossy(&discover_out.stderr)
+    );
+    let discover_text = String::from_utf8_lossy(&discover_out.stdout);
+    assert!(!discover_text.contains(TEST_PASSPHRASE));
+    let discover_json: Value = serde_json::from_str(&discover_text).unwrap();
+    let agents = discover_json["agents"].as_array().unwrap();
+    let codex = agents.iter().find(|a| a["id"] == "codex").unwrap();
+    assert_eq!(codex["installed"], true);
+    assert_eq!(codex["readiness"], "ready");
+    assert_eq!(codex["version"], "codex-cli 0.9.0");
+
+    // Register a custom agent (`qoder`), select both `codex` and `qoder`, and verify persistence.
+    let add_out = Command::new(bin())
+        .env("A2A_AGENT_SEARCH_PATH", &bin_dir)
+        .arg("--state-dir")
+        .arg(&state_dir)
+        .args([
+            "agents",
+            "custom",
+            "add",
+            "--id",
+            "qoder",
+            "--command",
+            "qoder",
+            "--arg",
+            "ask",
+            "--prompt-mode",
+            "arg",
+            "--description",
+            "Qoder CLI",
+        ])
+        .output()
+        .expect("run agents custom add");
+    assert!(
+        add_out.status.success(),
+        "agents custom add failed: {}",
+        String::from_utf8_lossy(&add_out.stderr)
+    );
+
+    let select_out = Command::new(bin())
+        .env("A2A_AGENT_SEARCH_PATH", &bin_dir)
+        .arg("--state-dir")
+        .arg(&state_dir)
+        .args([
+            "agents",
+            "select",
+            "codex",
+            "qoder",
+            "--default",
+            "qoder",
+            "--workdir",
+            workdir.to_str().unwrap(),
+        ])
+        .output()
+        .expect("run agents select");
+    assert!(
+        select_out.status.success(),
+        "agents select failed: {}",
+        String::from_utf8_lossy(&select_out.stderr)
+    );
+    let select_json: Value = serde_json::from_slice(&select_out.stdout).unwrap();
+    assert_eq!(select_json["selected_agents"], json!(["codex", "qoder"]));
+    assert_eq!(select_json["default_agent"], "qoder");
+
+    let discover_after = Command::new(bin())
+        .env("A2A_AGENT_SEARCH_PATH", &bin_dir)
+        .arg("--state-dir")
+        .arg(&state_dir)
+        .args(["agents", "discover", "--json"])
+        .output()
+        .expect("run agents discover after select");
+    assert!(discover_after.status.success());
+    let after_json: Value = serde_json::from_slice(&discover_after.stdout).unwrap();
+    let qoder = after_json["agents"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|a| a["id"] == "qoder")
+        .unwrap();
+    assert_eq!(qoder["installed"], true);
+    assert_eq!(qoder["selected"], true);
+    assert_eq!(qoder["default"], true);
+
+    // Removing custom agent updates selected_agents cleanly.
+    let rm_out = Command::new(bin())
+        .arg("--state-dir")
+        .arg(&state_dir)
+        .args(["agents", "custom", "remove", "--id", "qoder"])
+        .output()
+        .expect("run agents custom remove");
+    assert!(rm_out.status.success());
+    let rm_json: Value = serde_json::from_slice(&rm_out.stdout).unwrap();
+    assert_eq!(rm_json["selected_agents"], json!(["codex"]));
+}
+
+#[cfg(unix)]
+#[test]
+fn agent_surface_e2e_executes_selected_agent_and_blocks_injection_and_unlisted() {
+    let (dir_a, dir_b) = setup_two_orgs("agent-surface");
+    let oracle = TestOracle::new(&[("org-a", &dir_a), ("org-b", &dir_b)]);
+
+    let bin_dir = temp_dir("agent-bin");
+    let workdir = temp_dir("agent-workdir");
+    let surface_root = temp_dir("agent-coexist-surface");
+    let marker = workdir.join("injection-marker");
+    fs::write(workdir.join("episode1.txt"), "Scene 1: Rooftop rain").unwrap();
+    fs::write(surface_root.join("readme.txt"), "surface coexistence ok\n").unwrap();
+
+    // Mock `codex`: reads workdir, verifies env scrubbing & literal args.
+    write_mock_script(
+        &bin_dir.join("codex"),
+        "#!/bin/sh\n\
+        if [ \"$1\" = \"--version\" ]; then echo \"codex 1.0.0\"; exit 0; fi\n\
+        printf 'agent=codex|cwd=%s|file=%s|a2a_pass=%s|a2a_adm=%s|custom_pass=%s|byos=%s|args=%s\\n' \\\n\
+          \"$(pwd)\" \"$(cat episode1.txt)\" \"${A2A_KEY_PASSPHRASE:-SCRUBBED}\" \\\n\
+          \"${A2A_ORACLE_ADMIN_TOKEN:-SCRUBBED}\" \"${CUSTOM_NODE_PASS_VAR:-SCRUBBED}\" \\\n\
+          \"${OPENAI_API_KEY:-MISSING}\" \"$*\"\n",
+    );
+    // Mock `gemini`: intentionally not selected, must be rejected.
+    write_mock_script(
+        &bin_dir.join("gemini"),
+        "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo \"gemini 1.0\"; exit 0; fi\necho SHOULD_NOT_RUN\n",
+    );
+    // Mock `opencode`: sleeps past --agent-timeout-ms to test timeout enforcement.
+    write_mock_script(
+        &bin_dir.join("opencode"),
+        "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo \"opencode 1.0\"; exit 0; fi\nsleep 5\n",
+    );
+    // Mock `agy`: outputs more than --agent-max-output-bytes.
+    write_mock_script(
+        &bin_dir.join("agy"),
+        "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo \"agy 1.0\"; exit 0; fi\nhead -c 4096 /dev/zero | tr '\\0' 'Z'\n",
+    );
+
+    // Manually select `codex`, `opencode`, and `agy` (leaving `gemini` unselected).
+    let select_out = Command::new(bin())
+        .env("A2A_AGENT_SEARCH_PATH", &bin_dir)
+        .arg("--state-dir")
+        .arg(&dir_b)
+        .args([
+            "agents",
+            "select",
+            "codex",
+            "opencode",
+            "agy",
+            "--default",
+            "codex",
+            "--workdir",
+            workdir.to_str().unwrap(),
+        ])
+        .output()
+        .expect("select agents");
+    assert!(
+        select_out.status.success(),
+        "select failed: {}",
+        String::from_utf8_lossy(&select_out.stderr)
+    );
+
+    let relay_state = temp_dir("agent-relay-state");
+    let mut relay_child = Command::new(bin())
+        .arg("--state-dir")
+        .arg(&relay_state)
+        .args(["relay", "--listen", "127.0.0.1:0"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn relay");
+    let relay_ready = read_ready_line(&mut relay_child, "relay");
+    let _relay_guard = ChildGuard(relay_child);
+    let ws_url = relay_ready["ws_url"].as_str().unwrap().to_string();
+
+    // Pass `--passphrase-env CUSTOM_NODE_PASS_VAR` alongside `A2A_KEY_PASSPHRASE`
+    // and `A2A_ORACLE_ADMIN_TOKEN` to verify both `A2A_*` and custom passphrase
+    // environment variables are scrubbed before spawning the local agent.
+    let mut serve_child = Command::new(bin())
+        .env("A2A_KEY_PASSPHRASE", TEST_PASSPHRASE)
+        .env("CUSTOM_NODE_PASS_VAR", TEST_PASSPHRASE)
+        .env("A2A_ORACLE_ADMIN_TOKEN", "oracle-secret-admin")
+        .env("OPENAI_API_KEY", "byos-subscription-token")
+        .env("A2A_AGENT_SEARCH_PATH", &bin_dir)
+        .arg("--state-dir")
+        .arg(&dir_b)
+        .args([
+            "serve",
+            "--passphrase-env",
+            "CUSTOM_NODE_PASS_VAR",
+            "--relay",
+            &ws_url,
+            "--revocation-oracle",
+            oracle.url(),
+            "--surface-root",
+            surface_root.to_str().unwrap(),
+            "--agent",
+            "selected",
+            "--agent-timeout-ms",
+            "250",
+            "--agent-max-output-bytes",
+            "1024",
+            "--allow-insecure-loopback",
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn agent serve");
+    let serve_ready = read_ready_line(&mut serve_child, "serve");
+    let _serve_guard = ChildGuard(serve_child);
+    assert_eq!(serve_ready["status"], "connected");
+
+    let call = |params: &str| -> std::process::Output {
+        Command::new(bin())
+            .env("A2A_KEY_PASSPHRASE", TEST_PASSPHRASE)
+            .arg("--state-dir")
+            .arg(&dir_a)
+            .args([
+                "call",
+                "--relay",
+                &ws_url,
+                "--allow-insecure-loopback",
+                "--capability",
+                "cap-org-b-harness-b",
+                "--operation",
+                "resource.read",
+                "--resource",
+                "a2a://org-b.local",
+                "--params",
+                params,
+            ])
+            .output()
+            .expect("run call")
+    };
+
+    // 1. Coexisting `--surface-root` still works alongside `--agent`.
+    let surface_out = call(r#"{"op":"read","path":"readme.txt"}"#);
+    assert!(surface_out.status.success());
+    let surface_json: Value = serde_json::from_slice(&surface_out.stdout).unwrap();
+    assert_eq!(
+        surface_json["result"]["data"]["content"],
+        "surface coexistence ok\n"
+    );
+
+    // 2. Normal `op: "ask"` executes selected agent inside `--agent-workdir` and returns signed receipt.
+    let ask_params = json!({
+        "op": "ask",
+        "agent": "codex",
+        "prompt": format!("summarize episode1 $(touch {}) ; id", marker.display()),
+    })
+    .to_string();
+    let ask_out = call(&ask_params);
+    assert!(
+        ask_out.status.success(),
+        "agent ask failed: {}",
+        String::from_utf8_lossy(&ask_out.stderr)
+    );
+    let ask_text = String::from_utf8_lossy(&ask_out.stdout);
+    assert!(!ask_text.contains(TEST_PASSPHRASE));
+    assert!(!ask_text.contains("oracle-secret-admin"));
+    let ask_json: Value = serde_json::from_str(&ask_text).unwrap();
+    assert_eq!(ask_json["receipt"]["task_state"], "succeeded");
+    assert_eq!(ask_json["result"]["data"]["operation"], "ask");
+    assert_eq!(ask_json["result"]["data"]["agent"], "codex");
+    assert_eq!(
+        ask_json["result"]["data"]["sandbox"]["a2a_env_scrubbed"],
+        true
+    );
+    let answer = ask_json["result"]["data"]["answer"].as_str().unwrap();
+    assert!(answer.contains("file=Scene 1: Rooftop rain"));
+    assert!(answer.contains("a2a_pass=SCRUBBED"));
+    assert!(answer.contains("a2a_adm=SCRUBBED"));
+    assert!(answer.contains("custom_pass=SCRUBBED"));
+    assert!(answer.contains("byos=byos-subscription-token"));
+    assert!(
+        !marker.exists(),
+        "shell metacharacters in prompt must not execute"
+    );
+
+    // 3. Reject unselected agent, parameter injection, timeout, and output overflow.
+    for bad_params in [
+        r#"{"op":"ask","agent":"gemini","prompt":"hi"}"#.to_string(),
+        r#"{"op":"ask","agent":"codex","prompt":"hi","workdir":"/etc"}"#.to_string(),
+        r#"{"op":"ask","agent":"codex","prompt":"hi","executable":"/bin/sh"}"#.to_string(),
+        r#"{"op":"ask","agent":"codex","prompt":"hi","args":["-c","id"]}"#.to_string(),
+        r#"{"op":"ask","agent":"codex","prompt":"   "}"#.to_string(),
+    ] {
+        let out = call(&bad_params);
+        assert!(
+            !out.status.success(),
+            "expected PolicyDenied for {bad_params}"
+        );
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains("PolicyDenied"),
+            "unexpected error for {bad_params}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    let timeout_out = call(r#"{"op":"ask","agent":"opencode","prompt":"hang"}"#);
+    assert!(!timeout_out.status.success());
+    assert!(String::from_utf8_lossy(&timeout_out.stderr).contains("EnvDeadlineExceeded"));
+
+    let overflow_out = call(r#"{"op":"ask","agent":"agy","prompt":"flood"}"#);
+    assert!(!overflow_out.status.success());
+    assert!(String::from_utf8_lossy(&overflow_out.stderr).contains("EnvPayloadTooLarge"));
+
+    // 4. Bidirectional audit verification on provider (`dir_b`) and caller (`dir_a`).
+    let audit_a = run_ok(&dir_a, &["audit", "--verify"]);
+    let audit_b = run_ok(&dir_b, &["audit", "--verify"]);
+    assert_eq!(audit_a["verified"], true);
+    assert_eq!(audit_b["verified"], true);
+    assert!(audit_b["events"].as_u64().unwrap() >= 2);
+}
+
+#[test]
+fn serve_with_local_oracle_starts_and_authorizes_single_command() {
+    let (dir_a, dir_b) = setup_two_orgs("with-local-oracle");
+    let surface_root = temp_dir("local-oracle-surface");
+    fs::write(surface_root.join("hello.txt"), "single-window ok\n").unwrap();
+
+    // Separate oracle only for caller org `org-a`; provider `org-b` uses `--with-local-oracle`.
+    let oracle_a = TestOracle::new(&[("org-a", &dir_a)]);
+
+    let relay_state = temp_dir("local-oracle-relay-state");
+    let mut relay_child = Command::new(bin())
+        .arg("--state-dir")
+        .arg(&relay_state)
+        .args(["relay", "--listen", "127.0.0.1:0"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn relay");
+    let relay_ready = read_ready_line(&mut relay_child, "relay");
+    let _relay_guard = ChildGuard(relay_child);
+    let ws_url = relay_ready["ws_url"].as_str().unwrap().to_string();
+
+    let mut serve = Command::new(bin())
+        .env("A2A_KEY_PASSPHRASE", TEST_PASSPHRASE)
+        .arg("--state-dir")
+        .arg(&dir_b)
+        .args([
+            "serve",
+            "--relay",
+            &ws_url,
+            "--with-local-oracle",
+            "--revocation-oracle",
+            &format!("org-a={}", oracle_a.url()),
+            "--surface-root",
+            surface_root.to_str().unwrap(),
+            "--allow-insecure-loopback",
+            "--once",
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn serve --with-local-oracle");
+    let serve_ready = read_ready_line(&mut serve, "serve-with-local-oracle");
+    assert_eq!(serve_ready["status"], "connected");
+    let local_oracle_url = serve_ready["local_oracle_url"]
+        .as_str()
+        .expect("local_oracle_url should be advertised");
+    assert!(local_oracle_url.starts_with("http://127.0.0.1:"));
+
+    let out = Command::new(bin())
+        .env("A2A_KEY_PASSPHRASE", TEST_PASSPHRASE)
+        .arg("--state-dir")
+        .arg(&dir_a)
+        .args([
+            "call",
+            "--relay",
+            &ws_url,
+            "--allow-insecure-loopback",
+            "--capability",
+            "cap-org-b-harness-b",
+            "--operation",
+            "resource.read",
+            "--resource",
+            "a2a://org-b.local",
+            "--params",
+            r#"{"op":"read","path":"hello.txt"}"#,
+        ])
+        .output()
+        .expect("run call");
+    assert!(
+        out.status.success(),
+        "call via --with-local-oracle failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let out_json: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(out_json["result"]["data"]["content"], "single-window ok\n");
+    assert!(serve.wait().unwrap().success());
+}

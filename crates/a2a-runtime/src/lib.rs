@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 
+pub mod agents;
 mod dangerous;
 mod keystore;
 mod l0;
@@ -9,6 +10,17 @@ mod oracle;
 mod recovery;
 mod revocation;
 pub mod surface;
+
+pub use agents::{
+    agent_surface_config_path, collect_search_dirs, load_agent_surface_config, resolve_executable,
+    resolve_executable_for_platform, save_agent_surface_config, validate_agent_surface_config,
+    validate_custom_agent_spec, validate_prompt, AgentAdapterKind, AgentInvokeRequest,
+    AgentInvokeResponse, AgentProbeResult, AgentReadiness, AgentSurfaceConfig, AgentSurfaceError,
+    AgentSurfaceRuntime, CustomAgentSpec, CustomPromptMode, LocalAgentAdapter, LocalAgentRegistry,
+    ProbeContext, AGENT_SURFACE_CONFIG_FILE, AGENT_SURFACE_VERSION, BUILTIN_AGENT_IDS,
+    DEFAULT_AGENT_MAX_OUTPUT_BYTES, DEFAULT_AGENT_TIMEOUT_MS, MAX_AGENT_OUTPUT_BYTES,
+    MAX_AGENT_PROMPT_BYTES, MAX_AGENT_TIMEOUT_MS,
+};
 
 pub use recovery::{
     commit_failure_outcome, counter_sign_receipt, reconcile_receipt, recover_commit_unknown,
@@ -28,7 +40,7 @@ pub use keystore::{
 pub use l0::{
     audit, call, default_state_dir, find, init, load_stored_keys, migrate_legacy_keys,
     rotate_keystore_passphrase, L0AuditSummary, L0CallSummary, L0CardFormat, L0Config, L0Error,
-    L0InitSummary, L0KeyMigrationSummary, L0KeyRotationSummary, L0Result,
+    L0InitSummary, L0KeyMigrationSummary, L0KeyRotationSummary, L0Result, DEFAULT_NETWORK_ID,
 };
 pub use l0_net::{
     complete_remote_call, export_peer, find_with_peers, import_peer, load_peers,

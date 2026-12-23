@@ -1242,3 +1242,181 @@ async fn http_oracle_supports_ipv6_loopback_and_chunked_response() {
     stop.store(true, Ordering::SeqCst);
     let _ = thread.join();
 }
+
+#[tokio::test]
+async fn http_oracle_retries_once_on_transient_timeout_and_reset_within_budget() {
+    #[derive(Clone, Copy)]
+    enum Behavior {
+        FirstCallStallsThenSucceeds,
+        FirstCallResetsThenSucceeds,
+        AlwaysStalls,
+        Http500,
+    }
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let addr = listener.local_addr().unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_flag = Arc::clone(&stop);
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let attempts_ref = Arc::clone(&attempts);
+    let behavior = Arc::new(Mutex::new(Behavior::FirstCallStallsThenSucceeds));
+    let behavior_ref = Arc::clone(&behavior);
+
+    let thread = std::thread::spawn(move || {
+        while !stop_flag.load(Ordering::SeqCst) {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    let current = *behavior_ref.lock().unwrap();
+                    let n_attempt = attempts_ref.fetch_add(1, Ordering::SeqCst) + 1;
+                    std::thread::spawn(move || {
+                        let mut buf = [0u8; 8192];
+                        let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
+                        let n = stream.read(&mut buf).unwrap_or(0);
+                        let raw = &buf[..n];
+                        let Some(split) = raw.windows(4).position(|w| w == b"\r\n\r\n") else {
+                            return;
+                        };
+                        let query: HttpQuery = serde_json::from_slice(&raw[split + 4..]).unwrap();
+
+                        match current {
+                            Behavior::FirstCallStallsThenSucceeds if n_attempt == 1 => {
+                                std::thread::sleep(Duration::from_millis(260));
+                                return;
+                            }
+                            Behavior::FirstCallResetsThenSucceeds if n_attempt == 1 => {
+                                drop(stream);
+                                return;
+                            }
+                            Behavior::AlwaysStalls => {
+                                std::thread::sleep(Duration::from_millis(350));
+                                return;
+                            }
+                            Behavior::Http500 => {
+                                let _ = write_http(
+                                    &mut stream,
+                                    "500 Internal Server Error",
+                                    br#"{"error":"boom"}"#,
+                                );
+                                return;
+                            }
+                            _ => {}
+                        }
+
+                        let signing_key = key(2);
+                        let key_id = format!("{}-root", query.issuer_org_id);
+                        let mut proof = RevocationProof {
+                            record_type: "RevocationProof".into(),
+                            proof_id: format!("retry-ok-{n_attempt}"),
+                            network_id: query.network_id,
+                            issuer_org_id: query.issuer_org_id,
+                            subject_type: query.subject_type,
+                            subject_id: query.subject_id,
+                            status: SubjectStatus::Active,
+                            revocation_epoch: 1,
+                            as_of: ISSUED.into(),
+                            expires_at: EXPIRES.into(),
+                            nonce: query.challenge,
+                            signature: Signature {
+                                key_id: key_id.clone(),
+                                algorithm: "Ed25519".into(),
+                                value: String::new(),
+                            },
+                        };
+                        proof.signature = sign_excluding(&proof, &signing_key, &key_id);
+                        let body = serde_json::to_vec(&proof).unwrap();
+                        let _ = write_http(&mut stream, "200 OK", &body);
+                    });
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+
+    let oracle = HttpRevocationOracle::with_config(
+        &format!("http://{addr}/revocation/query"),
+        NETWORK,
+        OracleClientConfig {
+            allow_insecure_loopback: true,
+            timeout: Duration::from_millis(300),
+            cache_ttl: Duration::from_secs(0),
+            circuit_breaker_threshold: 5,
+            circuit_breaker_cooldown: Duration::from_millis(100),
+        },
+    )
+    .unwrap();
+
+    // 1. Cold timeout on attempt 1 recovers via 1 bounded fast retry within total 300ms.
+    let proof = oracle
+        .query_revocation_proof(
+            "org-b",
+            "org-b",
+            RevocationSubjectType::Organization,
+            "cold-timeout-1",
+        )
+        .await
+        .expect("transient timeout should recover on 1 bounded retry");
+    assert_eq!(proof.proof_id, "retry-ok-2");
+    assert_eq!(attempts.load(Ordering::SeqCst), 2);
+
+    // 2. Transient connection reset/EOF on attempt 1 also recovers on retry.
+    attempts.store(0, Ordering::SeqCst);
+    *behavior.lock().unwrap() = Behavior::FirstCallResetsThenSucceeds;
+    let proof = oracle
+        .query_revocation_proof(
+            "org-b",
+            "org-b",
+            RevocationSubjectType::Organization,
+            "reset-1",
+        )
+        .await
+        .expect("transient reset should recover on 1 bounded retry");
+    assert_eq!(proof.proof_id, "retry-ok-2");
+    assert_eq!(attempts.load(Ordering::SeqCst), 2);
+
+    // 3. Persistent stall fails closed after at most 2 attempts within the total timeout budget.
+    attempts.store(0, Ordering::SeqCst);
+    *behavior.lock().unwrap() = Behavior::AlwaysStalls;
+    let started = Instant::now();
+    assert_eq!(
+        oracle
+            .query_revocation_proof(
+                "org-b",
+                "org-b",
+                RevocationSubjectType::Organization,
+                "persistent-stall",
+            )
+            .await
+            .unwrap_err(),
+        ErrorCode::IdRevocationStateStale
+    );
+    assert_eq!(attempts.load(Ordering::SeqCst), 2);
+    assert!(
+        started.elapsed() <= Duration::from_millis(450),
+        "bounded retry exceeded total timeout budget: {:?}",
+        started.elapsed()
+    );
+
+    // 4. Non-200 HTTP errors never retry (fail closed on attempt 1).
+    attempts.store(0, Ordering::SeqCst);
+    *behavior.lock().unwrap() = Behavior::Http500;
+    assert_eq!(
+        oracle
+            .query_revocation_proof(
+                "org-b",
+                "org-b",
+                RevocationSubjectType::Organization,
+                "http-500",
+            )
+            .await
+            .unwrap_err(),
+        ErrorCode::IdRevocationStateStale
+    );
+    assert_eq!(attempts.load(Ordering::SeqCst), 1);
+
+    stop.store(true, Ordering::SeqCst);
+    let _ = thread.join();
+}
