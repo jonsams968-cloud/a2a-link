@@ -17,6 +17,8 @@ pub const DEFAULT_ORACLE_CACHE_TTL: Duration = Duration::from_secs(5);
 pub const DEFAULT_ORACLE_CIRCUIT_BREAKER_THRESHOLD: u32 = 3;
 pub const DEFAULT_ORACLE_CIRCUIT_BREAKER_COOLDOWN: Duration = Duration::from_secs(5);
 const MAX_RESPONSE_BYTES: usize = 64 * 1024;
+const MIN_SPLIT_TIMEOUT_FOR_RETRY: Duration = Duration::from_millis(80);
+const MIN_RETRY_REMAINING_BUDGET: Duration = Duration::from_millis(25);
 
 #[derive(Debug, Clone, Copy)]
 pub struct OracleClientConfig {
@@ -324,6 +326,20 @@ impl RevocationOracleRouter {
             .collect()
     }
 
+    /// Insert an org-specific oracle route without weakening existing routes.
+    /// Rejects duplicate org routes so CLI-configured mappings are never
+    /// silently overwritten.
+    pub fn insert_route(&mut self, org_id: &str, oracle: HttpRevocationOracle) -> L0Result<()> {
+        crate::l0::validate_identifier("org", org_id)?;
+        if self.routes.contains_key(org_id) {
+            return Err(L0Error::State(format!(
+                "duplicate revocation oracle route for org `{org_id}`"
+            )));
+        }
+        self.routes.insert(org_id.to_string(), oracle);
+        Ok(())
+    }
+
     pub fn push_epoch(&self, issuer_org_id: &str, epoch: u64) -> Result<(), ErrorCode> {
         let oracle = self
             .resolve(issuer_org_id)
@@ -550,7 +566,7 @@ impl Inner {
             challenge,
         };
         let body = serde_json::to_vec(&query).map_err(|_| ErrorCode::IdRevocationStateStale)?;
-        let response = post_json(&self.endpoint, &body, self.config.timeout);
+        let response = post_json_with_bounded_retry(&self.endpoint, &body, self.config.timeout);
         let proof = match response.and_then(|bytes| {
             parse_proof(&bytes).map_err(|_| "invalid oracle proof JSON".to_string())
         }) {
@@ -668,8 +684,74 @@ fn parse_proof(bytes: &[u8]) -> Result<RevocationProof, ()> {
     serde_json::from_value(proof_value).map_err(|_| ())
 }
 
-fn post_json(endpoint: &Url, body: &[u8], timeout: Duration) -> Result<Vec<u8>, String> {
-    let deadline = Instant::now() + timeout;
+struct PostJsonError {
+    message: String,
+    retryable: bool,
+}
+
+impl PostJsonError {
+    fn fatal(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            retryable: false,
+        }
+    }
+
+    fn transient(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            retryable: true,
+        }
+    }
+}
+
+fn is_transient_io_error(error: &std::io::Error) -> bool {
+    matches!(
+        error.kind(),
+        std::io::ErrorKind::TimedOut
+            | std::io::ErrorKind::WouldBlock
+            | std::io::ErrorKind::ConnectionReset
+            | std::io::ErrorKind::ConnectionAborted
+            | std::io::ErrorKind::UnexpectedEof
+            | std::io::ErrorKind::BrokenPipe
+            | std::io::ErrorKind::Interrupted
+    )
+}
+
+/// Issue an HTTP(S) POST to the revocation oracle with at most 1 bounded fast
+/// retry on transient connection/read timeout, strictly within `timeout`.
+/// Non-200 responses, TLS validation failures, and malformed payloads fail
+/// closed immediately without retrying.
+fn post_json_with_bounded_retry(
+    endpoint: &Url,
+    body: &[u8],
+    timeout: Duration,
+) -> Result<Vec<u8>, String> {
+    let total_deadline = Instant::now() + timeout;
+    if timeout < MIN_SPLIT_TIMEOUT_FOR_RETRY {
+        return post_json_until(endpoint, body, total_deadline).map_err(|err| err.message);
+    }
+    let attempt1_deadline = Instant::now() + timeout.mul_f64(0.6);
+    match post_json_until(endpoint, body, attempt1_deadline) {
+        Ok(bytes) => Ok(bytes),
+        Err(first_err) if first_err.retryable => {
+            let Some(remaining) = remaining_until(total_deadline) else {
+                return Err(first_err.message);
+            };
+            if remaining < MIN_RETRY_REMAINING_BUDGET {
+                return Err(first_err.message);
+            }
+            post_json_until(endpoint, body, total_deadline).map_err(|err| err.message)
+        }
+        Err(first_err) => Err(first_err.message),
+    }
+}
+
+fn post_json_until(
+    endpoint: &Url,
+    body: &[u8],
+    deadline: Instant,
+) -> Result<Vec<u8>, PostJsonError> {
     let https = endpoint.scheme() == "https";
     let default_port = if https { 443 } else { 80 };
     let port = endpoint.port().unwrap_or(default_port);
@@ -677,7 +759,9 @@ fn post_json(endpoint: &Url, body: &[u8], timeout: Duration) -> Result<Vec<u8>, 
         Some(Host::Domain(domain)) => {
             let addrs: Vec<SocketAddr> = (domain, port)
                 .to_socket_addrs()
-                .map_err(|error| format!("oracle DNS resolution failed: {error}"))?
+                .map_err(|error| {
+                    PostJsonError::fatal(format!("oracle DNS resolution failed: {error}"))
+                })?
                 .collect();
             let header = if endpoint.port().is_some() && port != default_port {
                 format!("{domain}:{port}")
@@ -685,7 +769,7 @@ fn post_json(endpoint: &Url, body: &[u8], timeout: Duration) -> Result<Vec<u8>, 
                 domain.to_string()
             };
             let sni = ServerName::try_from(domain.to_string())
-                .map_err(|_| "invalid oracle TLS server name".to_string())?;
+                .map_err(|_| PostJsonError::fatal("invalid oracle TLS server name"))?;
             (addrs, header, sni)
         }
         Some(Host::Ipv4(ip)) => {
@@ -712,20 +796,23 @@ fn post_json(endpoint: &Url, body: &[u8], timeout: Duration) -> Result<Vec<u8>, 
                 ServerName::IpAddress(IpAddr::V6(ip).into()),
             )
         }
-        None => return Err("oracle URL missing host".into()),
+        None => return Err(PostJsonError::fatal("oracle URL missing host")),
     };
     if addresses.is_empty() {
-        return Err("oracle resolved to no addresses".into());
+        return Err(PostJsonError::fatal("oracle resolved to no addresses"));
     }
-    let mut last_error = String::from("oracle connection failed");
+    let mut last_error = PostJsonError::transient("oracle connection failed");
     for address in addresses {
         let Some(remaining) = remaining_until(deadline) else {
-            return Err("oracle request timed out".into());
+            return Err(PostJsonError::transient("oracle request timed out"));
         };
         let stream = match TcpStream::connect_timeout(&address, remaining) {
             Ok(stream) => stream,
             Err(error) => {
-                last_error = format!("oracle connect failed: {error}");
+                last_error = PostJsonError {
+                    message: format!("oracle connect failed: {error}"),
+                    retryable: is_transient_io_error(&error),
+                };
                 continue;
             }
         };
@@ -754,8 +841,17 @@ fn post_json(endpoint: &Url, body: &[u8], timeout: Duration) -> Result<Vec<u8>, 
             write_read_plain(&mut stream, request.as_bytes(), body, deadline)
         };
         match result {
-            Ok(response) => return parse_http_response(&response),
-            Err(error) => last_error = error,
+            Ok(response) if response.is_empty() => {
+                last_error =
+                    PostJsonError::transient("oracle closed connection before sending response");
+            }
+            Ok(response) => return parse_http_response(&response).map_err(PostJsonError::fatal),
+            Err(error) => {
+                if !error.retryable {
+                    return Err(error);
+                }
+                last_error = error;
+            }
         }
     }
     Err(last_error)
@@ -790,15 +886,20 @@ fn write_read_plain(
     headers: &[u8],
     body: &[u8],
     deadline: Instant,
-) -> Result<Vec<u8>, String> {
-    let remaining =
-        remaining_until(deadline).ok_or_else(|| "oracle request timed out".to_string())?;
+) -> Result<Vec<u8>, PostJsonError> {
+    let remaining = remaining_until(deadline)
+        .ok_or_else(|| PostJsonError::transient("oracle request timed out"))?;
     stream.set_io_timeout(remaining);
+    let mut payload = Vec::with_capacity(headers.len() + body.len());
+    payload.extend_from_slice(headers);
+    payload.extend_from_slice(body);
     stream
-        .write_all(headers)
-        .and_then(|_| stream.write_all(body))
+        .write_all(&payload)
         .and_then(|_| stream.flush())
-        .map_err(|error| format!("oracle request write failed: {error}"))?;
+        .map_err(|error| PostJsonError {
+            message: format!("oracle request write failed: {error}"),
+            retryable: is_transient_io_error(&error),
+        })?;
     read_limited(stream, deadline)
 }
 
@@ -809,9 +910,9 @@ fn write_read_tls(
     headers: &[u8],
     body: &[u8],
     deadline: Instant,
-) -> Result<Vec<u8>, String> {
-    let remaining =
-        remaining_until(deadline).ok_or_else(|| "oracle request timed out".to_string())?;
+) -> Result<Vec<u8>, PostJsonError> {
+    let remaining = remaining_until(deadline)
+        .ok_or_else(|| PostJsonError::transient("oracle request timed out"))?;
     let _ = rustls::crypto::ring::default_provider().install_default();
     let mut roots = RootCertStore::empty();
     roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
@@ -819,32 +920,44 @@ fn write_read_tls(
         .with_root_certificates(roots)
         .with_no_client_auth();
     let connection = ClientConnection::new(Arc::new(config), server_name)
-        .map_err(|error| format!("oracle TLS setup failed: {error}"))?;
+        .map_err(|error| PostJsonError::fatal(format!("oracle TLS setup failed: {error}")))?;
     let mut tls = StreamOwned::new(connection, stream);
     tls.set_io_timeout(remaining);
-    tls.write_all(headers)
-        .and_then(|_| tls.write_all(body))
+    let mut payload = Vec::with_capacity(headers.len() + body.len());
+    payload.extend_from_slice(headers);
+    payload.extend_from_slice(body);
+    tls.write_all(&payload)
         .and_then(|_| tls.flush())
-        .map_err(|error| format!("oracle TLS write failed: {error}"))?;
+        .map_err(|error| PostJsonError {
+            message: format!("oracle TLS write failed: {error}"),
+            // TLS alert / cert / handshake errors must fail closed immediately;
+            // only genuine socket timeouts / resets are transient.
+            retryable: is_transient_io_error(&error) && error.get_ref().is_none(),
+        })?;
     read_limited(&mut tls, deadline)
 }
 
-fn read_limited<R: DeadlineRead>(reader: &mut R, deadline: Instant) -> Result<Vec<u8>, String> {
+fn read_limited<R: DeadlineRead>(
+    reader: &mut R,
+    deadline: Instant,
+) -> Result<Vec<u8>, PostJsonError> {
     let mut output = Vec::new();
     let mut buffer = [0u8; 4096];
     loop {
         let Some(remaining) = remaining_until(deadline) else {
-            return Err("oracle response read timed out".into());
+            return Err(PostJsonError::transient("oracle response read timed out"));
         };
         reader.set_io_timeout(remaining);
-        let read = reader
-            .read(&mut buffer)
-            .map_err(|error| format!("oracle response read failed: {error}"))?;
+        let read = reader.read(&mut buffer).map_err(|error| PostJsonError {
+            message: format!("oracle response read failed: {error}"),
+            retryable: is_transient_io_error(&error)
+                && !matches!(error.kind(), std::io::ErrorKind::InvalidData),
+        })?;
         if read == 0 {
             break;
         }
         if output.len() + read > MAX_RESPONSE_BYTES {
-            return Err("oracle response exceeds maximum size".into());
+            return Err(PostJsonError::fatal("oracle response exceeds maximum size"));
         }
         output.extend_from_slice(&buffer[..read]);
     }

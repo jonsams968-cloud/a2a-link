@@ -1228,6 +1228,14 @@ fn write_audit_tail(dir: &Path, tail: &AuditTail) -> L0Result<()> {
 /// Write `bytes` to a uniquely named sibling temp file, fsync it, then replace
 /// `target` atomically. The temp file is removed on any failure.
 pub(crate) fn write_atomic_file(target: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    write_atomic_file_inner(target, bytes, false)
+}
+
+pub(crate) fn write_atomic_file_restricted(target: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    write_atomic_file_inner(target, bytes, true)
+}
+
+fn write_atomic_file_inner(target: &Path, bytes: &[u8], restricted: bool) -> std::io::Result<()> {
     use std::io::Write;
     let parent = target
         .parent()
@@ -1243,10 +1251,14 @@ pub(crate) fn write_atomic_file(target: &Path, bytes: &[u8]) -> std::io::Result<
         rand08::random::<u64>()
     ));
     let result = (|| {
-        let mut file = fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&temporary)?;
+        let mut options = fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        if restricted {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut file = options.open(&temporary)?;
         file.write_all(bytes)?;
         file.sync_all()?;
         drop(file);
@@ -1255,6 +1267,7 @@ pub(crate) fn write_atomic_file(target: &Path, bytes: &[u8]) -> std::io::Result<
     if result.is_err() {
         let _ = fs::remove_file(&temporary);
     }
+    let _ = restricted;
     result
 }
 

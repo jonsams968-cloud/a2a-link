@@ -7,19 +7,24 @@ use a2a_protocol::{
 };
 use a2a_runtime::{
     audit, call, complete_remote_call, default_state_dir, export_peer, find_with_peers,
-    import_peer, init, migrate_legacy_keys, prepare_remote_call, rotate_keystore_passphrase,
-    L0CardFormat, L0Error, NodeServer, OracleClientConfig, OracleIssuer, PeerBundle,
-    ReferenceOracle, ReferenceOracleConfig, SurfaceConfig, PASSPHRASE_ENV_SELECTOR,
+    import_peer, init, load_agent_surface_config, migrate_legacy_keys, prepare_remote_call,
+    rotate_keystore_passphrase, save_agent_surface_config, validate_controlled_workdir,
+    AgentProbeResult, AgentSurfaceConfig, AgentSurfaceRuntime, CustomAgentSpec, CustomPromptMode,
+    HttpRevocationOracle, L0CardFormat, L0Error, LocalAgentRegistry, NodeServer,
+    OracleClientConfig, OracleIssuer, PeerBundle, ProbeContext, ReferenceOracle,
+    ReferenceOracleConfig, RevocationOracleRouter, SurfaceConfig, AGENT_SURFACE_VERSION,
+    BUILTIN_AGENT_IDS, DEFAULT_AGENT_MAX_OUTPUT_BYTES, DEFAULT_AGENT_TIMEOUT_MS,
+    PASSPHRASE_ENV_SELECTOR,
 };
 use a2a_transport::{
     bind_blind_relay_with_pins, send_envelope_with_config, serve_outbound_relay,
     validate_gateway_url, ClientConfig, RelayRegistration,
 };
 use serde_json::json;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
-use std::io::Write;
-use std::path::PathBuf;
+use std::io::{IsTerminal, Write};
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -51,9 +56,13 @@ USAGE:
   a2a-node [--state-dir <path>] keys rotate --new-passphrase-env <VAR>
   a2a-node [--state-dir <path>] peer export [--out <path>]
   a2a-node [--state-dir <path>] peer import --file <path>
+  a2a-node [--state-dir <path>] agents discover [--json]
+  a2a-node [--state-dir <path>] agents select [<id> ...] [--default <id>] [--workdir <dir>] [--clear]
+  a2a-node [--state-dir <path>] agents custom add --id <id> --command <exe> [--arg <arg> ...] [--prompt-mode arg|flag|stdin] [--prompt-flag <flag>] [--version-arg <arg> ...] [--description <text>]
+  a2a-node [--state-dir <path>] agents custom remove --id <id>
   a2a-node relay [--listen <addr>] [--org-keys org=hex,...] [--pin-file <path>]
   a2a-node [--state-dir <path>] oracle [--listen <addr>] [--issuer org=state-dir,...] [--issuer-key org=file-or-env:VAR,...] [--network-id <id>] [--proof-ttl-seconds <n>] [--admin-token-env <VAR>] [--allow-non-loopback]
-  a2a-node [--state-dir <path>] serve --relay <url> --revocation-oracle <url-or-org=url,...> [--revocation-oracle <org=url> ...] [--surface-root <dir>] [--surface-max-output-bytes <n>] [--surface-timeout-ms <ms>] [--data-scope <scope>] [--allow-insecure-loopback] [--once]
+  a2a-node [--state-dir <path>] serve --relay <url> [--revocation-oracle <url-or-org=url,...> ...] [--with-local-oracle] [--surface-root <dir>] [--surface-max-output-bytes <n>] [--surface-timeout-ms <ms>] [--agent <id[,id...]|selected>] [--agent-workdir <dir>] [--agent-timeout-ms <ms>] [--agent-max-output-bytes <n>] [--data-scope <scope>] [--allow-insecure-loopback] [--once]
   a2a-node surface-worker --surface-root <dir> --max-output-bytes <n>
 
 All state-loading commands read the private-key passphrase from $A2A_KEY_PASSPHRASE by default.
@@ -134,8 +143,8 @@ fn run() -> Result<(), (u8, String)> {
                 print!("{HELP}");
                 return Ok(());
             }
-            "init" | "find" | "call" | "audit" | "keys" | "peer" | "relay" | "oracle" | "serve"
-            | "surface-worker" => break,
+            "init" | "find" | "call" | "audit" | "keys" | "peer" | "agents" | "relay"
+            | "oracle" | "serve" | "surface-worker" => break,
             other => {
                 return Err((
                     2,
@@ -152,7 +161,7 @@ fn run() -> Result<(), (u8, String)> {
     let options = parsed.single;
     let multi_options = parsed.multi;
     let positionals = parsed.positionals;
-    if !matches!(subcommand, "peer" | "keys") && !positionals.is_empty() {
+    if !matches!(subcommand, "peer" | "keys" | "agents") && !positionals.is_empty() {
         return Err((2, format!("unexpected argument `{}`", positionals[0])));
     }
     if options.contains_key("passphrase") {
@@ -381,6 +390,9 @@ fn run() -> Result<(), (u8, String)> {
                 }
             }
         }
+        "agents" => {
+            handle_agents_subcommand(&state_dir, &positionals, &options, &multi_options)?;
+        }
         "relay" => {
             let listen = options
                 .get("listen")
@@ -570,23 +582,27 @@ fn run() -> Result<(), (u8, String)> {
             };
             validate_gateway_url(&relay_url, config).map_err(|error| (2, error.to_string()))?;
             let once = options.contains_key("once");
+            let with_local_oracle = options.contains_key("with-local-oracle");
             let oracle_endpoints: Vec<String> = match multi_options.get("revocation-oracle") {
                 Some(values) if !values.is_empty() => values.clone(),
                 _ => match std::env::var("A2A_REVOCATION_ORACLE_URL") {
                     Ok(value) if !value.trim().is_empty() => vec![value],
+                    _ if with_local_oracle => Vec::new(),
                     _ => {
                         return Err((
                             2,
-                            "serve requires --revocation-oracle <https-url> (or <org>=<https-url>) or A2A_REVOCATION_ORACLE_URL (fail closed)"
+                            "serve requires --revocation-oracle <https-url> (or <org>=<https-url>), A2A_REVOCATION_ORACLE_URL, or --with-local-oracle (fail closed)"
                                 .to_string(),
                         ))
                     }
                 },
             };
+            let oracle_timeout = millis_option(&options, "revocation-timeout-ms", 2000)?;
+            let oracle_cache_ttl = millis_option(&options, "revocation-cache-ttl-ms", 5000)?;
             let oracle_config = OracleClientConfig {
                 allow_insecure_loopback,
-                timeout: millis_option(&options, "revocation-timeout-ms", 2000)?,
-                cache_ttl: millis_option(&options, "revocation-cache-ttl-ms", 5000)?,
+                timeout: oracle_timeout,
+                cache_ttl: oracle_cache_ttl,
                 ..OracleClientConfig::default()
             };
             let surface_config = match options.get("surface-root") {
@@ -607,26 +623,114 @@ fn run() -> Result<(), (u8, String)> {
                 }
                 None => None,
             };
-            let mut server = NodeServer::load_with_revocation_routes_and_surface(
+            let mut scrubbed_env_vars = Vec::new();
+            if let Some(var) = options.get("passphrase-env") {
+                scrubbed_env_vars.push(var.clone());
+            }
+            let agent_surface = build_agent_surface_for_serve(
                 &state_dir,
-                &oracle_endpoints,
-                oracle_config,
-                surface_config,
-            )
-            .map_err(to_exit)?;
-            if let Some(scope) = options.get("data-scope") {
-                if scope.trim().is_empty() {
+                &options,
+                &multi_options,
+                scrubbed_env_vars,
+            )?;
+
+            let data_scope = match options.get("data-scope") {
+                Some(scope) if scope.trim().is_empty() => {
                     return Err((2, "--data-scope must not be empty".to_string()));
                 }
-                server.set_remote_data_scope(scope.clone());
-            }
-            let org_id = server.org_id().to_string();
-            let relay_key_id = server.relay_key_id().to_string();
-            let relay_signing_key = server.relay_signing_key();
-            let shared = Arc::new(server);
+                Some(scope) => Some(scope.clone()),
+                None => None,
+            };
+
+            let local_issuer = if with_local_oracle {
+                Some(OracleIssuer::from_state_dir(&state_dir).map_err(to_exit)?)
+            } else {
+                None
+            };
 
             futures_block_multi(async move {
-                run_serve_with_reconnect(
+                let mut local_oracle_url: Option<String> = None;
+                let mut oracle_task: Option<tokio::task::JoinHandle<()>> = None;
+
+                let mut server = if let Some(issuer) = local_issuer {
+                    let local_org = issuer.org_id().to_string();
+                    let network_id = issuer
+                        .network_id()
+                        .unwrap_or(a2a_runtime::DEFAULT_NETWORK_ID)
+                        .to_string();
+                    let local_oracle = ReferenceOracle::new(ReferenceOracleConfig {
+                        listen: "127.0.0.1:0".into(),
+                        network_id: Some(network_id.clone()),
+                        issuers: vec![issuer],
+                        proof_ttl_seconds: 60,
+                        admin_token: None,
+                        allow_non_loopback: false,
+                    })
+                    .map_err(to_exit)?;
+                    let bound = local_oracle.bind("127.0.0.1:0").await.map_err(to_exit)?;
+                    let query_url = bound.query_url();
+                    local_oracle_url = Some(query_url.clone());
+
+                    let local_client = HttpRevocationOracle::with_config(
+                        &query_url,
+                        network_id.clone(),
+                        OracleClientConfig {
+                            // Loopback permission applies strictly to the in-process
+                            // self-hosted oracle, never to external endpoints.
+                            allow_insecure_loopback: true,
+                            timeout: oracle_timeout,
+                            cache_ttl: oracle_cache_ttl,
+                            ..OracleClientConfig::default()
+                        },
+                    )
+                    .map_err(to_exit)?;
+
+                    let mut router = if oracle_endpoints.is_empty() {
+                        let mut routes = BTreeMap::new();
+                        routes.insert(local_org, local_client);
+                        RevocationOracleRouter::from_parts(None, routes).map_err(to_exit)?
+                    } else {
+                        let mut router = RevocationOracleRouter::from_specs(
+                            oracle_endpoints.iter().map(String::as_str),
+                            network_id,
+                            oracle_config,
+                        )
+                        .map_err(to_exit)?;
+                        router
+                            .insert_route(&local_org, local_client)
+                            .map_err(to_exit)?;
+                        router
+                    };
+                    let _ = &mut router;
+
+                    oracle_task = Some(tokio::spawn(async move {
+                        let _ = bound.run().await;
+                    }));
+                    NodeServer::load_with_router(&state_dir, router, surface_config, agent_surface)
+                        .map_err(to_exit)?
+                } else {
+                    let mut server = NodeServer::load_with_revocation_routes_and_surface(
+                        &state_dir,
+                        &oracle_endpoints,
+                        oracle_config,
+                        surface_config,
+                    )
+                    .map_err(to_exit)?;
+                    if let Some(agent_surface) = agent_surface {
+                        server.set_agent_surface(agent_surface);
+                    }
+                    server
+                };
+
+                if let Some(scope) = data_scope {
+                    server.set_remote_data_scope(scope);
+                }
+                let org_id = server.org_id().to_string();
+                let relay_key_id = server.relay_key_id().to_string();
+                let relay_signing_key = server.relay_signing_key();
+                let shared = Arc::new(server);
+
+                let result = run_serve_with_reconnect(
                     &relay_url,
                     &org_id,
                     &relay_key_id,
@@ -635,9 +739,14 @@ fn run() -> Result<(), (u8, String)> {
                     once,
                     SERVE_RECONNECT_INITIAL,
                     SERVE_RECONNECT_MAX,
+                    local_oracle_url,
                     shared,
                 )
-                .await
+                .await;
+                if let Some(task) = oracle_task {
+                    task.abort();
+                }
+                result
             })?;
         }
         _ => unreachable!(),
@@ -708,11 +817,30 @@ fn parse_options(args: &[String]) -> Result<ParsedOptions, (u8, String)> {
             }
             if matches!(
                 flag,
-                "verify" | "allow-insecure-loopback" | "once" | "peers" | "allow-non-loopback"
+                "verify"
+                    | "allow-insecure-loopback"
+                    | "once"
+                    | "peers"
+                    | "allow-non-loopback"
+                    | "json"
+                    | "clear"
+                    | "with-local-oracle"
             ) {
                 single.insert(flag.into(), "true".into());
                 multi.entry(flag.into()).or_default().push("true".into());
                 index += 1;
+                continue;
+            }
+            if is_value_option(flag) {
+                let value = args
+                    .get(index + 1)
+                    .ok_or_else(|| (2, format!("--{flag} requires a value")))?;
+                single.insert(flag.to_string(), value.clone());
+                multi
+                    .entry(flag.to_string())
+                    .or_default()
+                    .push(value.clone());
+                index += 2;
                 continue;
             }
             match args.get(index + 1) {
@@ -725,12 +853,6 @@ fn parse_options(args: &[String]) -> Result<ParsedOptions, (u8, String)> {
                     index += 2;
                 }
                 _ => {
-                    if flag == "revocation-oracle" {
-                        return Err((
-                            2,
-                            "--revocation-oracle requires <url> or <org>=<url>".into(),
-                        ));
-                    }
                     single.insert(flag.to_string(), "true".into());
                     multi
                         .entry(flag.to_string())
@@ -749,6 +871,56 @@ fn parse_options(args: &[String]) -> Result<ParsedOptions, (u8, String)> {
         multi,
         positionals,
     })
+}
+
+fn is_value_option(flag: &str) -> bool {
+    matches!(
+        flag,
+        "state-dir"
+            | "passphrase-env"
+            | "new-passphrase-env"
+            | "org"
+            | "principal"
+            | "harness"
+            | "format"
+            | "capability"
+            | "operation"
+            | "resource"
+            | "params"
+            | "relay"
+            | "peer"
+            | "out"
+            | "file"
+            | "listen"
+            | "org-keys"
+            | "pin-file"
+            | "issuer"
+            | "issuer-key"
+            | "network-id"
+            | "proof-ttl-seconds"
+            | "admin-token-env"
+            | "revocation-oracle"
+            | "revocation-timeout-ms"
+            | "revocation-cache-ttl-ms"
+            | "surface-root"
+            | "surface-max-output-bytes"
+            | "surface-timeout-ms"
+            | "data-scope"
+            | "agent"
+            | "agent-workdir"
+            | "agent-timeout-ms"
+            | "agent-max-output-bytes"
+            | "default"
+            | "workdir"
+            | "id"
+            | "command"
+            | "arg"
+            | "prompt-mode"
+            | "prompt-flag"
+            | "version-arg"
+            | "description"
+            | "passphrase"
+    )
 }
 
 fn is_fatal_relay_error(error: &std::io::Error) -> bool {
@@ -774,6 +946,7 @@ async fn run_serve_with_reconnect(
     once: bool,
     initial_backoff: Duration,
     max_backoff: Duration,
+    local_oracle_url: Option<String>,
     shared: Arc<NodeServer>,
 ) -> Result<(), (u8, String)> {
     let ready_org = org_id.to_string();
@@ -811,7 +984,7 @@ async fn run_serve_with_reconnect(
             }
         },
         move |attempt| {
-            let payload = if attempt == 0 {
+            let mut payload = if attempt == 0 {
                 json!({
                     "status": "connected",
                     "org_id": ready_org,
@@ -826,6 +999,9 @@ async fn run_serve_with_reconnect(
                     "relay": ready_relay,
                 })
             };
+            if let Some(url) = &local_oracle_url {
+                payload["local_oracle_url"] = json!(url);
+            }
             println!("{payload}");
             let _ = std::io::stdout().flush();
         },
@@ -901,6 +1077,378 @@ where
     }
 }
 
+fn handle_agents_subcommand(
+    state_dir: &Path,
+    positionals: &[String],
+    options: &Options,
+    multi_options: &MultiOptions,
+) -> Result<(), (u8, String)> {
+    let Some(sub) = positionals.first().map(String::as_str) else {
+        return Err((
+            2,
+            "usage: a2a-node [--state-dir <path>] agents <discover|select|custom> ...".into(),
+        ));
+    };
+    let ctx = ProbeContext::from_env();
+    let existing = load_agent_surface_config(state_dir).map_err(to_exit)?;
+    match sub {
+        "discover" => {
+            if positionals.len() != 1 {
+                return Err((2, "usage: a2a-node agents discover [--json]".into()));
+            }
+            let registry = match &existing {
+                Some(cfg) => LocalAgentRegistry::from_config(cfg, ctx.clone()).map_err(to_exit)?,
+                None => LocalAgentRegistry::with_builtins(ctx.clone()),
+            };
+            let agents = registry.discover(&ctx, existing.as_ref());
+            if options.contains_key("json") {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&json!({
+                        "state_dir": state_dir,
+                        "selected_agents": existing.as_ref().map(|c| &c.selected_agents).cloned().unwrap_or_default(),
+                        "default_agent": existing.as_ref().and_then(|c| c.default_agent.clone()),
+                        "allowed_workdir": existing.as_ref().and_then(|c| c.allowed_workdir.clone()),
+                        "agents": agents,
+                    }))
+                    .map_err(|error| (1, error.to_string()))?
+                );
+            } else {
+                print_agents_table(&agents, existing.as_ref());
+            }
+            Ok(())
+        }
+        "select" => {
+            let mut config = existing.unwrap_or_default();
+            let registry =
+                LocalAgentRegistry::from_config(&config, ctx.clone()).map_err(to_exit)?;
+            let ids = &positionals[1..];
+            if options.contains_key("clear") {
+                config.selected_agents.clear();
+                config.default_agent = None;
+            } else if !ids.is_empty() {
+                config.selected_agents = dedup_agent_ids(ids, &registry)?;
+                if !options.contains_key("default") {
+                    config.default_agent = config.selected_agents.first().cloned();
+                }
+            } else if !options.contains_key("default")
+                && !options.contains_key("workdir")
+                && std::io::stdin().is_terminal()
+                && std::io::stdout().is_terminal()
+            {
+                let discovered = registry.discover(&ctx, Some(&config));
+                print_agents_table(&discovered, Some(&config));
+                print!("Select agent IDs (comma-separated, empty to keep current): ");
+                let _ = std::io::stdout().flush();
+                let mut line = String::new();
+                std::io::stdin()
+                    .read_line(&mut line)
+                    .map_err(|error| (1, error.to_string()))?;
+                let entered: Vec<String> = line
+                    .split(',')
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(String::from)
+                    .collect();
+                if !entered.is_empty() {
+                    config.selected_agents = dedup_agent_ids(&entered, &registry)?;
+                    config.default_agent = config.selected_agents.first().cloned();
+                }
+            } else if !options.contains_key("default") && !options.contains_key("workdir") {
+                return Err((
+                    2,
+                    "usage: a2a-node [--state-dir <path>] agents select [<id> ...] [--default <id>] [--workdir <dir>] [--clear]"
+                        .into(),
+                ));
+            }
+
+            if let Some(default_id) = options.get("default") {
+                if !config.selected_agents.iter().any(|id| id == default_id) {
+                    return Err((
+                        2,
+                        format!(
+                            "--default `{default_id}` must be in selected agents {:?}",
+                            config.selected_agents
+                        ),
+                    ));
+                }
+                config.default_agent = Some(default_id.clone());
+            }
+            if let Some(workdir) = options.get("workdir") {
+                let normalized = validate_controlled_workdir(Path::new(workdir), Some(state_dir))
+                    .map_err(|error| (2, error.to_string()))?;
+                config.allowed_workdir = Some(normalized);
+            }
+            config.version = AGENT_SURFACE_VERSION.into();
+            let saved_path = save_agent_surface_config(state_dir, &config).map_err(to_exit)?;
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&json!({
+                    "config_path": saved_path,
+                    "selected_agents": config.selected_agents,
+                    "default_agent": config.default_agent,
+                    "allowed_workdir": config.allowed_workdir,
+                    "custom_agents": config.custom_agents.iter().map(|c| &c.id).collect::<Vec<_>>(),
+                }))
+                .map_err(|error| (1, error.to_string()))?
+            );
+            Ok(())
+        }
+        "custom" => {
+            if positionals.len() != 2 {
+                return Err((
+                    2,
+                    "usage: a2a-node [--state-dir <path>] agents custom <add|remove> ...".into(),
+                ));
+            }
+            let mut config = existing.unwrap_or_default();
+            match positionals[1].as_str() {
+                "add" => {
+                    let id = required(options, "id")?.to_string();
+                    let command = required(options, "command")?.to_string();
+                    let prompt_mode = match options
+                        .get("prompt-mode")
+                        .map(String::as_str)
+                        .unwrap_or("arg")
+                    {
+                        "arg" => CustomPromptMode::Arg,
+                        "stdin" => CustomPromptMode::Stdin,
+                        "flag" => {
+                            let flag = required(options, "prompt-flag")?.to_string();
+                            CustomPromptMode::Flag { flag }
+                        }
+                        other => {
+                            return Err((
+                                2,
+                                format!(
+                                    "unknown --prompt-mode `{other}`; expected arg, flag, or stdin"
+                                ),
+                            ))
+                        }
+                    };
+                    let args = multi_options.get("arg").cloned().unwrap_or_default();
+                    let version_args = multi_options
+                        .get("version-arg")
+                        .cloned()
+                        .unwrap_or_else(|| vec!["--version".to_string()]);
+                    let description = options.get("description").cloned();
+                    let spec = CustomAgentSpec {
+                        id: id.clone(),
+                        command,
+                        args,
+                        prompt_mode,
+                        version_args,
+                        description,
+                    };
+                    config.custom_agents.retain(|item| item.id != id);
+                    config.custom_agents.push(spec);
+                    let saved_path =
+                        save_agent_surface_config(state_dir, &config).map_err(to_exit)?;
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&json!({
+                            "config_path": saved_path,
+                            "added": id,
+                            "custom_agents": config.custom_agents,
+                        }))
+                        .map_err(|error| (1, error.to_string()))?
+                    );
+                    Ok(())
+                }
+                "remove" => {
+                    let id = required(options, "id")?;
+                    let before = config.custom_agents.len();
+                    config.custom_agents.retain(|item| item.id != id);
+                    if config.custom_agents.len() == before {
+                        return Err((2, format!("custom agent `{id}` is not registered")));
+                    }
+                    config.selected_agents.retain(|item| item != id);
+                    if config.default_agent.as_deref() == Some(id) {
+                        config.default_agent = config.selected_agents.first().cloned();
+                    }
+                    let saved_path =
+                        save_agent_surface_config(state_dir, &config).map_err(to_exit)?;
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&json!({
+                            "config_path": saved_path,
+                            "removed": id,
+                            "selected_agents": config.selected_agents,
+                        }))
+                        .map_err(|error| (1, error.to_string()))?
+                    );
+                    Ok(())
+                }
+                other => Err((
+                    2,
+                    format!("unknown agents custom subcommand `{other}`; expected add or remove"),
+                )),
+            }
+        }
+        other => Err((
+            2,
+            format!("unknown agents subcommand `{other}`; expected discover, select, or custom"),
+        )),
+    }
+}
+
+fn dedup_agent_ids(
+    ids: &[String],
+    registry: &LocalAgentRegistry,
+) -> Result<Vec<String>, (u8, String)> {
+    let mut seen = BTreeSet::new();
+    let mut out = Vec::new();
+    for raw in ids {
+        for part in raw.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+            if registry.get(part).is_none() {
+                return Err((
+                    2,
+                    format!(
+                        "unknown agent `{part}`; built-ins are {:?} (or register via `agents custom add`)",
+                        BUILTIN_AGENT_IDS
+                    ),
+                ));
+            }
+            if seen.insert(part.to_string()) {
+                out.push(part.to_string());
+            }
+        }
+    }
+    if out.is_empty() {
+        return Err((2, "at least one agent id is required".into()));
+    }
+    Ok(out)
+}
+
+fn print_agents_table(agents: &[AgentProbeResult], config: Option<&AgentSurfaceConfig>) {
+    println!(
+        "{:<12} {:<8} {:<20} {:<18} {:<10} EXECUTABLE",
+        "ID", "KIND", "STATUS", "VERSION", "SELECTED"
+    );
+    for agent in agents {
+        let kind = format!("{:?}", agent.kind).to_lowercase();
+        let status = format!("{:?}", agent.readiness).to_lowercase();
+        let version = agent.version.as_deref().unwrap_or("-");
+        let selected = match (agent.selected, agent.default) {
+            (true, true) => "yes*",
+            (true, false) => "yes",
+            (false, _) => "no",
+        };
+        let exe = agent
+            .executable
+            .as_ref()
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|| "-".into());
+        println!(
+            "{:<12} {:<8} {:<20} {:<18} {:<10} {}",
+            agent.id, kind, status, version, selected, exe
+        );
+    }
+    if let Some(cfg) = config {
+        if let Some(workdir) = &cfg.allowed_workdir {
+            println!("Allowed workdir: {}", workdir.display());
+        }
+    }
+    println!(
+        "Tip: run `a2a-node agents select <id> --workdir <dir>` then `a2a-node serve --agent selected ...`"
+    );
+}
+
+fn build_agent_surface_for_serve(
+    state_dir: &Path,
+    options: &Options,
+    multi_options: &MultiOptions,
+    scrubbed_env_vars: Vec<String>,
+) -> Result<Option<AgentSurfaceRuntime>, (u8, String)> {
+    let Some(agent_specs) = multi_options.get("agent") else {
+        if options.contains_key("agent-workdir") {
+            return Err((
+                2,
+                "--agent-workdir requires --agent <id[,id...]|selected>".into(),
+            ));
+        }
+        return Ok(None);
+    };
+    let ctx = ProbeContext::from_env();
+    let saved_config = load_agent_surface_config(state_dir).map_err(to_exit)?;
+    let registry = match &saved_config {
+        Some(cfg) => LocalAgentRegistry::from_config(cfg, ctx.clone()).map_err(to_exit)?,
+        None => LocalAgentRegistry::with_builtins(ctx.clone()),
+    };
+
+    let mut tokens = Vec::new();
+    for spec in agent_specs {
+        for part in spec.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+            tokens.push(part.to_string());
+        }
+    }
+    if tokens.is_empty() {
+        return Err((2, "--agent requires an agent ID or `selected`".into()));
+    }
+
+    let (agent_ids, default_agent) = if tokens.len() == 1 && tokens[0] == "selected" {
+        let cfg = saved_config.as_ref().ok_or((
+            2,
+            "no agent selection found; run `a2a-node agents select <id> --workdir <dir>` first"
+                .to_string(),
+        ))?;
+        if cfg.selected_agents.is_empty() {
+            return Err((
+                2,
+                "agent-surface.json has no selected_agents; run `a2a-node agents select <id>`"
+                    .to_string(),
+            ));
+        }
+        (cfg.selected_agents.clone(), cfg.default_agent.clone())
+    } else {
+        if tokens.iter().any(|t| t == "selected") {
+            return Err((
+                2,
+                "`--agent selected` cannot be mixed with explicit agent IDs".into(),
+            ));
+        }
+        let deduped = dedup_agent_ids(&tokens, &registry)?;
+        let default = saved_config
+            .as_ref()
+            .and_then(|cfg| cfg.default_agent.as_ref())
+            .filter(|def| deduped.iter().any(|id| id == *def))
+            .cloned();
+        (deduped, default)
+    };
+
+    let workdir = match options.get("agent-workdir") {
+        Some(dir) => PathBuf::from(dir),
+        None => saved_config
+            .as_ref()
+            .and_then(|cfg| cfg.allowed_workdir.clone())
+            .ok_or((
+                2,
+                "--agent-workdir <dir> is required (or set --workdir in `a2a-node agents select`)"
+                    .to_string(),
+            ))?,
+    };
+    let timeout = millis_option(options, "agent-timeout-ms", DEFAULT_AGENT_TIMEOUT_MS)?;
+    let max_output_bytes = positive_u64_option(
+        options,
+        "agent-max-output-bytes",
+        DEFAULT_AGENT_MAX_OUTPUT_BYTES,
+    )?;
+
+    let runtime = AgentSurfaceRuntime::new(
+        &registry,
+        &agent_ids,
+        default_agent.as_deref(),
+        &workdir,
+        Some(state_dir),
+        timeout,
+        max_output_bytes,
+        scrubbed_env_vars,
+        &ctx,
+    )
+    .map_err(|error| (2, error.to_string()))?;
+    Ok(Some(runtime))
+}
+
 fn to_exit(error: L0Error) -> (u8, String) {
     (1, error.to_string())
 }
@@ -948,6 +1496,46 @@ mod tests {
             ]
         );
         assert!(parsed.single.contains_key("once"));
+    }
+
+    #[test]
+    fn parse_options_consumes_double_dash_values_for_value_flags() {
+        let args: Vec<String> = [
+            "custom",
+            "add",
+            "--id",
+            "mycli",
+            "--command",
+            "ollama",
+            "--prompt-mode",
+            "flag",
+            "--prompt-flag",
+            "--prompt",
+            "--arg",
+            "--non-interactive",
+            "--arg",
+            "--quiet",
+            "--version-arg",
+            "--version",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
+        let parsed = parse_options(&args).unwrap();
+        assert_eq!(parsed.single.get("prompt-flag").unwrap(), "--prompt");
+        assert_eq!(
+            parsed.multi.get("arg").unwrap(),
+            &vec!["--non-interactive".to_string(), "--quiet".to_string()]
+        );
+        assert_eq!(
+            parsed.multi.get("version-arg").unwrap(),
+            &vec!["--version".to_string()]
+        );
+        assert_eq!(parsed.positionals, vec!["custom", "add"]);
+
+        let missing: Vec<String> = ["--prompt-flag"].into_iter().map(String::from).collect();
+        let err = parse_options(&missing).err().unwrap();
+        assert_eq!(err.0, 2);
     }
 
     #[tokio::test]

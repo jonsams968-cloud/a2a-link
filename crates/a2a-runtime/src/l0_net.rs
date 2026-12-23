@@ -919,6 +919,7 @@ pub struct NodeServer {
     peers: RwLock<BTreeMap<String, CachedPeer>>,
     surface: Option<Arc<crate::surface::SurfaceRuntime>>,
     surface_descriptor: Option<a2a_protocol::SurfaceDescriptor>,
+    agent_surface: Option<Arc<crate::agents::AgentSurfaceRuntime>>,
     attestation_keys: BTreeMap<String, BTreeMap<String, VerifyingKey>>,
     remote_data_scope: Option<String>,
 }
@@ -1014,6 +1015,28 @@ impl NodeServer {
             state.config.network_id.clone(),
             config,
         )?;
+        Self::load_with_router_and_surfaces(dir, state, revocation, surface_config, None)
+    }
+
+    /// Load a provider using an already-constructed [`RevocationOracleRouter`],
+    /// optional read-only file surface, and optional local agent surface.
+    pub fn load_with_router(
+        dir: &Path,
+        revocation: RevocationOracleRouter,
+        surface_config: Option<crate::surface::SurfaceConfig>,
+        agent_surface: Option<crate::agents::AgentSurfaceRuntime>,
+    ) -> L0Result<Self> {
+        let state = load_state(dir)?;
+        Self::load_with_router_and_surfaces(dir, state, revocation, surface_config, agent_surface)
+    }
+
+    fn load_with_router_and_surfaces(
+        dir: &Path,
+        state: LoadedState,
+        revocation: RevocationOracleRouter,
+        surface_config: Option<crate::surface::SurfaceConfig>,
+        agent_surface: Option<crate::agents::AgentSurfaceRuntime>,
+    ) -> L0Result<Self> {
         let mut gateway = LightweightGateway::new(state.config.org_id.clone());
         if let Some((hash, sequence)) = audit_resume(dir)? {
             gateway.resume_audit_chain(Some(hash), sequence);
@@ -1062,6 +1085,7 @@ impl NodeServer {
             peers: RwLock::new(BTreeMap::new()),
             surface,
             surface_descriptor,
+            agent_surface: agent_surface.map(Arc::new),
             attestation_keys: BTreeMap::new(),
             remote_data_scope: None,
         })
@@ -1081,6 +1105,10 @@ impl NodeServer {
     /// `high_sensitivity:` scopes.
     pub fn set_remote_data_scope(&mut self, scope: impl Into<String>) {
         self.remote_data_scope = Some(scope.into());
+    }
+
+    pub fn set_agent_surface(&mut self, agent_surface: crate::agents::AgentSurfaceRuntime) {
+        self.agent_surface = Some(Arc::new(agent_surface));
     }
 
     pub fn surface_descriptor(&self) -> Option<&a2a_protocol::SurfaceDescriptor> {
@@ -1253,6 +1281,7 @@ impl NodeServer {
             &self.revocation_guard,
             &challenge,
             self.surface.as_deref(),
+            self.agent_surface.as_deref(),
             &self.attestation_keys,
             self.remote_data_scope.as_deref(),
         )
@@ -1310,6 +1339,7 @@ async fn execute_remote_request<O>(
     revocation_guard: &Mutex<PrecommitRevocationGuard>,
     challenge: &RevocationChallenge,
     surface: Option<&crate::surface::SurfaceRuntime>,
+    agent_surface: Option<&crate::agents::AgentSurfaceRuntime>,
     attestation_keys: &BTreeMap<String, BTreeMap<String, VerifyingKey>>,
     remote_data_scope: Option<&str>,
 ) -> Result<String, ErrorCode>
@@ -1486,12 +1516,58 @@ where
     .await?;
     let response_capability = card.card_id.clone();
     let response_resource = request.resource.clone();
-    let surface_result = if let Some(surface) = surface {
-        let op = request
+    let requested_op = match request.parameters.get("op") {
+        None => None,
+        Some(Value::String(op)) => Some(op.as_str()),
+        Some(_) => return Err(ErrorCode::PolicyDenied),
+    };
+    let surface_result = if requested_op == Some("ask") {
+        let Some(agent_surface) = agent_surface else {
+            return Err(ErrorCode::PolicyDenied);
+        };
+        let params_obj = request
             .parameters
-            .get("op")
+            .as_object()
+            .ok_or(ErrorCode::PolicyDenied)?;
+        for key in params_obj.keys() {
+            if !matches!(key.as_str(), "op" | "prompt" | "agent") {
+                return Err(ErrorCode::PolicyDenied);
+            }
+        }
+        let prompt = params_obj
+            .get("prompt")
             .and_then(Value::as_str)
-            .unwrap_or("list");
+            .ok_or(ErrorCode::PolicyDenied)?;
+        let requested_agent = match params_obj.get("agent") {
+            None => None,
+            Some(Value::String(id)) => Some(id.as_str()),
+            Some(_) => return Err(ErrorCode::PolicyDenied),
+        };
+        let reply = agent_surface
+            .ask(requested_agent, prompt)
+            .await
+            .map_err(|error| error.code())?;
+        Some(json!({
+            "status": "ok",
+            "capability": response_capability,
+            "operation": "resource.read",
+            "resource": response_resource,
+            "data": {
+                "operation": "ask",
+                "agent": reply.agent_id,
+                "answer": reply.answer,
+                "truncated": reply.truncated,
+                "duration_ms": reply.duration_ms,
+                "sandbox": {
+                    "a2a_env_scrubbed": true,
+                    "isolated_process_group": true,
+                    "direct_exec": true,
+                    "workdir_bound": true,
+                },
+            },
+        }))
+    } else if let Some(surface) = surface {
+        let op = requested_op.unwrap_or("list");
         let path = request
             .parameters
             .get("path")
@@ -1508,6 +1584,8 @@ where
             "resource": response_resource,
             "data": data,
         }))
+    } else if requested_op.is_some() {
+        return Err(ErrorCode::PolicyDenied);
     } else {
         None
     };
