@@ -8,12 +8,13 @@ use a2a_protocol::{
 use a2a_runtime::{
     audit, call, complete_remote_call, default_state_dir, export_peer, find_with_peers,
     import_peer, init, load_agent_surface_config, migrate_legacy_keys, prepare_remote_call,
-    rotate_keystore_passphrase, save_agent_surface_config, AgentProbeResult, AgentSurfaceConfig,
-    AgentSurfaceRuntime, CustomAgentSpec, CustomPromptMode, HttpRevocationOracle, L0CardFormat,
-    L0Error, LocalAgentRegistry, NodeServer, OracleClientConfig, OracleIssuer, PeerBundle,
-    ProbeContext, ReferenceOracle, ReferenceOracleConfig, RevocationOracleRouter, SurfaceConfig,
-    AGENT_SURFACE_VERSION, BUILTIN_AGENT_IDS, DEFAULT_AGENT_MAX_OUTPUT_BYTES,
-    DEFAULT_AGENT_TIMEOUT_MS, PASSPHRASE_ENV_SELECTOR,
+    rotate_keystore_passphrase, save_agent_surface_config, validate_controlled_workdir,
+    AgentProbeResult, AgentSurfaceConfig, AgentSurfaceRuntime, CustomAgentSpec, CustomPromptMode,
+    HttpRevocationOracle, L0CardFormat, L0Error, LocalAgentRegistry, NodeServer,
+    OracleClientConfig, OracleIssuer, PeerBundle, ProbeContext, ReferenceOracle,
+    ReferenceOracleConfig, RevocationOracleRouter, SurfaceConfig, AGENT_SURFACE_VERSION,
+    BUILTIN_AGENT_IDS, DEFAULT_AGENT_MAX_OUTPUT_BYTES, DEFAULT_AGENT_TIMEOUT_MS,
+    PASSPHRASE_ENV_SELECTOR,
 };
 use a2a_transport::{
     bind_blind_relay_with_pins, send_envelope_with_config, serve_outbound_relay,
@@ -830,6 +831,18 @@ fn parse_options(args: &[String]) -> Result<ParsedOptions, (u8, String)> {
                 index += 1;
                 continue;
             }
+            if is_value_option(flag) {
+                let value = args
+                    .get(index + 1)
+                    .ok_or_else(|| (2, format!("--{flag} requires a value")))?;
+                single.insert(flag.to_string(), value.clone());
+                multi
+                    .entry(flag.to_string())
+                    .or_default()
+                    .push(value.clone());
+                index += 2;
+                continue;
+            }
             match args.get(index + 1) {
                 Some(value) if !value.starts_with("--") => {
                     single.insert(flag.to_string(), value.clone());
@@ -840,12 +853,6 @@ fn parse_options(args: &[String]) -> Result<ParsedOptions, (u8, String)> {
                     index += 2;
                 }
                 _ => {
-                    if flag == "revocation-oracle" {
-                        return Err((
-                            2,
-                            "--revocation-oracle requires <url> or <org>=<url>".into(),
-                        ));
-                    }
                     single.insert(flag.to_string(), "true".into());
                     multi
                         .entry(flag.to_string())
@@ -864,6 +871,56 @@ fn parse_options(args: &[String]) -> Result<ParsedOptions, (u8, String)> {
         multi,
         positionals,
     })
+}
+
+fn is_value_option(flag: &str) -> bool {
+    matches!(
+        flag,
+        "state-dir"
+            | "passphrase-env"
+            | "new-passphrase-env"
+            | "org"
+            | "principal"
+            | "harness"
+            | "format"
+            | "capability"
+            | "operation"
+            | "resource"
+            | "params"
+            | "relay"
+            | "peer"
+            | "out"
+            | "file"
+            | "listen"
+            | "org-keys"
+            | "pin-file"
+            | "issuer"
+            | "issuer-key"
+            | "network-id"
+            | "proof-ttl-seconds"
+            | "admin-token-env"
+            | "revocation-oracle"
+            | "revocation-timeout-ms"
+            | "revocation-cache-ttl-ms"
+            | "surface-root"
+            | "surface-max-output-bytes"
+            | "surface-timeout-ms"
+            | "data-scope"
+            | "agent"
+            | "agent-workdir"
+            | "agent-timeout-ms"
+            | "agent-max-output-bytes"
+            | "default"
+            | "workdir"
+            | "id"
+            | "command"
+            | "arg"
+            | "prompt-mode"
+            | "prompt-flag"
+            | "version-arg"
+            | "description"
+            | "passphrase"
+    )
 }
 
 fn is_fatal_relay_error(error: &std::io::Error) -> bool {
@@ -1118,12 +1175,9 @@ fn handle_agents_subcommand(
                 config.default_agent = Some(default_id.clone());
             }
             if let Some(workdir) = options.get("workdir") {
-                let canonical = fs::canonicalize(workdir)
-                    .map_err(|error| (2, format!("invalid --workdir `{workdir}`: {error}")))?;
-                if !canonical.is_dir() {
-                    return Err((2, format!("--workdir `{workdir}` is not a directory")));
-                }
-                config.allowed_workdir = Some(canonical);
+                let normalized = validate_controlled_workdir(Path::new(workdir), Some(state_dir))
+                    .map_err(|error| (2, error.to_string()))?;
+                config.allowed_workdir = Some(normalized);
             }
             config.version = AGENT_SURFACE_VERSION.into();
             let saved_path = save_agent_surface_config(state_dir, &config).map_err(to_exit)?;
@@ -1442,6 +1496,46 @@ mod tests {
             ]
         );
         assert!(parsed.single.contains_key("once"));
+    }
+
+    #[test]
+    fn parse_options_consumes_double_dash_values_for_value_flags() {
+        let args: Vec<String> = [
+            "custom",
+            "add",
+            "--id",
+            "mycli",
+            "--command",
+            "ollama",
+            "--prompt-mode",
+            "flag",
+            "--prompt-flag",
+            "--prompt",
+            "--arg",
+            "--non-interactive",
+            "--arg",
+            "--quiet",
+            "--version-arg",
+            "--version",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
+        let parsed = parse_options(&args).unwrap();
+        assert_eq!(parsed.single.get("prompt-flag").unwrap(), "--prompt");
+        assert_eq!(
+            parsed.multi.get("arg").unwrap(),
+            &vec!["--non-interactive".to_string(), "--quiet".to_string()]
+        );
+        assert_eq!(
+            parsed.multi.get("version-arg").unwrap(),
+            &vec!["--version".to_string()]
+        );
+        assert_eq!(parsed.positionals, vec!["custom", "add"]);
+
+        let missing: Vec<String> = ["--prompt-flag"].into_iter().map(String::from).collect();
+        let err = parse_options(&missing).err().unwrap();
+        assert_eq!(err.0, 2);
     }
 
     #[tokio::test]

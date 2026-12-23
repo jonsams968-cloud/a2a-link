@@ -578,11 +578,11 @@ fn salsa20_8(mut x: [u32; 16]) -> [u32; 16] {
 }
 
 #[cfg(test)]
+pub(crate) static TEST_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+#[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::Mutex;
-
-    static ENV_LOCK: Mutex<()> = Mutex::new(());
 
     fn hex(bytes: &[u8]) -> String {
         bytes.iter().map(|byte| format!("{byte:02x}")).collect()
@@ -621,7 +621,7 @@ mod tests {
 
     #[test]
     fn encrypts_roundtrips_and_rejects_tamper_and_wrong_passphrase() {
-        let _lock = ENV_LOCK.lock().unwrap();
+        let _lock = TEST_ENV_LOCK.lock().unwrap();
         std::env::set_var(DEFAULT_PASSPHRASE_ENV, "correct horse battery staple");
         let dir = test_dir("roundtrip");
         let store = LocalEncryptedKeyStore::new(ScryptParams {
@@ -670,7 +670,7 @@ mod tests {
 
     #[test]
     fn legacy_plaintext_detection_fails_closed_with_migration_guidance() {
-        let _lock = ENV_LOCK.lock().unwrap();
+        let _lock = TEST_ENV_LOCK.lock().unwrap();
         std::env::set_var(DEFAULT_PASSPHRASE_ENV, "passphrase");
         let dir = test_dir("legacy");
         fs::create_dir_all(dir.join("keys")).unwrap();

@@ -12,14 +12,17 @@ mod revocation;
 pub mod surface;
 
 pub use agents::{
-    agent_surface_config_path, collect_search_dirs, load_agent_surface_config, resolve_executable,
+    agent_surface_config_path, collect_search_dirs, load_agent_surface_config,
+    normalize_windows_verbatim_path_str, resolve_direct_execution_target,
+    resolve_direct_execution_target_for_platform, resolve_executable,
     resolve_executable_for_platform, save_agent_surface_config, validate_agent_surface_config,
+    validate_controlled_workdir, validate_controlled_workdir_for_platform,
     validate_custom_agent_spec, validate_prompt, AgentAdapterKind, AgentInvokeRequest,
     AgentInvokeResponse, AgentProbeResult, AgentReadiness, AgentSurfaceConfig, AgentSurfaceError,
-    AgentSurfaceRuntime, CustomAgentSpec, CustomPromptMode, LocalAgentAdapter, LocalAgentRegistry,
-    ProbeContext, AGENT_SURFACE_CONFIG_FILE, AGENT_SURFACE_VERSION, BUILTIN_AGENT_IDS,
-    DEFAULT_AGENT_MAX_OUTPUT_BYTES, DEFAULT_AGENT_TIMEOUT_MS, MAX_AGENT_OUTPUT_BYTES,
-    MAX_AGENT_PROMPT_BYTES, MAX_AGENT_TIMEOUT_MS,
+    AgentSurfaceRuntime, CustomAgentSpec, CustomPromptMode, DirectExecutionTarget,
+    LocalAgentAdapter, LocalAgentRegistry, ProbeContext, AGENT_SURFACE_CONFIG_FILE,
+    AGENT_SURFACE_VERSION, BUILTIN_AGENT_IDS, DEFAULT_AGENT_MAX_OUTPUT_BYTES,
+    DEFAULT_AGENT_TIMEOUT_MS, MAX_AGENT_OUTPUT_BYTES, MAX_AGENT_PROMPT_BYTES, MAX_AGENT_TIMEOUT_MS,
 };
 
 pub use recovery::{

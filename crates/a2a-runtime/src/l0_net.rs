@@ -1516,7 +1516,11 @@ where
     .await?;
     let response_capability = card.card_id.clone();
     let response_resource = request.resource.clone();
-    let requested_op = request.parameters.get("op").and_then(Value::as_str);
+    let requested_op = match request.parameters.get("op") {
+        None => None,
+        Some(Value::String(op)) => Some(op.as_str()),
+        Some(_) => return Err(ErrorCode::PolicyDenied),
+    };
     let surface_result = if requested_op == Some("ask") {
         let Some(agent_surface) = agent_surface else {
             return Err(ErrorCode::PolicyDenied);

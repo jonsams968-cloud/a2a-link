@@ -2494,7 +2494,61 @@ fn write_mock_script(path: &Path, body: &str) {
     fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
 }
 
-#[cfg(unix)]
+#[cfg(windows)]
+fn windows_e2e_mock_exe() -> PathBuf {
+    static MOCK_BIN: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+    MOCK_BIN
+        .get_or_init(|| {
+            let dir = std::env::temp_dir().join(format!("a2a-e2e-win-mock-{}", std::process::id()));
+            let _ = fs::create_dir_all(&dir);
+            let src = dir.join("e2e_mock_agent.rs");
+            let exe = dir.join("e2e_mock_agent.exe");
+            fs::write(
+                &src,
+                r#"
+fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let exe = std::env::current_exe().unwrap();
+    let stem = exe.file_stem().and_then(|s| s.to_str()).unwrap_or("");
+    if args.first().map(String::as_str) == Some("--version") {
+        println!("{stem} 1.0.0");
+        return;
+    }
+    if stem == "opencode" {
+        std::thread::sleep(std::time::Duration::from_secs(5));
+        return;
+    }
+    if stem == "agy" {
+        println!("{}", "Z".repeat(4096));
+        return;
+    }
+    let cwd = std::env::current_dir().unwrap();
+    let file_content = std::fs::read_to_string(cwd.join("episode1.txt")).unwrap_or_default();
+    let pass = std::env::var("A2A_KEY_PASSPHRASE").unwrap_or_else(|_| "SCRUBBED".into());
+    let adm = std::env::var("A2A_ORACLE_ADMIN_TOKEN").unwrap_or_else(|_| "SCRUBBED".into());
+    let custom_pass = std::env::var("CUSTOM_NODE_PASS_VAR").unwrap_or_else(|_| "SCRUBBED".into());
+    let byos = std::env::var("OPENAI_API_KEY").unwrap_or_else(|_| "MISSING".into());
+    println!(
+        "agent={stem}|cwd={}|file={file_content}|a2a_pass={pass}|a2a_adm={adm}|custom_pass={custom_pass}|byos={byos}|args={}",
+        cwd.display(),
+        args.join(" ")
+    );
+}
+"#,
+            )
+            .unwrap();
+            let status = Command::new("rustc")
+                .args(["--edition", "2021", "-O", "-o"])
+                .arg(&exe)
+                .arg(&src)
+                .status()
+                .expect("compile windows e2e mock agent");
+            assert!(status.success(), "rustc failed compiling windows e2e mock");
+            exe
+        })
+        .clone()
+}
+
 #[test]
 fn agents_discover_select_and_custom_cli_workflow() {
     let dir = temp_dir("agents-cli");
@@ -2505,14 +2559,23 @@ fn agents_discover_select_and_custom_cli_workflow() {
     fs::create_dir_all(&bin_dir).unwrap();
     fs::create_dir_all(&workdir).unwrap();
 
-    write_mock_script(
-        &bin_dir.join("codex"),
-        "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo \"codex-cli 0.9.0\"; exit 0; fi\n",
-    );
-    write_mock_script(
-        &bin_dir.join("qoder"),
-        "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo \"qoder 2.1.0\"; exit 0; fi\n",
-    );
+    #[cfg(unix)]
+    {
+        write_mock_script(
+            &bin_dir.join("codex"),
+            "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo \"codex-cli 0.9.0\"; exit 0; fi\n",
+        );
+        write_mock_script(
+            &bin_dir.join("qoder"),
+            "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo \"qoder 2.1.0\"; exit 0; fi\n",
+        );
+    }
+    #[cfg(windows)]
+    {
+        let mock = windows_e2e_mock_exe();
+        fs::copy(&mock, bin_dir.join("codex.exe")).unwrap();
+        fs::copy(&mock, bin_dir.join("qoder.exe")).unwrap();
+    }
 
     let discover_out = Command::new(bin())
         .env("A2A_KEY_PASSPHRASE", TEST_PASSPHRASE)
@@ -2534,9 +2597,12 @@ fn agents_discover_select_and_custom_cli_workflow() {
     let codex = agents.iter().find(|a| a["id"] == "codex").unwrap();
     assert_eq!(codex["installed"], true);
     assert_eq!(codex["readiness"], "ready");
+    #[cfg(unix)]
     assert_eq!(codex["version"], "codex-cli 0.9.0");
+    #[cfg(windows)]
+    assert_eq!(codex["version"], "codex 1.0.0");
 
-    // Register a custom agent (`qoder`), select both `codex` and `qoder`, and verify persistence.
+    // Register a custom agent (`qoder`) including `--` option values (`--prompt-flag --prompt`, `--arg --non-interactive`).
     let add_out = Command::new(bin())
         .env("A2A_AGENT_SEARCH_PATH", &bin_dir)
         .arg("--state-dir")
@@ -2550,9 +2616,13 @@ fn agents_discover_select_and_custom_cli_workflow() {
             "--command",
             "qoder",
             "--arg",
-            "ask",
+            "--non-interactive",
             "--prompt-mode",
-            "arg",
+            "flag",
+            "--prompt-flag",
+            "--prompt",
+            "--version-arg",
+            "--version",
             "--description",
             "Qoder CLI",
         ])
@@ -2562,6 +2632,33 @@ fn agents_discover_select_and_custom_cli_workflow() {
         add_out.status.success(),
         "agents custom add failed: {}",
         String::from_utf8_lossy(&add_out.stderr)
+    );
+    let add_json: Value = serde_json::from_slice(&add_out.stdout).unwrap();
+    assert_eq!(
+        add_json["custom_agents"][0]["prompt_mode"]["flag"],
+        "--prompt"
+    );
+    assert_eq!(
+        add_json["custom_agents"][0]["args"],
+        json!(["--non-interactive"])
+    );
+
+    // Reverse nesting (`workdir` containing `state_dir`) must fail closed in `agents select`.
+    let nested_reject = Command::new(bin())
+        .arg("--state-dir")
+        .arg(&state_dir)
+        .args([
+            "agents",
+            "select",
+            "codex",
+            "--workdir",
+            dir.to_str().unwrap(),
+        ])
+        .output()
+        .expect("run reverse nested select");
+    assert!(
+        !nested_reject.status.success(),
+        "agents select --workdir containing state_dir must fail closed"
     );
 
     let select_out = Command::new(bin())
@@ -2620,7 +2717,6 @@ fn agents_discover_select_and_custom_cli_workflow() {
     assert_eq!(rm_json["selected_agents"], json!(["codex"]));
 }
 
-#[cfg(unix)]
 #[test]
 fn agent_surface_e2e_executes_selected_agent_and_blocks_injection_and_unlisted() {
     let (dir_a, dir_b) = setup_two_orgs("agent-surface");
@@ -2633,31 +2729,38 @@ fn agent_surface_e2e_executes_selected_agent_and_blocks_injection_and_unlisted()
     fs::write(workdir.join("episode1.txt"), "Scene 1: Rooftop rain").unwrap();
     fs::write(surface_root.join("readme.txt"), "surface coexistence ok\n").unwrap();
 
-    // Mock `codex`: reads workdir, verifies env scrubbing & literal args.
-    write_mock_script(
-        &bin_dir.join("codex"),
-        "#!/bin/sh\n\
-        if [ \"$1\" = \"--version\" ]; then echo \"codex 1.0.0\"; exit 0; fi\n\
-        printf 'agent=codex|cwd=%s|file=%s|a2a_pass=%s|a2a_adm=%s|custom_pass=%s|byos=%s|args=%s\\n' \\\n\
-          \"$(pwd)\" \"$(cat episode1.txt)\" \"${A2A_KEY_PASSPHRASE:-SCRUBBED}\" \\\n\
-          \"${A2A_ORACLE_ADMIN_TOKEN:-SCRUBBED}\" \"${CUSTOM_NODE_PASS_VAR:-SCRUBBED}\" \\\n\
-          \"${OPENAI_API_KEY:-MISSING}\" \"$*\"\n",
-    );
-    // Mock `gemini`: intentionally not selected, must be rejected.
-    write_mock_script(
-        &bin_dir.join("gemini"),
-        "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo \"gemini 1.0\"; exit 0; fi\necho SHOULD_NOT_RUN\n",
-    );
-    // Mock `opencode`: sleeps past --agent-timeout-ms to test timeout enforcement.
-    write_mock_script(
-        &bin_dir.join("opencode"),
-        "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo \"opencode 1.0\"; exit 0; fi\nsleep 5\n",
-    );
-    // Mock `agy`: outputs more than --agent-max-output-bytes.
-    write_mock_script(
-        &bin_dir.join("agy"),
-        "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo \"agy 1.0\"; exit 0; fi\nhead -c 4096 /dev/zero | tr '\\0' 'Z'\n",
-    );
+    #[cfg(unix)]
+    {
+        write_mock_script(
+            &bin_dir.join("codex"),
+            "#!/bin/sh\n\
+            if [ \"$1\" = \"--version\" ]; then echo \"codex 1.0.0\"; exit 0; fi\n\
+            printf 'agent=codex|cwd=%s|file=%s|a2a_pass=%s|a2a_adm=%s|custom_pass=%s|byos=%s|args=%s\\n' \\\n\
+              \"$(pwd)\" \"$(cat episode1.txt)\" \"${A2A_KEY_PASSPHRASE:-SCRUBBED}\" \\\n\
+              \"${A2A_ORACLE_ADMIN_TOKEN:-SCRUBBED}\" \"${CUSTOM_NODE_PASS_VAR:-SCRUBBED}\" \\\n\
+              \"${OPENAI_API_KEY:-MISSING}\" \"$*\"\n",
+        );
+        write_mock_script(
+            &bin_dir.join("gemini"),
+            "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo \"gemini 1.0\"; exit 0; fi\necho SHOULD_NOT_RUN\n",
+        );
+        write_mock_script(
+            &bin_dir.join("opencode"),
+            "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo \"opencode 1.0\"; exit 0; fi\nsleep 5\n",
+        );
+        write_mock_script(
+            &bin_dir.join("agy"),
+            "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo \"agy 1.0\"; exit 0; fi\nhead -c 4096 /dev/zero | tr '\\0' 'Z'\n",
+        );
+    }
+    #[cfg(windows)]
+    {
+        let mock = windows_e2e_mock_exe();
+        fs::copy(&mock, bin_dir.join("codex.exe")).unwrap();
+        fs::copy(&mock, bin_dir.join("gemini.exe")).unwrap();
+        fs::copy(&mock, bin_dir.join("opencode.exe")).unwrap();
+        fs::copy(&mock, bin_dir.join("agy.exe")).unwrap();
+    }
 
     // Manually select `codex`, `opencode`, and `agy` (leaving `gemini` unselected).
     let select_out = Command::new(bin())

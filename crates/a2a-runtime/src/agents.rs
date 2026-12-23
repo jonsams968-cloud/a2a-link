@@ -8,7 +8,9 @@
 //! Remote callers can only request an allowlisted agent ID and prompt; they can
 //! never supply executable paths, working directories, or extra CLI flags.
 
-use crate::l0::{restrict_dir, validate_identifier, write_atomic_file, L0Error, L0Result};
+use crate::l0::{
+    restrict_dir, validate_identifier, write_atomic_file_restricted, L0Error, L0Result,
+};
 use a2a_protocol::ErrorCode;
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
@@ -16,7 +18,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
 use std::fs;
 use std::io::{Read, Write as _};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::{mpsc, Arc};
 use std::thread;
@@ -32,6 +34,8 @@ pub const MAX_AGENT_PROMPT_BYTES: usize = 64 * 1024;
 const PROBE_VERSION_TIMEOUT: Duration = Duration::from_millis(1500);
 const PROBE_VERSION_MAX_BYTES: usize = 4096;
 const MAX_STDERR_BYTES: usize = 16 * 1024;
+const MAX_CMD_SHIM_BYTES: u64 = 16 * 1024;
+const STREAM_DRAIN_GRACE: Duration = Duration::from_millis(250);
 
 pub const BUILTIN_AGENT_IDS: &[&str] = &["codex", "agy", "gemini", "opencode", "claude"];
 
@@ -409,7 +413,8 @@ impl LocalAgentAdapter for BuiltinCliAdapter {
     ) -> Result<AgentInvokeResponse, AgentSurfaceError> {
         let exe = resolve_executable(self.spec.binary, &self.probe_ctx)
             .ok_or_else(|| AgentSurfaceError::AgentNotInstalled(self.spec.id.into()))?;
-        let mut args = Vec::new();
+        let target = resolve_direct_execution_target(&exe, &self.probe_ctx)?;
+        let mut args = target.prefix_args;
         match &self.spec.style {
             InvocationStyle::Positional { prefix_args } => {
                 args.extend(prefix_args.iter().map(|s| (*s).to_string()));
@@ -424,7 +429,7 @@ impl LocalAgentAdapter for BuiltinCliAdapter {
                 args.push(guard_flag_prompt(&req.prompt));
             }
         }
-        run_agent_async(self.spec.id, exe, args, None, req).await
+        run_agent_async(self.spec.id, target.program, args, None, req).await
     }
 }
 
@@ -471,7 +476,9 @@ impl LocalAgentAdapter for CustomCliAdapter {
     ) -> Result<AgentInvokeResponse, AgentSurfaceError> {
         let exe = resolve_executable(&self.spec.command, &self.probe_ctx)
             .ok_or_else(|| AgentSurfaceError::AgentNotInstalled(self.spec.id.clone()))?;
-        let mut args = self.spec.args.clone();
+        let target = resolve_direct_execution_target(&exe, &self.probe_ctx)?;
+        let mut args = target.prefix_args;
+        args.extend(self.spec.args.clone());
         let mut stdin_bytes = None;
         match &self.spec.prompt_mode {
             CustomPromptMode::Arg => {
@@ -488,7 +495,7 @@ impl LocalAgentAdapter for CustomCliAdapter {
                 stdin_bytes = Some(req.prompt.as_bytes().to_vec());
             }
         }
-        run_agent_async(&self.spec.id, exe, args, stdin_bytes, req).await
+        run_agent_async(&self.spec.id, target.program, args, stdin_bytes, req).await
     }
 }
 
@@ -624,35 +631,7 @@ impl AgentSurfaceRuntime {
                 "agent max_output_bytes must be between 1 and {MAX_AGENT_OUTPUT_BYTES}"
             )));
         }
-        let canonical_workdir = fs::canonicalize(workdir).map_err(|_| {
-            AgentSurfaceError::InvalidWorkdir(format!(
-                "workdir `{}` does not exist",
-                workdir.display()
-            ))
-        })?;
-        let meta = fs::metadata(&canonical_workdir).map_err(|_| {
-            AgentSurfaceError::InvalidWorkdir(format!(
-                "cannot stat workdir `{}`",
-                workdir.display()
-            ))
-        })?;
-        if !meta.is_dir() {
-            return Err(AgentSurfaceError::InvalidWorkdir(format!(
-                "`{}` is not a directory",
-                workdir.display()
-            )));
-        }
-        if let Some(state_dir) = state_dir {
-            if let Ok(canonical_state) = fs::canonicalize(state_dir) {
-                if canonical_workdir == canonical_state
-                    || canonical_workdir.starts_with(&canonical_state)
-                {
-                    return Err(AgentSurfaceError::InvalidWorkdir(
-                        "agent workdir must not be inside or equal to A2A state_dir".into(),
-                    ));
-                }
-            }
-        }
+        let canonical_workdir = validate_controlled_workdir(workdir, state_dir)?;
 
         let mut allowed = BTreeMap::new();
         for id in agent_ids {
@@ -781,12 +760,7 @@ pub fn save_agent_surface_config(
     let path = agent_surface_config_path(state_dir);
     let mut bytes = serde_json::to_vec_pretty(config)?;
     bytes.push(b'\n');
-    write_atomic_file(&path, &bytes)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
-    }
+    write_atomic_file_restricted(&path, &bytes)?;
     Ok(path)
 }
 
@@ -839,24 +813,222 @@ pub fn validate_custom_agent_spec(spec: &CustomAgentSpec) -> L0Result<()> {
 }
 
 fn is_disallowed_shell_wrapper(command: &str) -> bool {
-    let base = Path::new(command)
-        .file_name()
-        .and_then(|s| s.to_str())
+    let base = command
+        .rsplit(['/', '\\'])
+        .next()
         .unwrap_or(command)
+        .trim()
+        .trim_end_matches('.')
         .to_ascii_lowercase();
+    let stem = base
+        .strip_suffix(".exe")
+        .or_else(|| base.strip_suffix(".com"))
+        .or_else(|| base.strip_suffix(".bat"))
+        .or_else(|| base.strip_suffix(".cmd"))
+        .unwrap_or(base.as_str());
     matches!(
-        base.as_str(),
+        stem,
         "sh" | "bash"
             | "zsh"
             | "dash"
             | "fish"
+            | "ash"
+            | "csh"
+            | "tcsh"
+            | "ksh"
+            | "mksh"
+            | "pdksh"
+            | "busybox"
             | "cmd"
-            | "cmd.exe"
             | "powershell"
-            | "powershell.exe"
             | "pwsh"
-            | "pwsh.exe"
+            | "wsl"
+            | "wscript"
+            | "cscript"
+            | "mshta"
+            | "env"
+            | "xargs"
+            | "sudo"
+            | "su"
+            | "doas"
     )
+}
+
+fn is_disallowed_shell_wrapper_path(path: &Path) -> bool {
+    if is_disallowed_shell_wrapper(&path.to_string_lossy()) {
+        return true;
+    }
+    if let Ok(canonical) = fs::canonicalize(path) {
+        if is_disallowed_shell_wrapper(&canonical.to_string_lossy()) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Normalize Windows `\\?\C:\...` verbatim disk paths so child processes do
+/// not choke on verbatim prefixes, while rejecting `\\?\UNC\...` and `\\...`
+/// network paths.
+pub fn normalize_windows_verbatim_path_str(raw: &str) -> Result<String, AgentSurfaceError> {
+    if let Some(rest) = raw.strip_prefix(r"\\?\") {
+        let bytes = rest.as_bytes();
+        if rest.len() >= 4 && rest[..4].eq_ignore_ascii_case("UNC\\") {
+            return Err(AgentSurfaceError::InvalidWorkdir(
+                "UNC network paths are not permitted as agent workdir".into(),
+            ));
+        }
+        if bytes.len() >= 3
+            && bytes[0].is_ascii_alphabetic()
+            && bytes[1] == b':'
+            && (bytes[2] == b'\\' || bytes[2] == b'/')
+        {
+            return Ok(rest.to_string());
+        }
+        return Err(AgentSurfaceError::InvalidWorkdir(format!(
+            "unsupported Windows verbatim workdir path `{raw}`"
+        )));
+    }
+    if raw.starts_with(r"\\") {
+        return Err(AgentSurfaceError::InvalidWorkdir(
+            "UNC network paths are not permitted as agent workdir".into(),
+        ));
+    }
+    Ok(raw.to_string())
+}
+
+fn normalize_path_for_host(
+    path: PathBuf,
+    windows_layout: bool,
+) -> Result<PathBuf, AgentSurfaceError> {
+    if !windows_layout {
+        return Ok(path);
+    }
+    let normalized = normalize_windows_verbatim_path_str(&path.to_string_lossy())?;
+    Ok(PathBuf::from(normalized))
+}
+
+fn canonicalize_with_nonexistent_tail(path: &Path) -> Result<PathBuf, AgentSurfaceError> {
+    let abs = if path.is_relative() {
+        std::env::current_dir()
+            .map_err(AgentSurfaceError::Io)?
+            .join(path)
+    } else {
+        path.to_path_buf()
+    };
+    let mut missing_tail = Vec::new();
+    let mut cursor = abs.as_path();
+    let canonical_base = loop {
+        match fs::canonicalize(cursor) {
+            Ok(found) => break found,
+            Err(_) => {
+                if let Some(name) = cursor.file_name() {
+                    missing_tail.push(name.to_os_string());
+                    cursor = match cursor.parent() {
+                        Some(parent) if !parent.as_os_str().is_empty() => parent,
+                        _ => {
+                            return Err(AgentSurfaceError::InvalidWorkdir(format!(
+                                "cannot resolve path `{}`",
+                                path.display()
+                            )))
+                        }
+                    };
+                } else {
+                    return Err(AgentSurfaceError::InvalidWorkdir(format!(
+                        "cannot resolve path `{}`",
+                        path.display()
+                    )));
+                }
+            }
+        }
+    };
+    let mut resolved = canonical_base;
+    for part in missing_tail.into_iter().rev() {
+        resolved.push(part);
+    }
+    Ok(resolved)
+}
+
+fn clean_lexical_components(path: &Path, case_insensitive: bool) -> Vec<String> {
+    let mut parts = Vec::new();
+    for component in path.components() {
+        match component {
+            Component::Prefix(prefix) => {
+                let s = prefix.as_os_str().to_string_lossy().into_owned();
+                parts.push(if case_insensitive {
+                    s.to_ascii_lowercase()
+                } else {
+                    s
+                });
+            }
+            Component::RootDir => parts.push("/".to_string()),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if parts.last().is_some_and(|p| p != "/") {
+                    parts.pop();
+                }
+            }
+            Component::Normal(seg) => {
+                let s = seg.to_string_lossy().into_owned();
+                parts.push(if case_insensitive {
+                    s.to_ascii_lowercase()
+                } else {
+                    s
+                });
+            }
+        }
+    }
+    parts
+}
+
+fn paths_overlap(left: &Path, right: &Path, case_insensitive: bool) -> bool {
+    let a = clean_lexical_components(left, case_insensitive);
+    let b = clean_lexical_components(right, case_insensitive);
+    a.starts_with(&b) || b.starts_with(&a)
+}
+
+/// Validate and normalize the controlled working directory for local agents.
+/// Rejects non-directories, UNC paths, and bidirectional overlap with `state_dir`
+/// (`workdir ⊆ state_dir` AND `state_dir ⊆ workdir`, even if `state_dir` has
+/// not yet been created).
+pub fn validate_controlled_workdir(
+    workdir: &Path,
+    state_dir: Option<&Path>,
+) -> Result<PathBuf, AgentSurfaceError> {
+    validate_controlled_workdir_for_platform(workdir, state_dir, cfg!(windows))
+}
+
+pub fn validate_controlled_workdir_for_platform(
+    workdir: &Path,
+    state_dir: Option<&Path>,
+    windows_layout: bool,
+) -> Result<PathBuf, AgentSurfaceError> {
+    let raw_str = workdir.to_string_lossy();
+    if windows_layout {
+        let _ = normalize_windows_verbatim_path_str(&raw_str)?;
+    }
+    let canonical_workdir = fs::canonicalize(workdir).map_err(|_| {
+        AgentSurfaceError::InvalidWorkdir(format!("workdir `{}` does not exist", workdir.display()))
+    })?;
+    let meta = fs::metadata(&canonical_workdir).map_err(|_| {
+        AgentSurfaceError::InvalidWorkdir(format!("cannot stat workdir `{}`", workdir.display()))
+    })?;
+    if !meta.is_dir() {
+        return Err(AgentSurfaceError::InvalidWorkdir(format!(
+            "`{}` is not a directory",
+            workdir.display()
+        )));
+    }
+    let normalized_workdir = normalize_path_for_host(canonical_workdir, windows_layout)?;
+    if let Some(state_dir) = state_dir {
+        let canonical_state = canonicalize_with_nonexistent_tail(state_dir)?;
+        let normalized_state = normalize_path_for_host(canonical_state, windows_layout)?;
+        if paths_overlap(&normalized_workdir, &normalized_state, windows_layout) {
+            return Err(AgentSurfaceError::InvalidWorkdir(
+                "agent workdir must not overlap with or contain A2A state_dir".into(),
+            ));
+        }
+    }
+    Ok(normalized_workdir)
 }
 
 pub fn validate_agent_surface_config(config: &AgentSurfaceConfig) -> L0Result<()> {
@@ -905,6 +1077,218 @@ pub fn validate_agent_surface_config(config: &AgentSurfaceConfig) -> L0Result<()
     Ok(())
 }
 
+/// Direct PE / native binary execution target (guaranteed free of `cmd.exe` or
+/// shell wrappers).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DirectExecutionTarget {
+    pub program: PathBuf,
+    pub prefix_args: Vec<String>,
+}
+
+fn is_batch_script_path(path: &Path) -> bool {
+    let name = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or_default()
+        .trim()
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    name.ends_with(".cmd") || name.ends_with(".bat")
+}
+
+/// Resolve an executable path to a direct native binary (no `cmd.exe` or shell
+/// wrappers). On Windows, npm `.cmd` shims are safely parsed to launch
+/// `node.exe <shim_dir>/.../cli.js` directly; any non-shim `.cmd`/`.bat` or
+/// symlink resolving to a shell wrapper fails closed.
+pub fn resolve_direct_execution_target(
+    exe: &Path,
+    ctx: &ProbeContext,
+) -> Result<DirectExecutionTarget, AgentSurfaceError> {
+    resolve_direct_execution_target_for_platform(exe, ctx, cfg!(windows))
+}
+
+pub fn resolve_direct_execution_target_for_platform(
+    exe: &Path,
+    ctx: &ProbeContext,
+    windows_layout: bool,
+) -> Result<DirectExecutionTarget, AgentSurfaceError> {
+    if is_disallowed_shell_wrapper_path(exe) {
+        return Err(AgentSurfaceError::AdapterFailed(format!(
+            "executable `{}` resolves to a disallowed shell wrapper",
+            exe.display()
+        )));
+    }
+    let canonical = fs::canonicalize(exe).unwrap_or_else(|_| exe.to_path_buf());
+    if is_batch_script_path(exe) || is_batch_script_path(&canonical) {
+        return resolve_windows_cmd_shim(exe, ctx, windows_layout);
+    }
+    Ok(DirectExecutionTarget {
+        program: exe.to_path_buf(),
+        prefix_args: Vec::new(),
+    })
+}
+
+fn resolve_windows_cmd_shim(
+    shim_path: &Path,
+    ctx: &ProbeContext,
+    windows_layout: bool,
+) -> Result<DirectExecutionTarget, AgentSurfaceError> {
+    let shim_dir = shim_path.parent().ok_or_else(|| {
+        AgentSurfaceError::AdapterFailed(format!(
+            "batch script `{}` cannot be executed directly without cmd.exe",
+            shim_path.display()
+        ))
+    })?;
+    let canonical_shim_dir = fs::canonicalize(shim_dir).map_err(|_| {
+        AgentSurfaceError::AdapterFailed(format!(
+            "cannot resolve parent directory of shim `{}`",
+            shim_path.display()
+        ))
+    })?;
+    let meta = fs::metadata(shim_path).map_err(AgentSurfaceError::Io)?;
+    if !meta.is_file() || meta.len() > MAX_CMD_SHIM_BYTES {
+        return Err(AgentSurfaceError::AdapterFailed(format!(
+            "batch script `{}` is not a valid npm shim; configure the direct executable",
+            shim_path.display()
+        )));
+    }
+    let raw = fs::read_to_string(shim_path).map_err(|_| {
+        AgentSurfaceError::AdapterFailed(format!(
+            "batch script `{}` is not readable UTF-8; configure the direct executable",
+            shim_path.display()
+        ))
+    })?;
+    let rel_script = extract_npm_shim_relative_script(&raw).ok_or_else(|| {
+        AgentSurfaceError::AdapterFailed(format!(
+            "batch script `{}` is not a recognized npm node.js shim and is rejected to avoid cmd.exe execution; configure the direct executable",
+            shim_path.display()
+        ))
+    })?;
+
+    let mut script_path = canonical_shim_dir.clone();
+    for segment in rel_script.split(['/', '\\']) {
+        if segment.is_empty() || segment == "." {
+            continue;
+        }
+        if segment == ".."
+            || segment.contains(':')
+            || segment.contains('\0')
+            || segment.contains('%')
+        {
+            return Err(AgentSurfaceError::AdapterFailed(format!(
+                "npm shim `{}` contains unsafe script path `{rel_script}`",
+                shim_path.display()
+            )));
+        }
+        script_path.push(segment);
+    }
+    let canonical_script = fs::canonicalize(&script_path).map_err(|_| {
+        AgentSurfaceError::AdapterFailed(format!(
+            "npm shim `{}` target `{}` does not exist",
+            shim_path.display(),
+            script_path.display()
+        ))
+    })?;
+    if !canonical_script.starts_with(&canonical_shim_dir)
+        || !fs::metadata(&canonical_script)
+            .map(|m| m.is_file())
+            .unwrap_or(false)
+    {
+        return Err(AgentSurfaceError::AdapterFailed(format!(
+            "npm shim `{}` target escapes shim directory",
+            shim_path.display()
+        )));
+    }
+
+    let node_exe = find_direct_node_executable(shim_dir, ctx, windows_layout).ok_or_else(|| {
+        AgentSurfaceError::AdapterFailed(format!(
+            "npm shim `{}` requires a direct `node` executable on PATH or beside the shim",
+            shim_path.display()
+        ))
+    })?;
+    let script_arg = normalize_path_for_host(canonical_script, windows_layout)?
+        .to_string_lossy()
+        .into_owned();
+    let program = normalize_path_for_host(node_exe, windows_layout)?;
+    Ok(DirectExecutionTarget {
+        program,
+        prefix_args: vec![script_arg],
+    })
+}
+
+fn extract_npm_shim_relative_script(raw: &str) -> Option<String> {
+    let mut cursor = raw;
+    while let Some(start) = cursor.find('"') {
+        let rest = &cursor[start + 1..];
+        let end = rest.find('"')?;
+        let token = &rest[..end];
+        cursor = &rest[end + 1..];
+
+        let Some(rel) = strip_dp0_prefix(token) else {
+            continue;
+        };
+        let lower = rel.to_ascii_lowercase();
+        if !(lower.ends_with(".js") || lower.ends_with(".mjs") || lower.ends_with(".cjs")) {
+            continue;
+        }
+        if rel.is_empty()
+            || rel
+                .chars()
+                .any(|ch| matches!(ch, '\0' | '%' | '"' | ';' | '&' | '|' | '>' | '<' | '^'))
+        {
+            return None;
+        }
+        return Some(rel.to_string());
+    }
+    None
+}
+
+fn strip_dp0_prefix(token: &str) -> Option<&str> {
+    for prefix in ["%dp0%\\", "%dp0%/", "%~dp0\\", "%~dp0/"] {
+        if token.len() > prefix.len() && token[..prefix.len()].eq_ignore_ascii_case(prefix) {
+            return Some(&token[prefix.len()..]);
+        }
+    }
+    if token.len() > 5 && token[..5].eq_ignore_ascii_case("%dp0%") {
+        return Some(token[5..].trim_start_matches(['\\', '/']));
+    }
+    if token.len() > 6 && token[..6].eq_ignore_ascii_case("%~dp0") {
+        return Some(token[6..].trim_start_matches(['\\', '/']));
+    }
+    None
+}
+
+fn find_direct_node_executable(
+    shim_dir: &Path,
+    ctx: &ProbeContext,
+    windows_layout: bool,
+) -> Option<PathBuf> {
+    let candidate_names: &[&str] = if windows_layout {
+        &["node.exe"]
+    } else {
+        &["node", "node.exe"]
+    };
+    for name in candidate_names {
+        let sibling = shim_dir.join(name);
+        if let Some(found) = check_candidate_file(&sibling, windows_layout) {
+            if !is_batch_script_path(&found) && !is_disallowed_shell_wrapper_path(&found) {
+                return Some(found);
+            }
+        }
+    }
+    for dir in ctx.search_dirs_for_platform(windows_layout) {
+        for name in candidate_names {
+            let candidate = dir.join(name);
+            if let Some(found) = check_candidate_file(&candidate, windows_layout) {
+                if !is_batch_script_path(&found) && !is_disallowed_shell_wrapper_path(&found) {
+                    return Some(found);
+                }
+            }
+        }
+    }
+    None
+}
+
 /// Find an executable across `PATH` and common OS installation directories.
 pub fn resolve_executable(command: &str, ctx: &ProbeContext) -> Option<PathBuf> {
     resolve_executable_for_platform(command, ctx, cfg!(windows))
@@ -915,25 +1299,30 @@ pub fn resolve_executable_for_platform(
     ctx: &ProbeContext,
     windows_layout: bool,
 ) -> Option<PathBuf> {
-    if command.trim().is_empty() || command.contains('\0') {
+    if command.trim().is_empty() || command.contains('\0') || is_disallowed_shell_wrapper(command) {
         return None;
     }
     let candidate = Path::new(command);
     if command.contains('/') || command.contains('\\') || candidate.is_absolute() {
-        return check_candidate_file(candidate, windows_layout);
+        return check_candidate_file(candidate, windows_layout)
+            .filter(|found| !is_disallowed_shell_wrapper_path(found));
     }
     for dir in ctx.search_dirs_for_platform(windows_layout) {
         if windows_layout && candidate.extension().is_none() {
             for ext in ["exe", "cmd", "bat"] {
                 let with_ext = dir.join(format!("{command}.{ext}"));
                 if let Some(found) = check_candidate_file(&with_ext, windows_layout) {
-                    return Some(found);
+                    if !is_disallowed_shell_wrapper_path(&found) {
+                        return Some(found);
+                    }
                 }
             }
         }
         let joined = dir.join(command);
         if let Some(found) = check_candidate_file(&joined, windows_layout) {
-            return Some(found);
+            if !is_disallowed_shell_wrapper_path(&found) {
+                return Some(found);
+            }
         }
     }
     None
@@ -979,6 +1368,24 @@ fn probe_command(
         };
     };
 
+    let target = match resolve_direct_execution_target(&exe, ctx) {
+        Ok(target) => target,
+        Err(err) => {
+            return AgentProbeResult {
+                id: id.into(),
+                display_name: display_name.into(),
+                kind,
+                installed: false,
+                readiness: AgentReadiness::Unavailable,
+                executable: Some(exe),
+                version: None,
+                detail: Some(err.to_string()),
+                selected: false,
+                default: false,
+            };
+        }
+    };
+
     if !ctx.run_version_check || version_args.is_empty() {
         return AgentProbeResult {
             id: id.into(),
@@ -994,10 +1401,12 @@ fn probe_command(
         };
     }
 
+    let mut probe_args = target.prefix_args;
+    probe_args.extend(version_args.iter().cloned());
     let probe_workdir = std::env::temp_dir();
     match run_command_bounded(
-        &exe,
-        version_args,
+        &target.program,
+        &probe_args,
         &probe_workdir,
         None,
         ctx.version_timeout,
@@ -1194,19 +1603,6 @@ fn run_command_bounded(
     command.stdout(Stdio::piped()).stderr(Stdio::piped());
 
     let mut child = command.spawn().map_err(AgentSurfaceError::Io)?;
-    if let Some(input) = stdin_bytes {
-        let mut stdin = child
-            .stdin
-            .take()
-            .ok_or_else(|| AgentSurfaceError::AdapterFailed("missing child stdin".into()))?;
-        let write_res = stdin.write_all(input).and_then(|_| stdin.flush());
-        drop(stdin);
-        if let Err(error) = write_res {
-            kill_process_tree(&mut child);
-            return Err(AgentSurfaceError::Io(error));
-        }
-    }
-
     let stdout = child
         .stdout
         .take()
@@ -1216,6 +1612,8 @@ fn run_command_bounded(
         .take()
         .ok_or_else(|| AgentSurfaceError::AdapterFailed("missing child stderr".into()))?;
 
+    // Spawn stdout/stderr readers BEFORE streaming stdin so large prompts (>4 KiB
+    // Windows / >16 KiB macOS pipe buffers) can never deadlock against child output.
     let (sender, receiver) = mpsc::channel();
     let stdout_sender = sender.clone();
     let stdout_cap = usize::try_from(max_output_bytes).unwrap_or(usize::MAX);
@@ -1223,6 +1621,21 @@ fn run_command_bounded(
         thread::spawn(move || read_stdout_capped(stdout, stdout_cap, stdout_sender));
     let stderr_thread =
         thread::spawn(move || read_stderr_drained(stderr, MAX_STDERR_BYTES, sender));
+
+    let stdin_thread = if let Some(input) = stdin_bytes {
+        let mut stdin = child
+            .stdin
+            .take()
+            .ok_or_else(|| AgentSurfaceError::AdapterFailed("missing child stdin".into()))?;
+        let owned = input.to_vec();
+        Some(thread::spawn(move || {
+            let res = stdin.write_all(&owned).and_then(|_| stdin.flush());
+            drop(stdin);
+            res
+        }))
+    } else {
+        None
+    };
 
     let deadline = Instant::now() + timeout;
     let mut stdout_result: Option<Result<Vec<u8>, ()>> = None;
@@ -1259,18 +1672,34 @@ fn run_command_bounded(
 
     if overflow || timed_out || status.is_none() || !status.as_ref().is_some_and(|s| s.success()) {
         kill_process_tree(&mut child);
-        while let Ok(message) = receiver.try_recv() {
-            match message {
-                StreamRead::Stdout(result) => {
-                    overflow |= result.is_err();
-                    stdout_result = Some(result);
-                }
-                StreamRead::Stderr(bytes) => stderr_result = Some(bytes),
+    }
+
+    // Drain streams with a bounded grace period so a stubborn grandchild holding
+    // a pipe descriptor can never hang the tokio blocking worker indefinitely.
+    let grace_deadline = Instant::now() + STREAM_DRAIN_GRACE;
+    while (stdout_result.is_none() || stderr_result.is_none()) && Instant::now() < grace_deadline {
+        let remaining = grace_deadline.saturating_duration_since(Instant::now());
+        match receiver.recv_timeout(remaining.min(Duration::from_millis(20))) {
+            Ok(StreamRead::Stdout(result)) => {
+                overflow |= result.is_err();
+                stdout_result = Some(result);
             }
+            Ok(StreamRead::Stderr(bytes)) => stderr_result = Some(bytes),
+            Err(mpsc::RecvTimeoutError::Timeout) => continue,
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
         }
     }
-    let _ = stdout_thread.join();
-    let _ = stderr_thread.join();
+    if stdout_result.is_some() {
+        let _ = stdout_thread.join();
+    }
+    if stderr_result.is_some() {
+        let _ = stderr_thread.join();
+    }
+    if let Some(handle) = stdin_thread {
+        if handle.is_finished() || status.as_ref().is_some_and(|s| s.success()) {
+            let _ = handle.join();
+        }
+    }
 
     if timed_out {
         return Err(AgentSurfaceError::Timeout);
@@ -1311,7 +1740,12 @@ fn kill_process_tree(child: &mut Child) {
     }
     #[cfg(windows)]
     {
-        let _ = Command::new("taskkill")
+        let taskkill_path = std::env::var_os("SystemRoot")
+            .map(PathBuf::from)
+            .map(|root| root.join("System32").join("taskkill.exe"))
+            .filter(|path| path.is_file())
+            .unwrap_or_else(|| PathBuf::from("taskkill"));
+        let _ = Command::new(taskkill_path)
             .args(["/PID", &pid.to_string(), "/T", "/F"])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
@@ -1328,6 +1762,32 @@ mod tests {
     use std::sync::atomic::{AtomicU64, Ordering};
 
     static TEST_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    struct EnvVarGuard {
+        saved: Vec<(&'static str, Option<OsString>)>,
+    }
+
+    impl EnvVarGuard {
+        fn set(pairs: &[(&'static str, &str)]) -> Self {
+            let mut saved = Vec::with_capacity(pairs.len());
+            for (key, value) in pairs {
+                saved.push((*key, std::env::var_os(key)));
+                std::env::set_var(key, value);
+            }
+            Self { saved }
+        }
+    }
+
+    impl Drop for EnvVarGuard {
+        fn drop(&mut self) {
+            for (key, prev) in self.saved.drain(..).rev() {
+                match prev {
+                    Some(val) => std::env::set_var(key, val),
+                    None => std::env::remove_var(key),
+                }
+            }
+        }
+    }
 
     fn temp_dir(label: &str) -> PathBuf {
         let id = TEST_COUNTER.fetch_add(1, Ordering::SeqCst);
@@ -1413,20 +1873,29 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
-    #[cfg(unix)]
     #[test]
     fn discover_reports_installed_missing_and_non_executable_without_leaking_secrets() {
+        let _lock = crate::keystore::TEST_ENV_LOCK.lock().unwrap();
+        let _env =
+            EnvVarGuard::set(&[("A2A_KEY_PASSPHRASE", "super-secret-passphrase-never-leak")]);
         let dir = temp_dir("discover");
         let bin_dir = dir.join("bin");
         fs::create_dir_all(&bin_dir).unwrap();
-        write_executable(
-            &bin_dir.join("codex"),
-            "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then\n  echo \"codex-cli 1.2.3\"\n  exit 0\nfi\n",
-        );
-        // Non-executable file with matching name must be treated as missing.
-        fs::write(bin_dir.join("gemini"), "#!/bin/sh\necho 0.0.1\n").unwrap();
+        #[cfg(unix)]
+        {
+            write_executable(
+                &bin_dir.join("codex"),
+                "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then\n  echo \"codex-cli 1.2.3\"\n  exit 0\nfi\n",
+            );
+            // Non-executable file with matching name must be treated as missing.
+            fs::write(bin_dir.join("gemini"), "#!/bin/sh\necho 0.0.1\n").unwrap();
+        }
+        #[cfg(windows)]
+        {
+            let mock = windows_mock_agent_exe();
+            fs::copy(&mock, bin_dir.join("codex.exe")).unwrap();
+        }
 
-        std::env::set_var("A2A_KEY_PASSPHRASE", "super-secret-passphrase-never-leak");
         let ctx = ProbeContext {
             path_env: Some(bin_dir.as_os_str().to_os_string()),
             extra_dirs: vec![],
@@ -1444,7 +1913,10 @@ mod tests {
         let codex = results.iter().find(|r| r.id == "codex").unwrap();
         assert!(codex.installed);
         assert_eq!(codex.readiness, AgentReadiness::Ready);
+        #[cfg(unix)]
         assert_eq!(codex.version.as_deref(), Some("codex-cli 1.2.3"));
+        #[cfg(windows)]
+        assert_eq!(codex.version.as_deref(), Some("mock-agent 1.0.0"));
 
         let gemini = results.iter().find(|r| r.id == "gemini").unwrap();
         assert!(!gemini.installed);
@@ -1454,6 +1926,170 @@ mod tests {
         assert_eq!(custom.kind, AgentAdapterKind::Custom);
         assert!(!custom.installed);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn windows_cmd_shim_resolves_to_node_and_rejects_raw_batch_and_traversal() {
+        let dir = temp_dir("cmd-shim");
+        let npm_dir = dir.join("npm");
+        let cli_dir = npm_dir
+            .join("node_modules")
+            .join("@openai")
+            .join("codex")
+            .join("bin");
+        fs::create_dir_all(&cli_dir).unwrap();
+        let cli_js = cli_dir.join("codex.js");
+        fs::write(&cli_js, "console.log('ok');\n").unwrap();
+
+        let node_name = if cfg!(windows) { "node.exe" } else { "node" };
+        let node_path = npm_dir.join(node_name);
+        fs::write(&node_path, "stub-node").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&node_path, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+
+        let shim = npm_dir.join("codex.cmd");
+        fs::write(
+            &shim,
+            "@ECHO off\r\n\"%_prog%\"  \"%dp0%\\node_modules\\@openai\\codex\\bin\\codex.js\" %*\r\n",
+        )
+        .unwrap();
+
+        let ctx = ProbeContext {
+            path_env: Some(npm_dir.as_os_str().to_os_string()),
+            extra_dirs: vec![],
+            home_dir: Some(dir.join("home")),
+            appdata_dir: None,
+            local_appdata_dir: None,
+            run_version_check: false,
+            version_timeout: Duration::from_millis(500),
+        };
+        let resolved =
+            resolve_direct_execution_target_for_platform(&shim, &ctx, cfg!(windows)).unwrap();
+        assert!(!resolved.program.to_string_lossy().starts_with(r"\\?\"));
+        assert_eq!(
+            normalize_path_for_host(fs::canonicalize(&resolved.program).unwrap(), cfg!(windows))
+                .unwrap(),
+            normalize_path_for_host(fs::canonicalize(&node_path).unwrap(), cfg!(windows)).unwrap()
+        );
+        assert_eq!(resolved.prefix_args.len(), 1);
+        assert!(resolved.prefix_args[0].ends_with("codex.js"));
+
+        // Raw batch script without npm node shim must fail closed.
+        let raw_bat = npm_dir.join("evil.bat");
+        fs::write(&raw_bat, "@echo off\r\necho %1\r\n").unwrap();
+        assert!(
+            resolve_direct_execution_target_for_platform(&raw_bat, &ctx, cfg!(windows)).is_err()
+        );
+
+        // Traversal (`..`) out of shim directory must fail closed.
+        fs::write(dir.join("outside.js"), "console.log('escape');\n").unwrap();
+        let traversal_shim = npm_dir.join("escape.cmd");
+        fs::write(
+            &traversal_shim,
+            "@ECHO off\r\n\"%_prog%\"  \"%dp0%\\..\\outside.js\" %*\r\n",
+        )
+        .unwrap();
+        assert!(
+            resolve_direct_execution_target_for_platform(&traversal_shim, &ctx, cfg!(windows))
+                .is_err()
+        );
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let linked_js = cli_dir.join("linked.js");
+            symlink(dir.join("outside.js"), &linked_js).unwrap();
+            let symlink_shim = npm_dir.join("symlink.cmd");
+            fs::write(
+                &symlink_shim,
+                "@ECHO off\r\n\"%_prog%\"  \"%dp0%\\node_modules\\@openai\\codex\\bin\\linked.js\" %*\r\n",
+            )
+            .unwrap();
+            assert!(
+                resolve_direct_execution_target_for_platform(&symlink_shim, &ctx, false).is_err()
+            );
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn controlled_workdir_rejects_bidirectional_overlap_nonexistent_state_and_unc() {
+        let dir = temp_dir("workdir-guard");
+        let workdir = dir.join("workspace");
+        let nested_state = workdir.join(".a2a-link");
+        let sibling_state = dir.join("state-sibling");
+        let child_workdir = sibling_state.join("nested-work");
+        fs::create_dir_all(&workdir).unwrap();
+        fs::create_dir_all(&child_workdir).unwrap();
+
+        // Reverse nesting (`state_dir` inside `workdir`, even when `state_dir` does not exist yet).
+        assert!(matches!(
+            validate_controlled_workdir(&workdir, Some(&nested_state)),
+            Err(AgentSurfaceError::InvalidWorkdir(_))
+        ));
+        // Forward nesting (`workdir` inside `state_dir`).
+        assert!(matches!(
+            validate_controlled_workdir(&child_workdir, Some(&sibling_state)),
+            Err(AgentSurfaceError::InvalidWorkdir(_))
+        ));
+        // Disjoint sibling workdir succeeds.
+        assert!(validate_controlled_workdir(&workdir, Some(&sibling_state)).is_ok());
+
+        // Windows verbatim normalization & UNC rejection.
+        assert_eq!(
+            normalize_windows_verbatim_path_str(r"\\?\C:\Users\alice\docs").unwrap(),
+            r"C:\Users\alice\docs"
+        );
+        assert!(normalize_windows_verbatim_path_str(r"\\?\UNC\server\share\docs").is_err());
+        assert!(normalize_windows_verbatim_path_str(r"\\server\share\docs").is_err());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn disallowed_shell_wrappers_cover_variants_and_symlink_targets() {
+        for blocked in [
+            "sh",
+            "/bin/sh",
+            "sh.exe",
+            "bash.exe",
+            "CMD.EXE.",
+            "cmd.com",
+            r"C:\Windows\System32\cmd.exe",
+            "wsl.exe",
+            "wscript.exe",
+            "cscript",
+            "mshta.exe",
+            "busybox",
+            "ash",
+            "tcsh",
+            "ksh",
+            "env",
+            "xargs",
+            "sudo",
+            "su",
+            "doas",
+        ] {
+            assert!(
+                is_disallowed_shell_wrapper(blocked),
+                "expected shell wrapper `{blocked}` to be rejected"
+            );
+        }
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let dir = temp_dir("shell-symlink");
+            let link = dir.join("innocent-agent");
+            symlink("/bin/sh", &link).unwrap();
+            assert!(is_disallowed_shell_wrapper_path(&link));
+            assert!(resolve_direct_execution_target(&link, &ProbeContext::from_env()).is_err());
+            let _ = fs::remove_dir_all(&dir);
+        }
     }
 
     #[test]
@@ -1494,8 +2130,20 @@ mod tests {
     }
 
     #[cfg(unix)]
-    #[tokio::test]
-    async fn runtime_invokes_allowed_agent_scrubs_a2a_env_and_enforces_limits() {
+    #[test]
+    fn runtime_invokes_allowed_agent_scrubs_a2a_env_and_enforces_limits() {
+        let _lock = crate::keystore::TEST_ENV_LOCK.lock().unwrap();
+        let _env = EnvVarGuard::set(&[
+            ("A2A_KEY_PASSPHRASE", "secret-passphrase"),
+            ("A2A_ORACLE_ADMIN_TOKEN", "secret-admin"),
+            ("MY_CUSTOM_A2A_PASS", "secret-custom-pass"),
+            ("OPENAI_API_KEY", "byos-openai-token"),
+        ]);
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async {
         let dir = temp_dir("runtime");
         let bin_dir = dir.join("bin");
         let workdir = dir.join("workdir");
@@ -1525,11 +2173,6 @@ mod tests {
             if [ \"$1\" = \"--version\" ]; then echo \"agy 1.0\"; exit 0; fi\n\
             head -c 5000 /dev/zero | tr '\\0' 'A'\n",
         );
-
-        std::env::set_var("A2A_KEY_PASSPHRASE", "secret-passphrase");
-        std::env::set_var("A2A_ORACLE_ADMIN_TOKEN", "secret-admin");
-        std::env::set_var("MY_CUSTOM_A2A_PASS", "secret-custom-pass");
-        std::env::set_var("OPENAI_API_KEY", "byos-openai-token");
 
         let ctx = ProbeContext {
             path_env: Some(bin_dir.as_os_str().to_os_string()),
@@ -1668,6 +2311,7 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&dir);
+        });
     }
 
     #[cfg(unix)]
@@ -1745,6 +2389,278 @@ mod tests {
         assert_eq!(flag_res.agent_id, "ollama-flag");
         assert!(flag_res.answer.contains("args:--prompt  --help"));
 
+        // Large stdin prompt (64 KiB) against a sleeping process must time out
+        // cleanly without deadlocking in stdin.write_all.
+        write_executable(
+            &bin_dir.join("hang-stdin"),
+            "#!/bin/sh\n\
+            if [ \"$1\" = \"--version\" ]; then echo \"hang 1.0\"; exit 0; fi\n\
+            sleep 5\n",
+        );
+        let hang_cfg = AgentSurfaceConfig {
+            version: AGENT_SURFACE_VERSION.into(),
+            selected_agents: vec!["hang-stdin".into()],
+            default_agent: Some("hang-stdin".into()),
+            allowed_workdir: Some(workdir.clone()),
+            custom_agents: vec![CustomAgentSpec {
+                id: "hang-stdin".into(),
+                command: "hang-stdin".into(),
+                args: vec![],
+                prompt_mode: CustomPromptMode::Stdin,
+                version_args: vec!["--version".into()],
+                description: None,
+            }],
+        };
+        let hang_reg = LocalAgentRegistry::from_config(&hang_cfg, ctx.clone()).unwrap();
+        let hang_runtime = AgentSurfaceRuntime::new(
+            &hang_reg,
+            &hang_cfg.selected_agents,
+            hang_cfg.default_agent.as_deref(),
+            &workdir,
+            None,
+            Duration::from_millis(120),
+            4096,
+            vec![],
+            &ctx,
+        )
+        .unwrap();
+        let big_prompt = "X".repeat(MAX_AGENT_PROMPT_BYTES);
+        assert!(matches!(
+            hang_runtime.ask(None, &big_prompt).await,
+            Err(AgentSurfaceError::Timeout)
+        ));
+
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(windows)]
+    fn windows_mock_agent_exe() -> PathBuf {
+        static MOCK_BIN: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+        MOCK_BIN
+            .get_or_init(|| {
+                let dir = std::env::temp_dir().join(format!("a2a-win-mock-{}", std::process::id()));
+                let _ = fs::create_dir_all(&dir);
+                let src = dir.join("mock_agent.rs");
+                let exe = dir.join("mock_agent.exe");
+                fs::write(
+                    &src,
+                    r#"
+use std::io::Read;
+fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.first().map(String::as_str) == Some("--version") {
+        println!("mock-agent 1.0.0");
+        return;
+    }
+    if std::env::var_os("MOCK_SLEEP_MS").is_some()
+        || args.iter().any(|a| a.contains("__SLEEP__"))
+    {
+        std::thread::sleep(std::time::Duration::from_secs(5));
+        return;
+    }
+    if args.iter().any(|a| a.contains("__FLOOD__")) {
+        println!("{}", "Z".repeat(4096));
+        return;
+    }
+    let cwd = std::env::current_dir().unwrap();
+    let pass = std::env::var("A2A_KEY_PASSPHRASE").unwrap_or_else(|_| "SCRUBBED".into());
+    let adm = std::env::var("A2A_ORACLE_ADMIN_TOKEN").unwrap_or_else(|_| "SCRUBBED".into());
+    let byos = std::env::var("OPENAI_API_KEY").unwrap_or_else(|_| "MISSING".into());
+    let stdin_data = if args.iter().any(|a| a == "--stdin") {
+        let mut s = String::new();
+        let _ = std::io::stdin().read_to_string(&mut s);
+        s
+    } else {
+        String::new()
+    };
+    println!(
+        "cwd={}|pass={}|adm={}|byos={}|args={}|stdin_len={}",
+        cwd.display(),
+        pass,
+        adm,
+        byos,
+        args.join(" "),
+        stdin_data.len()
+    );
+}
+"#,
+                )
+                .unwrap();
+                let status = Command::new("rustc")
+                    .args(["--edition", "2021", "-O", "-o"])
+                    .arg(&exe)
+                    .arg(&src)
+                    .status()
+                    .expect("compile windows mock agent");
+                assert!(
+                    status.success(),
+                    "rustc failed compiling windows mock agent"
+                );
+                exe
+            })
+            .clone()
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_runtime_enforces_direct_pe_cmd_guard_env_scrub_workdir_timeout_and_stdin() {
+        let _lock = crate::keystore::TEST_ENV_LOCK.lock().unwrap();
+        let _env = EnvVarGuard::set(&[
+            ("a2a_key_passphrase", "win-secret-passphrase"),
+            ("A2A_ORACLE_ADMIN_TOKEN", "win-secret-admin"),
+            ("OPENAI_API_KEY", "win-byos-token"),
+        ]);
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async {
+                let dir = temp_dir("win-runtime");
+                let bin_dir = dir.join("bin");
+                let workdir = dir.join("workdir");
+                let state_dir = dir.join("state");
+                fs::create_dir_all(&bin_dir).unwrap();
+                fs::create_dir_all(&workdir).unwrap();
+                fs::create_dir_all(&state_dir).unwrap();
+
+                let mock = windows_mock_agent_exe();
+                fs::copy(&mock, bin_dir.join("codex.exe")).unwrap();
+                fs::copy(&mock, bin_dir.join("agy.exe")).unwrap();
+                fs::copy(&mock, bin_dir.join("gemini.exe")).unwrap();
+
+                // Raw .cmd without npm node shim must be marked unavailable/rejected.
+                fs::write(bin_dir.join("opencode.cmd"), "@echo off\r\necho pwned\r\n").unwrap();
+
+                // Valid npm .cmd shim targeting node.exe + local .js entrypoint must resolve cleanly.
+                let npm_dir = dir.join("npm_shim");
+                let js_dir = npm_dir.join("node_modules").join("shim_pkg");
+                fs::create_dir_all(&js_dir).unwrap();
+                fs::copy(&mock, npm_dir.join("node.exe")).unwrap();
+                fs::write(js_dir.join("cli.js"), "/* shim js */\n").unwrap();
+                fs::write(
+                    npm_dir.join("shim-agent.cmd"),
+                    "@ECHO off\r\n\"%_prog%\"  \"%dp0%\\node_modules\\shim_pkg\\cli.js\" %*\r\n",
+                )
+                .unwrap();
+
+                let ctx = ProbeContext {
+                    path_env: Some(bin_dir.as_os_str().to_os_string()),
+                    extra_dirs: vec![npm_dir.clone()],
+                    home_dir: Some(dir.join("empty-home")),
+                    appdata_dir: None,
+                    local_appdata_dir: None,
+                    run_version_check: true,
+                    version_timeout: Duration::from_millis(2000),
+                };
+                let cfg = AgentSurfaceConfig {
+                    version: AGENT_SURFACE_VERSION.into(),
+                    selected_agents: vec![
+                        "codex".into(),
+                        "agy".into(),
+                        "gemini".into(),
+                        "shim-agent".into(),
+                        "stdin-hang".into(),
+                    ],
+                    default_agent: Some("codex".into()),
+                    allowed_workdir: Some(workdir.clone()),
+                    custom_agents: vec![
+                        CustomAgentSpec {
+                            id: "shim-agent".into(),
+                            command: npm_dir
+                                .join("shim-agent.cmd")
+                                .to_string_lossy()
+                                .into_owned(),
+                            args: vec![],
+                            prompt_mode: CustomPromptMode::Arg,
+                            version_args: vec!["--version".into()],
+                            description: None,
+                        },
+                        CustomAgentSpec {
+                            id: "stdin-hang".into(),
+                            command: "codex".into(),
+                            args: vec!["__SLEEP__".into()],
+                            prompt_mode: CustomPromptMode::Stdin,
+                            version_args: vec!["--version".into()],
+                            description: None,
+                        },
+                    ],
+                };
+                let registry = LocalAgentRegistry::from_config(&cfg, ctx.clone()).unwrap();
+
+                // Raw .cmd (`opencode`) must be Unavailable (installed = false).
+                let opencode_probe = registry.get("opencode").unwrap().probe(&ctx);
+                assert!(!opencode_probe.installed);
+                assert_eq!(opencode_probe.readiness, AgentReadiness::Unavailable);
+
+                // `AgentSurfaceRuntime::new` must reject raw .cmd `opencode`.
+                assert!(AgentSurfaceRuntime::new(
+                    &registry,
+                    &["opencode".into()],
+                    None,
+                    &workdir,
+                    Some(&state_dir),
+                    Duration::from_millis(1000),
+                    1024,
+                    vec![],
+                    &ctx,
+                )
+                .is_err());
+
+                let runtime = AgentSurfaceRuntime::new(
+                    &registry,
+                    &["codex".into(), "shim-agent".into()],
+                    Some("codex"),
+                    &workdir,
+                    Some(&state_dir),
+                    Duration::from_millis(2000),
+                    2048,
+                    vec![],
+                    &ctx,
+                )
+                .unwrap();
+
+                // Multiline + Windows cmd metacharacters + case-insensitive A2A_* scrubbing + normalized workdir.
+                let reply = runtime
+                    .ask(
+                        Some("codex"),
+                        "line1\nline2 & calc.exe | %OPENAI_API_KEY% ^ \"q\"",
+                    )
+                    .await
+                    .unwrap();
+                assert!(reply.answer.contains("pass=SCRUBBED"));
+                assert!(reply.answer.contains("adm=SCRUBBED"));
+                assert!(reply.answer.contains("byos=win-byos-token"));
+                assert!(!reply.answer.starts_with(r"cwd=\\?\"));
+                assert!(reply.answer.contains("line1\nline2 & calc.exe"));
+
+                // npm `.cmd` shim executes via `node.exe` directly without `cmd.exe`.
+                let shim_reply = runtime
+                    .ask(Some("shim-agent"), "hello & %PATH%")
+                    .await
+                    .unwrap();
+                assert!(shim_reply.answer.contains("cli.js"));
+                assert!(shim_reply.answer.contains("pass=SCRUBBED"));
+
+                // Large 64 KiB stdin against a sleeping Windows child times out cleanly without deadlock.
+                let hang_runtime = AgentSurfaceRuntime::new(
+                    &registry,
+                    &["stdin-hang".into()],
+                    None,
+                    &workdir,
+                    Some(&state_dir),
+                    Duration::from_millis(150),
+                    1024,
+                    vec![],
+                    &ctx,
+                )
+                .unwrap();
+                let big = "W".repeat(MAX_AGENT_PROMPT_BYTES);
+                assert!(matches!(
+                    hang_runtime.ask(None, &big).await,
+                    Err(AgentSurfaceError::Timeout)
+                ));
+
+                let _ = fs::remove_dir_all(&dir);
+            });
     }
 }

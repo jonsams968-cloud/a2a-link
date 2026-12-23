@@ -890,9 +890,11 @@ fn write_read_plain(
     let remaining = remaining_until(deadline)
         .ok_or_else(|| PostJsonError::transient("oracle request timed out"))?;
     stream.set_io_timeout(remaining);
+    let mut payload = Vec::with_capacity(headers.len() + body.len());
+    payload.extend_from_slice(headers);
+    payload.extend_from_slice(body);
     stream
-        .write_all(headers)
-        .and_then(|_| stream.write_all(body))
+        .write_all(&payload)
         .and_then(|_| stream.flush())
         .map_err(|error| PostJsonError {
             message: format!("oracle request write failed: {error}"),
@@ -921,8 +923,10 @@ fn write_read_tls(
         .map_err(|error| PostJsonError::fatal(format!("oracle TLS setup failed: {error}")))?;
     let mut tls = StreamOwned::new(connection, stream);
     tls.set_io_timeout(remaining);
-    tls.write_all(headers)
-        .and_then(|_| tls.write_all(body))
+    let mut payload = Vec::with_capacity(headers.len() + body.len());
+    payload.extend_from_slice(headers);
+    payload.extend_from_slice(body);
+    tls.write_all(&payload)
         .and_then(|_| tls.flush())
         .map_err(|error| PostJsonError {
             message: format!("oracle TLS write failed: {error}"),
