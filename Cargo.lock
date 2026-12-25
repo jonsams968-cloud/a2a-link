@@ -148,6 +148,7 @@ version = "0.3.0"
 dependencies = [
  "a2a-crypto",
  "a2a-protocol",
+ "async-trait",
  "base64",
  "ed25519-dalek",
  "futures-util",

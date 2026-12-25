@@ -71,6 +71,27 @@ pub fn decode_envelope(
     verify_envelope(envelope, verifying_key, now)
 }
 
+/// Validate envelope domain metadata and expiry for an envelope already
+/// authenticated and decrypted by an `a2a-session-aead-v1` session cipher.
+pub fn verify_session_envelope(
+    envelope: Envelope,
+    now: &str,
+) -> Result<VerifiedEnvelope, ErrorCode> {
+    if envelope.spec_version != SPEC_VERSION {
+        return Err(ErrorCode::EnvUnsupportedVersion);
+    }
+    if !envelope.critical_extensions.is_empty() {
+        return Err(ErrorCode::EnvPayloadInvalid);
+    }
+    let now = OffsetDateTime::parse(now, &Rfc3339).map_err(|_| ErrorCode::EnvPayloadInvalid)?;
+    let expires = OffsetDateTime::parse(&envelope.expires_at, &Rfc3339)
+        .map_err(|_| ErrorCode::EnvPayloadInvalid)?;
+    if now >= expires {
+        return Err(ErrorCode::EnvExpired);
+    }
+    Ok(VerifiedEnvelope(envelope))
+}
+
 pub fn seal_and_sign_envelope(
     mut envelope: Envelope,
     plaintext: &[u8],

@@ -6,6 +6,7 @@ mod delivery;
 mod outbox;
 mod relay;
 mod session;
+mod transport;
 
 pub use a2a_crypto::HPKE_INFO;
 pub use client::{
@@ -17,7 +18,7 @@ pub use client::{
 };
 pub use codec::{
     decode_envelope, encode_envelope, open_envelope, parse_envelope, seal_and_sign_envelope,
-    verify_envelope, VerifiedEnvelope, HPKE_SUITE, MAX_ENVELOPE_BYTES,
+    verify_envelope, verify_session_envelope, VerifiedEnvelope, HPKE_SUITE, MAX_ENVELOPE_BYTES,
 };
 pub use delivery::{
     DeliveryCache, DeliveryInflightGuard, DeliveryLookup, DeliveryReceipt, DeliveryTicket,
@@ -28,5 +29,15 @@ pub use relay::{
     BoundRelay, RelayPacket,
 };
 pub use session::{
-    SessionCipher, SessionHello, SessionInitiator, SessionResponder, SESSION_EXTENSION_NAMESPACE,
+    decode_session_error, decode_session_handshake_request, decode_session_handshake_response,
+    decode_session_record, encode_session_error, encode_session_handshake_request,
+    encode_session_handshake_response, encode_session_record, session_record_aad, SessionCipher,
+    SessionHandshakeResponse, SessionHello, SessionId, SessionInitiator, SessionResponder,
+    SESSION_CONFIRM_AAD, SESSION_ERROR_MAGIC, SESSION_EXTENSION_NAMESPACE, SESSION_HANDSHAKE_MAGIC,
+    SESSION_ID_LEN, SESSION_RECORD_MAGIC,
+};
+pub use transport::{
+    flush_outbox_with_client, OutboundRelayTransport, PooledRelayClient, ProviderReadyCallback,
+    ProviderRequestHandler, ProviderTransport, RelayClient, SessionPeer, SessionRelayClient,
+    SinglePacketRelayClient,
 };

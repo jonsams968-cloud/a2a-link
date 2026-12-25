@@ -16,7 +16,9 @@ use crate::storage::l0::{
     parse_action, principal_path, receipts_path, sign_excluding, unique_suffix, L0CallSummary,
     L0CardFormat, LoadedState,
 };
-use crate::support::{restrict_dir, validate_identifier, L0Error, L0Result};
+use crate::support::{
+    restrict_dir, validate_identifier, write_atomic_file_restricted, L0Error, L0Result,
+};
 use crate::surfaces::agents::AgentSurfaceRuntime;
 use crate::surfaces::executor::{SurfaceExecutionRequest, SurfaceExecutor, SurfaceKind};
 use crate::surfaces::files::{
@@ -38,16 +40,22 @@ use a2a_protocol::{
     SPEC_VERSION,
 };
 use a2a_transport::{
-    decode_envelope, encode_envelope, open_envelope, parse_envelope, seal_and_sign_envelope,
-    verify_envelope, DeliveryCache, DeliveryInflightGuard, DeliveryLookup,
+    decode_envelope, decode_session_handshake_request, decode_session_record, encode_envelope,
+    encode_session_error, encode_session_handshake_response, encode_session_record, open_envelope,
+    parse_envelope, seal_and_sign_envelope, session_record_aad, verify_envelope,
+    verify_session_envelope, ClientConfig, DeliveryCache, DeliveryInflightGuard, DeliveryLookup,
+    EncryptedOutbox, RelayClient, SessionCipher, SessionId, SessionPeer, SessionRelayClient,
+    SessionResponder, SESSION_CONFIRM_AAD, SESSION_HANDSHAKE_MAGIC, SESSION_RECORD_MAGIC,
 };
 use ed25519_dalek::{SigningKey, VerifyingKey};
+use rand08::{rngs::OsRng, RngCore};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, RwLock};
+use std::time::Duration;
 use time::{format_description::well_known::Rfc3339, OffsetDateTime};
 
 /// Public identity, keys and discovery cards exported by a node for cross-org
@@ -101,6 +109,45 @@ pub struct RemoteCallRequest {
     pub peer_org_id: String,
 }
 
+/// Prepared session call awaiting transport over an authenticated
+/// `a2a-session-aead-v1` channel (no per-packet HPKE or Envelope signing).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PreparedSessionCall {
+    pub message_id: String,
+    pub plaintext_wire: Vec<u8>,
+    pub capability_id: String,
+    pub operation: String,
+    pub resource: String,
+    pub task_id: String,
+    pub trace_id: String,
+    pub peer_org_id: String,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SessionCallRequest {
+    envelope: Envelope,
+    payload: RemoteRequestPayload,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SessionCallResponse {
+    message_type: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    message_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    task_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    receipt: Option<TaskReceipt>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    result: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    code: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    message: Option<String>,
+}
+
 #[derive(Debug, Deserialize)]
 struct RemoteResultPayload {
     receipt: TaskReceipt,
@@ -111,6 +158,13 @@ struct RemoteResultPayload {
 struct RemoteErrorPayload {
     code: String,
     message: String,
+}
+
+/// Write sensitive local state metadata (e.g. client proxy token file)
+/// atomically with `0600` permissions on Unix.
+pub fn write_restricted_state_file(path: &Path, bytes: &[u8]) -> L0Result<()> {
+    write_atomic_file_restricted(path, bytes)?;
+    Ok(())
 }
 
 fn peers_dir(dir: &Path) -> PathBuf {
@@ -464,14 +518,37 @@ pub fn find_with_peers(dir: &Path, format: L0CardFormat, include_peers: bool) ->
     Ok(serde_json::to_string_pretty(&value)?)
 }
 
-fn resolve_target_peer_and_card(
+fn resolve_target_peer_and_card_cached(
     dir: &Path,
+    peers_cache: Option<&RwLock<BTreeMap<String, CachedPeer>>>,
     peer_org: Option<&str>,
     capability: &str,
-) -> L0Result<(PeerBundle, CapabilityCard)> {
+) -> L0Result<(
+    PeerBundle,
+    VerifyingKey,
+    VerifyingKey,
+    VerifyingKey,
+    Vec<u8>,
+    CapabilityCard,
+)> {
     if let Some(org_id) = peer_org {
-        let peer = load_peer_by_org(dir, org_id)?;
-        let card = peer
+        let cached = if let Some(cache) = peers_cache {
+            load_cached_peer(dir, cache, org_id)?
+        } else {
+            let bundle = load_peer_by_org(dir, org_id)?;
+            let (org_key, human_key, instance_key, encryption_public) =
+                verify_peer_bundle(&bundle)?;
+            CachedPeer {
+                modified: None,
+                bundle,
+                org_key,
+                human_key,
+                instance_key,
+                encryption_public,
+            }
+        };
+        let card = cached
+            .bundle
             .cards
             .iter()
             .find(|card| card.card_id == capability)
@@ -481,11 +558,27 @@ fn resolve_target_peer_and_card(
                     "capability `{capability}` not found on peer `{org_id}`"
                 ))
             })?;
-        return Ok((peer, card));
+        return Ok((
+            cached.bundle,
+            cached.org_key,
+            cached.human_key,
+            cached.instance_key,
+            cached.encryption_public,
+            card,
+        ));
     }
     for peer in load_peers(dir)? {
         if let Some(card) = peer.cards.iter().find(|card| card.card_id == capability) {
-            return Ok((peer.clone(), card.clone()));
+            let card = card.clone();
+            let (org_key, human_key, instance_key, encryption_public) = verify_peer_bundle(&peer)?;
+            return Ok((
+                peer,
+                org_key,
+                human_key,
+                instance_key,
+                encryption_public,
+                card,
+            ));
         }
     }
     Err(L0Error::State(format!(
@@ -493,56 +586,23 @@ fn resolve_target_peer_and_card(
     )))
 }
 
-/// Build an HPKE+AAD encrypted and Ed25519-signed `Envelope` for an A-class
-/// cross-node call via a blind relay. B/C operations fail closed before any
-/// envelope is built.
-pub fn prepare_remote_call(
-    dir: &Path,
-    peer_org: Option<&str>,
-    capability: &str,
-    operation: &str,
-    resource: &str,
-    params: &str,
-    now: &str,
-) -> L0Result<RemoteCallRequest> {
-    prepare_remote_call_with_epochs(
-        dir, peer_org, capability, operation, resource, params, now, 1, 1,
-    )
+struct RemoteCallDraft {
+    envelope: Envelope,
+    payload: RemoteRequestPayload,
+    capability_id: String,
+    operation: String,
+    resource: String,
+    task_id: String,
+    trace_id: String,
+    peer_org_id: String,
+    peer_encryption_public: Vec<u8>,
 }
 
 #[allow(clippy::too_many_arguments)]
-pub fn prepare_remote_call_with_epochs(
+fn build_remote_call_draft(
     dir: &Path,
-    peer_org: Option<&str>,
-    capability: &str,
-    operation: &str,
-    resource: &str,
-    params: &str,
-    now: &str,
-    caller_epoch: u64,
-    resource_epoch: u64,
-) -> L0Result<RemoteCallRequest> {
-    prepare_remote_call_with_proof(
-        dir,
-        peer_org,
-        capability,
-        operation,
-        resource,
-        params,
-        now,
-        caller_epoch,
-        resource_epoch,
-        None,
-        None,
-        None,
-    )
-}
-
-/// Build a remote call whose caller grant uses an explicit data scope and,
-/// optionally, explicit proof provenance countersigned by an external root.
-#[allow(clippy::too_many_arguments)]
-pub fn prepare_remote_call_with_proof(
-    dir: &Path,
+    state: &LoadedState,
+    peers_cache: Option<&RwLock<BTreeMap<String, CachedPeer>>>,
     peer_org: Option<&str>,
     capability: &str,
     operation: &str,
@@ -554,10 +614,10 @@ pub fn prepare_remote_call_with_proof(
     data_scope: Option<&str>,
     proof_grade: Option<ProofGrade>,
     attestation_signer: Option<(&SigningKey, &str, &str)>,
-) -> L0Result<RemoteCallRequest> {
-    let state = load_state(dir)?;
+) -> L0Result<RemoteCallDraft> {
     let action = parse_action(operation)?;
-    let (peer, card) = resolve_target_peer_and_card(dir, peer_org, capability)?;
+    let (peer, _org_key, _human_key, _instance_key, peer_encryption_public, card) =
+        resolve_target_peer_and_card_cached(dir, peers_cache, peer_org, capability)?;
 
     if action != Action::Read
         || card.risk_class != RiskClass::A
@@ -587,7 +647,6 @@ pub fn prepare_remote_call_with_proof(
         return Err(L0Error::State("--params must be a JSON object".into()));
     }
 
-    let (_, _, _, peer_encryption_public) = verify_peer_bundle(&peer)?;
     let not_before = offset(now, -60)?;
     let expires_at = offset(now, 300)?;
     let unique = unique_suffix(now);
@@ -796,24 +855,142 @@ pub fn prepare_remote_call_with_proof(
         critical_extensions: vec![],
         signature: empty_signature(&state.config.instance_key_id),
     };
-    let envelope = seal_and_sign_envelope(
-        envelope,
-        &serde_json::to_vec(&payload)?,
-        &peer_encryption_public,
-        &state.instance_key,
-        &state.config.instance_key_id,
-    )?;
-    let envelope_wire = encode_envelope(&envelope)?;
 
-    Ok(RemoteCallRequest {
-        envelope_wire,
+    Ok(RemoteCallDraft {
+        envelope,
+        payload,
         capability_id: capability.into(),
         operation: operation.into(),
         resource: card.resource,
         task_id,
         trace_id,
         peer_org_id: peer.org_id,
+        peer_encryption_public,
     })
+}
+
+fn finalize_hpke_remote_call(
+    state: &LoadedState,
+    draft: RemoteCallDraft,
+) -> L0Result<RemoteCallRequest> {
+    let envelope = seal_and_sign_envelope(
+        draft.envelope,
+        &serde_json::to_vec(&draft.payload)?,
+        &draft.peer_encryption_public,
+        &state.instance_key,
+        &state.config.instance_key_id,
+    )?;
+    let envelope_wire = encode_envelope(&envelope)?;
+    Ok(RemoteCallRequest {
+        envelope_wire,
+        capability_id: draft.capability_id,
+        operation: draft.operation,
+        resource: draft.resource,
+        task_id: draft.task_id,
+        trace_id: draft.trace_id,
+        peer_org_id: draft.peer_org_id,
+    })
+}
+
+fn finalize_session_call(draft: RemoteCallDraft) -> L0Result<PreparedSessionCall> {
+    let message_id = draft.envelope.message_id.clone();
+    let request = SessionCallRequest {
+        envelope: draft.envelope,
+        payload: draft.payload,
+    };
+    let plaintext_wire = serde_json::to_vec(&request)?;
+    Ok(PreparedSessionCall {
+        message_id,
+        plaintext_wire,
+        capability_id: draft.capability_id,
+        operation: draft.operation,
+        resource: draft.resource,
+        task_id: draft.task_id,
+        trace_id: draft.trace_id,
+        peer_org_id: draft.peer_org_id,
+    })
+}
+
+/// Build an HPKE+AAD encrypted and Ed25519-signed `Envelope` for an A-class
+/// cross-node call via a blind relay. B/C operations fail closed before any
+/// envelope is built.
+pub fn prepare_remote_call(
+    dir: &Path,
+    peer_org: Option<&str>,
+    capability: &str,
+    operation: &str,
+    resource: &str,
+    params: &str,
+    now: &str,
+) -> L0Result<RemoteCallRequest> {
+    prepare_remote_call_with_epochs(
+        dir, peer_org, capability, operation, resource, params, now, 1, 1,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn prepare_remote_call_with_epochs(
+    dir: &Path,
+    peer_org: Option<&str>,
+    capability: &str,
+    operation: &str,
+    resource: &str,
+    params: &str,
+    now: &str,
+    caller_epoch: u64,
+    resource_epoch: u64,
+) -> L0Result<RemoteCallRequest> {
+    prepare_remote_call_with_proof(
+        dir,
+        peer_org,
+        capability,
+        operation,
+        resource,
+        params,
+        now,
+        caller_epoch,
+        resource_epoch,
+        None,
+        None,
+        None,
+    )
+}
+
+/// Build a remote call whose caller grant uses an explicit data scope and,
+/// optionally, explicit proof provenance countersigned by an external root.
+#[allow(clippy::too_many_arguments)]
+pub fn prepare_remote_call_with_proof(
+    dir: &Path,
+    peer_org: Option<&str>,
+    capability: &str,
+    operation: &str,
+    resource: &str,
+    params: &str,
+    now: &str,
+    caller_epoch: u64,
+    resource_epoch: u64,
+    data_scope: Option<&str>,
+    proof_grade: Option<ProofGrade>,
+    attestation_signer: Option<(&SigningKey, &str, &str)>,
+) -> L0Result<RemoteCallRequest> {
+    let state = load_state(dir)?;
+    let draft = build_remote_call_draft(
+        dir,
+        &state,
+        None,
+        peer_org,
+        capability,
+        operation,
+        resource,
+        params,
+        now,
+        caller_epoch,
+        resource_epoch,
+        data_scope,
+        proof_grade,
+        attestation_signer,
+    )?;
+    finalize_hpke_remote_call(&state, draft)
 }
 
 /// Verify an encrypted response envelope from a remote node, validate the
@@ -828,7 +1005,29 @@ pub fn complete_remote_call(
     let state = load_state(dir)?;
     let peer = load_peer_by_org(dir, &prepared.peer_org_id)?;
     let (peer_org_verifying, _, peer_instance_verifying, _) = verify_peer_bundle(&peer)?;
+    complete_hpke_call_with_loaded(
+        dir,
+        &state,
+        &peer.org_id,
+        &peer_org_verifying,
+        &peer_instance_verifying,
+        prepared,
+        response_wire,
+        now,
+    )
+}
 
+#[allow(clippy::too_many_arguments)]
+fn complete_hpke_call_with_loaded(
+    dir: &Path,
+    state: &LoadedState,
+    peer_org_id: &str,
+    peer_org_verifying: &VerifyingKey,
+    peer_instance_verifying: &VerifyingKey,
+    prepared: &RemoteCallRequest,
+    response_wire: &[u8],
+    now: &str,
+) -> L0Result<L0CallSummary> {
     if let Ok(value) = serde_json::from_slice::<Value>(response_wire) {
         if value.get("error").is_some() && value.get("spec_version").is_none() {
             let code = value
@@ -843,10 +1042,10 @@ pub fn complete_remote_call(
         }
     }
 
-    let verified = decode_envelope(response_wire, &peer_instance_verifying, now)?;
+    let verified = decode_envelope(response_wire, peer_instance_verifying, now)?;
     let plaintext = open_envelope(&verified, state.encryption_private.as_slice())?;
     let envelope = verified.into_inner();
-    if envelope.sender.org_id != peer.org_id || envelope.recipient.org_id != state.config.org_id {
+    if envelope.sender.org_id != peer_org_id || envelope.recipient.org_id != state.config.org_id {
         return Err(L0Error::Protocol(ErrorCode::EnvNetworkMismatch));
     }
 
@@ -865,34 +1064,60 @@ pub fn complete_remote_call(
     }
 
     let payload: RemoteResultPayload = serde_json::from_slice(&plaintext)?;
+    record_call_completion(
+        dir,
+        state,
+        peer_org_verifying,
+        &prepared.capability_id,
+        &prepared.operation,
+        &prepared.resource,
+        &prepared.task_id,
+        &prepared.trace_id,
+        payload.receipt,
+        payload.result,
+        now,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn record_call_completion(
+    dir: &Path,
+    state: &LoadedState,
+    peer_org_verifying: &VerifyingKey,
+    capability_id: &str,
+    operation: &str,
+    resource: &str,
+    task_id: &str,
+    trace_id: &str,
+    receipt: TaskReceipt,
+    result: Value,
+    now: &str,
+) -> L0Result<L0CallSummary> {
     verify_record(
-        &payload.receipt,
-        &payload.receipt.signature,
+        &receipt,
+        &receipt.signature,
         &["signature", "counter_signature"],
-        &peer_org_verifying,
+        peer_org_verifying,
     )?;
-    if payload.receipt.task_id != prepared.task_id
-        || payload.receipt.task_state != TaskState::Succeeded
-    {
+    if receipt.task_id != task_id || receipt.task_state != TaskState::Succeeded {
         return Err(L0Error::State(
             "remote receipt task_id or task_state mismatch".into(),
         ));
     }
 
-    append_line(&receipts_path(dir), &serde_json::to_vec(&payload.receipt)?)?;
+    append_line(&receipts_path(dir), &serde_json::to_vec(&receipt)?)?;
     let prev_hash = audit_resume(dir)?.map(|(hash, _)| hash);
     let mut audit_event = AuditEvent {
         record_type: "AuditEvent".into(),
         catalog_version: "a2a-audit/v0.2".into(),
         event_id: format!("audit-net-{}", unique_suffix(now)),
         network_id: state.config.network_id.clone(),
-        trace_id: prepared.trace_id.clone(),
-        task_id: Some(prepared.task_id.clone()),
+        trace_id: trace_id.to_string(),
+        task_id: Some(task_id.to_string()),
         event_name: "policy.decision_recorded".into(),
         actor: state.identity(),
         occurred_at: now.into(),
-        event_payload_hash: sha256_jcs(&payload.receipt)
-            .map_err(|_| ErrorCode::AuditWriteFailed)?,
+        event_payload_hash: sha256_jcs(&receipt).map_err(|_| ErrorCode::AuditWriteFailed)?,
         previous_event_hash: prev_hash,
         retention_class: "standard".into(),
         signature: empty_signature(&state.config.org_key_id),
@@ -906,17 +1131,411 @@ pub fn complete_remote_call(
     append_audit_event(dir, &audit_event)?;
 
     Ok(L0CallSummary {
-        capability_id: prepared.capability_id.clone(),
-        operation: prepared.operation.clone(),
-        resource: prepared.resource.clone(),
-        task_id: prepared.task_id.clone(),
-        receipt: payload.receipt,
-        result: payload.result,
+        capability_id: capability_id.to_string(),
+        operation: operation.to_string(),
+        resource: resource.to_string(),
+        task_id: task_id.to_string(),
+        receipt,
+        result,
     })
 }
 
-/// Provider-side L0 runtime handling forwarded encrypted envelopes from a blind
-/// relay via [`LightweightGateway`].
+/// Warm caller-side L0 context that decrypts `keys/keystore.json` once and
+/// caches verified peer bundles, avoiding repeated scrypt KDF on hot paths.
+pub struct NodeClient {
+    dir: PathBuf,
+    state: LoadedState,
+    peers: RwLock<BTreeMap<String, CachedPeer>>,
+    audit_lock: Mutex<()>,
+}
+
+impl NodeClient {
+    pub fn load(dir: &Path) -> L0Result<Self> {
+        let state = load_state(dir)?;
+        Ok(Self {
+            dir: dir.to_path_buf(),
+            state,
+            peers: RwLock::new(BTreeMap::new()),
+            audit_lock: Mutex::new(()),
+        })
+    }
+
+    pub fn dir(&self) -> &Path {
+        &self.dir
+    }
+
+    pub fn org_id(&self) -> &str {
+        &self.state.config.org_id
+    }
+
+    pub fn org_signing_key(&self) -> SigningKey {
+        self.state.org_key.clone()
+    }
+
+    pub fn peer_for_org(&self, peer_org: &str) -> L0Result<SessionPeer> {
+        let cached = load_cached_peer(&self.dir, &self.peers, peer_org)?;
+        Ok(SessionPeer {
+            org_id: cached.bundle.org_id,
+            verifying_key: cached.org_key,
+        })
+    }
+
+    pub fn session_peer(&self, peer_org: Option<&str>, capability: &str) -> L0Result<SessionPeer> {
+        let (peer, org_key, _, _, _, _) = resolve_target_peer_and_card_cached(
+            &self.dir,
+            Some(&self.peers),
+            peer_org,
+            capability,
+        )?;
+        Ok(SessionPeer {
+            org_id: peer.org_id,
+            verifying_key: org_key,
+        })
+    }
+
+    pub fn prepare_remote_call(
+        &self,
+        peer_org: Option<&str>,
+        capability: &str,
+        operation: &str,
+        resource: &str,
+        params: &str,
+        now: &str,
+    ) -> L0Result<RemoteCallRequest> {
+        let draft = build_remote_call_draft(
+            &self.dir,
+            &self.state,
+            Some(&self.peers),
+            peer_org,
+            capability,
+            operation,
+            resource,
+            params,
+            now,
+            1,
+            1,
+            None,
+            None,
+            None,
+        )?;
+        finalize_hpke_remote_call(&self.state, draft)
+    }
+
+    pub fn complete_remote_call(
+        &self,
+        prepared: &RemoteCallRequest,
+        response_wire: &[u8],
+        now: &str,
+    ) -> L0Result<L0CallSummary> {
+        let cached = load_cached_peer(&self.dir, &self.peers, &prepared.peer_org_id)?;
+        let _audit_guard = self.audit_lock.lock().expect("client audit lock");
+        complete_hpke_call_with_loaded(
+            &self.dir,
+            &self.state,
+            &cached.bundle.org_id,
+            &cached.org_key,
+            &cached.instance_key,
+            prepared,
+            response_wire,
+            now,
+        )
+    }
+
+    pub fn prepare_session_call(
+        &self,
+        peer_org: Option<&str>,
+        capability: &str,
+        operation: &str,
+        resource: &str,
+        params: &str,
+        now: &str,
+    ) -> L0Result<PreparedSessionCall> {
+        self.prepare_session_call_with_proof(
+            peer_org, capability, operation, resource, params, now, 1, 1, None, None, None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn prepare_session_call_with_proof(
+        &self,
+        peer_org: Option<&str>,
+        capability: &str,
+        operation: &str,
+        resource: &str,
+        params: &str,
+        now: &str,
+        caller_epoch: u64,
+        resource_epoch: u64,
+        data_scope: Option<&str>,
+        proof_grade: Option<ProofGrade>,
+        attestation_signer: Option<(&SigningKey, &str, &str)>,
+    ) -> L0Result<PreparedSessionCall> {
+        let draft = build_remote_call_draft(
+            &self.dir,
+            &self.state,
+            Some(&self.peers),
+            peer_org,
+            capability,
+            operation,
+            resource,
+            params,
+            now,
+            caller_epoch,
+            resource_epoch,
+            data_scope,
+            proof_grade,
+            attestation_signer,
+        )?;
+        finalize_session_call(draft)
+    }
+
+    pub fn complete_session_call(
+        &self,
+        prepared: &PreparedSessionCall,
+        response_bytes: &[u8],
+        now: &str,
+    ) -> L0Result<L0CallSummary> {
+        let response: SessionCallResponse = serde_json::from_slice(response_bytes)?;
+        if response.message_type == "task.error" {
+            let code = response.code.as_deref().unwrap_or("REMOTE_ERROR");
+            let message = response
+                .message
+                .as_deref()
+                .unwrap_or("remote node returned an error");
+            if code == "PolicyRiskEscalationDenied" {
+                return Err(L0Error::Unsupported(message.to_string()));
+            }
+            return Err(L0Error::State(format!("{code}: {message}")));
+        }
+        if response.message_type != "task.result" {
+            return Err(L0Error::State(format!(
+                "unexpected session response message_type `{}`",
+                response.message_type
+            )));
+        }
+        if response
+            .message_id
+            .as_deref()
+            .is_some_and(|id| id != prepared.message_id)
+        {
+            return Err(L0Error::State(
+                "session response message_id mismatch".into(),
+            ));
+        }
+        let receipt = response
+            .receipt
+            .ok_or_else(|| L0Error::State("session response missing TaskReceipt".into()))?;
+        let result = response
+            .result
+            .ok_or_else(|| L0Error::State("session response missing result".into()))?;
+        let cached = load_cached_peer(&self.dir, &self.peers, &prepared.peer_org_id)?;
+        let _audit_guard = self.audit_lock.lock().expect("client audit lock");
+        record_call_completion(
+            &self.dir,
+            &self.state,
+            &cached.org_key,
+            &prepared.capability_id,
+            &prepared.operation,
+            &prepared.resource,
+            &prepared.task_id,
+            &prepared.trace_id,
+            receipt,
+            result,
+            now,
+        )
+    }
+}
+
+/// Persistent caller combining a warm [`NodeClient`], a pooled
+/// [`SessionRelayClient`], and [`EncryptedOutbox`] idempotent reconnect retry.
+pub struct PersistentSessionClient {
+    client: Arc<NodeClient>,
+    session_client: SessionRelayClient,
+}
+
+impl PersistentSessionClient {
+    pub fn new(
+        client: Arc<NodeClient>,
+        relay_url: &str,
+        config: ClientConfig,
+        pool_size: usize,
+    ) -> std::io::Result<Self> {
+        let session_client = SessionRelayClient::with_pool(
+            relay_url,
+            config,
+            pool_size,
+            client.org_id(),
+            client.org_signing_key(),
+        )?;
+        Ok(Self {
+            client,
+            session_client,
+        })
+    }
+
+    pub fn with_relay_client(
+        client: Arc<NodeClient>,
+        transport: Arc<dyn RelayClient>,
+        pool_size: usize,
+    ) -> Self {
+        let session_client = SessionRelayClient::new(
+            transport,
+            client.org_id(),
+            client.org_signing_key(),
+            pool_size,
+        );
+        Self {
+            client,
+            session_client,
+        }
+    }
+
+    pub fn node_client(&self) -> &Arc<NodeClient> {
+        &self.client
+    }
+
+    pub fn session_client(&self) -> &SessionRelayClient {
+        &self.session_client
+    }
+
+    pub async fn call(
+        &self,
+        peer_org: Option<&str>,
+        capability: &str,
+        operation: &str,
+        resource: &str,
+        params: &str,
+        now: &str,
+    ) -> L0Result<L0CallSummary> {
+        self.call_with_proof(
+            peer_org, capability, operation, resource, params, now, 1, 1, None, None, None,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn call_with_proof(
+        &self,
+        peer_org: Option<&str>,
+        capability: &str,
+        operation: &str,
+        resource: &str,
+        params: &str,
+        now: &str,
+        caller_epoch: u64,
+        resource_epoch: u64,
+        data_scope: Option<&str>,
+        proof_grade: Option<ProofGrade>,
+        attestation_signer: Option<(&SigningKey, &str, &str)>,
+    ) -> L0Result<L0CallSummary> {
+        let prepared = self.client.prepare_session_call_with_proof(
+            peer_org,
+            capability,
+            operation,
+            resource,
+            params,
+            now,
+            caller_epoch,
+            resource_epoch,
+            data_scope,
+            proof_grade,
+            attestation_signer,
+        )?;
+        let peer = self.client.peer_for_org(&prepared.peer_org_id)?;
+        let response_bytes = self
+            .session_client
+            .send_session_with_outbox(
+                &peer,
+                &prepared.message_id,
+                &prepared.plaintext_wire,
+                3,
+                Duration::from_millis(50),
+            )
+            .await
+            .map_err(|error| L0Error::State(format!("relay session error: {error}")))?;
+        let reply_now = OffsetDateTime::now_utc()
+            .format(&Rfc3339)
+            .unwrap_or_else(|_| now.to_string());
+        self.client
+            .complete_session_call(&prepared, &response_bytes, &reply_now)
+    }
+
+    pub async fn flush_prepared_outbox(
+        &self,
+        outbox: &mut EncryptedOutbox,
+        prepared: &[PreparedSessionCall],
+        now: &str,
+    ) -> L0Result<Vec<L0CallSummary>> {
+        let mut summaries = Vec::with_capacity(prepared.len());
+        let pending = outbox.pending()?;
+        let by_id: BTreeMap<&str, &PreparedSessionCall> = prepared
+            .iter()
+            .map(|item| (item.message_id.as_str(), item))
+            .collect();
+        for entry in pending {
+            let item = by_id.get(entry.message_id.as_str()).ok_or_else(|| {
+                L0Error::State(format!(
+                    "outbox entry `{}` missing PreparedSessionCall metadata",
+                    entry.message_id
+                ))
+            })?;
+            let peer = self.client.peer_for_org(&item.peer_org_id)?;
+            let reply = self
+                .session_client
+                .send_session(&peer, &entry.wire)
+                .await
+                .map_err(|error| L0Error::State(format!("relay session error: {error}")))?;
+            outbox.acknowledge(&entry.message_id);
+            summaries.push(self.client.complete_session_call(item, &reply, now)?);
+        }
+        Ok(summaries)
+    }
+}
+
+const MAX_SERVER_SESSIONS: usize = 4096;
+
+struct ServerSession {
+    session_id: SessionId,
+    peer_org_id: String,
+    aad: Vec<u8>,
+    cipher: Mutex<SessionCipher>,
+}
+
+#[derive(Default)]
+struct ServerSessionTable {
+    by_id: BTreeMap<SessionId, Arc<ServerSession>>,
+    order: VecDeque<SessionId>,
+}
+
+impl ServerSessionTable {
+    fn insert(&mut self, session: Arc<ServerSession>) {
+        if self.by_id.contains_key(&session.session_id) {
+            return;
+        }
+        while self.by_id.len() >= MAX_SERVER_SESSIONS {
+            if let Some(oldest) = self.order.pop_front() {
+                self.by_id.remove(&oldest);
+            } else {
+                break;
+            }
+        }
+        let id = session.session_id;
+        self.by_id.insert(id, session);
+        self.order.push_back(id);
+    }
+
+    fn get(&self, id: &SessionId) -> Option<Arc<ServerSession>> {
+        self.by_id.get(id).cloned()
+    }
+
+    fn len(&self) -> usize {
+        self.by_id.len()
+    }
+}
+
+/// Provider-side L0 runtime handling forwarded encrypted envelopes and
+/// authenticated `a2a-session-aead-v1` frames from a blind relay via
+/// [`LightweightGateway`].
 pub struct NodeServer {
     dir: PathBuf,
     org_id: String,
@@ -926,6 +1545,7 @@ pub struct NodeServer {
     revocation_guard: Mutex<PrecommitRevocationGuard>,
     delivery_cache: Mutex<DeliveryCache>,
     peers: RwLock<BTreeMap<String, CachedPeer>>,
+    sessions: Mutex<ServerSessionTable>,
     surface_executors: Vec<Arc<dyn SurfaceExecutor>>,
     surface_descriptor: Option<a2a_protocol::SurfaceDescriptor>,
     attestation_keys: BTreeMap<String, BTreeMap<String, VerifyingKey>>,
@@ -1104,11 +1724,16 @@ impl NodeServer {
             revocation_guard: Mutex::new(PrecommitRevocationGuard::default()),
             delivery_cache: Mutex::new(delivery_cache),
             peers: RwLock::new(BTreeMap::new()),
+            sessions: Mutex::new(ServerSessionTable::default()),
             surface_executors,
             surface_descriptor,
             attestation_keys: BTreeMap::new(),
             remote_data_scope: None,
         })
+    }
+
+    pub fn session_count(&self) -> usize {
+        self.sessions.lock().expect("server session lock").len()
     }
 
     /// Inject an external proof root, scoped to the attesting organization and
@@ -1165,39 +1790,20 @@ impl NodeServer {
     /// the already-verified public key material. The peer map is a read/write
     /// lock so concurrent requests read verified peers without serializing.
     fn cached_peer(&self, org_id: &str) -> L0Result<CachedPeer> {
-        let path = peer_path(&self.dir, org_id);
-        let modified = fs::metadata(&path)
-            .ok()
-            .and_then(|meta| meta.modified().ok());
-        {
-            let peers = self.peers.read().expect("peer cache lock");
-            if let Some(cached) = peers.get(org_id) {
-                if cached.modified == modified {
-                    return Ok(cached.clone());
-                }
-            }
-        }
-        let bundle = load_peer_by_org(&self.dir, org_id)?;
-        let (org_key, human_key, instance_key, encryption_public) = verify_peer_bundle(&bundle)?;
-        let entry = CachedPeer {
-            modified,
-            bundle,
-            org_key,
-            human_key,
-            instance_key,
-            encryption_public,
-        };
-        self.peers
-            .write()
-            .expect("peer cache lock")
-            .insert(org_id.to_string(), entry.clone());
-        Ok(entry)
+        load_cached_peer(&self.dir, &self.peers, org_id)
     }
 
-    /// Process one incoming wire envelope, returning either an HPKE+AAD
-    /// encrypted response envelope or a plain JSON error if the sender could
-    /// not be authenticated.
+    /// Process one incoming wire frame:
+    /// - `A2SH`: mutually authenticated `a2a-session-aead-v1` handshake
+    /// - `A2SR`: authenticated session AEAD request record
+    /// - otherwise: legacy single-packet HPKE-encrypted & Ed25519-signed envelope
     pub async fn handle_wire(&self, wire: &[u8], now: &str) -> Vec<u8> {
+        if wire.starts_with(SESSION_HANDSHAKE_MAGIC) {
+            return self.handle_session_handshake(wire);
+        }
+        if wire.starts_with(SESSION_RECORD_MAGIC) {
+            return self.handle_session_record(wire, now).await;
+        }
         match self.try_handle_wire(wire, now).await {
             Ok(response_wire) => response_wire,
             Err(err) => {
@@ -1218,6 +1824,273 @@ impl NodeServer {
                     "message": err.message,
                 }))
                 .unwrap_or_else(|_| br#"{"error":"INTERNAL"}"#.to_vec())
+            }
+        }
+    }
+
+    fn handle_session_handshake(&self, wire: &[u8]) -> Vec<u8> {
+        let (_ephemeral_pk, hello) = match decode_session_handshake_request(wire) {
+            Ok(parsed) => parsed,
+            Err(code) => {
+                return encode_session_error(
+                    &format!("{code:?}"),
+                    "malformed session handshake request",
+                )
+            }
+        };
+        if hello.identity == self.org_id {
+            return encode_session_error(
+                "IdOwnershipChainInvalid",
+                "cannot establish session with self org_id",
+            );
+        }
+        let peer_org_key = match self.cached_peer(&hello.identity) {
+            Ok(cached) => cached.org_key,
+            Err(err) => {
+                return encode_session_error("IdOwnershipChainInvalid", &err.to_string());
+            }
+        };
+        let responder = SessionResponder::new(&self.org_id);
+        let (responder_hello, mut cipher) =
+            match responder.accept(&self.state.org_key, &hello, &peer_org_key, &hello.identity) {
+                Ok(accepted) => accepted,
+                Err(code) => {
+                    return encode_session_error(
+                        &format!("{code:?}"),
+                        "session handshake authentication failed",
+                    );
+                }
+            };
+
+        let mut session_id = [0u8; a2a_transport::SESSION_ID_LEN];
+        OsRng.fill_bytes(&mut session_id);
+        let confirm = match cipher.seal(SESSION_CONFIRM_AAD, &session_id) {
+            Ok(confirm) => confirm,
+            Err(code) => {
+                return encode_session_error(
+                    &format!("{code:?}"),
+                    "failed to seal session confirmation",
+                );
+            }
+        };
+        let response =
+            match encode_session_handshake_response(&session_id, &responder_hello, &confirm) {
+                Ok(bytes) => bytes,
+                Err(code) => {
+                    return encode_session_error(
+                        &format!("{code:?}"),
+                        "failed to encode session handshake response",
+                    );
+                }
+            };
+        let aad = session_record_aad(&session_id, &hello.identity, &self.org_id);
+        self.sessions
+            .lock()
+            .expect("server session lock")
+            .insert(Arc::new(ServerSession {
+                session_id,
+                peer_org_id: hello.identity,
+                aad,
+                cipher: Mutex::new(cipher),
+            }));
+        response
+    }
+
+    async fn handle_session_record(&self, wire: &[u8], now: &str) -> Vec<u8> {
+        let (session_id, sealed) = match decode_session_record(wire) {
+            Ok(parsed) => parsed,
+            Err(code) => {
+                return encode_session_error(
+                    &format!("{code:?}"),
+                    "malformed session record frame",
+                );
+            }
+        };
+        let Some(session) = self
+            .sessions
+            .lock()
+            .expect("server session lock")
+            .get(&session_id)
+        else {
+            return encode_session_error("SESSION_UNKNOWN", "unknown or expired session");
+        };
+        let plaintext = match session
+            .cipher
+            .lock()
+            .expect("server session cipher lock")
+            .open(&session.aad, sealed)
+        {
+            Ok(bytes) => bytes,
+            Err(code) => {
+                return encode_session_error(
+                    &format!("{code:?}"),
+                    "session record AEAD authentication failed",
+                );
+            }
+        };
+
+        let response_bytes = match self
+            .try_handle_session_plaintext(&session, &plaintext, now)
+            .await
+        {
+            Ok(bytes) => bytes,
+            Err(err) => serde_json::to_vec(&SessionCallResponse {
+                message_type: "task.error".into(),
+                message_id: None,
+                task_id: None,
+                receipt: None,
+                result: None,
+                code: Some(format!("{:?}", err.code)),
+                message: Some(err.message),
+            })
+            .unwrap_or_else(|_| br#"{"message_type":"task.error","code":"INTERNAL"}"#.to_vec()),
+        };
+
+        let sealed_reply = match session
+            .cipher
+            .lock()
+            .expect("server session cipher lock")
+            .seal(&session.aad, &response_bytes)
+        {
+            Ok(bytes) => bytes,
+            Err(code) => {
+                return encode_session_error(
+                    &format!("{code:?}"),
+                    "failed to seal session response",
+                );
+            }
+        };
+        encode_session_record(&session.session_id, &sealed_reply)
+    }
+
+    async fn try_handle_session_plaintext(
+        &self,
+        session: &ServerSession,
+        plaintext: &[u8],
+        now: &str,
+    ) -> Result<Vec<u8>, WireError> {
+        let req: SessionCallRequest = serde_json::from_slice(plaintext).map_err(|_| {
+            WireError::plain(ErrorCode::EnvPayloadInvalid, "invalid session call payload")
+        })?;
+        if req.envelope.sender.org_id != session.peer_org_id {
+            return Err(WireError::plain(
+                ErrorCode::IdOwnershipChainInvalid,
+                format!(
+                    "session sender `{}` does not match authenticated peer `{}`",
+                    req.envelope.sender.org_id, session.peer_org_id
+                ),
+            ));
+        }
+        if req.envelope.recipient.org_id != self.org_id {
+            return Err(WireError::plain(
+                ErrorCode::EnvNetworkMismatch,
+                format!(
+                    "envelope targets `{}` instead of `{}`",
+                    req.envelope.recipient.org_id, self.org_id
+                ),
+            ));
+        }
+        if req.envelope.message_type != "task.offer" {
+            return Err(WireError::plain(
+                ErrorCode::EnvPayloadInvalid,
+                format!(
+                    "unexpected session request message_type `{}`",
+                    req.envelope.message_type
+                ),
+            ));
+        }
+        let verified = verify_session_envelope(req.envelope, now)
+            .map_err(|code| WireError::plain(code, format!("request rejected: {code:?}")))?;
+        let cached = self
+            .cached_peer(&session.peer_org_id)
+            .map_err(|err| WireError::plain(ErrorCode::IdOwnershipChainInvalid, err.to_string()))?;
+
+        let ticket = match self
+            .delivery_cache
+            .lock()
+            .expect("delivery cache lock")
+            .begin_preverified(plaintext, &verified, plaintext, now)
+        {
+            Ok(DeliveryLookup::Cached(receipt)) => return Ok(receipt.result.into_bytes()),
+            Ok(DeliveryLookup::Fresh(ticket)) => ticket,
+            Err(code) => {
+                return Err(WireError::plain(
+                    code,
+                    format!("request rejected: {code:?}"),
+                ))
+            }
+        };
+
+        let guard = DeliveryInflightGuard::new(&self.delivery_cache, &ticket);
+        let challenge = match RevocationChallenge::new(format!(
+            "serve-{:016x}{:016x}",
+            rand08::random::<u64>(),
+            rand08::random::<u64>()
+        )) {
+            Ok(challenge) => challenge,
+            Err(code) => {
+                guard.abort(ticket);
+                return Err(WireError::plain(
+                    code,
+                    format!("request rejected: {code:?}"),
+                ));
+            }
+        };
+
+        let executed = execute_remote_payload_core(
+            &self.dir,
+            &self.gateway,
+            &self.state,
+            &cached.bundle,
+            cached.org_key,
+            cached.human_key,
+            &cached.instance_key,
+            plaintext,
+            verified.envelope(),
+            plaintext,
+            req.payload,
+            now,
+            &self.revocation,
+            &self.revocation_guard,
+            &challenge,
+            &self.surface_executors,
+            &self.attestation_keys,
+            self.remote_data_scope.as_deref(),
+        )
+        .await;
+
+        match executed {
+            Ok((receipt, result)) => {
+                let response = SessionCallResponse {
+                    message_type: "task.result".into(),
+                    message_id: Some(verified.envelope().message_id.clone()),
+                    task_id: Some(receipt.task_id.clone()),
+                    receipt: Some(receipt),
+                    result: Some(result),
+                    code: None,
+                    message: None,
+                };
+                let serialized = serde_json::to_string(&response)
+                    .map_err(|_| ErrorCode::EnvPayloadInvalid)
+                    .map_err(|code| {
+                        WireError::plain(code, "failed to encode session call response")
+                    })?;
+                if let Err(code) = guard.finish(ticket, &serialized) {
+                    return Err(WireError::plain(
+                        code,
+                        format!("request rejected: {code:?}"),
+                    ));
+                }
+                Ok(serialized.into_bytes())
+            }
+            Err(code) => {
+                guard.abort(ticket);
+                let message = if code == ErrorCode::PolicyRiskEscalationDenied {
+                    "refusing non-A-class operation: L0 only executes A-class `resource.read`; B/C operations require the L1 dual-human approval path".to_string()
+                } else {
+                    format!("request rejected: {code:?}")
+                };
+                Err(WireError::plain(code, message))
             }
         }
     }
@@ -1350,6 +2223,40 @@ impl NodeServer {
     }
 }
 
+fn load_cached_peer(
+    dir: &Path,
+    peers: &RwLock<BTreeMap<String, CachedPeer>>,
+    org_id: &str,
+) -> L0Result<CachedPeer> {
+    let path = peer_path(dir, org_id);
+    let modified = fs::metadata(&path)
+        .ok()
+        .and_then(|meta| meta.modified().ok());
+    {
+        let cache = peers.read().expect("peer cache lock");
+        if let Some(cached) = cache.get(org_id) {
+            if cached.modified == modified {
+                return Ok(cached.clone());
+            }
+        }
+    }
+    let bundle = load_peer_by_org(dir, org_id)?;
+    let (org_key, human_key, instance_key, encryption_public) = verify_peer_bundle(&bundle)?;
+    let entry = CachedPeer {
+        modified,
+        bundle,
+        org_key,
+        human_key,
+        instance_key,
+        encryption_public,
+    };
+    peers
+        .write()
+        .expect("peer cache lock")
+        .insert(org_id.to_string(), entry.clone());
+    Ok(entry)
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn execute_remote_request<O>(
     dir: &Path,
@@ -1385,6 +2292,68 @@ where
             return Err(ErrorCode::EnvPayloadInvalid);
         }
     };
+    let (receipt, result) = execute_remote_payload_core(
+        dir,
+        gateway,
+        state,
+        peer,
+        peer_org_key,
+        peer_human_key,
+        peer_instance_key,
+        wire,
+        verified_envelope,
+        plaintext,
+        payload,
+        now,
+        oracle,
+        revocation_guard,
+        challenge,
+        surface_executors,
+        attestation_keys,
+        remote_data_scope,
+    )
+    .await?;
+    let payload_bytes = serde_json::to_vec(&json!({
+        "receipt": receipt,
+        "result": result,
+    }))
+    .map_err(|_| ErrorCode::EnvPayloadInvalid)?;
+    let response_wire = seal_response_envelope(
+        state,
+        peer,
+        verified_envelope,
+        "task.result",
+        &payload_bytes,
+        peer_encryption_public,
+        now,
+    )?;
+    String::from_utf8(response_wire).map_err(|_| ErrorCode::EnvPayloadInvalid)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn execute_remote_payload_core<O>(
+    dir: &Path,
+    gateway: &Mutex<LightweightGateway>,
+    state: &LoadedState,
+    peer: &PeerBundle,
+    peer_org_key: VerifyingKey,
+    peer_human_key: VerifyingKey,
+    peer_instance_key: &VerifyingKey,
+    wire: &[u8],
+    verified_envelope: &Envelope,
+    plaintext: &[u8],
+    payload: RemoteRequestPayload,
+    now: &str,
+    oracle: &O,
+    revocation_guard: &Mutex<PrecommitRevocationGuard>,
+    challenge: &RevocationChallenge,
+    surface_executors: &[Arc<dyn SurfaceExecutor>],
+    attestation_keys: &BTreeMap<String, BTreeMap<String, VerifyingKey>>,
+    remote_data_scope: Option<&str>,
+) -> Result<(TaskReceipt, Value), ErrorCode>
+where
+    O: OnlineRevocationOracle,
+{
     if payload.extension != CALLER_GRANT_EXTENSION {
         return Err(ErrorCode::EnvPayloadInvalid);
     }
@@ -1597,21 +2566,7 @@ where
         outcome
     };
 
-    let payload_bytes = serde_json::to_vec(&json!({
-        "receipt": outcome.receipt,
-        "result": outcome.result,
-    }))
-    .map_err(|_| ErrorCode::EnvPayloadInvalid)?;
-    let response_wire = seal_response_envelope(
-        state,
-        peer,
-        verified_envelope,
-        "task.result",
-        &payload_bytes,
-        peer_encryption_public,
-        now,
-    )?;
-    String::from_utf8(response_wire).map_err(|_| ErrorCode::EnvPayloadInvalid)
+    Ok((outcome.receipt, outcome.result))
 }
 
 fn build_error_envelope(
