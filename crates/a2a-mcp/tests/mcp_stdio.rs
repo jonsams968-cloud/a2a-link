@@ -38,6 +38,31 @@ fn state_dir(label: &str) -> PathBuf {
     state_dir_for(label, "org-a", "alice", "harness-a")
 }
 
+struct ChildGuard(Option<std::process::Child>);
+
+impl ChildGuard {
+    fn new(child: std::process::Child) -> Self {
+        Self(Some(child))
+    }
+
+    fn stdin_mut(&mut self) -> &mut std::process::ChildStdin {
+        self.0.as_mut().unwrap().stdin.as_mut().unwrap()
+    }
+
+    fn wait_with_output(mut self) -> std::process::Output {
+        self.0.take().unwrap().wait_with_output().unwrap()
+    }
+}
+
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.0.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
 /// Send newline-framed requests to a fresh server process and collect replies.
 fn exchange(dir: &Path, requests: &[Value]) -> Vec<Value> {
     exchange_with_args(dir, &[], requests)
@@ -45,23 +70,25 @@ fn exchange(dir: &Path, requests: &[Value]) -> Vec<Value> {
 
 fn exchange_with_args(dir: &Path, extra_args: &[&str], requests: &[Value]) -> Vec<Value> {
     ensure_test_env();
-    let mut child = Command::new(bin())
-        .env("A2A_KEY_PASSPHRASE", TEST_PASSPHRASE)
-        .arg("--state-dir")
-        .arg(dir)
-        .args(extra_args)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("spawn a2a-mcp");
+    let mut guard = ChildGuard::new(
+        Command::new(bin())
+            .env("A2A_KEY_PASSPHRASE", TEST_PASSPHRASE)
+            .arg("--state-dir")
+            .arg(dir)
+            .args(extra_args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn a2a-mcp"),
+    );
     {
-        let stdin = child.stdin.as_mut().unwrap();
+        let stdin = guard.stdin_mut();
         for request in requests {
             writeln!(stdin, "{}", serde_json::to_string(request).unwrap()).unwrap();
         }
     }
-    let output = child.wait_with_output().unwrap();
+    let output = guard.wait_with_output();
     assert!(
         output.status.success(),
         "server failed: {}",
@@ -271,6 +298,8 @@ fn stdio_allows_state_dir_override_when_explicitly_enabled() {
 
 #[test]
 fn stdio_rejects_cli_passphrase_and_invalid_relay_flags() {
+    use a2a_mcp::{McpConfig, MAX_MCP_POOL_SIZE};
+
     let dir = state_dir("cli-guards");
     let bad_pass = Command::new(bin())
         .arg("--state-dir")
@@ -278,8 +307,36 @@ fn stdio_rejects_cli_passphrase_and_invalid_relay_flags() {
         .args(["--passphrase", "inline-secret"])
         .output()
         .unwrap();
-    assert!(!bad_pass.status.success());
+    assert_eq!(bad_pass.status.code(), Some(2));
     assert!(String::from_utf8_lossy(&bad_pass.stderr).contains("--passphrase is not accepted"));
+
+    let bad_pass_eq = Command::new(bin())
+        .arg("--state-dir")
+        .arg(&dir)
+        .arg("--passphrase=inline-secret")
+        .output()
+        .unwrap();
+    assert_eq!(bad_pass_eq.status.code(), Some(2));
+    let bad_pass_eq_err = String::from_utf8_lossy(&bad_pass_eq.stderr);
+    assert!(bad_pass_eq_err.contains("--passphrase is not accepted"));
+    assert!(
+        !bad_pass_eq_err.contains("inline-secret"),
+        "CLI stderr leaked inline secret: {bad_pass_eq_err}"
+    );
+
+    let bad_unknown_eq = Command::new(bin())
+        .arg("--state-dir")
+        .arg(&dir)
+        .arg("--unknown-flag=inline-secret")
+        .output()
+        .unwrap();
+    assert_eq!(bad_unknown_eq.status.code(), Some(2));
+    let bad_unknown_err = String::from_utf8_lossy(&bad_unknown_eq.stderr);
+    assert!(bad_unknown_err.contains("--unknown-flag"));
+    assert!(
+        !bad_unknown_err.contains("inline-secret"),
+        "CLI unknown-flag stderr leaked value after `=`: {bad_unknown_err}"
+    );
 
     let bad_relay = Command::new(bin())
         .arg("--state-dir")
@@ -287,11 +344,8 @@ fn stdio_rejects_cli_passphrase_and_invalid_relay_flags() {
         .args(["--relay", "ws://127.0.0.1:9000"])
         .output()
         .unwrap();
-    assert!(!bad_relay.status.success());
-    assert!(
-        String::from_utf8_lossy(&bad_relay.stderr).contains("allow-insecure-loopback")
-            || String::from_utf8_lossy(&bad_relay.stderr).contains("wss://")
-    );
+    assert_eq!(bad_relay.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&bad_relay.stderr).contains("wss://"));
 
     let non_loopback_ws = Command::new(bin())
         .arg("--state-dir")
@@ -303,7 +357,27 @@ fn stdio_rejects_cli_passphrase_and_invalid_relay_flags() {
         ])
         .output()
         .unwrap();
-    assert!(!non_loopback_ws.status.success());
+    assert_eq!(non_loopback_ws.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&non_loopback_ws.stderr).contains("wss://"));
+
+    for bad_pool in ["0", "65"] {
+        let out = Command::new(bin())
+            .arg("--state-dir")
+            .arg(&dir)
+            .args(["--pool-size", bad_pool])
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(2));
+        assert!(String::from_utf8_lossy(&out.stderr).contains("between 1 and"));
+    }
+
+    let mut cfg = McpConfig::new(&dir);
+    cfg.pool_size = 0;
+    assert!(cfg.validate().is_err());
+    cfg.pool_size = MAX_MCP_POOL_SIZE + 1;
+    assert!(cfg.validate().is_err());
+    cfg.pool_size = MAX_MCP_POOL_SIZE;
+    assert!(cfg.validate().is_ok());
 }
 
 #[test]
@@ -712,30 +786,32 @@ fn main() {
         tool_call("a2a_audit", json!({"verify": true})),
     ];
 
-    let mut child = Command::new(bin())
-        .env_remove("A2A_KEY_PASSPHRASE")
-        .env("CUSTOM_MCP_PASS", TEST_PASSPHRASE)
-        .arg("--state-dir")
-        .arg(&dir_a)
-        .args([
-            "--passphrase-env",
-            "CUSTOM_MCP_PASS",
-            "--relay",
-            &ws_url,
-            "--allow-insecure-loopback",
-        ])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("spawn a2a-mcp");
+    let mut guard = ChildGuard::new(
+        Command::new(bin())
+            .env_remove("A2A_KEY_PASSPHRASE")
+            .env("CUSTOM_MCP_PASS", TEST_PASSPHRASE)
+            .arg("--state-dir")
+            .arg(&dir_a)
+            .args([
+                "--passphrase-env",
+                "CUSTOM_MCP_PASS",
+                "--relay",
+                &ws_url,
+                "--allow-insecure-loopback",
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn a2a-mcp"),
+    );
     {
-        let stdin = child.stdin.as_mut().unwrap();
+        let stdin = guard.stdin_mut();
         for req in &requests {
             writeln!(stdin, "{}", serde_json::to_string(req).unwrap()).unwrap();
         }
     }
-    let out = child.wait_with_output().unwrap();
+    let out = guard.wait_with_output();
     assert!(
         out.status.success(),
         "a2a-mcp failed: {}",
@@ -828,6 +904,16 @@ fn main() {
     assert!(text_of(&responses[5]).contains("relay override is disabled"));
     assert!(text_of(&responses[6]).contains("state_dir override is disabled"));
     assert!(text_of(&responses[7]).contains("L1 dual-human approval path"));
+    assert!(
+        text_of(&responses[8]).contains("PolicyDenied"),
+        "expected PolicyDenied on path traversal: {}",
+        text_of(&responses[8])
+    );
+    assert!(
+        text_of(&responses[9]).contains("PolicyDenied"),
+        "expected PolicyDenied on unlisted agent: {}",
+        text_of(&responses[9])
+    );
     assert!(text_of(&responses[10]).contains("unsupported argument"));
 
     // Audit chain verified across all remote calls.
@@ -836,11 +922,43 @@ fn main() {
     assert_eq!(audit_json["verified"], true);
     assert_eq!(audit_json["events"], 3);
 
-    // Also verify unlocked `--relay` rejects non-loopback `ws://` and `ws://localhost` SSRF at call time.
-    let ssrf_responses = exchange_with_args(
+    // Default mode (no `--relay`, no `--allow-relay-override`) hides `relay` and rejects per-call `relay` and `peer`.
+    let default_locked = exchange_with_args(
         &dir_a,
         &["--allow-insecure-loopback"],
         &[
+            json!({"jsonrpc":"2.0","id":1,"method":"tools/list"}),
+            tool_call(
+                "a2a_call",
+                json!({
+                    "relay": "wss://evil.example:9000",
+                    "capability": "cap-org-b-harness-b",
+                    "resource": "a2a://org-b.local"
+                }),
+            ),
+            tool_call(
+                "a2a_call",
+                json!({
+                    "peer": "org-b",
+                    "capability": "cap-org-b-harness-b",
+                    "resource": "a2a://org-b.local"
+                }),
+            ),
+        ],
+    );
+    let default_call_props = &default_locked[0]["result"]["tools"][1]["inputSchema"]["properties"];
+    assert!(default_call_props.get("relay").is_none());
+    assert_eq!(default_locked[1]["result"]["isError"], true);
+    assert!(text_of(&default_locked[1]).contains("relay override is disabled"));
+    assert_eq!(default_locked[2]["result"]["isError"], true);
+    assert!(text_of(&default_locked[2]).contains("requires startup --relay"));
+
+    // Explicit `--allow-relay-override` exposes `relay` and enforces strict URL / SSRF guards.
+    let ssrf_responses = exchange_with_args(
+        &dir_a,
+        &["--allow-relay-override", "--allow-insecure-loopback"],
+        &[
+            json!({"jsonrpc":"2.0","id":1,"method":"tools/list"}),
             tool_call(
                 "a2a_call",
                 json!({
@@ -860,16 +978,66 @@ fn main() {
             tool_call(
                 "a2a_call",
                 json!({
-                    "peer": "org-b",
+                    "relay": "wss://relay.example\r\n/ws",
+                    "capability": "cap-org-b-harness-b",
+                    "resource": "a2a://org-b.local"
+                }),
+            ),
+            tool_call(
+                "a2a_call",
+                json!({
+                    "relay": "wss://user:pass@relay.example/ws",
+                    "capability": "cap-org-b-harness-b",
+                    "resource": "a2a://org-b.local"
+                }),
+            ),
+            tool_call(
+                "a2a_call",
+                json!({
+                    "relay": "wss://169.254.169.254/latest",
+                    "capability": "cap-org-b-harness-b",
+                    "resource": "a2a://org-b.local"
+                }),
+            ),
+            tool_call(
+                "a2a_call",
+                json!({
+                    "relay": "wss://0.0.0.0:9000",
+                    "capability": "cap-org-b-harness-b",
+                    "resource": "a2a://org-b.local"
+                }),
+            ),
+            tool_call(
+                "a2a_call",
+                json!({
+                    "relay": "wss://[fe80::1]:9000",
+                    "capability": "cap-org-b-harness-b",
+                    "resource": "a2a://org-b.local"
+                }),
+            ),
+            tool_call(
+                "a2a_call",
+                json!({
+                    "relay": "wss://relay.example/ws#frag",
                     "capability": "cap-org-b-harness-b",
                     "resource": "a2a://org-b.local"
                 }),
             ),
         ],
     );
-    for resp in &ssrf_responses {
-        assert_eq!(resp["result"]["isError"], true);
+    let override_call_props = &ssrf_responses[0]["result"]["tools"][1]["inputSchema"]["properties"];
+    assert!(override_call_props.get("relay").is_some());
+    for (idx, resp) in ssrf_responses[1..].iter().enumerate() {
+        assert_eq!(resp["result"]["isError"], true, "ssrf case {idx} succeeded");
     }
+    assert!(text_of(&ssrf_responses[1]).contains("wss://"));
+    assert!(text_of(&ssrf_responses[2]).contains("wss://"));
+    assert!(text_of(&ssrf_responses[3]).contains("control characters"));
+    assert!(text_of(&ssrf_responses[4]).contains("userinfo"));
+    assert!(text_of(&ssrf_responses[5]).contains("non-routable or link-local"));
+    assert!(text_of(&ssrf_responses[6]).contains("non-routable or link-local"));
+    assert!(text_of(&ssrf_responses[7]).contains("non-routable or link-local"));
+    assert!(text_of(&ssrf_responses[8]).contains("fragment"));
 
     serve_task.abort();
     relay_task.abort();

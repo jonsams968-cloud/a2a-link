@@ -523,6 +523,25 @@ fn loopback_allowance_requires_ip_literal_not_localhost_dns() {
     assert!(a2a_transport::validate_gateway_url("ws://[::1]:9000", config).is_ok());
     assert!(a2a_transport::validate_gateway_url("ws://localhost:9000", config).is_err());
     assert!(a2a_transport::validate_gateway_url("ws://127.0.0.1.evil.test:9000", config).is_err());
+
+    // Control characters, whitespace, userinfo, fragments, and link-local / unspecified IPs must be rejected.
+    for bad in [
+        "wss://relay.example\r\n/foo",
+        "wss://relay.example\t/foo",
+        "wss://user:pass@relay.example/ws",
+        "wss://relay.example/ws#frag",
+        "wss:///no-host",
+        "wss://0.0.0.0:9000",
+        "wss://[::]:9000",
+        "wss://169.254.169.254/latest",
+        "wss://[fe80::1]:9000",
+        "wss://[::ffff:169.254.169.254]:9000",
+    ] {
+        assert!(
+            a2a_transport::validate_gateway_url(bad, config).is_err(),
+            "expected validate_gateway_url to reject `{bad:?}`"
+        );
+    }
 }
 
 #[tokio::test]

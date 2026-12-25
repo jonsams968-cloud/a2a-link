@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 
-use a2a_mcp::{serve_stdio_with_config, McpConfig};
-use a2a_runtime::default_state_dir;
+use a2a_mcp::{serve_stdio_with_config, McpConfig, MAX_MCP_POOL_SIZE};
+use a2a_runtime::{default_state_dir, PASSPHRASE_ENV_SELECTOR};
 use std::path::PathBuf;
 use std::process::ExitCode;
 
@@ -27,7 +27,7 @@ fn main() -> ExitCode {
                     return ExitCode::from(2);
                 }
             },
-            "--passphrase" => {
+            flag if flag == "--passphrase" || flag.starts_with("--passphrase=") => {
                 eprintln!(
                     "--passphrase is not accepted; export the passphrase and use --passphrase-env <VAR>"
                 );
@@ -47,15 +47,21 @@ fn main() -> ExitCode {
                 config.allow_insecure_loopback = true;
             }
             "--pool-size" => match args.next() {
-                Some(raw) => match raw.parse::<usize>().ok().filter(|n| *n > 0) {
+                Some(raw) => match raw
+                    .parse::<usize>()
+                    .ok()
+                    .filter(|n| *n >= 1 && *n <= MAX_MCP_POOL_SIZE)
+                {
                     Some(n) => config.pool_size = n,
                     None => {
-                        eprintln!("--pool-size must be a positive integer");
+                        eprintln!(
+                            "--pool-size must be an integer between 1 and {MAX_MCP_POOL_SIZE}"
+                        );
                         return ExitCode::from(2);
                     }
                 },
                 None => {
-                    eprintln!("--pool-size requires a positive integer");
+                    eprintln!("--pool-size requires an integer between 1 and {MAX_MCP_POOL_SIZE}");
                     return ExitCode::from(2);
                 }
             },
@@ -66,7 +72,7 @@ fn main() -> ExitCode {
                      [--allow-insecure-loopback] [--pool-size <n>]\n\n\
                      Newline-delimited JSON-RPC 2.0 over stdio; exposes a2a_find, a2a_call, a2a_audit.\n\
                      --state-dir is locked by default; pass --allow-state-dir-override to permit tool state_dir arguments.\n\
-                     When --relay is set, per-call relay overrides are rejected unless --allow-relay-override is passed.\n\
+                     Per-call relay arguments are disabled by default; pass --allow-relay-override to permit them.\n\
                      --relay requires wss:// unless --allow-insecure-loopback is passed for ws://127.0.0.1 / [::1].\n\
                      Never pass a passphrase on the command line; use $A2A_KEY_PASSPHRASE or --passphrase-env <VAR>.\n\
                      L0 only executes A-class resource.read.",
@@ -79,7 +85,8 @@ fn main() -> ExitCode {
                 return ExitCode::SUCCESS;
             }
             other => {
-                eprintln!("unknown option `{other}`; use --help");
+                let flag_name = other.split('=').next().unwrap_or(other);
+                eprintln!("unknown option `{flag_name}`; use --help");
                 return ExitCode::from(2);
             }
         }
@@ -87,6 +94,9 @@ fn main() -> ExitCode {
     if let Err(error) = config.validate() {
         eprintln!("{error}");
         return ExitCode::from(2);
+    }
+    if let Some(ref var) = config.passphrase_env {
+        std::env::set_var(PASSPHRASE_ENV_SELECTOR, var);
     }
     match serve_stdio_with_config(config) {
         Ok(()) => ExitCode::SUCCESS,

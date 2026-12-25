@@ -10,11 +10,10 @@
 
 use a2a_runtime::{
     audit, call, find_with_peers, L0CardFormat, NodeClient, PersistentSessionClient,
-    PASSPHRASE_ENV_SELECTOR,
 };
 use a2a_transport::{validate_gateway_url, ClientConfig, SESSION_EXTENSION_NAMESPACE};
 use serde_json::{json, Value};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -22,6 +21,8 @@ use std::sync::Arc;
 pub const MCP_PROTOCOL_VERSION: &str = "2024-11-05";
 pub const SERVER_NAME: &str = "a2a-mcp";
 pub const DEFAULT_MCP_POOL_SIZE: usize = 4;
+pub const MAX_MCP_POOL_SIZE: usize = 64;
+pub const MAX_MCP_CLIENT_CACHE_ENTRIES: usize = 16;
 
 /// Server configuration for `a2a-mcp`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -58,8 +59,10 @@ impl McpConfig {
     }
 
     pub fn validate(&self) -> Result<(), String> {
-        if self.pool_size == 0 {
-            return Err("pool_size must be greater than zero".into());
+        if self.pool_size == 0 || self.pool_size > MAX_MCP_POOL_SIZE {
+            return Err(format!(
+                "pool_size must be between 1 and {MAX_MCP_POOL_SIZE}"
+            ));
         }
         if let Some(ref var) = self.passphrase_env {
             validate_env_var_name(var)?;
@@ -84,14 +87,13 @@ pub fn validate_env_var_name(var: &str) -> Result<(), String> {
 }
 
 fn validate_relay_url(url: &str, allow_insecure_loopback: bool) -> Result<(), String> {
-    let trimmed = url.trim();
-    if trimmed.is_empty() {
+    if url.is_empty() {
         return Err("relay URL must not be empty".into());
     }
     let config = ClientConfig {
         allow_insecure_loopback,
     };
-    validate_gateway_url(trimmed, config).map_err(|error| error.to_string())
+    validate_gateway_url(url, config).map_err(|error| error.to_string())
 }
 
 /// Stateful stdio MCP server holding a warm [`NodeClient`] and pooled
@@ -100,15 +102,14 @@ pub struct McpServer {
     config: McpConfig,
     runtime: tokio::runtime::Runtime,
     node_clients: HashMap<PathBuf, Arc<NodeClient>>,
+    node_client_order: VecDeque<PathBuf>,
     session_clients: HashMap<(PathBuf, String), Arc<PersistentSessionClient>>,
+    session_client_order: VecDeque<(PathBuf, String)>,
 }
 
 impl McpServer {
     pub fn new(config: McpConfig) -> Result<Self, String> {
         config.validate()?;
-        if let Some(ref var) = config.passphrase_env {
-            std::env::set_var(PASSPHRASE_ENV_SELECTOR, var);
-        }
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
             .enable_all()
@@ -118,7 +119,9 @@ impl McpServer {
             config,
             runtime,
             node_clients: HashMap::new(),
+            node_client_order: VecDeque::new(),
             session_clients: HashMap::new(),
+            session_client_order: VecDeque::new(),
         })
     }
 
@@ -164,6 +167,12 @@ impl McpServer {
             Arc::clone(existing)
         } else {
             let loaded = Arc::new(NodeClient::load(dir).map_err(|error| error.to_string())?);
+            if self.node_clients.len() >= MAX_MCP_CLIENT_CACHE_ENTRIES {
+                if let Some(oldest) = self.node_client_order.pop_front() {
+                    self.node_clients.remove(&oldest);
+                }
+            }
+            self.node_client_order.push_back(canonical_dir.clone());
             self.node_clients
                 .insert(canonical_dir.clone(), Arc::clone(&loaded));
             loaded
@@ -176,10 +185,16 @@ impl McpServer {
                 node_client,
                 relay_url,
                 client_config,
-                self.config.pool_size.max(1),
+                self.config.pool_size.clamp(1, MAX_MCP_POOL_SIZE),
             )
             .map_err(|error| format!("relay transport error: {error}"))?,
         );
+        if self.session_clients.len() >= MAX_MCP_CLIENT_CACHE_ENTRIES {
+            if let Some(oldest) = self.session_client_order.pop_front() {
+                self.session_clients.remove(&oldest);
+            }
+        }
+        self.session_client_order.push_back(session_key.clone());
         self.session_clients
             .insert(session_key, Arc::clone(&persistent));
         Ok(persistent)
@@ -442,7 +457,7 @@ pub fn tool_defs_for_config(config: &McpConfig) -> Value {
             }),
         ),
     ]);
-    if config.default_relay.is_none() || config.allow_relay_override {
+    if config.allow_relay_override {
         call_props.insert(
             "relay".into(),
             json!({
@@ -526,19 +541,18 @@ fn resolve_relay(config: &McpConfig, arguments: &Value) -> Result<Option<String>
         None | Some(Value::Null) => {
             if let Some(ref default_relay) = config.default_relay {
                 validate_relay_url(default_relay, config.allow_insecure_loopback)?;
-                Ok(Some(default_relay.trim().to_string()))
+                Ok(Some(default_relay.clone()))
             } else {
                 Ok(None)
             }
         }
-        Some(_) if config.default_relay.is_some() && !config.allow_relay_override => Err(
-            "relay override is disabled: server is locked to startup --relay \
-             (pass --allow-relay-override to permit per-call relay overrides)"
+        Some(_) if !config.allow_relay_override => Err(
+            "relay override is disabled: pass --allow-relay-override to permit per-call relay arguments"
                 .into(),
         ),
         Some(Value::String(url)) => {
             validate_relay_url(url, config.allow_insecure_loopback)?;
-            Ok(Some(url.trim().to_string()))
+            Ok(Some(url.clone()))
         }
         Some(_) => Err("relay must be a string".into()),
     }

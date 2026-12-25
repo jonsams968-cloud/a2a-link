@@ -4000,35 +4000,62 @@ async fn server_session_invalidates_stale_session_after_peer_key_rotation() {
     assert_eq!(provider.session_count(), 0);
 }
 
+struct OwnedChildGuard(Option<Child>);
+
+impl OwnedChildGuard {
+    fn new(child: Child) -> Self {
+        Self(Some(child))
+    }
+
+    fn as_mut(&mut self) -> &mut Child {
+        self.0.as_mut().unwrap()
+    }
+
+    fn wait_with_output(mut self) -> std::process::Output {
+        self.0.take().unwrap().wait_with_output().unwrap()
+    }
+}
+
+impl Drop for OwnedChildGuard {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.0.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
 #[test]
 fn cli_data_scope_and_attestation_file_e2e() {
     let (dir_a, dir_b) = setup_two_orgs("cli-attestation");
     let oracle_state = temp_dir("cli-att-oracle-state");
     let issuers = format!("org-a={},org-b={}", dir_a.display(), dir_b.display());
-    let mut oracle_child = Command::new(bin())
-        .env("A2A_KEY_PASSPHRASE", TEST_PASSPHRASE)
-        .arg("--state-dir")
-        .arg(&oracle_state)
-        .args(["oracle", "--listen", "127.0.0.1:0", "--issuer", &issuers])
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("spawn oracle");
-    let oracle_ready = read_ready_line(&mut oracle_child, "oracle");
-    let _oracle_guard = ChildGuard(oracle_child);
+    let mut oracle_guard = ChildGuard(
+        Command::new(bin())
+            .env("A2A_KEY_PASSPHRASE", TEST_PASSPHRASE)
+            .arg("--state-dir")
+            .arg(&oracle_state)
+            .args(["oracle", "--listen", "127.0.0.1:0", "--issuer", &issuers])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn oracle"),
+    );
+    let oracle_ready = read_ready_line(&mut oracle_guard.0, "oracle");
     let oracle_url = oracle_ready["url"].as_str().unwrap().to_string();
 
     let relay_state = temp_dir("cli-att-relay-state");
-    let mut relay_child = Command::new(bin())
-        .arg("--state-dir")
-        .arg(&relay_state)
-        .args(["relay", "--listen", "127.0.0.1:0"])
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("spawn relay");
-    let relay_ready = read_ready_line(&mut relay_child, "relay");
-    let _relay_guard = ChildGuard(relay_child);
+    let mut relay_guard = ChildGuard(
+        Command::new(bin())
+            .arg("--state-dir")
+            .arg(&relay_state)
+            .args(["relay", "--listen", "127.0.0.1:0"])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn relay"),
+    );
+    let relay_ready = read_ready_line(&mut relay_guard.0, "relay");
     let ws_url = relay_ready["ws_url"].as_str().unwrap().to_string();
 
     let att_dir = temp_dir("cli-att-files");
@@ -4047,49 +4074,51 @@ fn cli_data_scope_and_attestation_file_e2e() {
     .unwrap();
     let attestation_key_arg = format!("org-auditor:auditor-root={}", auditor_pub_path.display());
 
-    let mut serve_child = Command::new(bin())
-        .env("A2A_KEY_PASSPHRASE", TEST_PASSPHRASE)
-        .arg("--state-dir")
-        .arg(&dir_b)
-        .args([
-            "serve",
-            "--relay",
-            &ws_url,
-            "--revocation-oracle",
-            &oracle_url,
-            "--data-scope",
-            "attested:ledger.read",
-            "--attestation-key",
-            &attestation_key_arg,
-            "--allow-insecure-loopback",
-        ])
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("spawn serve");
-    let serve_ready = read_ready_line(&mut serve_child, "serve");
-    let _serve_guard = ChildGuard(serve_child);
+    let mut serve_guard = ChildGuard(
+        Command::new(bin())
+            .env("A2A_KEY_PASSPHRASE", TEST_PASSPHRASE)
+            .arg("--state-dir")
+            .arg(&dir_b)
+            .args([
+                "serve",
+                "--relay",
+                &ws_url,
+                "--revocation-oracle",
+                &oracle_url,
+                "--data-scope",
+                "attested:ledger.read",
+                "--attestation-key",
+                &attestation_key_arg,
+                "--allow-insecure-loopback",
+            ])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn serve"),
+    );
+    let serve_ready = read_ready_line(&mut serve_guard.0, "serve");
     assert_eq!(serve_ready["status"], "connected");
 
     // Start local `a2a-node client` proxy to also verify `--proxy` with attestation.
-    let mut client_child = Command::new(bin())
-        .env("A2A_KEY_PASSPHRASE", TEST_PASSPHRASE)
-        .arg("--state-dir")
-        .arg(&dir_a)
-        .args([
-            "client",
-            "--relay",
-            &ws_url,
-            "--listen",
-            "127.0.0.1:0",
-            "--allow-insecure-loopback",
-        ])
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("spawn client proxy");
-    let client_ready = read_ready_line(&mut client_child, "client");
-    let _client_guard = ChildGuard(client_child);
+    let mut client_guard = ChildGuard(
+        Command::new(bin())
+            .env("A2A_KEY_PASSPHRASE", TEST_PASSPHRASE)
+            .arg("--state-dir")
+            .arg(&dir_a)
+            .args([
+                "client",
+                "--relay",
+                &ws_url,
+                "--listen",
+                "127.0.0.1:0",
+                "--allow-insecure-loopback",
+            ])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn client proxy"),
+    );
+    let client_ready = read_ready_line(&mut client_guard.0, "client");
     assert_eq!(client_ready["status"], "listening");
 
     let claimed_file = att_dir.join("claimed.json");
@@ -4338,12 +4367,137 @@ fn cli_data_scope_and_attestation_file_e2e() {
     assert_eq!(proxy_ok["receipt"]["task_state"], "succeeded");
     assert_eq!(proxy_ok["result"]["parameters"]["mode"], "proxy");
 
+    // 7. `a2a-node client --stdio` also enforces `data_scope` / `attestation` consistency and `high_sensitivity:` scope checks.
+    let mut stdio_guard = OwnedChildGuard::new(
+        Command::new(bin())
+            .env("A2A_KEY_PASSPHRASE", TEST_PASSPHRASE)
+            .arg("--state-dir")
+            .arg(&dir_a)
+            .args([
+                "client",
+                "--relay",
+                &ws_url,
+                "--stdio",
+                "--allow-insecure-loopback",
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn client --stdio"),
+    );
+    let stdio_ready = read_ready_line(stdio_guard.as_mut(), "client --stdio");
+    assert_eq!(stdio_ready["status"], "ready");
+    {
+        let stdin = stdio_guard.as_mut().stdin.as_mut().unwrap();
+        // Empty data_scope rejected locally
+        writeln!(
+            stdin,
+            "{}",
+            json!({
+                "capability": "cap-org-b-harness-b",
+                "resource": "a2a://org-b.local",
+                "data_scope": "   "
+            })
+        )
+        .unwrap();
+        // Attestation without data_scope rejected locally
+        writeln!(
+            stdin,
+            "{}",
+            json!({
+                "capability": "cap-org-b-harness-b",
+                "resource": "a2a://org-b.local",
+                "attestation": { "grade": "claimed" }
+            })
+        )
+        .unwrap();
+        // `attested:` without proof rejected by provider (`PolicyDenied`)
+        writeln!(
+            stdin,
+            "{}",
+            json!({
+                "capability": "cap-org-b-harness-b",
+                "resource": "a2a://org-b.local",
+                "data_scope": "attested:ledger.read"
+            })
+        )
+        .unwrap();
+        // Mismatched `high_sensitivity:` scope rejected by provider (`CapInvalidSignature`)
+        writeln!(
+            stdin,
+            "{}",
+            json!({
+                "capability": "cap-org-b-harness-b",
+                "resource": "a2a://org-b.local",
+                "data_scope": "high_sensitivity:ledger.read"
+            })
+        )
+        .unwrap();
+        // Valid attested request succeeds
+        writeln!(
+            stdin,
+            "{}",
+            json!({
+                "capability": "cap-org-b-harness-b",
+                "resource": "a2a://org-b.local",
+                "data_scope": "attested:ledger.read",
+                "attestation": {
+                    "grade": "attested",
+                    "verified_by": "org-auditor",
+                    "key_id": "auditor-root",
+                    "signing_key_hex": hex_of(&auditor_key.to_bytes())
+                },
+                "params": {"mode": "client-stdio"}
+            })
+        )
+        .unwrap();
+    }
+    let stdio_out = stdio_guard.wait_with_output();
+    assert!(
+        stdio_out.status.success(),
+        "client --stdio failed: {}",
+        String::from_utf8_lossy(&stdio_out.stderr)
+    );
+    let stdio_lines: Vec<Value> = String::from_utf8(stdio_out.stdout)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(stdio_lines.len(), 5);
+    assert_eq!(stdio_lines[0]["ok"], false);
+    assert!(stdio_lines[0]["error"]
+        .as_str()
+        .unwrap()
+        .contains("--data-scope"));
+    assert_eq!(stdio_lines[1]["ok"], false);
+    assert!(stdio_lines[1]["error"]
+        .as_str()
+        .unwrap()
+        .contains("data_scope"));
+    assert_eq!(stdio_lines[2]["ok"], false);
+    assert!(stdio_lines[2]["error"]
+        .as_str()
+        .unwrap()
+        .contains("PolicyDenied"));
+    assert_eq!(stdio_lines[3]["ok"], false);
+    assert!(stdio_lines[3]["error"]
+        .as_str()
+        .unwrap()
+        .contains("CapInvalidSignature"));
+    assert_eq!(stdio_lines[4]["ok"], true);
+    assert_eq!(stdio_lines[4]["receipt"]["task_state"], "succeeded");
+    assert_eq!(
+        stdio_lines[4]["result"]["parameters"]["mode"],
+        "client-stdio"
+    );
+
     let audit_a = run_ok(&dir_a, &["audit", "--verify"]);
     let audit_b = run_ok(&dir_b, &["audit", "--verify"]);
     assert_eq!(audit_a["verified"], true);
     assert_eq!(audit_b["verified"], true);
-    assert!(audit_a["events"].as_u64().unwrap() >= 3);
-    assert!(audit_b["events"].as_u64().unwrap() >= 3);
+    assert!(audit_a["events"].as_u64().unwrap() >= 4);
+    assert!(audit_b["events"].as_u64().unwrap() >= 4);
 }
 
 #[test]
@@ -4363,55 +4517,58 @@ fn mcp_stdio_with_node_oracle_relay_and_surface_worker_e2e() {
     let (dir_a, dir_b) = setup_two_orgs("node-mcp-e2e");
     let oracle_state = temp_dir("node-mcp-oracle-state");
     let issuers = format!("org-a={},org-b={}", dir_a.display(), dir_b.display());
-    let mut oracle_child = Command::new(bin())
-        .env("A2A_KEY_PASSPHRASE", TEST_PASSPHRASE)
-        .arg("--state-dir")
-        .arg(&oracle_state)
-        .args(["oracle", "--listen", "127.0.0.1:0", "--issuer", &issuers])
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("spawn oracle");
-    let oracle_ready = read_ready_line(&mut oracle_child, "oracle");
-    let _oracle_guard = ChildGuard(oracle_child);
+    let mut oracle_guard = ChildGuard(
+        Command::new(bin())
+            .env("A2A_KEY_PASSPHRASE", TEST_PASSPHRASE)
+            .arg("--state-dir")
+            .arg(&oracle_state)
+            .args(["oracle", "--listen", "127.0.0.1:0", "--issuer", &issuers])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn oracle"),
+    );
+    let oracle_ready = read_ready_line(&mut oracle_guard.0, "oracle");
     let oracle_url = oracle_ready["url"].as_str().unwrap().to_string();
 
     let relay_state = temp_dir("node-mcp-relay-state");
-    let mut relay_child = Command::new(bin())
-        .arg("--state-dir")
-        .arg(&relay_state)
-        .args(["relay", "--listen", "127.0.0.1:0"])
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("spawn relay");
-    let relay_ready = read_ready_line(&mut relay_child, "relay");
-    let _relay_guard = ChildGuard(relay_child);
+    let mut relay_guard = ChildGuard(
+        Command::new(bin())
+            .arg("--state-dir")
+            .arg(&relay_state)
+            .args(["relay", "--listen", "127.0.0.1:0"])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn relay"),
+    );
+    let relay_ready = read_ready_line(&mut relay_guard.0, "relay");
     let ws_url = relay_ready["ws_url"].as_str().unwrap().to_string();
 
     let surface_root = temp_dir("node-mcp-surface");
     fs::write(surface_root.join("script.txt"), "Episode 1 opening\n").unwrap();
 
-    let mut serve_child = Command::new(bin())
-        .env("A2A_KEY_PASSPHRASE", TEST_PASSPHRASE)
-        .arg("--state-dir")
-        .arg(&dir_b)
-        .args([
-            "serve",
-            "--relay",
-            &ws_url,
-            "--revocation-oracle",
-            &oracle_url,
-            "--surface-root",
-            surface_root.to_str().unwrap(),
-            "--allow-insecure-loopback",
-        ])
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("spawn serve");
-    let serve_ready = read_ready_line(&mut serve_child, "serve");
-    let _serve_guard = ChildGuard(serve_child);
+    let mut serve_guard = ChildGuard(
+        Command::new(bin())
+            .env("A2A_KEY_PASSPHRASE", TEST_PASSPHRASE)
+            .arg("--state-dir")
+            .arg(&dir_b)
+            .args([
+                "serve",
+                "--relay",
+                &ws_url,
+                "--revocation-oracle",
+                &oracle_url,
+                "--surface-root",
+                surface_root.to_str().unwrap(),
+                "--allow-insecure-loopback",
+            ])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn serve"),
+    );
+    let serve_ready = read_ready_line(&mut serve_guard.0, "serve");
     assert_eq!(serve_ready["status"], "connected");
 
     // Re-export peer-b after `serve` persisted `surface-descriptor.json` and re-import into dir_a.
@@ -4479,23 +4636,25 @@ fn mcp_stdio_with_node_oracle_relay_and_surface_worker_e2e() {
         }),
     ];
 
-    let mut mcp = Command::new(&mcp_bin)
-        .env("A2A_KEY_PASSPHRASE", TEST_PASSPHRASE)
-        .arg("--state-dir")
-        .arg(&dir_a)
-        .args(["--relay", &ws_url, "--allow-insecure-loopback"])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("spawn a2a-mcp");
+    let mut mcp_guard = OwnedChildGuard::new(
+        Command::new(&mcp_bin)
+            .env("A2A_KEY_PASSPHRASE", TEST_PASSPHRASE)
+            .arg("--state-dir")
+            .arg(&dir_a)
+            .args(["--relay", &ws_url, "--allow-insecure-loopback"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn a2a-mcp"),
+    );
     {
-        let stdin = mcp.stdin.as_mut().unwrap();
+        let stdin = mcp_guard.as_mut().stdin.as_mut().unwrap();
         for req in &requests {
             writeln!(stdin, "{}", serde_json::to_string(req).unwrap()).unwrap();
         }
     }
-    let out = mcp.wait_with_output().unwrap();
+    let out = mcp_guard.wait_with_output();
     assert!(
         out.status.success(),
         "a2a-mcp failed: {}",
@@ -4511,6 +4670,11 @@ fn mcp_stdio_with_node_oracle_relay_and_surface_worker_e2e() {
     assert_eq!(replies[1]["result"]["isError"], false);
     assert_eq!(replies[2]["result"]["isError"], false);
     assert_eq!(replies[3]["result"]["isError"], true);
+    let traversal_err = replies[3]["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(
+        traversal_err.contains("PolicyDenied"),
+        "expected PolicyDenied for path traversal, got: {traversal_err}"
+    );
 
     let read_body: Value =
         serde_json::from_str(replies[2]["result"]["content"][0]["text"].as_str().unwrap()).unwrap();

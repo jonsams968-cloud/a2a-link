@@ -32,6 +32,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 use time::{format_description::well_known::Rfc3339, OffsetDateTime};
+use zeroize::{Zeroize, Zeroizing};
 
 type Options = BTreeMap<String, String>;
 type MultiOptions = BTreeMap<String, Vec<String>>;
@@ -1693,13 +1694,13 @@ impl LoadedAttestation {
     }
 }
 
-fn decode_hex_32(label: &str, raw: &str) -> Result<[u8; 32], (u8, String)> {
+fn decode_hex_32(label: &str, raw: &str) -> Result<Zeroizing<[u8; 32]>, (u8, String)> {
     let trimmed = raw.trim();
     let cleaned = trimmed.strip_prefix("0x").unwrap_or(trimmed);
     if cleaned.len() != 64 || !cleaned.bytes().all(|byte| byte.is_ascii_hexdigit()) {
         return Err((2, format!("{label} must be 64 hex characters (32 bytes)")));
     }
-    let mut out = [0u8; 32];
+    let mut out = Zeroizing::new([0u8; 32]);
     for (idx, chunk) in cleaned.as_bytes().chunks_exact(2).enumerate() {
         let pair = std::str::from_utf8(chunk).map_err(|_| (2, format!("invalid {label} hex")))?;
         out[idx] =
@@ -1769,7 +1770,7 @@ fn load_attestation_file(path: &str) -> Result<LoadedAttestation, (u8, String)> 
                     "attestation file requires non-empty `key_id`".to_string(),
                 ))?
                 .to_string();
-            let key_hex = match (spec.signing_key_hex, spec.signing_key_env) {
+            let key_hex: Zeroizing<String> = match (spec.signing_key_hex, spec.signing_key_env) {
                 (Some(_), Some(_)) => {
                     return Err((
                         2,
@@ -1777,7 +1778,7 @@ fn load_attestation_file(path: &str) -> Result<LoadedAttestation, (u8, String)> 
                             .into(),
                     ));
                 }
-                (Some(hex), None) => hex,
+                (Some(hex), None) => Zeroizing::new(hex),
                 (None, Some(var)) => {
                     if var.is_empty()
                         || !var
@@ -1786,12 +1787,12 @@ fn load_attestation_file(path: &str) -> Result<LoadedAttestation, (u8, String)> 
                     {
                         return Err((2, format!("invalid `signing_key_env` `{var}`")));
                     }
-                    std::env::var(&var).map_err(|_| {
+                    Zeroizing::new(std::env::var(&var).map_err(|_| {
                         (
                             2,
                             format!("attestation `signing_key_env` `{var}` is not set"),
                         )
-                    })?
+                    })?)
                 }
                 (None, None) => {
                     return Err((
@@ -1890,7 +1891,7 @@ fn parse_attestation_key_spec(spec: &str) -> Result<(String, String, VerifyingKe
 }
 
 #[derive(serde::Deserialize, serde::Serialize)]
-#[serde(tag = "grade", rename_all = "snake_case")]
+#[serde(tag = "grade", rename_all = "snake_case", deny_unknown_fields)]
 enum ProxyAttestationInput {
     Claimed,
     Attested {
@@ -1900,7 +1901,19 @@ enum ProxyAttestationInput {
     },
 }
 
+impl Drop for ProxyAttestationInput {
+    fn drop(&mut self) {
+        if let Self::Attested {
+            signing_key_hex, ..
+        } = self
+        {
+            signing_key_hex.zeroize();
+        }
+    }
+}
+
 #[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 struct ProxyCallInput {
     #[serde(default)]
     peer: Option<String>,
@@ -1959,6 +1972,16 @@ async fn execute_proxy_call_input(
     persistent: &PersistentSessionClient,
     input: ProxyCallInput,
 ) -> Result<a2a_runtime::RemoteCallSummary, (u8, String)> {
+    let data_scope = match input.data_scope.as_deref() {
+        Some(scope) if scope.trim().is_empty() => {
+            return Err((2, "--data-scope must not be empty".into()));
+        }
+        Some(scope) => Some(scope),
+        None => None,
+    };
+    if input.attestation.is_some() && data_scope.is_none() {
+        return Err((2, "attestation requires `data_scope`".into()));
+    }
     let params_str = if input.params.is_null() {
         "{}".to_string()
     } else if let Some(raw) = input.params.as_str() {
@@ -1973,9 +1996,9 @@ async fn execute_proxy_call_input(
         None => None,
         Some(ProxyAttestationInput::Claimed) => Some(LoadedAttestation::Claimed),
         Some(ProxyAttestationInput::Attested {
-            verified_by,
-            key_id,
-            signing_key_hex,
+            ref verified_by,
+            ref key_id,
+            ref signing_key_hex,
         }) => {
             if verified_by.trim().is_empty() || key_id.trim().is_empty() {
                 return Err((
@@ -1983,11 +2006,11 @@ async fn execute_proxy_call_input(
                     "attestation verified_by and key_id must not be empty".into(),
                 ));
             }
-            let seed = decode_hex_32("signing_key_hex", &signing_key_hex)?;
+            let seed = decode_hex_32("signing_key_hex", signing_key_hex)?;
             Some(LoadedAttestation::Attested {
                 signing_key: Box::new(SigningKey::from_bytes(&seed)),
-                key_id,
-                verified_by,
+                key_id: key_id.clone(),
+                verified_by: verified_by.clone(),
             })
         }
     };
@@ -2013,7 +2036,7 @@ async fn execute_proxy_call_input(
             &now,
             1,
             1,
-            input.data_scope.as_deref(),
+            data_scope,
             proof_grade,
             attestation_signer,
         )

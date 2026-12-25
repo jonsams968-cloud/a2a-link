@@ -36,8 +36,8 @@ use a2a_protocol::{
     EncryptedPayload, EndpointRef, Envelope, ErrorCode, HarnessRecord, Hop, HpkeEncryption,
     InstanceLease, KeyRotation, OperationDigestInput, PrincipalRecord, ProofAttestation,
     ProofGrade, ProofProvenance, RevocationEpoch, RevocationEpochPair, RiskClass, SideEffect,
-    TaskReceipt, TaskState, TraceBudget, DIGEST_DOMAIN, PROOF_SPEC_VERSION, SPEC_PACKAGE_VERSION,
-    SPEC_VERSION,
+    Signature, TaskReceipt, TaskState, TraceBudget, DIGEST_DOMAIN, PROOF_SPEC_VERSION,
+    SPEC_PACKAGE_VERSION, SPEC_VERSION,
 };
 use a2a_transport::{
     decode_envelope, decode_session_handshake_request, decode_session_record, encode_envelope,
@@ -51,21 +51,28 @@ use ed25519_dalek::{SigningKey, VerifyingKey};
 use rand08::{rngs::OsRng, RngCore};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 use time::{format_description::well_known::Rfc3339, OffsetDateTime};
 
-/// Discovery-only allowlisted CLI agents advertised by a peer node. Never
-/// grants execution authority.
+pub const MAX_PEER_AGENT_SURFACE_AGENTS: usize = 64;
+
+/// Discovery-only allowlisted CLI agents advertised by a peer node, signed by
+/// the peer organization key. Never grants execution authority.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PeerAgentSurface {
+    pub network_id: String,
+    pub org_id: String,
     pub selected_agents: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_agent: Option<String>,
+    pub issued_at: String,
+    pub expires_at: String,
+    pub signature: Signature,
 }
 
 /// Public identity, keys and discovery cards exported by a node for cross-org
@@ -350,9 +357,12 @@ fn verify_peer_bundle(
     }
 
     if let Some(ref descriptor) = bundle.surface_descriptor {
-        if descriptor.org_id != bundle.org_id || descriptor.network_id != bundle.network_id {
+        if descriptor.org_id != bundle.org_id
+            || descriptor.network_id != bundle.network_id
+            || descriptor.signature.key_id != bundle.org_key_id
+        {
             return Err(L0Error::State(
-                "peer surface descriptor org/network mismatch".into(),
+                "peer surface descriptor org/network/key_id mismatch".into(),
             ));
         }
         descriptor.validate().map_err(L0Error::Protocol)?;
@@ -360,24 +370,88 @@ fn verify_peer_bundle(
     }
 
     if let Some(ref agent_surface) = bundle.agent_surface {
-        if agent_surface.selected_agents.is_empty() {
-            return Err(L0Error::State(
-                "peer agent_surface selected_agents must not be empty".into(),
-            ));
-        }
-        for id in &agent_surface.selected_agents {
-            validate_identifier("agent", id)?;
-        }
-        if let Some(ref def) = agent_surface.default_agent {
-            if !agent_surface.selected_agents.iter().any(|item| item == def) {
-                return Err(L0Error::State(
-                    "peer agent_surface default_agent must be in selected_agents".into(),
-                ));
-            }
-        }
+        validate_peer_agent_surface(
+            agent_surface,
+            &bundle.network_id,
+            &bundle.org_id,
+            &bundle.org_key_id,
+            &org_key,
+        )?;
     }
 
     Ok((org_key, human_key, instance_key, encryption_public))
+}
+
+fn validate_peer_agent_surface(
+    agent_surface: &PeerAgentSurface,
+    expected_network_id: &str,
+    expected_org_id: &str,
+    expected_key_id: &str,
+    org_key: &VerifyingKey,
+) -> L0Result<()> {
+    if agent_surface.network_id != expected_network_id || agent_surface.org_id != expected_org_id {
+        return Err(L0Error::State(
+            "peer agent_surface org/network mismatch".into(),
+        ));
+    }
+    if agent_surface.signature.key_id != expected_key_id {
+        return Err(L0Error::State(
+            "peer agent_surface signature key_id mismatch".into(),
+        ));
+    }
+    if agent_surface.selected_agents.is_empty()
+        || agent_surface.selected_agents.len() > MAX_PEER_AGENT_SURFACE_AGENTS
+    {
+        return Err(L0Error::State(format!(
+            "peer agent_surface selected_agents must contain 1..={MAX_PEER_AGENT_SURFACE_AGENTS} entries"
+        )));
+    }
+    let mut seen = BTreeSet::new();
+    for id in &agent_surface.selected_agents {
+        validate_identifier("agent", id)?;
+        if !seen.insert(id.as_str()) {
+            return Err(L0Error::State(format!(
+                "duplicate agent `{id}` in peer agent_surface"
+            )));
+        }
+    }
+    if let Some(ref def) = agent_surface.default_agent {
+        if !agent_surface.selected_agents.iter().any(|item| item == def) {
+            return Err(L0Error::State(
+                "peer agent_surface default_agent must be in selected_agents".into(),
+            ));
+        }
+    }
+    let issued = OffsetDateTime::parse(&agent_surface.issued_at, &Rfc3339)
+        .map_err(|_| L0Error::Protocol(ErrorCode::EnvPayloadInvalid))?;
+    let expires = OffsetDateTime::parse(&agent_surface.expires_at, &Rfc3339)
+        .map_err(|_| L0Error::Protocol(ErrorCode::EnvPayloadInvalid))?;
+    if expires <= issued {
+        return Err(L0Error::Protocol(ErrorCode::EnvPayloadInvalid));
+    }
+    verify_record(
+        agent_surface,
+        &agent_surface.signature,
+        &["signature"],
+        org_key,
+    )?;
+    Ok(())
+}
+
+fn require_live_window(now: &str, issued_at: &str, expires_at: &str) -> L0Result<()> {
+    let now_ts = OffsetDateTime::parse(now, &Rfc3339)
+        .map_err(|_| L0Error::Protocol(ErrorCode::EnvPayloadInvalid))?;
+    let issued_ts = OffsetDateTime::parse(issued_at, &Rfc3339)
+        .map_err(|_| L0Error::Protocol(ErrorCode::EnvPayloadInvalid))?;
+    let expires_ts = OffsetDateTime::parse(expires_at, &Rfc3339)
+        .map_err(|_| L0Error::Protocol(ErrorCode::EnvPayloadInvalid))?;
+    if now_ts < issued_ts {
+        return Err(L0Error::Protocol(ErrorCode::EnvPayloadInvalid));
+    }
+    if now_ts >= expires_ts {
+        return Err(L0Error::Protocol(ErrorCode::EnvExpired));
+    }
+    Ok(())
 }
 
 /// Export the local node's public identity, signed records, fresh instance
@@ -396,12 +470,28 @@ pub fn export_peer(dir: &Path, now: &str) -> L0Result<PeerBundle> {
         }
         None => None,
     };
-    let agent_surface = load_agent_surface_config(dir)?
-        .filter(|cfg| !cfg.selected_agents.is_empty())
-        .map(|cfg| PeerAgentSurface {
-            selected_agents: cfg.selected_agents,
-            default_agent: cfg.default_agent,
-        });
+    let agent_surface =
+        match load_agent_surface_config(dir)?.filter(|cfg| !cfg.selected_agents.is_empty()) {
+            Some(cfg) => {
+                let mut surface = PeerAgentSurface {
+                    network_id: state.config.network_id.clone(),
+                    org_id: state.config.org_id.clone(),
+                    selected_agents: cfg.selected_agents,
+                    default_agent: cfg.default_agent,
+                    issued_at: issued_at.clone(),
+                    expires_at: expires_at.clone(),
+                    signature: empty_signature(&state.config.org_key_id),
+                };
+                surface.signature = sign_excluding(
+                    &surface,
+                    &["signature"],
+                    &state.org_key,
+                    &state.config.org_key_id,
+                )?;
+                Some(surface)
+            }
+            None => None,
+        };
 
     Ok(PeerBundle {
         version: SPEC_PACKAGE_VERSION.into(),
@@ -553,16 +643,15 @@ pub fn find_with_peers(dir: &Path, format: L0CardFormat, include_peers: bool) ->
     };
     let local_agents = load_agent_surface_config(dir)?
         .filter(|cfg| !cfg.selected_agents.is_empty())
-        .map(|cfg| PeerAgentSurface {
-            selected_agents: cfg.selected_agents,
-            default_agent: cfg.default_agent,
-        });
+        .map(|cfg| (cfg.selected_agents, cfg.default_agent));
 
-    let mut entries: Vec<(
-        CapabilityCard,
-        Option<a2a_protocol::SurfaceDescriptor>,
-        Option<PeerAgentSurface>,
-    )> = Vec::new();
+    struct DiscoveryCardEntry {
+        card: CapabilityCard,
+        surface: Option<a2a_protocol::SurfaceDescriptor>,
+        agents: Option<(Vec<String>, Option<String>)>,
+    }
+
+    let mut entries: Vec<DiscoveryCardEntry> = Vec::new();
     for card in &state.cards {
         verify_record(
             card,
@@ -570,7 +659,11 @@ pub fn find_with_peers(dir: &Path, format: L0CardFormat, include_peers: bool) ->
             &["card_signature"],
             &org_verifying,
         )?;
-        entries.push((card.clone(), local_surface.clone(), local_agents.clone()));
+        entries.push(DiscoveryCardEntry {
+            card: card.clone(),
+            surface: local_surface.clone(),
+            agents: local_agents.clone(),
+        });
     }
     if include_peers {
         for peer in load_peers(dir)? {
@@ -584,29 +677,47 @@ pub fn find_with_peers(dir: &Path, format: L0CardFormat, include_peers: bool) ->
                 }
                 None => None,
             };
-            let peer_agents = peer.agent_surface;
+            let peer_agents = match peer.agent_surface {
+                Some(agent_surface) => {
+                    validate_peer_agent_surface(
+                        &agent_surface,
+                        &peer.network_id,
+                        &peer.org_id,
+                        &peer.org_key_id,
+                        &peer_org_key,
+                    )?;
+                    require_live_window(&now, &agent_surface.issued_at, &agent_surface.expires_at)?;
+                    Some((agent_surface.selected_agents, agent_surface.default_agent))
+                }
+                None => None,
+            };
             for card in peer.cards {
-                entries.push((card, peer_surface.clone(), peer_agents.clone()));
+                entries.push(DiscoveryCardEntry {
+                    card,
+                    surface: peer_surface.clone(),
+                    agents: peer_agents.clone(),
+                });
             }
         }
     }
 
     let value = match format {
         L0CardFormat::Json => {
-            let cards: Vec<CapabilityCard> = entries.into_iter().map(|(card, _, _)| card).collect();
+            let cards: Vec<CapabilityCard> = entries.into_iter().map(|entry| entry.card).collect();
             serde_json::to_value(&cards)?
         }
         L0CardFormat::A2aAgentCard => {
             let views: Vec<A2aAgentCard> = entries
                 .iter()
-                .map(|(card, surface, agents)| {
-                    let view =
-                        A2aAgentCard::from_capability_card_with_surface(card, surface.as_ref());
-                    match agents {
-                        Some(agent_cfg) => view.with_agent_surface(
-                            agent_cfg.selected_agents.clone(),
-                            agent_cfg.default_agent.clone(),
-                        ),
+                .map(|entry| {
+                    let view = A2aAgentCard::from_capability_card_with_surface(
+                        &entry.card,
+                        entry.surface.as_ref(),
+                    );
+                    match &entry.agents {
+                        Some((selected_agents, default_agent)) => {
+                            view.with_agent_surface(selected_agents.clone(), default_agent.clone())
+                        }
                         None => view,
                     }
                 })
