@@ -992,3 +992,136 @@ fn lightweight_high_sensitivity_scope_checks_proof_against_caller_subject() {
         Err(ErrorCode::PolicyDenied)
     );
 }
+
+#[test]
+fn peer_agent_surface_and_descriptor_signature_binding_reject_tamper_and_transplant() {
+    use a2a_identity_policy::sign_surface_descriptor;
+    use a2a_runtime::{
+        export_peer, find_with_peers, import_peer, init, load_stored_keys, new_surface_descriptor,
+        save_agent_surface_config, AgentSurfaceConfig, L0CardFormat, AGENT_SURFACE_VERSION,
+    };
+    use time::{format_description::well_known::Rfc3339, Duration, OffsetDateTime};
+
+    let unique = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let base = std::env::temp_dir().join(format!(
+        "a2a-runtime-surface-sig-{}-{unique}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&base);
+    let dir_a = base.join("org-a");
+    let dir_b = base.join("org-b");
+    let dir_c = base.join("org-c");
+    std::env::set_var("A2A_KEY_PASSPHRASE", "runtime-surface-test-pass");
+    let now_dt = OffsetDateTime::now_utc();
+    let now = now_dt.format(&Rfc3339).unwrap();
+
+    init(&dir_a, "org-a", "alice", "harness-a", &now).unwrap();
+    init(&dir_b, "org-b", "bob", "harness-b", &now).unwrap();
+    init(&dir_c, "org-c", "carol", "harness-c", &now).unwrap();
+
+    save_agent_surface_config(
+        &dir_b,
+        &AgentSurfaceConfig {
+            version: AGENT_SURFACE_VERSION.into(),
+            selected_agents: vec!["codex".into()],
+            default_agent: Some("codex".into()),
+            allowed_workdir: None,
+            custom_agents: vec![],
+        },
+    )
+    .unwrap();
+    save_agent_surface_config(
+        &dir_c,
+        &AgentSurfaceConfig {
+            version: AGENT_SURFACE_VERSION.into(),
+            selected_agents: vec!["claude".into()],
+            default_agent: Some("claude".into()),
+            allowed_workdir: None,
+            custom_agents: vec![],
+        },
+    )
+    .unwrap();
+
+    let peer_b = export_peer(&dir_b, &now).unwrap();
+    let peer_c = export_peer(&dir_c, &now).unwrap();
+
+    // 1. Tampering `selected_agents` without re-signing fails `import_peer`.
+    let mut tampered = peer_b.clone();
+    tampered
+        .agent_surface
+        .as_mut()
+        .unwrap()
+        .selected_agents
+        .push("gemini".into());
+    assert!(import_peer(&dir_a, &tampered).is_err());
+
+    // 2. Duplicate agent IDs fail validation even if resigned? Checked by validate_peer_agent_surface.
+    let mut dup_agents = peer_b.clone();
+    dup_agents
+        .agent_surface
+        .as_mut()
+        .unwrap()
+        .selected_agents
+        .push("codex".into());
+    assert!(import_peer(&dir_a, &dup_agents).is_err());
+
+    // 3. Transplanting `org-c`'s signed `agent_surface` into `org-b`'s PeerBundle fails.
+    let mut transplanted = peer_b.clone();
+    transplanted.agent_surface = peer_c.agent_surface.clone();
+    assert!(import_peer(&dir_a, &transplanted).is_err());
+
+    // 4. Re-labeling `org_id` on `org-c`'s signed `agent_surface` fails signature check.
+    let mut relabeled = peer_b.clone();
+    let mut forged = peer_c.agent_surface.unwrap();
+    forged.org_id = "org-b".into();
+    forged.signature.key_id = peer_b.org_key_id.clone();
+    relabeled.agent_surface = Some(forged);
+    assert!(import_peer(&dir_a, &relabeled).is_err());
+
+    // 5. `surface_descriptor` with mismatched `signature.key_id` is rejected.
+    let keys_b = load_stored_keys(&dir_b).unwrap();
+    let mut desc = new_surface_descriptor(
+        &peer_b.network_id,
+        &peer_b.org_id,
+        &peer_b.cards[0].resource,
+        4096,
+        500,
+        &(now_dt - Duration::seconds(60)).format(&Rfc3339).unwrap(),
+        &(now_dt + Duration::seconds(3600)).format(&Rfc3339).unwrap(),
+        Signature {
+            key_id: peer_b.org_key_id.clone(),
+            algorithm: "Ed25519".into(),
+            value: String::new(),
+        },
+    );
+    sign_surface_descriptor(&mut desc, &keys_b.org_key(), &peer_b.org_key_id).unwrap();
+    desc.signature.key_id = "wrong-key-id".into();
+    let mut bad_desc_peer = peer_b.clone();
+    bad_desc_peer.surface_descriptor = Some(desc);
+    assert!(import_peer(&dir_a, &bad_desc_peer).is_err());
+
+    // 6. Expired `agent_surface` is rejected by `find_with_peers`.
+    let expired_now = (now_dt - Duration::hours(48)).format(&Rfc3339).unwrap();
+    let expired_peer_b = export_peer(&dir_b, &expired_now).unwrap();
+    import_peer(&dir_a, &expired_peer_b).unwrap();
+    assert!(find_with_peers(&dir_a, L0CardFormat::A2aAgentCard, true).is_err());
+
+    // 7. Valid current `peer_b` succeeds and projects `x-a2a-link.agents`.
+    import_peer(&dir_a, &peer_b).unwrap();
+    let rendered = find_with_peers(&dir_a, L0CardFormat::A2aAgentCard, true).unwrap();
+    let cards: Vec<serde_json::Value> = serde_json::from_str(&rendered).unwrap();
+    let b_card = cards
+        .iter()
+        .find(|c| c["x-a2a-link"]["provider"]["org_id"] == "org-b")
+        .unwrap();
+    assert_eq!(
+        b_card["x-a2a-link"]["agents"]["selectedAgents"],
+        json!(["codex"])
+    );
+    assert_eq!(b_card["x-a2a-link"]["agents"]["discoveryOnly"], true);
+
+    let _ = std::fs::remove_dir_all(&base);
+}

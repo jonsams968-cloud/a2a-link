@@ -3,24 +3,25 @@
 mod selfcheck;
 
 use a2a_protocol::{
-    DEFAULT_SURFACE_MAX_OUTPUT_BYTES, DEFAULT_SURFACE_TIMEOUT_MS, SPEC_PACKAGE_VERSION,
+    ProofGrade, DEFAULT_SURFACE_MAX_OUTPUT_BYTES, DEFAULT_SURFACE_TIMEOUT_MS, SPEC_PACKAGE_VERSION,
 };
 use a2a_runtime::{
     audit, call, complete_remote_call, default_state_dir, export_peer, find_with_peers,
-    import_peer, init, load_agent_surface_config, migrate_legacy_keys, prepare_remote_call,
-    resolve_surface_worker_program, rotate_keystore_passphrase, save_agent_surface_config,
-    validate_controlled_workdir, write_restricted_state_file, AgentProbeResult, AgentSurfaceConfig,
-    AgentSurfaceRuntime, CustomAgentSpec, CustomPromptMode, HttpRevocationOracle, L0CardFormat,
-    L0Error, LocalAgentRegistry, NodeClient, NodeServer, OracleClientConfig, OracleIssuer,
-    PeerBundle, PersistentSessionClient, ProbeContext, ReferenceOracle, ReferenceOracleConfig,
-    RevocationOracleRouter, SurfaceConfig, AGENT_SURFACE_VERSION, BUILTIN_AGENT_IDS,
-    DEFAULT_AGENT_MAX_OUTPUT_BYTES, DEFAULT_AGENT_TIMEOUT_MS, DEFAULT_SURFACE_WORKER_BIN_ENV,
-    PASSPHRASE_ENV_SELECTOR,
+    import_peer, init, load_agent_surface_config, migrate_legacy_keys,
+    prepare_remote_call_with_proof, resolve_surface_worker_program, rotate_keystore_passphrase,
+    save_agent_surface_config, validate_controlled_workdir, write_restricted_state_file,
+    AgentProbeResult, AgentSurfaceConfig, AgentSurfaceRuntime, CustomAgentSpec, CustomPromptMode,
+    HttpRevocationOracle, L0CardFormat, L0Error, LocalAgentRegistry, NodeClient, NodeServer,
+    OracleClientConfig, OracleIssuer, PeerBundle, PersistentSessionClient, ProbeContext,
+    ReferenceOracle, ReferenceOracleConfig, RevocationOracleRouter, SurfaceConfig,
+    AGENT_SURFACE_VERSION, BUILTIN_AGENT_IDS, DEFAULT_AGENT_MAX_OUTPUT_BYTES,
+    DEFAULT_AGENT_TIMEOUT_MS, DEFAULT_SURFACE_WORKER_BIN_ENV, PASSPHRASE_ENV_SELECTOR,
 };
 use a2a_transport::{
     bind_blind_relay_with_pins, send_envelope_with_config, validate_gateway_url, ClientConfig,
     OutboundRelayTransport, ProviderTransport,
 };
+use ed25519_dalek::{SigningKey, VerifyingKey};
 use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
@@ -31,6 +32,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 use time::{format_description::well_known::Rfc3339, OffsetDateTime};
+use zeroize::{Zeroize, Zeroizing};
 
 type Options = BTreeMap<String, String>;
 type MultiOptions = BTreeMap<String, Vec<String>>;
@@ -51,7 +53,7 @@ USAGE:
   a2a-node --version
   a2a-node [--state-dir <path>] init --org <org> --principal <principal> --harness <harness>
   a2a-node [--state-dir <path>] find [--format json|a2a-agent-card] [--peers]
-  a2a-node [--state-dir <path>] call --capability <id> --operation <op> --resource <uri> [--params <json>] [--relay <url>] [--session] [--proxy [<url>]] [--proxy-token-env <VAR>] [--peer <org>] [--allow-insecure-loopback]
+  a2a-node [--state-dir <path>] call --capability <id> --operation <op> --resource <uri> [--params <json>] [--relay <url>] [--session] [--proxy [<url>]] [--proxy-token-env <VAR>] [--peer <org>] [--data-scope <scope>] [--attestation-file <path>] [--allow-insecure-loopback]
   a2a-node [--state-dir <path>] client --relay <url> [--listen <addr>] [--pool-size <n>] [--allow-insecure-loopback] [--stdio]
   a2a-node [--state-dir <path>] audit [--verify]
   a2a-node [--state-dir <path>] keys migrate
@@ -64,7 +66,7 @@ USAGE:
   a2a-node [--state-dir <path>] agents custom remove --id <id>
   a2a-node relay [--listen <addr>] [--org-keys org=hex,...] [--pin-file <path>]
   a2a-node [--state-dir <path>] oracle [--listen <addr>] [--issuer org=state-dir,...] [--issuer-key org=file-or-env:VAR,...] [--network-id <id>] [--proof-ttl-seconds <n>] [--admin-token-env <VAR>] [--allow-non-loopback]
-  a2a-node [--state-dir <path>] serve --relay <url> [--revocation-oracle <url-or-org=url,...> ...] [--with-local-oracle] [--surface-root <dir>] [--surface-worker <path>] [--surface-max-output-bytes <n>] [--surface-timeout-ms <ms>] [--agent <id[,id...]|selected>] [--agent-workdir <dir>] [--agent-timeout-ms <ms>] [--agent-max-output-bytes <n>] [--data-scope <scope>] [--allow-insecure-loopback] [--once]
+  a2a-node [--state-dir <path>] serve --relay <url> [--revocation-oracle <url-or-org=url,...> ...] [--with-local-oracle] [--surface-root <dir>] [--surface-worker <path>] [--surface-max-output-bytes <n>] [--surface-timeout-ms <ms>] [--agent <id[,id...]|selected>] [--agent-workdir <dir>] [--agent-timeout-ms <ms>] [--agent-max-output-bytes <n>] [--data-scope <scope>] [--attestation-key <org>:<key-id>=<hex-or-file> ...] [--allow-insecure-loopback] [--once]
 
 All state-loading commands read the private-key passphrase from $A2A_KEY_PASSPHRASE by default.
 Use --passphrase-env <VAR> to select another environment variable; never pass a passphrase on the command line.
@@ -239,6 +241,22 @@ fn run() -> Result<(), (u8, String)> {
             let resource = required(&options, "resource")?;
             let params = options.get("params").map(String::as_str).unwrap_or("{}");
             let peer_org = options.get("peer").map(String::as_str);
+            let data_scope = match options.get("data-scope") {
+                Some(scope) if scope.trim().is_empty() => {
+                    return Err((2, "--data-scope must not be empty".into()));
+                }
+                Some(scope) => Some(scope.as_str()),
+                None => None,
+            };
+            let loaded_attestation = match options.get("attestation-file") {
+                Some(path) => {
+                    if data_scope.is_none() {
+                        return Err((2, "--attestation-file requires --data-scope <scope>".into()));
+                    }
+                    Some(load_attestation_file(path)?)
+                }
+                None => None,
+            };
             if options.contains_key("proxy") && options.contains_key("session") {
                 return Err((
                     2,
@@ -264,6 +282,8 @@ fn run() -> Result<(), (u8, String)> {
                         })
                     })
                     .transpose()?;
+                let proxy_attestation =
+                    loaded_attestation.as_ref().map(LoadedAttestation::to_proxy);
                 let response = futures_block(call_via_local_proxy(
                     &state_dir,
                     proxy_spec,
@@ -273,6 +293,8 @@ fn run() -> Result<(), (u8, String)> {
                     operation,
                     resource,
                     params,
+                    data_scope,
+                    proxy_attestation.as_ref(),
                 ))?;
                 println!(
                     "{}",
@@ -284,14 +306,36 @@ fn run() -> Result<(), (u8, String)> {
                     allow_insecure_loopback: options.contains_key("allow-insecure-loopback"),
                 };
                 validate_gateway_url(relay_url, config).map_err(|error| (2, error.to_string()))?;
+                let (proof_grade, attestation_signer) = match loaded_attestation.as_ref() {
+                    Some(LoadedAttestation::Claimed) => (Some(ProofGrade::Claimed), None),
+                    Some(LoadedAttestation::Attested {
+                        signing_key,
+                        key_id,
+                        verified_by,
+                    }) => (
+                        Some(ProofGrade::Attested),
+                        Some((signing_key.as_ref(), key_id.as_str(), verified_by.as_str())),
+                    ),
+                    None => (None, None),
+                };
                 if options.contains_key("session") {
                     let node_client = Arc::new(NodeClient::load(&state_dir).map_err(to_exit)?);
                     let persistent =
                         PersistentSessionClient::new(node_client, relay_url, config, 1)
                             .map_err(|error| (1, format!("relay transport error: {error}")))?;
-                    let remote = futures_block(
-                        persistent.call(peer_org, capability, operation, resource, params, &now),
-                    )
+                    let remote = futures_block(persistent.call_with_proof(
+                        peer_org,
+                        capability,
+                        operation,
+                        resource,
+                        params,
+                        &now,
+                        1,
+                        1,
+                        data_scope,
+                        proof_grade,
+                        attestation_signer,
+                    ))
                     .map_err(to_exit)?;
                     println!(
                         "{}",
@@ -303,8 +347,19 @@ fn run() -> Result<(), (u8, String)> {
                         .map_err(|error| (1, error.to_string()))?
                     );
                 } else {
-                    let prepared = prepare_remote_call(
-                        &state_dir, peer_org, capability, operation, resource, params, &now,
+                    let prepared = prepare_remote_call_with_proof(
+                        &state_dir,
+                        peer_org,
+                        capability,
+                        operation,
+                        resource,
+                        params,
+                        &now,
+                        1,
+                        1,
+                        data_scope,
+                        proof_grade,
+                        attestation_signer,
                     )
                     .map_err(to_exit)?;
                     let response_wire = futures_block(send_envelope_with_config(
@@ -335,6 +390,13 @@ fn run() -> Result<(), (u8, String)> {
                     );
                 }
             } else {
+                if data_scope.is_some() || loaded_attestation.is_some() {
+                    return Err((
+                        2,
+                        "--data-scope and --attestation-file require --relay <url> or --proxy [<url>]"
+                            .into(),
+                    ));
+                }
                 let summary = call(&state_dir, capability, operation, resource, params, &now)
                     .map_err(to_exit)?;
                 println!(
@@ -748,6 +810,12 @@ fn run() -> Result<(), (u8, String)> {
                 Some(scope) => Some(scope.clone()),
                 None => None,
             };
+            let mut attestation_keys = Vec::new();
+            if let Some(specs) = multi_options.get("attestation-key") {
+                for spec in specs {
+                    attestation_keys.push(parse_attestation_key_spec(spec)?);
+                }
+            }
 
             let local_issuer = if with_local_oracle {
                 Some(OracleIssuer::from_state_dir(&state_dir).map_err(to_exit)?)
@@ -831,6 +899,9 @@ fn run() -> Result<(), (u8, String)> {
 
                 if let Some(scope) = data_scope {
                     server.set_remote_data_scope(scope);
+                }
+                for (verified_by, key_id, verifying_key) in attestation_keys {
+                    server.insert_attestation_key(&verified_by, &key_id, verifying_key);
                 }
                 let org_id = server.org_id().to_string();
                 let relay_key_id = server.relay_key_id().to_string();
@@ -1016,6 +1087,8 @@ fn is_value_option(flag: &str) -> bool {
             | "surface-max-output-bytes"
             | "surface-timeout-ms"
             | "data-scope"
+            | "attestation-file"
+            | "attestation-key"
             | "agent"
             | "agent-workdir"
             | "agent-timeout-ms"
@@ -1577,6 +1650,270 @@ struct ClientProxyInfo {
 }
 
 #[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AttestationFileSpec {
+    #[serde(default)]
+    grade: Option<String>,
+    #[serde(default)]
+    verified_by: Option<String>,
+    #[serde(default)]
+    key_id: Option<String>,
+    #[serde(default)]
+    signing_key_hex: Option<String>,
+    #[serde(default)]
+    signing_key_env: Option<String>,
+}
+
+enum LoadedAttestation {
+    Claimed,
+    Attested {
+        signing_key: Box<SigningKey>,
+        key_id: String,
+        verified_by: String,
+    },
+}
+
+impl LoadedAttestation {
+    fn to_proxy(&self) -> ProxyAttestationInput {
+        match self {
+            Self::Claimed => ProxyAttestationInput::Claimed,
+            Self::Attested {
+                signing_key,
+                key_id,
+                verified_by,
+            } => ProxyAttestationInput::Attested {
+                verified_by: verified_by.clone(),
+                key_id: key_id.clone(),
+                signing_key_hex: signing_key
+                    .to_bytes()
+                    .iter()
+                    .map(|byte| format!("{byte:02x}"))
+                    .collect(),
+            },
+        }
+    }
+}
+
+fn decode_hex_32(label: &str, raw: &str) -> Result<Zeroizing<[u8; 32]>, (u8, String)> {
+    let trimmed = raw.trim();
+    let cleaned = trimmed.strip_prefix("0x").unwrap_or(trimmed);
+    if cleaned.len() != 64 || !cleaned.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return Err((2, format!("{label} must be 64 hex characters (32 bytes)")));
+    }
+    let mut out = Zeroizing::new([0u8; 32]);
+    for (idx, chunk) in cleaned.as_bytes().chunks_exact(2).enumerate() {
+        let pair = std::str::from_utf8(chunk).map_err(|_| (2, format!("invalid {label} hex")))?;
+        out[idx] =
+            u8::from_str_radix(pair, 16).map_err(|_| (2, format!("invalid {label} hex byte")))?;
+    }
+    Ok(out)
+}
+
+fn load_attestation_file(path: &str) -> Result<LoadedAttestation, (u8, String)> {
+    let trimmed_path = path.trim();
+    if trimmed_path.is_empty() {
+        return Err((2, "--attestation-file path must not be empty".into()));
+    }
+    let meta = fs::metadata(trimmed_path).map_err(|error| {
+        (
+            2,
+            format!("failed to read --attestation-file `{trimmed_path}`: {error}"),
+        )
+    })?;
+    if !meta.is_file() || meta.len() > 16 * 1024 {
+        return Err((
+            2,
+            format!("--attestation-file `{trimmed_path}` must be a regular file of at most 16 KiB"),
+        ));
+    }
+    let raw = fs::read_to_string(trimmed_path).map_err(|error| {
+        (
+            2,
+            format!("failed to read --attestation-file `{trimmed_path}`: {error}"),
+        )
+    })?;
+    let spec: AttestationFileSpec = serde_json::from_str(&raw).map_err(|error| {
+        (
+            2,
+            format!("invalid --attestation-file JSON `{trimmed_path}`: {error}"),
+        )
+    })?;
+    let grade = spec.grade.as_deref().map(str::trim).unwrap_or("attested");
+    match grade {
+        "claimed" => {
+            if spec.signing_key_hex.is_some() || spec.signing_key_env.is_some() {
+                return Err((
+                    2,
+                    "attestation grade `claimed` must not supply a signing key".into(),
+                ));
+            }
+            Ok(LoadedAttestation::Claimed)
+        }
+        "attested" => {
+            let verified_by = spec
+                .verified_by
+                .as_deref()
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .ok_or((
+                    2,
+                    "attestation file requires non-empty `verified_by`".to_string(),
+                ))?
+                .to_string();
+            let key_id = spec
+                .key_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .ok_or((
+                    2,
+                    "attestation file requires non-empty `key_id`".to_string(),
+                ))?
+                .to_string();
+            let key_hex: Zeroizing<String> = match (spec.signing_key_hex, spec.signing_key_env) {
+                (Some(_), Some(_)) => {
+                    return Err((
+                        2,
+                        "attestation file must specify only one of `signing_key_hex` or `signing_key_env`"
+                            .into(),
+                    ));
+                }
+                (Some(hex), None) => Zeroizing::new(hex),
+                (None, Some(var)) => {
+                    if var.is_empty()
+                        || !var
+                            .chars()
+                            .all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
+                    {
+                        return Err((2, format!("invalid `signing_key_env` `{var}`")));
+                    }
+                    Zeroizing::new(std::env::var(&var).map_err(|_| {
+                        (
+                            2,
+                            format!("attestation `signing_key_env` `{var}` is not set"),
+                        )
+                    })?)
+                }
+                (None, None) => {
+                    return Err((
+                        2,
+                        "attestation file requires `signing_key_hex` or `signing_key_env`".into(),
+                    ));
+                }
+            };
+            let seed = decode_hex_32("signing_key_hex", &key_hex)?;
+            Ok(LoadedAttestation::Attested {
+                signing_key: Box::new(SigningKey::from_bytes(&seed)),
+                key_id,
+                verified_by,
+            })
+        }
+        other => Err((
+            2,
+            format!("unknown attestation grade `{other}`; expected `attested` or `claimed`"),
+        )),
+    }
+}
+
+fn parse_attestation_key_spec(spec: &str) -> Result<(String, String, VerifyingKey), (u8, String)> {
+    let (lhs, rhs) = spec.split_once('=').ok_or((
+        2,
+        "--attestation-key expects <verified_by>:<key_id>=<hex-or-file>".to_string(),
+    ))?;
+    let (verified_by, key_id) = lhs.split_once(':').ok_or((
+        2,
+        "--attestation-key expects <verified_by>:<key_id>=<hex-or-file>".to_string(),
+    ))?;
+    let verified_by = verified_by.trim();
+    let key_id = key_id.trim();
+    if verified_by.is_empty() || key_id.is_empty() {
+        return Err((
+            2,
+            "--attestation-key requires non-empty verified_by and key_id".into(),
+        ));
+    }
+    let rhs = rhs.trim();
+    if rhs.is_empty() {
+        return Err((
+            2,
+            "--attestation-key public key source must not be empty".into(),
+        ));
+    }
+    let maybe_hex = rhs.strip_prefix("0x").unwrap_or(rhs);
+    let key_bytes = if maybe_hex.len() == 64 && maybe_hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        decode_hex_32("attestation verifying key", rhs)?
+    } else {
+        let meta = fs::metadata(rhs).map_err(|error| {
+            (
+                2,
+                format!("failed to read --attestation-key file `{rhs}`: {error}"),
+            )
+        })?;
+        if !meta.is_file() || meta.len() > 4096 {
+            return Err((
+                2,
+                format!("--attestation-key file `{rhs}` must be a regular file <= 4096 bytes"),
+            ));
+        }
+        let raw = fs::read_to_string(rhs).map_err(|error| {
+            (
+                2,
+                format!("failed to read --attestation-key file `{rhs}`: {error}"),
+            )
+        })?;
+        let trimmed = raw.trim();
+        if trimmed.starts_with('{') {
+            let value: serde_json::Value = serde_json::from_str(trimmed).map_err(|error| {
+                (
+                    2,
+                    format!("invalid --attestation-key JSON file `{rhs}`: {error}"),
+                )
+            })?;
+            let hex = value
+                .get("public_key_hex")
+                .and_then(serde_json::Value::as_str)
+                .ok_or((
+                    2,
+                    format!("--attestation-key JSON file `{rhs}` missing `public_key_hex`"),
+                ))?;
+            decode_hex_32("public_key_hex", hex)?
+        } else {
+            decode_hex_32("attestation verifying key", trimmed)?
+        }
+    };
+    let verifying_key = VerifyingKey::from_bytes(&key_bytes).map_err(|error| {
+        (
+            2,
+            format!("invalid Ed25519 attestation verifying key: {error}"),
+        )
+    })?;
+    Ok((verified_by.to_string(), key_id.to_string(), verifying_key))
+}
+
+#[derive(serde::Deserialize, serde::Serialize)]
+#[serde(tag = "grade", rename_all = "snake_case", deny_unknown_fields)]
+enum ProxyAttestationInput {
+    Claimed,
+    Attested {
+        verified_by: String,
+        key_id: String,
+        signing_key_hex: String,
+    },
+}
+
+impl Drop for ProxyAttestationInput {
+    fn drop(&mut self) {
+        if let Self::Attested {
+            signing_key_hex, ..
+        } = self
+        {
+            signing_key_hex.zeroize();
+        }
+    }
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 struct ProxyCallInput {
     #[serde(default)]
     peer: Option<String>,
@@ -1586,6 +1923,10 @@ struct ProxyCallInput {
     resource: String,
     #[serde(default)]
     params: serde_json::Value,
+    #[serde(default)]
+    data_scope: Option<String>,
+    #[serde(default)]
+    attestation: Option<ProxyAttestationInput>,
 }
 
 fn default_call_operation() -> String {
@@ -1631,6 +1972,16 @@ async fn execute_proxy_call_input(
     persistent: &PersistentSessionClient,
     input: ProxyCallInput,
 ) -> Result<a2a_runtime::RemoteCallSummary, (u8, String)> {
+    let data_scope = match input.data_scope.as_deref() {
+        Some(scope) if scope.trim().is_empty() => {
+            return Err((2, "--data-scope must not be empty".into()));
+        }
+        Some(scope) => Some(scope),
+        None => None,
+    };
+    if input.attestation.is_some() && data_scope.is_none() {
+        return Err((2, "attestation requires `data_scope`".into()));
+    }
     let params_str = if input.params.is_null() {
         "{}".to_string()
     } else if let Some(raw) = input.params.as_str() {
@@ -1641,14 +1992,53 @@ async fn execute_proxy_call_input(
     let now = OffsetDateTime::now_utc()
         .format(&Rfc3339)
         .map_err(|_| (1, "failed to read clock".to_string()))?;
+    let loaded_att = match input.attestation {
+        None => None,
+        Some(ProxyAttestationInput::Claimed) => Some(LoadedAttestation::Claimed),
+        Some(ProxyAttestationInput::Attested {
+            ref verified_by,
+            ref key_id,
+            ref signing_key_hex,
+        }) => {
+            if verified_by.trim().is_empty() || key_id.trim().is_empty() {
+                return Err((
+                    2,
+                    "attestation verified_by and key_id must not be empty".into(),
+                ));
+            }
+            let seed = decode_hex_32("signing_key_hex", signing_key_hex)?;
+            Some(LoadedAttestation::Attested {
+                signing_key: Box::new(SigningKey::from_bytes(&seed)),
+                key_id: key_id.clone(),
+                verified_by: verified_by.clone(),
+            })
+        }
+    };
+    let (proof_grade, attestation_signer) = match loaded_att.as_ref() {
+        Some(LoadedAttestation::Claimed) => (Some(ProofGrade::Claimed), None),
+        Some(LoadedAttestation::Attested {
+            signing_key,
+            key_id,
+            verified_by,
+        }) => (
+            Some(ProofGrade::Attested),
+            Some((signing_key.as_ref(), key_id.as_str(), verified_by.as_str())),
+        ),
+        None => (None, None),
+    };
     persistent
-        .call(
+        .call_with_proof(
             input.peer.as_deref(),
             &input.capability,
             &input.operation,
             &input.resource,
             &params_str,
             &now,
+            1,
+            1,
+            data_scope,
+            proof_grade,
+            attestation_signer,
         )
         .await
         .map_err(to_exit)
@@ -2024,6 +2414,8 @@ async fn call_via_local_proxy(
     operation: &str,
     resource: &str,
     params: &str,
+    data_scope: Option<&str>,
+    attestation: Option<&ProxyAttestationInput>,
 ) -> Result<serde_json::Value, (u8, String)> {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let info_path = state_dir.join(CLIENT_PROXY_FILE);
@@ -2110,6 +2502,8 @@ async fn call_via_local_proxy(
         "operation": operation,
         "resource": resource,
         "params": params_val,
+        "data_scope": data_scope,
+        "attestation": attestation,
     }))
     .map_err(|error| (1, error.to_string()))?;
 

@@ -566,8 +566,60 @@ where
 }
 
 pub fn validate_gateway_url(value: &str, config: ClientConfig) -> io::Result<()> {
+    if value.is_empty()
+        || value
+            .chars()
+            .any(|ch| ch.is_control() || ch.is_whitespace())
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "gateway URL must not be empty or contain whitespace or control characters",
+        ));
+    }
+    let (scheme, after_scheme) = value.split_once("://").ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "gateway must use wss:// (ws:// is limited to explicit loopback testing)",
+        )
+    })?;
+    if !scheme.eq_ignore_ascii_case("wss") && !scheme.eq_ignore_ascii_case("ws") {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "gateway must use wss:// (ws:// is limited to explicit loopback testing)",
+        ));
+    }
+    if after_scheme.is_empty() || after_scheme.starts_with(['/', '?', '#']) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "gateway URL must include a host",
+        ));
+    }
     let url =
         Url::parse(value).map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
+    if !url.username().is_empty() || url.password().is_some() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "gateway URL must not contain userinfo credentials",
+        ));
+    }
+    if url.fragment().is_some() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "gateway URL must not contain a fragment",
+        ));
+    }
+    let Some(host) = url.host() else {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "gateway URL must include a host",
+        ));
+    };
+    if is_disallowed_ip_host(&host) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "gateway URL host IP literal is non-routable or link-local",
+        ));
+    }
     if url.scheme() == "wss" {
         return Ok(());
     }
@@ -578,6 +630,24 @@ pub fn validate_gateway_url(value: &str, config: ClientConfig) -> io::Result<()>
         io::ErrorKind::InvalidInput,
         "gateway must use wss:// (ws:// is limited to explicit loopback testing)",
     ))
+}
+
+fn is_disallowed_ipv4(ip: std::net::Ipv4Addr) -> bool {
+    ip.is_unspecified() || ip.is_link_local() || ip.is_broadcast() || ip.is_multicast()
+}
+
+fn is_disallowed_ip_host(host: &url::Host<&str>) -> bool {
+    match host {
+        url::Host::Ipv4(ip) => is_disallowed_ipv4(*ip),
+        url::Host::Ipv6(ip) => {
+            if let Some(mapped) = ip.to_ipv4_mapped() {
+                return is_disallowed_ipv4(mapped);
+            }
+            let is_link_local = (ip.segments()[0] & 0xffc0) == 0xfe80;
+            ip.is_unspecified() || is_link_local || ip.is_multicast()
+        }
+        url::Host::Domain(_) => false,
+    }
 }
 
 fn is_loopback(url: &Url) -> bool {
