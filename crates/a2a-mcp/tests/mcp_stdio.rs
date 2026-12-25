@@ -268,3 +268,610 @@ fn stdio_allows_state_dir_override_when_explicitly_enabled() {
     let (summary_a, _) = a2a_runtime::audit(&dir_a, true).unwrap();
     assert_eq!(summary_a.events, 0);
 }
+
+#[test]
+fn stdio_rejects_cli_passphrase_and_invalid_relay_flags() {
+    let dir = state_dir("cli-guards");
+    let bad_pass = Command::new(bin())
+        .arg("--state-dir")
+        .arg(&dir)
+        .args(["--passphrase", "inline-secret"])
+        .output()
+        .unwrap();
+    assert!(!bad_pass.status.success());
+    assert!(String::from_utf8_lossy(&bad_pass.stderr).contains("--passphrase is not accepted"));
+
+    let bad_relay = Command::new(bin())
+        .arg("--state-dir")
+        .arg(&dir)
+        .args(["--relay", "ws://127.0.0.1:9000"])
+        .output()
+        .unwrap();
+    assert!(!bad_relay.status.success());
+    assert!(
+        String::from_utf8_lossy(&bad_relay.stderr).contains("allow-insecure-loopback")
+            || String::from_utf8_lossy(&bad_relay.stderr).contains("wss://")
+    );
+
+    let non_loopback_ws = Command::new(bin())
+        .arg("--state-dir")
+        .arg(&dir)
+        .args([
+            "--relay",
+            "ws://evil.example:9000",
+            "--allow-insecure-loopback",
+        ])
+        .output()
+        .unwrap();
+    assert!(!non_loopback_ws.status.success());
+}
+
+#[test]
+fn stdio_cross_device_relay_surface_and_agent_e2e_with_redteam_guards() {
+    use a2a_protocol::{ErrorCode, SurfaceDescriptor, SurfaceMode};
+    use a2a_runtime::{
+        export_peer, import_peer, load_agent_surface_config, persist_surface_descriptor,
+        save_agent_surface_config, AgentSurfaceConfig, AgentSurfaceRuntime, BoundReferenceOracle,
+        LocalAgentRegistry, NodeServer, OracleClientConfig, OracleIssuer, ProbeContext,
+        ReferenceOracle, ReferenceOracleConfig, RevocationOracleRouter, SurfaceConfig,
+        SurfaceDescriptorSpec, SurfaceExecutionRequest, SurfaceExecutor, SurfaceKind,
+        AGENT_SURFACE_VERSION,
+    };
+    use a2a_transport::{
+        bind_blind_relay, ClientConfig, OutboundRelayTransport, ProviderTransport,
+    };
+    use std::sync::Arc;
+
+    struct FallbackReadOnlySurface {
+        root: PathBuf,
+    }
+
+    #[async_trait::async_trait]
+    impl SurfaceExecutor for FallbackReadOnlySurface {
+        fn kind(&self) -> SurfaceKind {
+            SurfaceKind::ReadOnlyData
+        }
+
+        fn descriptor_spec(&self) -> Option<SurfaceDescriptorSpec> {
+            Some(SurfaceDescriptorSpec {
+                mode: SurfaceMode::ReadOnlyData,
+                max_output_bytes: 4096,
+                timeout_ms: 500,
+            })
+        }
+
+        fn supports_request(&self, parameters: &Value) -> bool {
+            matches!(
+                parameters.get("op").and_then(Value::as_str),
+                Some("list" | "read")
+            )
+        }
+
+        async fn execute_surface(
+            &self,
+            request: &SurfaceExecutionRequest<'_>,
+        ) -> Result<Value, ErrorCode> {
+            let op = request
+                .parameters
+                .get("op")
+                .and_then(Value::as_str)
+                .ok_or(ErrorCode::PolicyDenied)?;
+            let rel = request
+                .parameters
+                .get("path")
+                .and_then(Value::as_str)
+                .unwrap_or(".");
+            if rel.contains("..") || Path::new(rel).is_absolute() {
+                return Err(ErrorCode::PolicyDenied);
+            }
+            let target = if rel == "." {
+                self.root.clone()
+            } else {
+                self.root.join(rel)
+            };
+            match op {
+                "list" => {
+                    let mut names = Vec::new();
+                    for entry in std::fs::read_dir(&target).map_err(|_| ErrorCode::PolicyDenied)? {
+                        let entry = entry.map_err(|_| ErrorCode::PolicyDenied)?;
+                        names.push(json!({
+                            "name": entry.file_name().to_string_lossy(),
+                        }));
+                    }
+                    Ok(json!({ "operation": "list", "entries": names }))
+                }
+                "read" => {
+                    let content =
+                        std::fs::read_to_string(&target).map_err(|_| ErrorCode::PolicyDenied)?;
+                    Ok(json!({ "operation": "read", "content": content }))
+                }
+                _ => Err(ErrorCode::PolicyDenied),
+            }
+        }
+    }
+
+    ensure_test_env();
+    let dir_a = state_dir_for("mcp-e2e-a", "org-a", "alice", "harness-a");
+    let dir_b = state_dir_for("mcp-e2e-b", "org-b", "bob", "harness-b");
+
+    let unique = COUNTER.fetch_add(1, Ordering::SeqCst);
+    let surface_root =
+        std::env::temp_dir().join(format!("a2a-mcp-surface-{}-{unique}", std::process::id()));
+    let agent_workdir =
+        std::env::temp_dir().join(format!("a2a-mcp-workdir-{}-{unique}", std::process::id()));
+    let agent_bin_dir =
+        std::env::temp_dir().join(format!("a2a-mcp-agentbin-{}-{unique}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&surface_root);
+    let _ = std::fs::remove_dir_all(&agent_workdir);
+    let _ = std::fs::remove_dir_all(&agent_bin_dir);
+    std::fs::create_dir_all(&surface_root).unwrap();
+    std::fs::create_dir_all(&agent_workdir).unwrap();
+    std::fs::create_dir_all(&agent_bin_dir).unwrap();
+    std::fs::write(
+        surface_root.join("hello.txt"),
+        "hello from remote surface\n",
+    )
+    .unwrap();
+    std::fs::write(agent_workdir.join("brief.txt"), "Scene 2: Neon alley").unwrap();
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let codex = agent_bin_dir.join("codex");
+        std::fs::write(
+            &codex,
+            "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo \"codex 1.0\"; exit 0; fi\n\
+             printf 'agent=codex|file=%s|pass=%s|custom=%s|prompt=%s' \"$(cat brief.txt)\" \"${A2A_KEY_PASSPHRASE:-SCRUBBED}\" \"${CUSTOM_MCP_PASS:-SCRUBBED}\" \"$*\"\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&codex, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let gemini = agent_bin_dir.join("gemini");
+        std::fs::write(
+            &gemini,
+            "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo \"gemini 1.0\"; exit 0; fi\necho NOPE\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&gemini, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    #[cfg(windows)]
+    {
+        let src = agent_bin_dir.join("mock_agent.rs");
+        std::fs::write(
+            &src,
+            r#"
+fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let exe = std::env::current_exe().unwrap();
+    let stem = exe.file_stem().and_then(|s| s.to_str()).unwrap_or("");
+    if args.first().map(String::as_str) == Some("--version") {
+        println!("{stem} 1.0");
+        return;
+    }
+    let cwd = std::env::current_dir().unwrap();
+    let brief = std::fs::read_to_string(cwd.join("brief.txt")).unwrap_or_default();
+    let pass = std::env::var("A2A_KEY_PASSPHRASE").unwrap_or_else(|_| "SCRUBBED".into());
+    let custom = std::env::var("CUSTOM_MCP_PASS").unwrap_or_else(|_| "SCRUBBED".into());
+    println!("agent={stem}|file={brief}|pass={pass}|custom={custom}|prompt={}", args.join(" "));
+}
+"#,
+        )
+        .unwrap();
+        let codex = agent_bin_dir.join("codex.exe");
+        let status = Command::new("rustc")
+            .args(["--edition", "2021", "-O", "-o"])
+            .arg(&codex)
+            .arg(&src)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        std::fs::copy(&codex, agent_bin_dir.join("gemini.exe")).unwrap();
+    }
+
+    let agent_cfg = AgentSurfaceConfig {
+        version: AGENT_SURFACE_VERSION.into(),
+        selected_agents: vec!["codex".into()],
+        default_agent: Some("codex".into()),
+        allowed_workdir: Some(agent_workdir.clone()),
+        custom_agents: vec![],
+    };
+    save_agent_surface_config(&dir_b, &agent_cfg).unwrap();
+    let loaded_agent_cfg = load_agent_surface_config(&dir_b).unwrap().unwrap();
+    let mut probe_ctx = ProbeContext::from_env();
+    probe_ctx.extra_dirs = vec![agent_bin_dir.clone()];
+    let registry = LocalAgentRegistry::from_config(&loaded_agent_cfg, probe_ctx.clone()).unwrap();
+    let agent_runtime = AgentSurfaceRuntime::new(
+        &registry,
+        &["codex".to_string()],
+        Some("codex"),
+        &agent_workdir,
+        Some(&dir_b),
+        std::time::Duration::from_millis(2000),
+        4096,
+        vec!["CUSTOM_MCP_PASS".into()],
+        &probe_ctx,
+    )
+    .unwrap();
+
+    // Start in-process ReferenceOracle, BlindRelay, and NodeServer for org-b.
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+
+    let issuer_b = OracleIssuer::from_state_dir(&dir_b).unwrap();
+    let issuer_a = OracleIssuer::from_state_dir(&dir_a).unwrap();
+
+    let (ws_url, oracle_task, relay_task, serve_task) = rt.block_on(async {
+        let oracle = ReferenceOracle::new(ReferenceOracleConfig {
+            listen: "127.0.0.1:0".into(),
+            network_id: None,
+            issuers: vec![issuer_a, issuer_b],
+            proof_ttl_seconds: 60,
+            admin_token: None,
+            allow_non_loopback: false,
+        })
+        .unwrap();
+        let bound_oracle: BoundReferenceOracle = oracle.bind("127.0.0.1:0").await.unwrap();
+        let oracle_url = bound_oracle.query_url();
+        let oracle_task = tokio::spawn(async move {
+            let _ = bound_oracle.run().await;
+        });
+
+        let relay = bind_blind_relay("127.0.0.1:0").await.unwrap();
+        let ws_url = format!("ws://{}", relay.local_addr());
+        let relay_task = tokio::spawn(async move {
+            let _ = relay.run().await;
+        });
+
+        let worker_name = if cfg!(windows) {
+            "a2a-surface-worker.exe"
+        } else {
+            "a2a-surface-worker"
+        };
+        let sibling_worker = Path::new(bin()).parent().unwrap().join(worker_name);
+
+        let router = RevocationOracleRouter::from_specs(
+            [oracle_url.as_str()],
+            a2a_runtime::DEFAULT_NETWORK_ID.to_string(),
+            OracleClientConfig {
+                allow_insecure_loopback: true,
+                ..OracleClientConfig::default()
+            },
+        )
+        .unwrap();
+
+        let server = if sibling_worker.is_file() {
+            NodeServer::load_with_router(
+                &dir_b,
+                router,
+                Some(SurfaceConfig::new(
+                    surface_root.clone(),
+                    4096,
+                    std::time::Duration::from_millis(500),
+                    sibling_worker,
+                )),
+                Some(agent_runtime),
+            )
+            .unwrap()
+        } else {
+            let s = NodeServer::load_with_executors(
+                &dir_b,
+                router,
+                vec![
+                    Arc::new(FallbackReadOnlySurface {
+                        root: surface_root.clone(),
+                    }),
+                    Arc::new(agent_runtime),
+                ],
+            )
+            .unwrap();
+            let _ = s.surface_descriptor();
+            s
+        };
+
+        let shared = Arc::new(server);
+        let transport = OutboundRelayTransport::new(
+            &ws_url,
+            shared.org_id(),
+            shared.relay_key_id(),
+            shared.relay_signing_key(),
+            ClientConfig {
+                allow_insecure_loopback: true,
+            },
+        );
+        let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+        let serve_task = tokio::spawn(async move {
+            let mut tx = Some(tx);
+            let _ = transport
+                .serve(
+                    None,
+                    Box::new(move || {
+                        if let Some(tx) = tx.take() {
+                            let _ = tx.send(());
+                        }
+                    }),
+                    Arc::new(move |wire| {
+                        let shared = Arc::clone(&shared);
+                        Box::pin(async move {
+                            let req_now = time::OffsetDateTime::now_utc()
+                                .format(&time::format_description::well_known::Rfc3339)
+                                .unwrap();
+                            shared.handle_wire(&wire, &req_now).await
+                        })
+                    }),
+                )
+                .await;
+        });
+        rx.await.unwrap();
+        (ws_url, oracle_task, relay_task, serve_task)
+    });
+
+    // Export peer bundles AFTER server wrote surface-descriptor.json and agent-surface.json.
+    let export_now = time::OffsetDateTime::now_utc()
+        .format(&time::format_description::well_known::Rfc3339)
+        .unwrap();
+    let peer_a = export_peer(&dir_a, &export_now).unwrap();
+    let peer_b = export_peer(&dir_b, &export_now).unwrap();
+    import_peer(&dir_a, &peer_b).unwrap();
+    import_peer(&dir_b, &peer_a).unwrap();
+
+    // Ensure peer_b's descriptor and agent_surface exist (asserting projection).
+    assert!(peer_b.surface_descriptor.is_some());
+    assert!(peer_b.agent_surface.is_some());
+    let _: Option<SurfaceDescriptor> = peer_b.surface_descriptor.clone();
+    let _ = persist_surface_descriptor;
+
+    // Run `a2a-mcp` with locked `--relay`, `--passphrase-env CUSTOM_MCP_PASS`, and `--allow-insecure-loopback`.
+    let requests = vec![
+        json!({"jsonrpc":"2.0","id":1,"method":"tools/list"}),
+        tool_call(
+            "a2a_find",
+            json!({"format": "a2a-agent-card", "include_peers": true}),
+        ),
+        tool_call(
+            "a2a_call",
+            json!({
+                "peer": "org-b",
+                "capability": "cap-org-b-harness-b",
+                "operation": "resource.read",
+                "resource": "a2a://org-b.local",
+                "params": {"op": "list", "path": "."}
+            }),
+        ),
+        tool_call(
+            "a2a_call",
+            json!({
+                "peer": "org-b",
+                "capability": "cap-org-b-harness-b",
+                "resource": "a2a://org-b.local",
+                "params": {"op": "read", "path": "hello.txt"}
+            }),
+        ),
+        tool_call(
+            "a2a_call",
+            json!({
+                "capability": "cap-org-b-harness-b",
+                "operation": "resource.read",
+                "resource": "a2a://org-b.local",
+                "params": {"op": "ask", "agent": "codex", "prompt": "summarize"}
+            }),
+        ),
+        // Negative 1: locked --relay rejects override (SSRF prevention).
+        tool_call(
+            "a2a_call",
+            json!({
+                "relay": "wss://attacker.example/relay",
+                "capability": "cap-org-b-harness-b",
+                "resource": "a2a://org-b.local",
+                "params": {"op": "list", "path": "."}
+            }),
+        ),
+        // Negative 2: locked --state-dir rejects override.
+        tool_call("a2a_find", json!({"state_dir": dir_b})),
+        // Negative 3: B/C operation fails closed.
+        tool_call(
+            "a2a_call",
+            json!({
+                "peer": "org-b",
+                "capability": "cap-org-b-harness-b",
+                "operation": "resource.commit",
+                "resource": "a2a://org-b.local"
+            }),
+        ),
+        // Negative 4: path traversal rejected.
+        tool_call(
+            "a2a_call",
+            json!({
+                "peer": "org-b",
+                "capability": "cap-org-b-harness-b",
+                "resource": "a2a://org-b.local",
+                "params": {"op": "read", "path": "../secret.txt"}
+            }),
+        ),
+        // Negative 5: unlisted agent rejected.
+        tool_call(
+            "a2a_call",
+            json!({
+                "peer": "org-b",
+                "capability": "cap-org-b-harness-b",
+                "resource": "a2a://org-b.local",
+                "params": {"op": "ask", "agent": "gemini", "prompt": "hi"}
+            }),
+        ),
+        // Negative 6: unknown / passphrase injection argument rejected.
+        tool_call(
+            "a2a_call",
+            json!({
+                "capability": "cap-org-b-harness-b",
+                "resource": "a2a://org-b.local",
+                "passphrase": "leak"
+            }),
+        ),
+        tool_call("a2a_audit", json!({"verify": true})),
+    ];
+
+    let mut child = Command::new(bin())
+        .env_remove("A2A_KEY_PASSPHRASE")
+        .env("CUSTOM_MCP_PASS", TEST_PASSPHRASE)
+        .arg("--state-dir")
+        .arg(&dir_a)
+        .args([
+            "--passphrase-env",
+            "CUSTOM_MCP_PASS",
+            "--relay",
+            &ws_url,
+            "--allow-insecure-loopback",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn a2a-mcp");
+    {
+        let stdin = child.stdin.as_mut().unwrap();
+        for req in &requests {
+            writeln!(stdin, "{}", serde_json::to_string(req).unwrap()).unwrap();
+        }
+    }
+    let out = child.wait_with_output().unwrap();
+    assert!(
+        out.status.success(),
+        "a2a-mcp failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let responses: Vec<Value> = String::from_utf8(out.stdout)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(responses.len(), requests.len());
+
+    // tools/list hides `relay` when locked at startup, and advertises `include_peers` and `peer`.
+    let tools = responses[0]["result"]["tools"].as_array().unwrap();
+    let find_props = &tools[0]["inputSchema"]["properties"];
+    assert!(find_props.get("include_peers").is_some());
+    let call_props = &tools[1]["inputSchema"]["properties"];
+    assert!(call_props.get("peer").is_some());
+    assert!(call_props.get("relay").is_none());
+
+    // a2a_find(include_peers: true) includes peer-b card with surface & agent projection (discoveryOnly: true).
+    assert_eq!(responses[1]["result"]["isError"], false);
+    let cards: Vec<Value> = serde_json::from_str(text_of(&responses[1])).unwrap();
+    assert_eq!(cards.len(), 2);
+    let peer_card = cards
+        .iter()
+        .find(|c| c["x-a2a-link"]["provider"]["org_id"] == "org-b")
+        .unwrap();
+    assert_eq!(peer_card["x-a2a-link"]["discoveryOnly"], true);
+    assert_eq!(peer_card["x-a2a-link"]["surface"]["discoveryOnly"], true);
+    assert_eq!(
+        peer_card["x-a2a-link"]["agents"]["selectedAgents"],
+        json!(["codex"])
+    );
+    assert_eq!(peer_card["x-a2a-link"]["agents"]["discoveryOnly"], true);
+
+    // list ok
+    assert_eq!(
+        responses[2]["result"]["isError"],
+        false,
+        "{}",
+        text_of(&responses[2])
+    );
+    let list_json: Value = serde_json::from_str(text_of(&responses[2])).unwrap();
+    assert_eq!(list_json["peer_org_id"], "org-b");
+    assert_eq!(list_json["receipt"]["task_state"], "succeeded");
+    assert!(list_json["result"]["data"]["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|e| e["name"] == "hello.txt"));
+
+    // read ok
+    assert_eq!(
+        responses[3]["result"]["isError"],
+        false,
+        "{}",
+        text_of(&responses[3])
+    );
+    let read_json: Value = serde_json::from_str(text_of(&responses[3])).unwrap();
+    assert_eq!(
+        read_json["result"]["data"]["content"],
+        "hello from remote surface\n"
+    );
+
+    // ask ok (and passphrase scrubbed!)
+    assert_eq!(
+        responses[4]["result"]["isError"],
+        false,
+        "{}",
+        text_of(&responses[4])
+    );
+    let ask_text = text_of(&responses[4]);
+    assert!(!ask_text.contains(TEST_PASSPHRASE));
+    let ask_json: Value = serde_json::from_str(ask_text).unwrap();
+    assert_eq!(ask_json["result"]["data"]["operation"], "ask");
+    assert_eq!(ask_json["result"]["data"]["agent"], "codex");
+    assert!(ask_json["result"]["data"]["answer"]
+        .as_str()
+        .unwrap()
+        .contains("Scene 2: Neon alley"));
+
+    // Negatives 1..6 all return isError: true
+    for (idx, resp) in responses[5..=10].iter().enumerate() {
+        assert_eq!(
+            resp["result"]["isError"], true,
+            "negative case {idx} unexpectedly succeeded: {resp}"
+        );
+    }
+    assert!(text_of(&responses[5]).contains("relay override is disabled"));
+    assert!(text_of(&responses[6]).contains("state_dir override is disabled"));
+    assert!(text_of(&responses[7]).contains("L1 dual-human approval path"));
+    assert!(text_of(&responses[10]).contains("unsupported argument"));
+
+    // Audit chain verified across all remote calls.
+    assert_eq!(responses[11]["result"]["isError"], false);
+    let audit_json: Value = serde_json::from_str(text_of(&responses[11])).unwrap();
+    assert_eq!(audit_json["verified"], true);
+    assert_eq!(audit_json["events"], 3);
+
+    // Also verify unlocked `--relay` rejects non-loopback `ws://` and `ws://localhost` SSRF at call time.
+    let ssrf_responses = exchange_with_args(
+        &dir_a,
+        &["--allow-insecure-loopback"],
+        &[
+            tool_call(
+                "a2a_call",
+                json!({
+                    "relay": "ws://evil.example:9000",
+                    "capability": "cap-org-b-harness-b",
+                    "resource": "a2a://org-b.local"
+                }),
+            ),
+            tool_call(
+                "a2a_call",
+                json!({
+                    "relay": "ws://localhost:9000",
+                    "capability": "cap-org-b-harness-b",
+                    "resource": "a2a://org-b.local"
+                }),
+            ),
+            tool_call(
+                "a2a_call",
+                json!({
+                    "peer": "org-b",
+                    "capability": "cap-org-b-harness-b",
+                    "resource": "a2a://org-b.local"
+                }),
+            ),
+        ],
+    );
+    for resp in &ssrf_responses {
+        assert_eq!(resp["result"]["isError"], true);
+    }
+
+    serve_task.abort();
+    relay_task.abort();
+    oracle_task.abort();
+}

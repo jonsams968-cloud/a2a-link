@@ -735,13 +735,25 @@ pub fn find(dir: &Path, format: L0CardFormat) -> L0Result<String> {
         }
         None => None,
     };
+    let agent_surface = crate::surfaces::agents::load_agent_surface_config(dir)?
+        .filter(|cfg| !cfg.selected_agents.is_empty());
     let value = match format {
         L0CardFormat::Json => serde_json::to_value(&state.cards)?,
         L0CardFormat::A2aAgentCard => {
             let views: Vec<A2aAgentCard> = state
                 .cards
                 .iter()
-                .map(|card| A2aAgentCard::from_capability_card_with_surface(card, surface.as_ref()))
+                .map(|card| {
+                    let view =
+                        A2aAgentCard::from_capability_card_with_surface(card, surface.as_ref());
+                    match &agent_surface {
+                        Some(cfg) => view.with_agent_surface(
+                            cfg.selected_agents.clone(),
+                            cfg.default_agent.clone(),
+                        ),
+                        None => view,
+                    }
+                })
                 .collect();
             if views.len() == 1 {
                 serde_json::to_value(&views[0])?

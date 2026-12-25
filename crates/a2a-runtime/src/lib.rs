@@ -45,8 +45,8 @@ pub use storage::l0::{
 pub use storage::l0_net::{
     complete_remote_call, export_peer, find_with_peers, import_peer, load_peers,
     prepare_remote_call, prepare_remote_call_with_epochs, prepare_remote_call_with_proof,
-    write_restricted_state_file, NodeClient, NodeServer, PeerBundle, PersistentSessionClient,
-    PreparedSessionCall, RemoteCallRequest, RemoteCallSummary,
+    write_restricted_state_file, NodeClient, NodeServer, PeerAgentSurface, PeerBundle,
+    PersistentSessionClient, PreparedSessionCall, RemoteCallRequest, RemoteCallSummary,
 };
 pub use storage::oracle::{
     BoundReferenceOracle, OracleIssuer, ReferenceOracle, ReferenceOracleConfig,

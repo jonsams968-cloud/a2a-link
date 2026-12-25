@@ -7,5 +7,12 @@ license-file.workspace = true
 
 [dependencies]
 a2a-runtime.workspace = true
+a2a-transport.workspace = true
 serde_json.workspace = true
 time.workspace = true
+tokio.workspace = true
+
+[dev-dependencies]
+a2a-protocol.workspace = true
+async-trait.workspace = true
+ed25519-dalek.workspace = true

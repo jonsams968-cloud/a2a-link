@@ -3999,3 +3999,532 @@ async fn server_session_invalidates_stale_session_after_peer_key_rotation() {
     assert_eq!(err.0, "SESSION_UNKNOWN");
     assert_eq!(provider.session_count(), 0);
 }
+
+#[test]
+fn cli_data_scope_and_attestation_file_e2e() {
+    let (dir_a, dir_b) = setup_two_orgs("cli-attestation");
+    let oracle_state = temp_dir("cli-att-oracle-state");
+    let issuers = format!("org-a={},org-b={}", dir_a.display(), dir_b.display());
+    let mut oracle_child = Command::new(bin())
+        .env("A2A_KEY_PASSPHRASE", TEST_PASSPHRASE)
+        .arg("--state-dir")
+        .arg(&oracle_state)
+        .args(["oracle", "--listen", "127.0.0.1:0", "--issuer", &issuers])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn oracle");
+    let oracle_ready = read_ready_line(&mut oracle_child, "oracle");
+    let _oracle_guard = ChildGuard(oracle_child);
+    let oracle_url = oracle_ready["url"].as_str().unwrap().to_string();
+
+    let relay_state = temp_dir("cli-att-relay-state");
+    let mut relay_child = Command::new(bin())
+        .arg("--state-dir")
+        .arg(&relay_state)
+        .args(["relay", "--listen", "127.0.0.1:0"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn relay");
+    let relay_ready = read_ready_line(&mut relay_child, "relay");
+    let _relay_guard = ChildGuard(relay_child);
+    let ws_url = relay_ready["ws_url"].as_str().unwrap().to_string();
+
+    let att_dir = temp_dir("cli-att-files");
+    let auditor_key = SigningKey::from_bytes(&[51u8; 32]);
+    let rogue_key = SigningKey::from_bytes(&[52u8; 32]);
+    let hex_of = |bytes: &[u8]| -> String { bytes.iter().map(|b| format!("{b:02x}")).collect() };
+
+    let auditor_pub_path = att_dir.join("auditor-pub.json");
+    fs::write(
+        &auditor_pub_path,
+        serde_json::to_string_pretty(&json!({
+            "public_key_hex": hex_of(&auditor_key.verifying_key().to_bytes()),
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let attestation_key_arg = format!("org-auditor:auditor-root={}", auditor_pub_path.display());
+
+    let mut serve_child = Command::new(bin())
+        .env("A2A_KEY_PASSPHRASE", TEST_PASSPHRASE)
+        .arg("--state-dir")
+        .arg(&dir_b)
+        .args([
+            "serve",
+            "--relay",
+            &ws_url,
+            "--revocation-oracle",
+            &oracle_url,
+            "--data-scope",
+            "attested:ledger.read",
+            "--attestation-key",
+            &attestation_key_arg,
+            "--allow-insecure-loopback",
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn serve");
+    let serve_ready = read_ready_line(&mut serve_child, "serve");
+    let _serve_guard = ChildGuard(serve_child);
+    assert_eq!(serve_ready["status"], "connected");
+
+    // Start local `a2a-node client` proxy to also verify `--proxy` with attestation.
+    let mut client_child = Command::new(bin())
+        .env("A2A_KEY_PASSPHRASE", TEST_PASSPHRASE)
+        .arg("--state-dir")
+        .arg(&dir_a)
+        .args([
+            "client",
+            "--relay",
+            &ws_url,
+            "--listen",
+            "127.0.0.1:0",
+            "--allow-insecure-loopback",
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn client proxy");
+    let client_ready = read_ready_line(&mut client_child, "client");
+    let _client_guard = ChildGuard(client_child);
+    assert_eq!(client_ready["status"], "listening");
+
+    let claimed_file = att_dir.join("claimed.json");
+    fs::write(&claimed_file, r#"{"grade":"claimed"}"#).unwrap();
+
+    let self_signed_file = att_dir.join("self-signed.json");
+    fs::write(
+        &self_signed_file,
+        serde_json::to_string_pretty(&json!({
+            "verified_by": "org-a",
+            "key_id": "self-root",
+            "signing_key_hex": hex_of(&rogue_key.to_bytes()),
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let rogue_auditor_file = att_dir.join("rogue-auditor.json");
+    fs::write(
+        &rogue_auditor_file,
+        serde_json::to_string_pretty(&json!({
+            "verified_by": "org-auditor",
+            "key_id": "auditor-root",
+            "signing_key_hex": hex_of(&rogue_key.to_bytes()),
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let valid_file = att_dir.join("valid-auditor.json");
+    fs::write(
+        &valid_file,
+        serde_json::to_string_pretty(&json!({
+            "verified_by": "org-auditor",
+            "key_id": "auditor-root",
+            "signing_key_hex": hex_of(&auditor_key.to_bytes()),
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let valid_env_file = att_dir.join("valid-auditor-env.json");
+    fs::write(
+        &valid_env_file,
+        serde_json::to_string_pretty(&json!({
+            "verified_by": "org-auditor",
+            "key_id": "auditor-root",
+            "signing_key_env": "TEST_AUDITOR_SIGNING_KEY",
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    // 1. CLI guards: `--attestation-file` without `--data-scope` and local `--data-scope` fail with code 2.
+    let no_scope = run(
+        &dir_a,
+        &[
+            "call",
+            "--relay",
+            &ws_url,
+            "--allow-insecure-loopback",
+            "--capability",
+            "cap-org-b-harness-b",
+            "--resource",
+            "a2a://org-b.local",
+            "--attestation-file",
+            valid_file.to_str().unwrap(),
+        ],
+    );
+    assert_eq!(no_scope.status.code(), Some(2));
+
+    let local_scope = run(
+        &dir_a,
+        &[
+            "call",
+            "--capability",
+            "cap-org-a-harness-a",
+            "--resource",
+            "a2a://org-a.local",
+            "--data-scope",
+            "attested:ledger.read",
+        ],
+    );
+    assert_eq!(local_scope.status.code(), Some(2));
+
+    // 2. Missing proof is rejected by provider (`PolicyDenied`).
+    let missing_out = run(
+        &dir_a,
+        &[
+            "call",
+            "--relay",
+            &ws_url,
+            "--allow-insecure-loopback",
+            "--capability",
+            "cap-org-b-harness-b",
+            "--resource",
+            "a2a://org-b.local",
+            "--data-scope",
+            "attested:ledger.read",
+            "--params",
+            r#"{"case":"missing"}"#,
+        ],
+    );
+    assert!(!missing_out.status.success());
+    assert!(String::from_utf8_lossy(&missing_out.stderr).contains("PolicyDenied"));
+
+    // 3. Self-signed `claimed` declaration is rejected (`PolicyDenied`).
+    let claimed_out = run(
+        &dir_a,
+        &[
+            "call",
+            "--relay",
+            &ws_url,
+            "--session",
+            "--allow-insecure-loopback",
+            "--capability",
+            "cap-org-b-harness-b",
+            "--resource",
+            "a2a://org-b.local",
+            "--data-scope",
+            "attested:ledger.read",
+            "--attestation-file",
+            claimed_file.to_str().unwrap(),
+        ],
+    );
+    assert!(!claimed_out.status.success());
+    assert!(String::from_utf8_lossy(&claimed_out.stderr).contains("PolicyDenied"));
+
+    // 4. Same-org self-attestation is rejected (`IdCrossOrgAuthorityDenied`).
+    let self_out = run(
+        &dir_a,
+        &[
+            "call",
+            "--relay",
+            &ws_url,
+            "--allow-insecure-loopback",
+            "--capability",
+            "cap-org-b-harness-b",
+            "--resource",
+            "a2a://org-b.local",
+            "--data-scope",
+            "attested:ledger.read",
+            "--attestation-file",
+            self_signed_file.to_str().unwrap(),
+        ],
+    );
+    assert!(!self_out.status.success());
+    assert!(String::from_utf8_lossy(&self_out.stderr).contains("IdCrossOrgAuthorityDenied"));
+
+    // 5. Impersonated auditor with wrong signing key fails signature verification (`EnvInvalidSignature`).
+    let rogue_out = run(
+        &dir_a,
+        &[
+            "call",
+            "--relay",
+            &ws_url,
+            "--session",
+            "--allow-insecure-loopback",
+            "--capability",
+            "cap-org-b-harness-b",
+            "--resource",
+            "a2a://org-b.local",
+            "--data-scope",
+            "attested:ledger.read",
+            "--attestation-file",
+            rogue_auditor_file.to_str().unwrap(),
+        ],
+    );
+    assert!(!rogue_out.status.success());
+    assert!(String::from_utf8_lossy(&rogue_out.stderr).contains("EnvInvalidSignature"));
+
+    // 6. Valid third-party attestation succeeds across HPKE `--relay`, `--relay --session`, and `--proxy`.
+    let hpke_ok = run_ok(
+        &dir_a,
+        &[
+            "call",
+            "--relay",
+            &ws_url,
+            "--allow-insecure-loopback",
+            "--capability",
+            "cap-org-b-harness-b",
+            "--resource",
+            "a2a://org-b.local",
+            "--data-scope",
+            "attested:ledger.read",
+            "--attestation-file",
+            valid_file.to_str().unwrap(),
+            "--params",
+            r#"{"mode":"hpke"}"#,
+        ],
+    );
+    assert_eq!(hpke_ok["receipt"]["task_state"], "succeeded");
+    assert_eq!(hpke_ok["result"]["parameters"]["mode"], "hpke");
+
+    let session_ok = Command::new(bin())
+        .env("A2A_KEY_PASSPHRASE", TEST_PASSPHRASE)
+        .env("TEST_AUDITOR_SIGNING_KEY", hex_of(&auditor_key.to_bytes()))
+        .arg("--state-dir")
+        .arg(&dir_a)
+        .args([
+            "call",
+            "--relay",
+            &ws_url,
+            "--session",
+            "--allow-insecure-loopback",
+            "--capability",
+            "cap-org-b-harness-b",
+            "--resource",
+            "a2a://org-b.local",
+            "--data-scope",
+            "attested:ledger.read",
+            "--attestation-file",
+            valid_env_file.to_str().unwrap(),
+            "--params",
+            r#"{"mode":"session"}"#,
+        ])
+        .output()
+        .expect("run session attested call");
+    assert!(
+        session_ok.status.success(),
+        "session attested call failed: {}",
+        String::from_utf8_lossy(&session_ok.stderr)
+    );
+    let session_json: Value = serde_json::from_slice(&session_ok.stdout).unwrap();
+    assert_eq!(session_json["session_mode"], "a2a-session-aead-v1");
+    assert_eq!(session_json["receipt"]["task_state"], "succeeded");
+    assert_eq!(session_json["result"]["parameters"]["mode"], "session");
+
+    let proxy_ok = run_ok(
+        &dir_a,
+        &[
+            "call",
+            "--proxy",
+            "--capability",
+            "cap-org-b-harness-b",
+            "--resource",
+            "a2a://org-b.local",
+            "--data-scope",
+            "attested:ledger.read",
+            "--attestation-file",
+            valid_file.to_str().unwrap(),
+            "--params",
+            r#"{"mode":"proxy"}"#,
+        ],
+    );
+    assert_eq!(proxy_ok["receipt"]["task_state"], "succeeded");
+    assert_eq!(proxy_ok["result"]["parameters"]["mode"], "proxy");
+
+    let audit_a = run_ok(&dir_a, &["audit", "--verify"]);
+    let audit_b = run_ok(&dir_b, &["audit", "--verify"]);
+    assert_eq!(audit_a["verified"], true);
+    assert_eq!(audit_b["verified"], true);
+    assert!(audit_a["events"].as_u64().unwrap() >= 3);
+    assert!(audit_b["events"].as_u64().unwrap() >= 3);
+}
+
+#[test]
+fn mcp_stdio_with_node_oracle_relay_and_surface_worker_e2e() {
+    let mcp_bin_name = if cfg!(windows) {
+        "a2a-mcp.exe"
+    } else {
+        "a2a-mcp"
+    };
+    let mcp_bin = Path::new(bin()).parent().unwrap().join(mcp_bin_name);
+    if !mcp_bin.is_file() {
+        // Standalone `cargo test -p a2a-node` may not build sibling `a2a-mcp`;
+        // full workspace tests (`cargo test --workspace`) build both binaries.
+        return;
+    }
+
+    let (dir_a, dir_b) = setup_two_orgs("node-mcp-e2e");
+    let oracle_state = temp_dir("node-mcp-oracle-state");
+    let issuers = format!("org-a={},org-b={}", dir_a.display(), dir_b.display());
+    let mut oracle_child = Command::new(bin())
+        .env("A2A_KEY_PASSPHRASE", TEST_PASSPHRASE)
+        .arg("--state-dir")
+        .arg(&oracle_state)
+        .args(["oracle", "--listen", "127.0.0.1:0", "--issuer", &issuers])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn oracle");
+    let oracle_ready = read_ready_line(&mut oracle_child, "oracle");
+    let _oracle_guard = ChildGuard(oracle_child);
+    let oracle_url = oracle_ready["url"].as_str().unwrap().to_string();
+
+    let relay_state = temp_dir("node-mcp-relay-state");
+    let mut relay_child = Command::new(bin())
+        .arg("--state-dir")
+        .arg(&relay_state)
+        .args(["relay", "--listen", "127.0.0.1:0"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn relay");
+    let relay_ready = read_ready_line(&mut relay_child, "relay");
+    let _relay_guard = ChildGuard(relay_child);
+    let ws_url = relay_ready["ws_url"].as_str().unwrap().to_string();
+
+    let surface_root = temp_dir("node-mcp-surface");
+    fs::write(surface_root.join("script.txt"), "Episode 1 opening\n").unwrap();
+
+    let mut serve_child = Command::new(bin())
+        .env("A2A_KEY_PASSPHRASE", TEST_PASSPHRASE)
+        .arg("--state-dir")
+        .arg(&dir_b)
+        .args([
+            "serve",
+            "--relay",
+            &ws_url,
+            "--revocation-oracle",
+            &oracle_url,
+            "--surface-root",
+            surface_root.to_str().unwrap(),
+            "--allow-insecure-loopback",
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn serve");
+    let serve_ready = read_ready_line(&mut serve_child, "serve");
+    let _serve_guard = ChildGuard(serve_child);
+    assert_eq!(serve_ready["status"], "connected");
+
+    // Re-export peer-b after `serve` persisted `surface-descriptor.json` and re-import into dir_a.
+    let peer_b_path = temp_dir("node-mcp-peer").join("peer-b.json");
+    run_ok(
+        &dir_b,
+        &["peer", "export", "--out", peer_b_path.to_str().unwrap()],
+    );
+    run_ok(
+        &dir_a,
+        &["peer", "import", "--file", peer_b_path.to_str().unwrap()],
+    );
+
+    let requests = [
+        json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {
+                "name": "a2a_find",
+                "arguments": { "format": "a2a-agent-card", "include_peers": true }
+            }
+        }),
+        json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {
+                "name": "a2a_call",
+                "arguments": {
+                    "peer": "org-b",
+                    "capability": "cap-org-b-harness-b",
+                    "resource": "a2a://org-b.local",
+                    "params": { "op": "list", "path": "." }
+                }
+            }
+        }),
+        json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": {
+                "name": "a2a_call",
+                "arguments": {
+                    "peer": "org-b",
+                    "capability": "cap-org-b-harness-b",
+                    "resource": "a2a://org-b.local",
+                    "params": { "op": "read", "path": "script.txt" }
+                }
+            }
+        }),
+        json!({
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "tools/call",
+            "params": {
+                "name": "a2a_call",
+                "arguments": {
+                    "peer": "org-b",
+                    "capability": "cap-org-b-harness-b",
+                    "resource": "a2a://org-b.local",
+                    "params": { "op": "read", "path": "../outside.txt" }
+                }
+            }
+        }),
+    ];
+
+    let mut mcp = Command::new(&mcp_bin)
+        .env("A2A_KEY_PASSPHRASE", TEST_PASSPHRASE)
+        .arg("--state-dir")
+        .arg(&dir_a)
+        .args(["--relay", &ws_url, "--allow-insecure-loopback"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn a2a-mcp");
+    {
+        let stdin = mcp.stdin.as_mut().unwrap();
+        for req in &requests {
+            writeln!(stdin, "{}", serde_json::to_string(req).unwrap()).unwrap();
+        }
+    }
+    let out = mcp.wait_with_output().unwrap();
+    assert!(
+        out.status.success(),
+        "a2a-mcp failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let replies: Vec<Value> = String::from_utf8(out.stdout)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(replies.len(), 4);
+    assert_eq!(replies[0]["result"]["isError"], false);
+    assert_eq!(replies[1]["result"]["isError"], false);
+    assert_eq!(replies[2]["result"]["isError"], false);
+    assert_eq!(replies[3]["result"]["isError"], true);
+
+    let read_body: Value =
+        serde_json::from_str(replies[2]["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(
+        read_body["result"]["data"]["content"],
+        "Episode 1 opening\n"
+    );
+    assert_eq!(
+        read_body["result"]["data"]["sandbox"]["isolated_process"],
+        true
+    );
+
+    let audit_a = run_ok(&dir_a, &["audit", "--verify"]);
+    let audit_b = run_ok(&dir_b, &["audit", "--verify"]);
+    assert_eq!(audit_a["verified"], true);
+    assert_eq!(audit_b["verified"], true);
+}

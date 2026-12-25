@@ -68,6 +68,8 @@ pub struct A2aLinkExtension {
     pub notice: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub surface: Option<A2aSurfaceExtension>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub agents: Option<A2aAgentSurfaceExtension>,
 }
 
 /// Discovery-only projection of a verified [`SurfaceDescriptor`].
@@ -81,6 +83,17 @@ pub struct A2aSurfaceExtension {
     pub mode: SurfaceMode,
     pub max_output_bytes: u64,
     pub timeout_ms: u64,
+    pub discovery_only: bool,
+    pub notice: String,
+}
+
+/// Discovery-only projection of allowlisted local CLI agents on a node.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct A2aAgentSurfaceExtension {
+    pub selected_agents: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub default_agent: Option<String>,
     pub discovery_only: bool,
     pub notice: String,
 }
@@ -150,8 +163,26 @@ impl A2aAgentCard {
                 discovery_only: true,
                 notice: DISCOVERY_ONLY_NOTICE.into(),
                 surface: None,
+                agents: None,
             },
         }
+    }
+
+    /// Attach discovery-only local CLI agent allowlist metadata.
+    pub fn with_agent_surface(
+        mut self,
+        selected_agents: Vec<String>,
+        default_agent: Option<String>,
+    ) -> Self {
+        if !selected_agents.is_empty() {
+            self.x_a2a_link.agents = Some(A2aAgentSurfaceExtension {
+                selected_agents,
+                default_agent,
+                discovery_only: true,
+                notice: "Agent surface metadata is discovery-only; execution still requires a freshly signed CapabilityGrant.".into(),
+            });
+        }
+        self
     }
 
     /// Project a signed capability card and optionally link a verified surface
