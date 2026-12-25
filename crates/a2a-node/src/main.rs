@@ -239,6 +239,16 @@ fn run() -> Result<(), (u8, String)> {
             let resource = required(&options, "resource")?;
             let params = options.get("params").map(String::as_str).unwrap_or("{}");
             let peer_org = options.get("peer").map(String::as_str);
+            if options.contains_key("proxy") && options.contains_key("session") {
+                return Err((
+                    2,
+                    "--proxy cannot be combined with --session (the local proxy already uses a2a-session-aead-v1)"
+                        .into(),
+                ));
+            }
+            if options.contains_key("session") && !options.contains_key("relay") {
+                return Err((2, "--session requires --relay <url>".into()));
+            }
             if let Some(proxy_spec) = options.get("proxy") {
                 if options.contains_key("relay") {
                     return Err((2, "--proxy cannot be combined with --relay".into()));
@@ -279,23 +289,17 @@ fn run() -> Result<(), (u8, String)> {
                     let persistent =
                         PersistentSessionClient::new(node_client, relay_url, config, 1)
                             .map_err(|error| (1, format!("relay transport error: {error}")))?;
-                    let summary = futures_block(
+                    let remote = futures_block(
                         persistent.call(peer_org, capability, operation, resource, params, &now),
                     )
                     .map_err(to_exit)?;
                     println!(
                         "{}",
-                        serde_json::to_string_pretty(&json!({
-                            "relay": relay_url,
-                            "session_mode": a2a_transport::SESSION_EXTENSION_NAMESPACE,
-                            "peer_org_id": summary.receipt.actor.org_id,
-                            "capability": summary.capability_id,
-                            "operation": summary.operation,
-                            "resource": summary.resource,
-                            "task_id": summary.task_id,
-                            "receipt": summary.receipt,
-                            "result": summary.result,
-                        }))
+                        serde_json::to_string_pretty(&encode_call_summary(
+                            &remote.call,
+                            &remote.peer_org_id,
+                            relay_url,
+                        ))
                         .map_err(|error| (1, error.to_string()))?
                     );
                 } else {
@@ -1560,6 +1564,8 @@ fn build_agent_surface_for_serve(
 const CLIENT_PROXY_FILE: &str = "client-proxy.json";
 const MAX_PROXY_HTTP_HEADER_BYTES: usize = 16 * 1024;
 const MAX_PROXY_HTTP_BODY_BYTES: usize = 1024 * 1024;
+const MAX_PROXY_CONCURRENT_CONNECTIONS: usize = 64;
+const PROXY_CONNECTION_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[derive(serde::Deserialize, serde::Serialize)]
 struct ClientProxyInfo {
@@ -1603,11 +1609,15 @@ fn generate_proxy_token_hex() -> String {
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
-fn encode_call_summary(summary: &a2a_runtime::L0CallSummary, relay_url: &str) -> serde_json::Value {
+fn encode_call_summary(
+    summary: &a2a_runtime::L0CallSummary,
+    peer_org_id: &str,
+    relay_url: &str,
+) -> serde_json::Value {
     json!({
         "relay": relay_url,
         "session_mode": a2a_transport::SESSION_EXTENSION_NAMESPACE,
-        "peer_org_id": summary.receipt.actor.org_id,
+        "peer_org_id": peer_org_id,
         "capability": summary.capability_id,
         "operation": summary.operation,
         "resource": summary.resource,
@@ -1620,7 +1630,7 @@ fn encode_call_summary(summary: &a2a_runtime::L0CallSummary, relay_url: &str) ->
 async fn execute_proxy_call_input(
     persistent: &PersistentSessionClient,
     input: ProxyCallInput,
-) -> Result<a2a_runtime::L0CallSummary, (u8, String)> {
+) -> Result<a2a_runtime::RemoteCallSummary, (u8, String)> {
     let params_str = if input.params.is_null() {
         "{}".to_string()
     } else if let Some(raw) = input.params.as_str() {
@@ -1687,8 +1697,9 @@ async fn run_client_stdio(
         }
         let response = match serde_json::from_str::<ProxyCallInput>(trimmed) {
             Ok(input) => match execute_proxy_call_input(&persistent, input).await {
-                Ok(summary) => {
-                    let mut body = encode_call_summary(&summary, relay_url);
+                Ok(remote) => {
+                    let mut body =
+                        encode_call_summary(&remote.call, &remote.peer_org_id, relay_url);
                     body["ok"] = json!(true);
                     body
                 }
@@ -1752,19 +1763,27 @@ async fn run_client_proxy(
 
     let expected_token = Arc::new(token);
     let relay_url = Arc::new(relay_url.to_string());
+    let semaphore = Arc::new(tokio::sync::Semaphore::new(
+        MAX_PROXY_CONCURRENT_CONNECTIONS,
+    ));
     loop {
         let (stream, _) = listener
             .accept()
             .await
             .map_err(|error| (1, format!("client proxy accept error: {error}")))?;
+        let Ok(permit) = semaphore.clone().acquire_owned().await else {
+            break;
+        };
         let persistent = Arc::clone(&persistent);
         let expected_token = Arc::clone(&expected_token);
         let relay_url = Arc::clone(&relay_url);
         tokio::spawn(async move {
+            let _permit = permit;
             let _ =
                 handle_proxy_http_connection(stream, persistent, &expected_token, &relay_url).await;
         });
     }
+    Ok(())
 }
 
 async fn write_http_response(
@@ -1784,12 +1803,22 @@ async fn write_http_response(
     stream.flush().await
 }
 
-async fn handle_proxy_http_connection(
-    mut stream: tokio::net::TcpStream,
-    persistent: Arc<PersistentSessionClient>,
-    expected_token: &str,
-    relay_url: &str,
-) -> std::io::Result<()> {
+struct ParsedProxyHttpRequest {
+    method: String,
+    path: String,
+    origin_present: bool,
+    auth_header: Option<String>,
+    body: Vec<u8>,
+}
+
+enum ProxyReadError {
+    Response(u16, &'static str, &'static str),
+    Io(std::io::Error),
+}
+
+async fn read_proxy_http_request(
+    stream: &mut tokio::net::TcpStream,
+) -> Result<Option<ParsedProxyHttpRequest>, ProxyReadError> {
     use tokio::io::AsyncReadExt;
     let mut buf = Vec::with_capacity(4096);
     let mut chunk = [0u8; 2048];
@@ -1798,44 +1827,125 @@ async fn handle_proxy_http_connection(
             break pos;
         }
         if buf.len() >= MAX_PROXY_HTTP_HEADER_BYTES {
-            return write_http_response(
-                &mut stream,
+            return Err(ProxyReadError::Response(
                 431,
                 "Request Header Fields Too Large",
-                &json!({"error": "header too large"}),
-            )
-            .await;
+                "header too large",
+            ));
         }
-        let read = stream.read(&mut chunk).await?;
+        let read = stream.read(&mut chunk).await.map_err(ProxyReadError::Io)?;
         if read == 0 {
-            return Ok(());
+            return Ok(None);
         }
         buf.extend_from_slice(&chunk[..read]);
     };
 
-    let header_text = std::str::from_utf8(&buf[..header_end])
-        .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidData, "non-utf8 headers"))?;
+    let header_text = std::str::from_utf8(&buf[..header_end]).map_err(|_| {
+        ProxyReadError::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "non-utf8 headers",
+        ))
+    })?;
     let mut lines = header_text.split("\r\n");
     let request_line = lines.next().unwrap_or("");
     let mut parts = request_line.split_whitespace();
-    let method = parts.next().unwrap_or("");
-    let path = parts.next().unwrap_or("");
+    let method = parts.next().unwrap_or("").to_string();
+    let path = parts.next().unwrap_or("").to_string();
 
     let mut content_length: usize = 0;
-    let mut auth_header: Option<&str> = None;
+    let mut auth_header: Option<String> = None;
+    let mut origin_present = false;
     for line in lines {
         if let Some((name, val)) = line.split_once(':') {
             if name.eq_ignore_ascii_case("content-length") {
                 content_length = val.trim().parse::<usize>().map_err(|_| {
-                    std::io::Error::new(std::io::ErrorKind::InvalidData, "bad content-length")
+                    ProxyReadError::Response(400, "Bad Request", "bad content-length")
                 })?;
             } else if name.eq_ignore_ascii_case("authorization") {
-                auth_header = Some(val.trim());
+                auth_header = Some(val.trim().to_string());
+            } else if name.eq_ignore_ascii_case("origin") {
+                origin_present = true;
             }
         }
     }
 
-    let presented = auth_header
+    if content_length > MAX_PROXY_HTTP_BODY_BYTES {
+        return Err(ProxyReadError::Response(
+            413,
+            "Payload Too Large",
+            "payload too large",
+        ));
+    }
+
+    let mut body = buf[header_end + 4..].to_vec();
+    while body.len() < content_length {
+        let remaining = content_length - body.len();
+        let to_read = remaining.min(chunk.len());
+        let read = stream
+            .read(&mut chunk[..to_read])
+            .await
+            .map_err(ProxyReadError::Io)?;
+        if read == 0 {
+            return Err(ProxyReadError::Io(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "truncated HTTP body",
+            )));
+        }
+        body.extend_from_slice(&chunk[..read]);
+    }
+    body.truncate(content_length);
+
+    Ok(Some(ParsedProxyHttpRequest {
+        method,
+        path,
+        origin_present,
+        auth_header,
+        body,
+    }))
+}
+
+async fn handle_proxy_http_connection(
+    mut stream: tokio::net::TcpStream,
+    persistent: Arc<PersistentSessionClient>,
+    expected_token: &str,
+    relay_url: &str,
+) -> std::io::Result<()> {
+    let parsed = match tokio::time::timeout(
+        PROXY_CONNECTION_TIMEOUT,
+        read_proxy_http_request(&mut stream),
+    )
+    .await
+    {
+        Ok(Ok(Some(req))) => req,
+        Ok(Ok(None)) => return Ok(()),
+        Ok(Err(ProxyReadError::Response(status, reason, msg))) => {
+            return write_http_response(&mut stream, status, reason, &json!({"error": msg})).await;
+        }
+        Ok(Err(ProxyReadError::Io(err))) => return Err(err),
+        Err(_) => {
+            return write_http_response(
+                &mut stream,
+                408,
+                "Request Timeout",
+                &json!({"error": "request timeout"}),
+            )
+            .await;
+        }
+    };
+
+    if parsed.origin_present {
+        return write_http_response(
+            &mut stream,
+            403,
+            "Forbidden",
+            &json!({"error": "cross-origin requests are forbidden"}),
+        )
+        .await;
+    }
+
+    let presented = parsed
+        .auth_header
+        .as_deref()
         .and_then(|h| {
             h.strip_prefix("Bearer ")
                 .or_else(|| h.strip_prefix("bearer "))
@@ -1851,7 +1961,7 @@ async fn handle_proxy_http_connection(
         .await;
     }
 
-    if method == "GET" && path == "/health" {
+    if parsed.method == "GET" && parsed.path == "/health" {
         return write_http_response(
             &mut stream,
             200,
@@ -1865,7 +1975,7 @@ async fn handle_proxy_http_connection(
         .await;
     }
 
-    if method != "POST" || path != "/call" {
+    if parsed.method != "POST" || parsed.path != "/call" {
         return write_http_response(
             &mut stream,
             404,
@@ -1874,32 +1984,8 @@ async fn handle_proxy_http_connection(
         )
         .await;
     }
-    if content_length > MAX_PROXY_HTTP_BODY_BYTES {
-        return write_http_response(
-            &mut stream,
-            413,
-            "Payload Too Large",
-            &json!({"error": "payload too large"}),
-        )
-        .await;
-    }
 
-    let mut body = buf[header_end + 4..].to_vec();
-    while body.len() < content_length {
-        let remaining = content_length - body.len();
-        let to_read = remaining.min(chunk.len());
-        let read = stream.read(&mut chunk[..to_read]).await?;
-        if read == 0 {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::UnexpectedEof,
-                "truncated HTTP body",
-            ));
-        }
-        body.extend_from_slice(&chunk[..read]);
-    }
-    body.truncate(content_length);
-
-    let input: ProxyCallInput = match serde_json::from_slice(&body) {
+    let input: ProxyCallInput = match serde_json::from_slice(&parsed.body) {
         Ok(input) => input,
         Err(error) => {
             return write_http_response(
@@ -1912,8 +1998,8 @@ async fn handle_proxy_http_connection(
         }
     };
     match execute_proxy_call_input(&persistent, input).await {
-        Ok(summary) => {
-            let payload = encode_call_summary(&summary, relay_url);
+        Ok(remote) => {
+            let payload = encode_call_summary(&remote.call, &remote.peer_org_id, relay_url);
             write_http_response(&mut stream, 200, "OK", &payload).await
         }
         Err((exit_code, message)) => {
@@ -2004,6 +2090,12 @@ async fn call_via_local_proxy(
     })?;
     if !addr.ip().is_loopback() {
         return Err((2, format!("refusing non-loopback proxy address `{addr}`")));
+    }
+    if req_path.contains(['\r', '\n']) || req_path.chars().any(|c| c.is_control()) {
+        return Err((2, "invalid proxy URL path".into()));
+    }
+    if token.contains(['\r', '\n']) || token.chars().any(|c| c.is_control()) {
+        return Err((2, "invalid proxy authorization token".into()));
     }
 
     let params_val: serde_json::Value = if params.trim().is_empty() {

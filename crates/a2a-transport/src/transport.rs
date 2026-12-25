@@ -811,4 +811,117 @@ mod tests {
         assert_eq!(reply, b"ack:payload-1");
         assert_eq!(client.idle_session_count("org-b"), 1);
     }
+
+    #[tokio::test]
+    async fn real_connection_pool_preserves_tcp_refused_and_disconnect_for_outbox_retry() {
+        use crate::client::decode_routed_frame;
+        use futures_util::{SinkExt, StreamExt};
+        use tokio::net::TcpListener;
+        use tokio_tungstenite::tungstenite::Message;
+
+        let (in_sig, in_ver) = ed25519_generate_keypair();
+        let (re_sig, re_ver) = ed25519_generate_keypair();
+
+        // Reserve an ephemeral port and close it immediately so the first
+        // real TCP connect hits `ErrorKind::ConnectionRefused`.
+        let reserved = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = reserved.local_addr().unwrap();
+        drop(reserved);
+
+        let url = format!("ws://{addr}");
+        let client = Arc::new(
+            SessionRelayClient::with_pool(
+                &url,
+                ClientConfig {
+                    allow_insecure_loopback: true,
+                },
+                2,
+                "org-a",
+                in_sig,
+            )
+            .unwrap(),
+        );
+        let peer = SessionPeer {
+            org_id: "org-b".into(),
+            verifying_key: re_ver,
+        };
+
+        // Spawn the real WebSocket server slightly after the client starts so
+        // attempt 1 gets ConnectionRefused and attempt 2+ succeeds.
+        let server = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(60)).await;
+            let listener = TcpListener::bind(addr).await.unwrap();
+            let ciphers = Arc::new(Mutex::new(
+                HashMap::<SessionId, (SessionCipher, Vec<u8>)>::new(),
+            ));
+            let mut served_sessions = 0usize;
+            while served_sessions < 2 {
+                let (stream, _) = listener.accept().await.unwrap();
+                let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+                let re_sig = re_sig.clone();
+                let ciphers = Arc::clone(&ciphers);
+                let idx = served_sessions;
+                served_sessions += 1;
+                tokio::spawn(async move {
+                    let mut requests_on_conn = 0usize;
+                    while let Some(Ok(msg)) = ws.next().await {
+                        let Message::Binary(bytes) = msg else {
+                            continue;
+                        };
+                        let (_, payload) = decode_routed_frame(&bytes).unwrap().unwrap();
+                        if payload.starts_with(crate::session::SESSION_HANDSHAKE_MAGIC) {
+                            let (_, hello) = decode_session_handshake_request(payload).unwrap();
+                            let responder = SessionResponder::new("org-b");
+                            let (resp_hello, mut cipher) =
+                                responder.accept(&re_sig, &hello, &in_ver, "org-a").unwrap();
+                            let sid = [9u8; 16];
+                            let confirm = cipher.seal(SESSION_CONFIRM_AAD, &sid).unwrap();
+                            let aad = session_record_aad(&sid, "org-a", "org-b");
+                            ciphers.lock().unwrap().insert(sid, (cipher, aad));
+                            let reply =
+                                encode_session_handshake_response(&sid, &resp_hello, &confirm)
+                                    .unwrap();
+                            ws.send(Message::Binary(reply.into())).await.unwrap();
+                        } else {
+                            requests_on_conn += 1;
+                            if idx == 0 && requests_on_conn == 1 {
+                                // Abruptly drop TCP without WS Close frame so the pooled
+                                // connection experiences an unexpected EOF / reset on read.
+                                drop(ws);
+                                return;
+                            }
+                            let (sid, sealed) = decode_session_record(payload).unwrap();
+                            let framed = {
+                                let mut map = ciphers.lock().unwrap();
+                                let (cipher, aad) = map.get_mut(&sid).unwrap();
+                                let plain = cipher.open(aad, sealed).unwrap();
+                                let mut out = b"real:".to_vec();
+                                out.extend_from_slice(&plain);
+                                let sealed_reply = cipher.seal(aad, &out).unwrap();
+                                encode_session_record(&sid, &sealed_reply)
+                            };
+                            ws.send(Message::Binary(framed.into())).await.unwrap();
+                        }
+                    }
+                });
+            }
+        });
+
+        // 1. Real ConnectionRefused -> outbox retries and establishes session.
+        let reply1 = client
+            .send_session_with_outbox(&peer, "real-1", b"hello-1", 6, Duration::from_millis(40))
+            .await
+            .unwrap();
+        assert_eq!(reply1, b"real:hello-1");
+
+        // 2. Next call uses recycled socket on server conn #0 which drops TCP
+        //    abruptly without Close; ConnectionPool/SessionRelayClient recovers
+        //    and completes the call cleanly!
+        let reply2 = client
+            .send_session_with_outbox(&peer, "real-2", b"hello-2", 4, Duration::from_millis(20))
+            .await
+            .unwrap();
+        assert_eq!(reply2, b"real:hello-2");
+        server.await.unwrap();
+    }
 }

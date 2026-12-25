@@ -109,6 +109,14 @@ pub struct RemoteCallRequest {
     pub peer_org_id: String,
 }
 
+/// Outcome of an authenticated remote session call, preserving the resolved
+/// remote `peer_org_id` alongside the local [`L0CallSummary`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct RemoteCallSummary {
+    pub peer_org_id: String,
+    pub call: L0CallSummary,
+}
+
 /// Prepared session call awaiting transport over an authenticated
 /// `a2a-session-aead-v1` channel (no per-packet HPKE or Envelope signing).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1406,7 +1414,7 @@ impl PersistentSessionClient {
         resource: &str,
         params: &str,
         now: &str,
-    ) -> L0Result<L0CallSummary> {
+    ) -> L0Result<RemoteCallSummary> {
         self.call_with_proof(
             peer_org, capability, operation, resource, params, now, 1, 1, None, None, None,
         )
@@ -1427,7 +1435,7 @@ impl PersistentSessionClient {
         data_scope: Option<&str>,
         proof_grade: Option<ProofGrade>,
         attestation_signer: Option<(&SigningKey, &str, &str)>,
-    ) -> L0Result<L0CallSummary> {
+    ) -> L0Result<RemoteCallSummary> {
         let prepared = self.client.prepare_session_call_with_proof(
             peer_org,
             capability,
@@ -1456,8 +1464,13 @@ impl PersistentSessionClient {
         let reply_now = OffsetDateTime::now_utc()
             .format(&Rfc3339)
             .unwrap_or_else(|_| now.to_string());
-        self.client
-            .complete_session_call(&prepared, &response_bytes, &reply_now)
+        let call = self
+            .client
+            .complete_session_call(&prepared, &response_bytes, &reply_now)?;
+        Ok(RemoteCallSummary {
+            peer_org_id: prepared.peer_org_id,
+            call,
+        })
     }
 
     pub async fn flush_prepared_outbox(
@@ -1465,7 +1478,7 @@ impl PersistentSessionClient {
         outbox: &mut EncryptedOutbox,
         prepared: &[PreparedSessionCall],
         now: &str,
-    ) -> L0Result<Vec<L0CallSummary>> {
+    ) -> L0Result<Vec<RemoteCallSummary>> {
         let mut summaries = Vec::with_capacity(prepared.len());
         let pending = outbox.pending()?;
         let by_id: BTreeMap<&str, &PreparedSessionCall> = prepared
@@ -1486,17 +1499,23 @@ impl PersistentSessionClient {
                 .await
                 .map_err(|error| L0Error::State(format!("relay session error: {error}")))?;
             outbox.acknowledge(&entry.message_id);
-            summaries.push(self.client.complete_session_call(item, &reply, now)?);
+            let call = self.client.complete_session_call(item, &reply, now)?;
+            summaries.push(RemoteCallSummary {
+                peer_org_id: item.peer_org_id.clone(),
+                call,
+            });
         }
         Ok(summaries)
     }
 }
 
 const MAX_SERVER_SESSIONS: usize = 4096;
+const MAX_SESSIONS_PER_PEER: usize = 256;
 
 struct ServerSession {
     session_id: SessionId,
     peer_org_id: String,
+    peer_org_key: VerifyingKey,
     aad: Vec<u8>,
     cipher: Mutex<SessionCipher>,
 }
@@ -1504,6 +1523,7 @@ struct ServerSession {
 #[derive(Default)]
 struct ServerSessionTable {
     by_id: BTreeMap<SessionId, Arc<ServerSession>>,
+    by_peer: BTreeMap<String, VecDeque<SessionId>>,
     order: VecDeque<SessionId>,
 }
 
@@ -1512,20 +1532,43 @@ impl ServerSessionTable {
         if self.by_id.contains_key(&session.session_id) {
             return;
         }
+        let peer_queue = self.by_peer.entry(session.peer_org_id.clone()).or_default();
+        while peer_queue.len() >= MAX_SESSIONS_PER_PEER {
+            if let Some(evicted_id) = peer_queue.pop_front() {
+                self.by_id.remove(&evicted_id);
+            } else {
+                break;
+            }
+        }
         while self.by_id.len() >= MAX_SERVER_SESSIONS {
             if let Some(oldest) = self.order.pop_front() {
-                self.by_id.remove(&oldest);
+                if let Some(removed) = self.by_id.remove(&oldest) {
+                    if let Some(queue) = self.by_peer.get_mut(&removed.peer_org_id) {
+                        queue.retain(|id| id != &oldest);
+                    }
+                }
             } else {
                 break;
             }
         }
         let id = session.session_id;
+        let peer_org_id = session.peer_org_id.clone();
         self.by_id.insert(id, session);
+        self.by_peer.entry(peer_org_id).or_default().push_back(id);
         self.order.push_back(id);
     }
 
     fn get(&self, id: &SessionId) -> Option<Arc<ServerSession>> {
         self.by_id.get(id).cloned()
+    }
+
+    fn remove(&mut self, id: &SessionId) {
+        if let Some(removed) = self.by_id.remove(id) {
+            if let Some(queue) = self.by_peer.get_mut(&removed.peer_org_id) {
+                queue.retain(|entry| entry != id);
+            }
+            self.order.retain(|entry| entry != id);
+        }
     }
 
     fn len(&self) -> usize {
@@ -1890,6 +1933,7 @@ impl NodeServer {
             .insert(Arc::new(ServerSession {
                 session_id,
                 peer_org_id: hello.identity,
+                peer_org_key,
                 aad,
                 cipher: Mutex::new(cipher),
             }));
@@ -1914,6 +1958,19 @@ impl NodeServer {
         else {
             return encode_session_error("SESSION_UNKNOWN", "unknown or expired session");
         };
+        match self.cached_peer(&session.peer_org_id) {
+            Ok(cached) if cached.org_key == session.peer_org_key => {}
+            _ => {
+                self.sessions
+                    .lock()
+                    .expect("server session lock")
+                    .remove(&session_id);
+                return encode_session_error(
+                    "SESSION_UNKNOWN",
+                    "peer signing key rotated or unavailable; re-handshake required",
+                );
+            }
+        }
         let plaintext = match session
             .cipher
             .lock()
@@ -2004,6 +2061,12 @@ impl NodeServer {
         let cached = self
             .cached_peer(&session.peer_org_id)
             .map_err(|err| WireError::plain(ErrorCode::IdOwnershipChainInvalid, err.to_string()))?;
+        if cached.org_key != session.peer_org_key {
+            return Err(WireError::plain(
+                ErrorCode::IdOwnershipChainInvalid,
+                "peer signing key rotated; re-handshake required",
+            ));
+        }
 
         let ticket = match self
             .delivery_cache

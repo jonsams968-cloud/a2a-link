@@ -306,7 +306,8 @@ async fn main() {
                 )
                 .await
                 .unwrap();
-            assert_eq!(s.receipt.task_state, TaskState::Succeeded);
+            assert_eq!(s.peer_org_id, target.0);
+            assert_eq!(s.call.receipt.task_state, TaskState::Succeeded);
         }));
     }
     for task in warmup_tasks {
@@ -341,7 +342,8 @@ async fn main() {
                     )
                     .await
                     .unwrap();
-                assert_eq!(summary.receipt.task_state, TaskState::Succeeded);
+                assert_eq!(summary.peer_org_id, target.0);
+                assert_eq!(summary.call.receipt.task_state, TaskState::Succeeded);
                 local.push(req_started.elapsed().as_secs_f64() * 1_000_000.0);
             }
             local

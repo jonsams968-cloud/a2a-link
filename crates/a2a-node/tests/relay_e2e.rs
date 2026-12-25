@@ -3252,11 +3252,12 @@ async fn session_aead_hotpath_reuses_pool_and_audits_across_concurrent_requests(
             )
             .await
             .unwrap();
+        assert_eq!(summary.peer_org_id, "org-b");
         assert_eq!(
-            summary.receipt.task_state,
+            summary.call.receipt.task_state,
             a2a_protocol::TaskState::Succeeded
         );
-        assert_eq!(summary.result["parameters"]["seq"], json!(index));
+        assert_eq!(summary.call.result["parameters"]["seq"], json!(index));
     }
     assert_eq!(provider.session_count(), 1);
     assert_eq!(persistent.session_client().idle_session_count("org-b"), 1);
@@ -3277,7 +3278,8 @@ async fn session_aead_hotpath_reuses_pool_and_audits_across_concurrent_requests(
                 )
                 .await
                 .unwrap();
-            assert_eq!(summary.result["parameters"]["concurrent"], json!(idx));
+            assert_eq!(summary.peer_org_id, "org-b");
+            assert_eq!(summary.call.result["parameters"]["concurrent"], json!(idx));
         }));
     }
     for handle in handles {
@@ -3368,7 +3370,8 @@ async fn session_aead_reconnects_and_flushes_encrypted_outbox_idempotently() {
         )
         .await
         .unwrap();
-    assert_eq!(first.result["parameters"]["step"], "warmup");
+    assert_eq!(first.peer_org_id, "org-b");
+    assert_eq!(first.call.result["parameters"]["step"], "warmup");
     assert_eq!(persistent.session_client().idle_session_count("org-b"), 1);
 
     // Drop provider #1 while caller enqueues an offline/pending request into EncryptedOutbox.
@@ -3444,8 +3447,9 @@ async fn session_aead_reconnects_and_flushes_encrypted_outbox_idempotently() {
         .unwrap();
     assert!(outbox.is_empty());
     assert_eq!(summaries.len(), 1);
+    assert_eq!(summaries[0].peer_org_id, "org-b");
     assert_eq!(
-        summaries[0].result["parameters"]["secret"],
+        summaries[0].call.result["parameters"]["secret"],
         "outbox-encrypted-resume"
     );
 
@@ -3461,7 +3465,7 @@ async fn session_aead_reconnects_and_flushes_encrypted_outbox_idempotently() {
     let cached_summary = node_client
         .complete_session_call(&prepared, &cached_reply, now)
         .unwrap();
-    assert_eq!(cached_summary.task_id, summaries[0].task_id);
+    assert_eq!(cached_summary.task_id, summaries[0].call.task_id);
     let (provider_audit, _) = audit(&dir_b, true).unwrap();
     assert_eq!(
         provider_audit.events, 4,
@@ -3629,58 +3633,61 @@ fn persistent_client_proxy_and_cli_session_e2e_with_legacy_hpke_compat() {
     let oracle = TestOracle::new(&[("org-a", &dir_a), ("org-b", &dir_b)]);
     let relay_state = temp_dir("client-proxy-relay-state");
 
-    let mut relay_child = Command::new(bin())
-        .arg("--state-dir")
-        .arg(&relay_state)
-        .args(["relay", "--listen", "127.0.0.1:0"])
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("spawn relay");
-    let relay_ready = read_ready_line(&mut relay_child, "relay");
-    let _relay_guard = ChildGuard(relay_child);
+    let mut relay_guard = ChildGuard(
+        Command::new(bin())
+            .arg("--state-dir")
+            .arg(&relay_state)
+            .args(["relay", "--listen", "127.0.0.1:0"])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn relay"),
+    );
+    let relay_ready = read_ready_line(&mut relay_guard.0, "relay");
     let ws_url = relay_ready["ws_url"].as_str().unwrap().to_string();
 
-    let mut serve_child = Command::new(bin())
-        .env("A2A_KEY_PASSPHRASE", TEST_PASSPHRASE)
-        .arg("--state-dir")
-        .arg(&dir_b)
-        .args([
-            "serve",
-            "--relay",
-            &ws_url,
-            "--revocation-oracle",
-            oracle.url(),
-            "--allow-insecure-loopback",
-        ])
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("spawn serve");
-    let serve_ready = read_ready_line(&mut serve_child, "serve");
-    let _serve_guard = ChildGuard(serve_child);
+    let mut serve_guard = ChildGuard(
+        Command::new(bin())
+            .env("A2A_KEY_PASSPHRASE", TEST_PASSPHRASE)
+            .arg("--state-dir")
+            .arg(&dir_b)
+            .args([
+                "serve",
+                "--relay",
+                &ws_url,
+                "--revocation-oracle",
+                oracle.url(),
+                "--allow-insecure-loopback",
+            ])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn serve"),
+    );
+    let serve_ready = read_ready_line(&mut serve_guard.0, "serve");
     assert_eq!(serve_ready["status"], "connected");
 
-    let mut client_child = Command::new(bin())
-        .env("A2A_KEY_PASSPHRASE", TEST_PASSPHRASE)
-        .arg("--state-dir")
-        .arg(&dir_a)
-        .args([
-            "client",
-            "--relay",
-            &ws_url,
-            "--listen",
-            "127.0.0.1:0",
-            "--pool-size",
-            "2",
-            "--allow-insecure-loopback",
-        ])
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("spawn client proxy");
-    let client_ready = read_ready_line(&mut client_child, "client");
-    let _client_guard = ChildGuard(client_child);
+    let mut client_guard = ChildGuard(
+        Command::new(bin())
+            .env("A2A_KEY_PASSPHRASE", TEST_PASSPHRASE)
+            .arg("--state-dir")
+            .arg(&dir_a)
+            .args([
+                "client",
+                "--relay",
+                &ws_url,
+                "--listen",
+                "127.0.0.1:0",
+                "--pool-size",
+                "2",
+                "--allow-insecure-loopback",
+            ])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn client proxy"),
+    );
+    let client_ready = read_ready_line(&mut client_guard.0, "client");
     assert_eq!(client_ready["status"], "listening");
     assert_eq!(client_ready["session_mode"], "a2a-session-aead-v1");
     let proxy_url = client_ready["url"].as_str().unwrap().to_string();
@@ -3701,6 +3708,48 @@ fn persistent_client_proxy_and_cli_session_e2e_with_legacy_hpke_compat() {
     unauth.read_to_string(&mut unauth_resp).unwrap();
     assert!(unauth_resp.starts_with("HTTP/1.1 401"), "{unauth_resp}");
 
+    // Cross-origin request carrying an Origin header must be rejected explicitly (403).
+    let proxy_info: Value =
+        serde_json::from_str(&fs::read_to_string(dir_a.join("client-proxy.json")).unwrap())
+            .unwrap();
+    let token = proxy_info["token"].as_str().unwrap();
+    let mut cors = std::net::TcpStream::connect(hp).unwrap();
+    write!(
+        cors,
+        "POST /call HTTP/1.1\r\nHost: {hp}\r\nOrigin: https://evil.example\r\nAuthorization: Bearer {token}\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}"
+    )
+    .unwrap();
+    let mut cors_resp = String::new();
+    cors.read_to_string(&mut cors_resp).unwrap();
+    assert!(cors_resp.starts_with("HTTP/1.1 403"), "{cors_resp}");
+
+    // CLI flag mutual exclusion / missing --relay checks (exit code 2).
+    let missing_relay = run(
+        &dir_a,
+        &[
+            "call",
+            "--session",
+            "--capability",
+            "cap-org-b-harness-b",
+            "--resource",
+            "a2a://org-b.local",
+        ],
+    );
+    assert_eq!(missing_relay.status.code(), Some(2));
+    let mixed_proxy_session = run(
+        &dir_a,
+        &[
+            "call",
+            "--proxy",
+            "--session",
+            "--capability",
+            "cap-org-b-harness-b",
+            "--resource",
+            "a2a://org-b.local",
+        ],
+    );
+    assert_eq!(mixed_proxy_session.status.code(), Some(2));
+
     // 1. Multiple calls via `a2a-node call --proxy` (no repeated scrypt).
     for idx in 0..3 {
         let out = run_ok(
@@ -3719,11 +3768,49 @@ fn persistent_client_proxy_and_cli_session_e2e_with_legacy_hpke_compat() {
             ],
         );
         assert_eq!(out["session_mode"], "a2a-session-aead-v1");
+        assert_eq!(out["peer_org_id"], "org-b");
         assert_eq!(out["receipt"]["task_state"], "succeeded");
         assert_eq!(out["result"]["parameters"]["proxy_seq"], json!(idx));
     }
 
-    // 2. One-shot CLI `--session` mode.
+    // 2. Persistent `a2a-node client --stdio` mode also emits the remote `peer_org_id`.
+    let mut stdio_guard = ChildGuard(
+        Command::new(bin())
+            .env("A2A_KEY_PASSPHRASE", TEST_PASSPHRASE)
+            .arg("--state-dir")
+            .arg(&dir_a)
+            .args([
+                "client",
+                "--relay",
+                &ws_url,
+                "--stdio",
+                "--allow-insecure-loopback",
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn stdio client"),
+    );
+    let stdio_ready = read_ready_line(&mut stdio_guard.0, "client-stdio");
+    assert_eq!(stdio_ready["status"], "ready");
+    assert_eq!(stdio_ready["mode"], "stdio");
+    {
+        let mut stdin = stdio_guard.0.stdin.take().unwrap();
+        writeln!(
+            stdin,
+            r#"{{"capability":"cap-org-b-harness-b","operation":"resource.read","resource":"a2a://org-b.local","params":{{"stdio_seq":1}}}}"#
+        )
+        .unwrap();
+        stdin.flush().unwrap();
+    }
+    let stdio_reply = read_ready_line(&mut stdio_guard.0, "client-stdio-reply");
+    assert_eq!(stdio_reply["ok"], true);
+    assert_eq!(stdio_reply["peer_org_id"], "org-b");
+    assert_eq!(stdio_reply["result"]["parameters"]["stdio_seq"], 1);
+    assert!(stdio_guard.0.wait().unwrap().success());
+
+    // 3. One-shot CLI `--session` mode.
     let session_out = run_ok(
         &dir_a,
         &[
@@ -3743,9 +3830,10 @@ fn persistent_client_proxy_and_cli_session_e2e_with_legacy_hpke_compat() {
         ],
     );
     assert_eq!(session_out["session_mode"], "a2a-session-aead-v1");
+    assert_eq!(session_out["peer_org_id"], "org-b");
     assert_eq!(session_out["result"]["parameters"]["cli_session"], true);
 
-    // 3. Legacy single-packet HPKE CLI call against the SAME live `serve` instance.
+    // 4. Legacy single-packet HPKE CLI call against the SAME live `serve` instance.
     let hpke_out = run_ok(
         &dir_a,
         &[
@@ -3763,6 +3851,151 @@ fn persistent_client_proxy_and_cli_session_e2e_with_legacy_hpke_compat() {
             r#"{"legacy_hpke":true}"#,
         ],
     );
+    assert_eq!(hpke_out["peer_org_id"], "org-b");
     assert_eq!(hpke_out["receipt"]["task_state"], "succeeded");
     assert_eq!(hpke_out["result"]["parameters"]["legacy_hpke"], true);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn server_session_invalidates_stale_session_after_peer_key_rotation() {
+    let now = "2026-12-25T09:15:00Z";
+    let (dir_a, dir_b, _peer_a, peer_b) = init_import_pair("session-key-rotation", now);
+    let oracle = TestOracle::new(&[("org-a", &dir_a), ("org-b", &dir_b)]);
+    let provider = Arc::new(load_node(&dir_b, oracle.url()));
+    let node_a = NodeClient::load(&dir_a).unwrap();
+
+    // Establish an authenticated session for org-a.
+    let initiator = a2a_transport::SessionInitiator::new("org-a");
+    let init_hello = initiator.hello(&node_a.org_signing_key()).unwrap();
+    let hs_req = a2a_transport::encode_session_handshake_request(&init_hello).unwrap();
+    let hs_resp = provider.handle_wire(&hs_req, now).await;
+    let decoded = a2a_transport::decode_session_handshake_response(&hs_resp).unwrap();
+    let sid = decoded.session_id;
+    let mut cipher = initiator
+        .establish(
+            &decoded.hello,
+            &peer_b
+                .org_public_key
+                .parse::<String>()
+                .map(|_| node_a.peer_for_org("org-b").unwrap().verifying_key)
+                .unwrap(),
+            "org-b",
+        )
+        .unwrap();
+    assert_eq!(provider.session_count(), 1);
+
+    // Simulate peer org-a rotating its pinned org key on disk on provider side.
+    let rotated_signing = SigningKey::from_bytes(&[77u8; 32]);
+    let mut peer_a_bundle = export_peer(&dir_a, now).unwrap();
+    let old_key_id = peer_a_bundle.org_key_id.clone();
+    let new_key_id = "org-a-root-2".to_string();
+    let mut rotation = KeyRotation {
+        record_type: "KeyRotation".into(),
+        harness_id: peer_a_bundle.harness_id.clone(),
+        old_key_id: old_key_id.clone(),
+        new_key: public_key_bytes(&new_key_id, rotated_signing.verifying_key().to_bytes()),
+        new_epoch: peer_a_bundle.harness.key_epoch + 1,
+        valid_from: "2026-12-25T09:16:00Z".into(),
+        reason: RotationReason::Routine,
+        old_key_signature: None,
+        new_key_signature: empty_signature_for_test(&new_key_id),
+        recovery_attestations: vec![],
+    };
+    rotation.old_key_signature = Some(sign_excluding(
+        &rotation,
+        &[
+            "old_key_signature",
+            "new_key_signature",
+            "recovery_attestations",
+        ],
+        &node_a.org_signing_key(),
+        &old_key_id,
+    ));
+    rotation.new_key_signature = sign_excluding(
+        &rotation,
+        &[
+            "old_key_signature",
+            "new_key_signature",
+            "recovery_attestations",
+        ],
+        &rotated_signing,
+        &new_key_id,
+    );
+
+    peer_a_bundle.org_key_id = new_key_id;
+    peer_a_bundle.org_public_key = rotated_signing
+        .verifying_key()
+        .to_bytes()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    peer_a_bundle.principal.org_attestation = Signature {
+        key_id: peer_a_bundle.org_key_id.clone(),
+        algorithm: "Ed25519".into(),
+        value: String::new(),
+    };
+    let mut p_val = serde_json::to_value(&peer_a_bundle.principal).unwrap();
+    p_val.as_object_mut().unwrap().remove("org_attestation");
+    peer_a_bundle.principal.org_attestation = signature_value(
+        &peer_a_bundle.org_key_id,
+        sign_jcs(&rotated_signing, &p_val).unwrap(),
+    );
+    peer_a_bundle.harness.key_epoch += 1;
+    peer_a_bundle.harness.valid_from = "2026-12-25T09:16:00Z".into();
+    peer_a_bundle.harness.signing_keys = vec![public_key_bytes(
+        &peer_a_bundle.org_key_id,
+        rotated_signing.verifying_key().to_bytes(),
+    )];
+    let mut harness_value = serde_json::to_value(&peer_a_bundle.harness).unwrap();
+    harness_value
+        .as_object_mut()
+        .unwrap()
+        .remove("owner_attestation");
+    harness_value
+        .as_object_mut()
+        .unwrap()
+        .remove("record_signature");
+    peer_a_bundle.harness.owner_attestation.statement_hash = sha256_jcs(&harness_value).unwrap();
+    let human_key_a = load_keys(&dir_a).human_key();
+    peer_a_bundle.harness.owner_attestation.signature = sign_excluding(
+        &peer_a_bundle.harness.owner_attestation,
+        &["signature"],
+        &human_key_a,
+        &peer_a_bundle.human_key_id,
+    );
+    for card in &mut peer_a_bundle.cards {
+        card.card_signature = Signature {
+            key_id: peer_a_bundle.org_key_id.clone(),
+            algorithm: "Ed25519".into(),
+            value: String::new(),
+        };
+        let mut c_val = serde_json::to_value(&*card).unwrap();
+        c_val.as_object_mut().unwrap().remove("card_signature");
+        card.card_signature = signature_value(
+            &peer_a_bundle.org_key_id,
+            sign_jcs(&rotated_signing, &c_val).unwrap(),
+        );
+    }
+    peer_a_bundle.key_rotations = vec![rotation];
+    std::thread::sleep(Duration::from_millis(25));
+    import_peer(&dir_b, &peer_a_bundle).unwrap();
+
+    let aad = a2a_transport::session_record_aad(&sid, "org-a", "org-b");
+    let prepared = node_a
+        .prepare_session_call(
+            Some("org-b"),
+            "cap-org-b-harness-b",
+            "resource.read",
+            "a2a://org-b.local",
+            r#"{"after_rotation":true}"#,
+            now,
+        )
+        .unwrap();
+    let sealed = cipher.seal(&aad, &prepared.plaintext_wire).unwrap();
+    let resp = provider
+        .handle_wire(&encode_session_record(&sid, &sealed), now)
+        .await;
+    let err = a2a_transport::decode_session_error(&resp).unwrap();
+    assert_eq!(err.0, "SESSION_UNKNOWN");
+    assert_eq!(provider.session_count(), 0);
 }
