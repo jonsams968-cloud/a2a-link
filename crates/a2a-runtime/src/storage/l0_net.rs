@@ -18,7 +18,7 @@ use crate::storage::l0::{
 };
 use crate::support::{restrict_dir, validate_identifier, L0Error, L0Result};
 use crate::surfaces::agents::AgentSurfaceRuntime;
-use crate::surfaces::executor::{SurfaceExecutionRequest, SurfaceExecutor};
+use crate::surfaces::executor::{SurfaceExecutionRequest, SurfaceExecutor, SurfaceKind};
 use crate::surfaces::files::{
     load_surface_descriptor, new_surface_descriptor, persist_surface_descriptor, SurfaceConfig,
     SurfaceRuntime,
@@ -1136,6 +1136,8 @@ impl NodeServer {
     }
 
     pub fn set_agent_surface(&mut self, agent_surface: AgentSurfaceRuntime) {
+        self.surface_executors
+            .retain(|executor| executor.kind() != SurfaceKind::LocalAgent);
         self.register_surface_executor(Arc::new(agent_surface));
     }
 
@@ -1722,7 +1724,6 @@ fn build_surface_executors(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::surfaces::executor::SurfaceKind;
 
     struct DummyComputeExecutor;
 

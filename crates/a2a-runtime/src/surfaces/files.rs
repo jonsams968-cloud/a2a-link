@@ -296,11 +296,36 @@ fn validate_worker_binary(
             )));
         }
     }
-    if let (Some(exe), Ok(canon_worker)) = (current_exe, fs::canonicalize(candidate)) {
-        if let Ok(canon_exe) = fs::canonicalize(exe) {
-            if canon_worker == canon_exe {
+    if let Some(exe) = current_exe {
+        let canon_worker = fs::canonicalize(candidate).map_err(|error| {
+            SurfaceError::WorkerFailed(format!(
+                "cannot canonicalize surface worker `{}`: {error}",
+                candidate.display()
+            ))
+        })?;
+        let canon_exe = fs::canonicalize(exe).map_err(|error| {
+            SurfaceError::WorkerFailed(format!(
+                "cannot canonicalize current executable `{}`: {error}",
+                exe.display()
+            ))
+        })?;
+        if canon_worker == canon_exe {
+            return Err(SurfaceError::WorkerFailed(
+                "refusing to use a2a-node executable as surface worker; point to standalone a2a-surface-worker".into(),
+            ));
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let exe_meta = fs::metadata(exe).map_err(|error| {
+                SurfaceError::WorkerFailed(format!(
+                    "cannot stat current executable `{}`: {error}",
+                    exe.display()
+                ))
+            })?;
+            if metadata.dev() == exe_meta.dev() && metadata.ino() == exe_meta.ino() {
                 return Err(SurfaceError::WorkerFailed(
-                    "refusing to use a2a-node executable as surface worker; point to standalone a2a-surface-worker".into(),
+                    "refusing to use a2a-node executable (hard link) as surface worker; point to standalone a2a-surface-worker".into(),
                 ));
             }
         }
@@ -732,6 +757,15 @@ mod tests {
             resolve_surface_worker_program(Some(&fake_node), None, &fake_node),
             Err(SurfaceError::WorkerFailed(_))
         ));
+        #[cfg(unix)]
+        {
+            let hardlinked_worker = dir.join("hardlinked-worker");
+            fs::hard_link(&fake_node, &hardlinked_worker).unwrap();
+            assert!(matches!(
+                resolve_surface_worker_program(Some(&hardlinked_worker), None, &fake_node),
+                Err(SurfaceError::WorkerFailed(_))
+            ));
+        }
         // Fails closed when sibling is missing.
         fs::remove_file(&sibling_worker).unwrap();
         assert!(matches!(

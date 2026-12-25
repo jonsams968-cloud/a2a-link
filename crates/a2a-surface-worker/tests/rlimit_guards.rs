@@ -66,12 +66,16 @@ fn linux_rlimit_hard_quotas_are_applied_and_enforced() {
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();
-    oom_child
+    match oom_child
         .stdin
         .as_mut()
         .unwrap()
         .write_all(br#"{"op":"read","path":"big.txt"}"#)
-        .unwrap();
+    {
+        Ok(()) => {}
+        Err(err) if err.kind() == std::io::ErrorKind::BrokenPipe => {}
+        Err(err) => panic!("unexpected stdin write error: {err}"),
+    }
     let oom_output = oom_child.wait_with_output().unwrap();
     assert!(
         !oom_output.status.success(),

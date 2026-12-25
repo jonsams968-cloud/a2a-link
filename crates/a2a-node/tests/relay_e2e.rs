@@ -3113,7 +3113,7 @@ fn serve_surface_worker_discovery_fails_closed_and_supports_overrides() {
     let _relay_guard = ChildGuard(relay_child);
     let ws_url = relay_ready["ws_url"].as_str().unwrap().to_string();
 
-    let mut serve = Command::new(bin())
+    let serve = Command::new(bin())
         .env("A2A_KEY_PASSPHRASE", TEST_PASSPHRASE)
         .env(
             a2a_runtime::DEFAULT_SURFACE_WORKER_BIN_ENV,
@@ -3136,7 +3136,8 @@ fn serve_surface_worker_discovery_fails_closed_and_supports_overrides() {
         .stderr(Stdio::piped())
         .spawn()
         .expect("spawn serve with A2A_SURFACE_WORKER_BIN");
-    let serve_ready = read_ready_line(&mut serve, "serve-worker-override");
+    let mut serve_guard = ChildGuard(serve);
+    let serve_ready = read_ready_line(&mut serve_guard.0, "serve-worker-override");
     assert_eq!(serve_ready["status"], "connected");
 
     let call_out = Command::new(bin())
@@ -3176,5 +3177,5 @@ fn serve_surface_worker_discovery_fails_closed_and_supports_overrides() {
         call_json["result"]["data"]["sandbox"]["rlimits"]["landlock"],
         "reserved"
     );
-    assert!(serve.wait().unwrap().success());
+    assert!(serve_guard.0.wait().unwrap().success());
 }

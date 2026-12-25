@@ -347,32 +347,6 @@ async fn run_revocation_checks<O: OnlineRevocationOracle>(
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn consumed_challenges_fifo_bounds_memory_and_evicts_oldest() {
-        let mut guard = PrecommitRevocationGuard::default();
-        for index in 0..(MAX_CONSUMED_CHALLENGES + 5) {
-            let challenge = format!("challenge-{index}");
-            guard.reserve_challenge(&challenge).unwrap();
-            guard.complete_challenge(&challenge, true);
-        }
-        assert_eq!(guard.consumed_len(), MAX_CONSUMED_CHALLENGES);
-        // Oldest 5 challenges were evicted; newest 10_000 remain blocked against replay.
-        assert!(guard.reserve_challenge("challenge-0").is_ok());
-        assert_eq!(
-            guard.reserve_challenge("challenge-5"),
-            Err(ErrorCode::IdRevocationStateStale)
-        );
-        assert_eq!(
-            guard.reserve_challenge(&format!("challenge-{}", MAX_CONSUMED_CHALLENGES + 4)),
-            Err(ErrorCode::IdRevocationStateStale)
-        );
-    }
-}
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RecoveryOutcome {
     pub effect: EffectSnapshot,
@@ -635,4 +609,30 @@ pub fn reconcile_receipt(
         state: ReconciliationState::Confirmed,
         audit_event: "rcpt.counter_signed".into(),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn consumed_challenges_fifo_bounds_memory_and_evicts_oldest() {
+        let mut guard = PrecommitRevocationGuard::default();
+        for index in 0..(MAX_CONSUMED_CHALLENGES + 5) {
+            let challenge = format!("challenge-{index}");
+            guard.reserve_challenge(&challenge).unwrap();
+            guard.complete_challenge(&challenge, true);
+        }
+        assert_eq!(guard.consumed_len(), MAX_CONSUMED_CHALLENGES);
+        // Oldest 5 challenges were evicted; newest 10_000 remain blocked against replay.
+        assert!(guard.reserve_challenge("challenge-0").is_ok());
+        assert_eq!(
+            guard.reserve_challenge("challenge-5"),
+            Err(ErrorCode::IdRevocationStateStale)
+        );
+        assert_eq!(
+            guard.reserve_challenge(&format!("challenge-{}", MAX_CONSUMED_CHALLENGES + 4)),
+            Err(ErrorCode::IdRevocationStateStale)
+        );
+    }
 }
