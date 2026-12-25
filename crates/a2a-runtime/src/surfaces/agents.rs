@@ -8,12 +8,15 @@
 //! Remote callers can only request an allowlisted agent ID and prompt; they can
 //! never supply executable paths, working directories, or extra CLI flags.
 
-use crate::l0::{
+use crate::support::{
     restrict_dir, validate_identifier, write_atomic_file_restricted, L0Error, L0Result,
+    PASSPHRASE_ENV_SELECTOR,
 };
+use crate::surfaces::executor::{SurfaceExecutionRequest, SurfaceExecutor, SurfaceKind};
 use a2a_protocol::ErrorCode;
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
 use std::fs;
@@ -711,6 +714,58 @@ impl AgentSurfaceRuntime {
             scrubbed_env_vars: self.scrubbed_env_vars.clone(),
         };
         adapter.invoke(&req).await
+    }
+}
+
+#[async_trait]
+impl SurfaceExecutor for AgentSurfaceRuntime {
+    fn kind(&self) -> SurfaceKind {
+        SurfaceKind::LocalAgent
+    }
+
+    fn supports_request(&self, parameters: &Value) -> bool {
+        parameters.get("op").and_then(Value::as_str) == Some("ask")
+    }
+
+    async fn execute_surface(
+        &self,
+        request: &SurfaceExecutionRequest<'_>,
+    ) -> Result<Value, ErrorCode> {
+        let params_obj = request
+            .parameters
+            .as_object()
+            .ok_or(ErrorCode::PolicyDenied)?;
+        for key in params_obj.keys() {
+            if !matches!(key.as_str(), "op" | "prompt" | "agent") {
+                return Err(ErrorCode::PolicyDenied);
+            }
+        }
+        let prompt = params_obj
+            .get("prompt")
+            .and_then(Value::as_str)
+            .ok_or(ErrorCode::PolicyDenied)?;
+        let requested_agent = match params_obj.get("agent") {
+            None => None,
+            Some(Value::String(id)) => Some(id.as_str()),
+            Some(_) => return Err(ErrorCode::PolicyDenied),
+        };
+        let reply = self
+            .ask(requested_agent, prompt)
+            .await
+            .map_err(|error| error.code())?;
+        Ok(json!({
+            "operation": "ask",
+            "agent": reply.agent_id,
+            "answer": reply.answer,
+            "truncated": reply.truncated,
+            "duration_ms": reply.duration_ms,
+            "sandbox": {
+                "a2a_env_scrubbed": true,
+                "isolated_process_group": true,
+                "direct_exec": true,
+                "workdir_bound": true,
+            },
+        }))
     }
 }
 
@@ -1541,7 +1596,7 @@ fn read_stderr_drained<R: Read>(mut reader: R, cap: usize, sender: mpsc::Sender<
 
 fn collect_scrubbed_env_names(extra_scrubbed: &[String]) -> Vec<OsString> {
     let mut remove_keys: Vec<OsString> = Vec::new();
-    if let Ok(selector_var) = std::env::var(crate::keystore::PASSPHRASE_ENV_SELECTOR) {
+    if let Ok(selector_var) = std::env::var(PASSPHRASE_ENV_SELECTOR) {
         if !selector_var.trim().is_empty() {
             remove_keys.push(OsString::from(selector_var));
         }
@@ -1875,7 +1930,7 @@ mod tests {
 
     #[test]
     fn discover_reports_installed_missing_and_non_executable_without_leaking_secrets() {
-        let _lock = crate::keystore::TEST_ENV_LOCK.lock().unwrap();
+        let _lock = crate::support::TEST_ENV_LOCK.lock().unwrap();
         let _env =
             EnvVarGuard::set(&[("A2A_KEY_PASSPHRASE", "super-secret-passphrase-never-leak")]);
         let dir = temp_dir("discover");
@@ -2132,7 +2187,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn runtime_invokes_allowed_agent_scrubs_a2a_env_and_enforces_limits() {
-        let _lock = crate::keystore::TEST_ENV_LOCK.lock().unwrap();
+        let _lock = crate::support::TEST_ENV_LOCK.lock().unwrap();
         let _env = EnvVarGuard::set(&[
             ("A2A_KEY_PASSPHRASE", "secret-passphrase"),
             ("A2A_ORACLE_ADMIN_TOKEN", "secret-admin"),
@@ -2504,7 +2559,7 @@ fn main() {
     #[cfg(windows)]
     #[test]
     fn windows_runtime_enforces_direct_pe_cmd_guard_env_scrub_workdir_timeout_and_stdin() {
-        let _lock = crate::keystore::TEST_ENV_LOCK.lock().unwrap();
+        let _lock = crate::support::TEST_ENV_LOCK.lock().unwrap();
         let _env = EnvVarGuard::set(&[
             ("a2a_key_passphrase", "win-secret-passphrase"),
             ("A2A_ORACLE_ADMIN_TOKEN", "win-secret-admin"),

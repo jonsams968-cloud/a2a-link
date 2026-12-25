@@ -1,5 +1,5 @@
-use crate::l0::{L0Error, L0Result};
-use crate::recovery::OnlineRevocationOracle;
+use crate::kernel::recovery::OnlineRevocationOracle;
+use crate::support::{validate_identifier, L0Error, L0Result};
 use a2a_protocol::{ErrorCode, RevocationProof, RevocationSubjectType};
 use async_trait::async_trait;
 use rustls::pki_types::ServerName;
@@ -225,7 +225,7 @@ impl RevocationOracleRouter {
         routes: BTreeMap<String, HttpRevocationOracle>,
     ) -> L0Result<Self> {
         for org_id in routes.keys() {
-            crate::l0::validate_identifier("org", org_id)?;
+            validate_identifier("org", org_id)?;
         }
         if default.is_none() && routes.is_empty() {
             return Err(L0Error::State(
@@ -268,7 +268,7 @@ impl RevocationOracleRouter {
                 if let Some((org, url)) = split_org_oracle_mapping(item) {
                     let org = org.trim();
                     let url = url.trim();
-                    crate::l0::validate_identifier("org", org)?;
+                    validate_identifier("org", org)?;
                     if url.is_empty() {
                         return Err(L0Error::State(format!(
                             "revocation oracle URL for org `{org}` must not be empty"
@@ -330,7 +330,7 @@ impl RevocationOracleRouter {
     /// Rejects duplicate org routes so CLI-configured mappings are never
     /// silently overwritten.
     pub fn insert_route(&mut self, org_id: &str, oracle: HttpRevocationOracle) -> L0Result<()> {
-        crate::l0::validate_identifier("org", org_id)?;
+        validate_identifier("org", org_id)?;
         if self.routes.contains_key(org_id) {
             return Err(L0Error::State(format!(
                 "duplicate revocation oracle route for org `{org_id}`"

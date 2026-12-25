@@ -6,12 +6,16 @@
 //! A-class read operations; any B/C request is refused and must use the L1
 //! dual-human approval path.
 
-use crate::keystore::{
-    key_passphrase, key_passphrase_from_env, keystore_path, legacy_key_paths, KeyStore,
-    LocalEncryptedKeyStore, StoredKeys,
+use crate::kernel::lightweight::{
+    LightweightExecution, LightweightGateway, OwnershipContext, SignedResourcePolicy,
 };
-use crate::recovery::{OnlineRevocationOracle, PrecommitRevocationGuard};
-use crate::{LightweightExecution, LightweightGateway, SignedResourcePolicy};
+use crate::kernel::recovery::{OnlineRevocationOracle, PrecommitRevocationGuard};
+use crate::storage::keystore::{
+    key_passphrase, key_passphrase_from_env, keystore_path, legacy_key_paths, KeyStore,
+    KeyStoreContext, LocalEncryptedKeyStore, StoredKeys,
+};
+use crate::support::{restrict_dir, validate_identifier, write_atomic_file};
+pub use crate::support::{L0Error, L0Result};
 use a2a_crypto::{
     ed25519_generate_keypair, hpke_generate_keypair, operation_digest, sha256_jcs, sign_jcs,
 };
@@ -33,7 +37,6 @@ use async_trait::async_trait;
 use ed25519_dalek::SigningKey;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
 use time::{format_description::well_known::Rfc3339, Duration, OffsetDateTime};
@@ -42,50 +45,6 @@ use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 pub const DEFAULT_NETWORK_ID: &str = "a2a-l0-local";
 pub const DEFAULT_CONSTITUTION_HASH: &str = "sha256:a2a-link-l0";
 const KEY_LEN: usize = 32;
-
-#[derive(Debug)]
-pub enum L0Error {
-    Io(std::io::Error),
-    Json(serde_json::Error),
-    Protocol(a2a_protocol::ErrorCode),
-    State(String),
-    /// B/C (or otherwise unsupported) operation: L0 fails closed.
-    Unsupported(String),
-}
-
-impl fmt::Display for L0Error {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Io(error) => write!(f, "io error: {error}"),
-            Self::Json(error) => write!(f, "json error: {error}"),
-            Self::Protocol(code) => write!(f, "protocol error: {code:?}"),
-            Self::State(message) => write!(f, "{message}"),
-            Self::Unsupported(message) => write!(f, "{message}"),
-        }
-    }
-}
-
-impl std::error::Error for L0Error {}
-
-impl From<std::io::Error> for L0Error {
-    fn from(error: std::io::Error) -> Self {
-        Self::Io(error)
-    }
-}
-
-impl From<serde_json::Error> for L0Error {
-    fn from(error: serde_json::Error) -> Self {
-        Self::Json(error)
-    }
-}
-
-impl From<a2a_protocol::ErrorCode> for L0Error {
-    fn from(code: a2a_protocol::ErrorCode) -> Self {
-        Self::Protocol(code)
-    }
-}
-
-pub type L0Result<T> = Result<T, L0Error>;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct L0Config {
@@ -233,19 +192,6 @@ pub(crate) fn hex_decode(value: &str) -> L0Result<Vec<u8>> {
     Ok(bytes)
 }
 
-#[cfg(unix)]
-pub(crate) fn restrict_dir(path: &Path) -> L0Result<()> {
-    use std::os::unix::fs::PermissionsExt;
-    let permissions = fs::Permissions::from_mode(0o700);
-    fs::set_permissions(path, permissions)?;
-    Ok(())
-}
-
-#[cfg(not(unix))]
-pub(crate) fn restrict_dir(_path: &Path) -> L0Result<()> {
-    Ok(())
-}
-
 pub(crate) fn read_signing_key(path: &Path) -> L0Result<SigningKey> {
     let encoded = Zeroizing::new(fs::read_to_string(path)?);
     let bytes = Zeroizing::new(hex_decode(encoded.trim())?);
@@ -350,7 +296,7 @@ pub fn load_stored_keys(dir: &Path) -> L0Result<StoredKeys> {
     let store = LocalEncryptedKeyStore::default();
     store.load(
         dir,
-        &crate::keystore::KeyStoreContext {
+        &KeyStoreContext {
             org_id: &config.org_id,
             network_id: &config.network_id,
         },
@@ -398,7 +344,7 @@ pub struct L0KeyMigrationSummary {
 pub fn migrate_legacy_keys(dir: &Path) -> L0Result<L0KeyMigrationSummary> {
     let config = load_config(dir)?;
     let store = LocalEncryptedKeyStore::default();
-    let context = crate::keystore::KeyStoreContext {
+    let context = KeyStoreContext {
         org_id: &config.org_id,
         network_id: &config.network_id,
     };
@@ -523,7 +469,7 @@ pub fn rotate_keystore_passphrase(
     }
     let config = load_config(dir)?;
     let store = LocalEncryptedKeyStore::default();
-    let context = crate::keystore::KeyStoreContext {
+    let context = KeyStoreContext {
         org_id: &config.org_id,
         network_id: &config.network_id,
     };
@@ -589,7 +535,7 @@ pub fn init(
     let store = LocalEncryptedKeyStore::default();
     store.save(
         dir,
-        &crate::keystore::KeyStoreContext {
+        &KeyStoreContext {
             org_id: org,
             network_id: DEFAULT_NETWORK_ID,
         },
@@ -736,24 +682,6 @@ pub fn init(
     })
 }
 
-pub(crate) fn validate_identifier(label: &str, value: &str) -> L0Result<()> {
-    let valid = !value.is_empty()
-        && value != "."
-        && value != ".."
-        && !value.contains("..")
-        && value.len() <= 64
-        && value
-            .chars()
-            .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_' | '.'));
-    if valid {
-        Ok(())
-    } else {
-        Err(L0Error::State(format!(
-            "invalid {label} `{value}`: use 1-64 chars of [A-Za-z0-9._-] without `..`"
-        )))
-    }
-}
-
 fn a2a_crypto_base64(bytes: &[u8]) -> String {
     // Ed25519/X25519 public keys are short; a tiny URL-safe base64 encoder
     // keeps the L0 crate free of extra dependencies.
@@ -800,7 +728,7 @@ pub fn find(dir: &Path, format: L0CardFormat) -> L0Result<String> {
     let now = OffsetDateTime::now_utc()
         .format(&Rfc3339)
         .map_err(|_| L0Error::State("failed to read clock".into()))?;
-    let surface = match crate::surface::load_surface_descriptor(dir)? {
+    let surface = match crate::surfaces::files::load_surface_descriptor(dir)? {
         Some(descriptor) => {
             verify_surface_descriptor(&descriptor, &now, &keyring)?;
             Some(descriptor)
@@ -1085,7 +1013,7 @@ pub fn call(
             sender_verifying_key: &state.instance_key.verifying_key(),
             recipient_private_key: state.encryption_private.as_slice(),
             keyring: &keyring,
-            ownership: crate::OwnershipContext {
+            ownership: OwnershipContext {
                 principal: &state.principal,
                 harness: &state.harness,
                 lease: &lease,
@@ -1223,114 +1151,6 @@ fn write_audit_tail(dir: &Path, tail: &AuditTail) -> L0Result<()> {
     let bytes = serde_json::to_vec(tail)?;
     write_atomic_file(&audit_tail_path(dir), &bytes)?;
     Ok(())
-}
-
-/// Write `bytes` to a uniquely named sibling temp file, fsync it, then replace
-/// `target` atomically. The temp file is removed on any failure.
-pub(crate) fn write_atomic_file(target: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    write_atomic_file_inner(target, bytes, false)
-}
-
-pub(crate) fn write_atomic_file_restricted(target: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    write_atomic_file_inner(target, bytes, true)
-}
-
-fn write_atomic_file_inner(target: &Path, bytes: &[u8], restricted: bool) -> std::io::Result<()> {
-    use std::io::Write;
-    let parent = target
-        .parent()
-        .filter(|parent| !parent.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    let name = target
-        .file_name()
-        .and_then(|name| name.to_str())
-        .unwrap_or("state");
-    let temporary = parent.join(format!(
-        ".{name}.{}.{:016x}.tmp",
-        std::process::id(),
-        rand08::random::<u64>()
-    ));
-    let result = (|| {
-        let mut options = fs::OpenOptions::new();
-        options.write(true).create_new(true);
-        #[cfg(unix)]
-        if restricted {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
-        }
-        let mut file = options.open(&temporary)?;
-        file.write_all(bytes)?;
-        file.sync_all()?;
-        drop(file);
-        replace_file(&temporary, target)
-    })();
-    if result.is_err() {
-        let _ = fs::remove_file(&temporary);
-    }
-    let _ = restricted;
-    result
-}
-
-/// Replace `target` with `source`. On Unix this is a single atomic rename. On
-/// Windows, sharing violations are retried with backoff and the existing
-/// target is never removed before the replacement is ready: the fallback for
-/// non-replacing filesystems renames the old target to a unique backup, moves
-/// the new file in, and rolls the backup back on failure.
-pub(crate) fn replace_file(source: &Path, target: &Path) -> std::io::Result<()> {
-    match fs::rename(source, target) {
-        Ok(()) => Ok(()),
-        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
-            if !fs::metadata(target).is_ok_and(|metadata| metadata.is_file()) {
-                return Err(error);
-            }
-            replace_file_with_backup(source, target)
-        }
-        #[cfg(windows)]
-        Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {
-            let mut last_error = error;
-            for attempt in 1..=20u64 {
-                std::thread::sleep(std::time::Duration::from_millis(5 * attempt));
-                match fs::rename(source, target) {
-                    Ok(()) => return Ok(()),
-                    Err(retry_error)
-                        if retry_error.kind() == std::io::ErrorKind::PermissionDenied =>
-                    {
-                        last_error = retry_error;
-                    }
-                    Err(retry_error) => return Err(retry_error),
-                }
-            }
-            Err(last_error)
-        }
-        Err(error) => Err(error),
-    }
-}
-
-fn replace_file_with_backup(source: &Path, target: &Path) -> std::io::Result<()> {
-    let parent = target
-        .parent()
-        .filter(|parent| !parent.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    let name = target
-        .file_name()
-        .and_then(|name| name.to_str())
-        .unwrap_or("state");
-    let backup = parent.join(format!(
-        ".{name}.{}.{:016x}.bak",
-        std::process::id(),
-        rand08::random::<u64>()
-    ));
-    fs::rename(target, &backup)?;
-    match fs::rename(source, target) {
-        Ok(()) => {
-            let _ = fs::remove_file(&backup);
-            Ok(())
-        }
-        Err(error) => {
-            let _ = fs::rename(&backup, target);
-            Err(error)
-        }
-    }
 }
 
 /// Append one signed audit event and update the constant-time tail pointer.
@@ -1552,67 +1372,6 @@ mod tests {
         eprintln!(
             "audit_10k append={append_elapsed:?} tail_resume={resume_elapsed:?} full_scan={scan_elapsed:?}"
         );
-        let _ = fs::remove_dir_all(&dir);
-    }
-    #[test]
-    fn replace_file_overwrites_existing_target() {
-        let dir = std::env::temp_dir().join(format!(
-            "a2a-replace-file-{}-{:016x}",
-            std::process::id(),
-            rand08::random::<u64>()
-        ));
-        fs::create_dir_all(&dir).unwrap();
-        let target = dir.join("target.json");
-        let source = dir.join("source.tmp");
-        fs::write(&target, b"old").unwrap();
-        fs::write(&source, b"new").unwrap();
-        replace_file(&source, &target).unwrap();
-        assert_eq!(fs::read(&target).unwrap(), b"new");
-        assert!(!source.exists());
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn write_atomic_file_uses_unique_temp_and_cleans_up() {
-        let dir = std::env::temp_dir().join(format!(
-            "a2a-write-atomic-{}-{:016x}",
-            std::process::id(),
-            rand08::random::<u64>()
-        ));
-        fs::create_dir_all(&dir).unwrap();
-        let target = dir.join("state.json");
-        fs::write(&target, b"old").unwrap();
-        write_atomic_file(&target, b"new").unwrap();
-        assert_eq!(fs::read(&target).unwrap(), b"new");
-        let leftovers: Vec<_> = fs::read_dir(&dir)
-            .unwrap()
-            .filter_map(Result::ok)
-            .map(|entry| entry.file_name())
-            .filter(|name| name != "state.json")
-            .collect();
-        assert!(leftovers.is_empty(), "leftover temp files: {leftovers:?}");
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn replace_file_backup_fallback_restores_target_on_failure() {
-        let dir = std::env::temp_dir().join(format!(
-            "a2a-replace-backup-{}-{:016x}",
-            std::process::id(),
-            rand08::random::<u64>()
-        ));
-        fs::create_dir_all(&dir).unwrap();
-        let target = dir.join("state.json");
-        let missing_source = dir.join("missing.tmp");
-        fs::write(&target, b"old").unwrap();
-        assert!(replace_file_with_backup(&missing_source, &target).is_err());
-        assert_eq!(fs::read(&target).unwrap(), b"old");
-        let leftovers: Vec<_> = fs::read_dir(&dir)
-            .unwrap()
-            .filter_map(Result::ok)
-            .map(|entry| entry.file_name())
-            .collect();
-        assert_eq!(leftovers, vec![std::ffi::OsString::from("state.json")]);
         let _ = fs::remove_dir_all(&dir);
     }
 }

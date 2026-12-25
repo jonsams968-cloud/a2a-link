@@ -1,4 +1,5 @@
-use crate::l0::{L0Error, L0Result};
+use crate::support::{replace_file, restrict_dir, L0Error, L0Result};
+pub use crate::support::{DEFAULT_PASSPHRASE_ENV, PASSPHRASE_ENV_SELECTOR};
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use chacha20poly1305::aead::{Aead, KeyInit, Payload};
 use chacha20poly1305::{ChaCha20Poly1305, Key, Nonce};
@@ -19,8 +20,6 @@ const PLAINTEXT_LEN: usize = KEY_LEN * 4;
 const KEYSTORE_VERSION: u32 = 1;
 const KDF_NAME: &str = "scrypt";
 const BACKEND_NAME: &str = "local-encrypted-scrypt-chacha20poly1305";
-pub const DEFAULT_PASSPHRASE_ENV: &str = "A2A_KEY_PASSPHRASE";
-pub const PASSPHRASE_ENV_SELECTOR: &str = "A2A_KEY_PASSPHRASE_ENV";
 pub const KEYSTORE_FILE: &str = "keystore.json";
 
 const fn default_log_n() -> u8 {
@@ -348,8 +347,8 @@ impl LocalEncryptedKeyStore {
         let encoded = Zeroizing::new(serde_json::to_vec_pretty(&envelope)?);
         let keys_dir = dir.join("keys");
         fs::create_dir_all(&keys_dir)?;
-        crate::l0::restrict_dir(dir)?;
-        crate::l0::restrict_dir(&keys_dir)?;
+        restrict_dir(dir)?;
+        restrict_dir(&keys_dir)?;
         let path = keystore_path(dir);
         let unique = rand08::random::<u64>();
         let tmp = keys_dir.join(format!(
@@ -388,7 +387,7 @@ fn write_atomic_private(tmp: &Path, final_path: &Path, bytes: &[u8]) -> L0Result
             return Err(error.into());
         }
     }
-    if let Err(error) = crate::l0::replace_file(tmp, final_path) {
+    if let Err(error) = replace_file(tmp, final_path) {
         let _ = fs::remove_file(tmp);
         return Err(error.into());
     }
@@ -578,11 +577,9 @@ fn salsa20_8(mut x: [u32; 16]) -> [u32; 16] {
 }
 
 #[cfg(test)]
-pub(crate) static TEST_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
-#[cfg(test)]
 mod tests {
     use super::*;
+    use crate::support::TEST_ENV_LOCK;
 
     fn hex(bytes: &[u8]) -> String {
         bytes.iter().map(|byte| format!("{byte:02x}")).collect()

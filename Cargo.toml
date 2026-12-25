@@ -10,6 +10,7 @@ members = [
     "crates/a2a-adapter-postgres",
     "crates/a2a-node",
     "crates/a2a-mcp",
+    "crates/a2a-surface-worker",
     "crates/a2a-conformance",
 ]
 

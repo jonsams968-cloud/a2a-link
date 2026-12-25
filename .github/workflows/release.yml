@@ -108,7 +108,7 @@ jobs:
 
       - name: Build release binaries (native)
         if: ${{ !matrix.cross }}
-        run: cargo build --release --locked --target "${{ matrix.target }}" -p a2a-node -p a2a-mcp
+        run: cargo build --release --locked --target "${{ matrix.target }}" -p a2a-node -p a2a-mcp -p a2a-surface-worker
 
       - name: Build release binaries (cross)
         if: matrix.cross
@@ -116,7 +116,7 @@ jobs:
           CC_aarch64_unknown_linux_gnu: aarch64-linux-gnu-gcc
           CXX_aarch64_unknown_linux_gnu: aarch64-linux-gnu-g++
           CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: aarch64-linux-gnu-gcc
-        run: cargo build --release --locked --target "${{ matrix.target }}" -p a2a-node -p a2a-mcp
+        run: cargo build --release --locked --target "${{ matrix.target }}" -p a2a-node -p a2a-mcp -p a2a-surface-worker
 
       - name: Smoke check native release binaries
         if: ${{ !matrix.cross }}
@@ -129,6 +129,7 @@ jobs:
           "target/${TARGET}/release/a2a-node${EXT}" --version
           "target/${TARGET}/release/a2a-node${EXT}" --self-check
           "target/${TARGET}/release/a2a-mcp${EXT}" --version
+          "target/${TARGET}/release/a2a-surface-worker${EXT}" --version
 
       - name: Package release archive (tar.gz)
         if: matrix.archive == 'tar.gz'
@@ -148,9 +149,10 @@ jobs:
           mkdir -p "$STAGE" dist
           cp "target/${TARGET}/release/a2a-node" "$STAGE/a2a-node"
           cp "target/${TARGET}/release/a2a-mcp" "$STAGE/a2a-mcp"
+          cp "target/${TARGET}/release/a2a-surface-worker" "$STAGE/a2a-surface-worker"
           cp README.md "$STAGE/README.md"
           cp LICENSE "$STAGE/LICENSE"
-          chmod 0755 "$STAGE/a2a-node" "$STAGE/a2a-mcp"
+          chmod 0755 "$STAGE/a2a-node" "$STAGE/a2a-mcp" "$STAGE/a2a-surface-worker"
           tar -C stage -czf "dist/a2a-link-${TAG}-${ARCH}.tar.gz" "a2a-link-${TAG}-${ARCH}"
 
       - name: Package release archive (zip)
@@ -171,6 +173,7 @@ jobs:
           New-Item -ItemType Directory -Force -Path $stage, dist | Out-Null
           Copy-Item "target/$($env:TARGET)/release/a2a-node.exe" "$stage/a2a-node.exe"
           Copy-Item "target/$($env:TARGET)/release/a2a-mcp.exe" "$stage/a2a-mcp.exe"
+          Copy-Item "target/$($env:TARGET)/release/a2a-surface-worker.exe" "$stage/a2a-surface-worker.exe"
           Copy-Item README.md "$stage/README.md"
           Copy-Item LICENSE "$stage/LICENSE"
           Compress-Archive -Path $stage -DestinationPath "dist/a2a-link-$tag-$($env:ARCH).zip" -Force

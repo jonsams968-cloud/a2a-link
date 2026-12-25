@@ -1,0 +1,53 @@
+//! Pluggable surface execution trait separating node request dispatch from
+//! concrete execution backends (read-only data surface, local CLI agent
+//! surface, and future v0.5 compute/GPU surfaces).
+
+use a2a_protocol::{ErrorCode, SurfaceMode};
+use async_trait::async_trait;
+use serde_json::Value;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SurfaceKind {
+    ReadOnlyData,
+    LocalAgent,
+    Compute,
+    Custom(&'static str),
+}
+
+#[derive(Debug, Clone)]
+pub struct SurfaceExecutionRequest<'a> {
+    pub capability_id: &'a str,
+    pub resource: &'a str,
+    pub operation: &'a str,
+    pub parameters: &'a Value,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SurfaceDescriptorSpec {
+    pub mode: SurfaceMode,
+    pub max_output_bytes: u64,
+    pub timeout_ms: u64,
+}
+
+#[async_trait]
+pub trait SurfaceExecutor: Send + Sync {
+    /// Identify the surface kind for discovery, auditing, and extension hooks.
+    fn kind(&self) -> SurfaceKind;
+
+    /// Optional descriptor parameters published into `surface-descriptor.json`
+    /// and `x-a2a-link.surface`.
+    fn descriptor_spec(&self) -> Option<SurfaceDescriptorSpec> {
+        None
+    }
+
+    /// Return `true` if this executor handles the incoming `resource.read`
+    /// parameter payload.
+    fn supports_request(&self, parameters: &Value) -> bool;
+
+    /// Execute a validated A-class `resource.read` surface request and return
+    /// the inner `data` JSON object.
+    async fn execute_surface(
+        &self,
+        request: &SurfaceExecutionRequest<'_>,
+    ) -> Result<Value, ErrorCode>;
+}
