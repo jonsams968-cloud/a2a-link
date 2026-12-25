@@ -1536,6 +1536,7 @@ impl ServerSessionTable {
         while peer_queue.len() >= MAX_SESSIONS_PER_PEER {
             if let Some(evicted_id) = peer_queue.pop_front() {
                 self.by_id.remove(&evicted_id);
+                self.order.retain(|entry| entry != &evicted_id);
             } else {
                 break;
             }
@@ -2783,5 +2784,56 @@ mod tests {
         let out = exec.execute_surface(&req).await.unwrap();
         assert_eq!(out["operation"], "compute");
         assert_eq!(out["echo"], "matmul");
+    }
+
+    #[test]
+    fn server_session_table_per_peer_eviction_keeps_order_bounded() {
+        use a2a_crypto::ed25519_generate_keypair;
+        use a2a_transport::{SessionInitiator, SessionResponder};
+
+        let (in_sig, in_ver) = ed25519_generate_keypair();
+        let (re_sig, _) = ed25519_generate_keypair();
+        let make_session = |idx: usize, peer_org: &str| {
+            let initiator = SessionInitiator::new(peer_org);
+            let responder = SessionResponder::new("org-b");
+            let hello = initiator.hello(&in_sig).unwrap();
+            let (_, cipher) = responder
+                .accept(&re_sig, &hello, &in_ver, peer_org)
+                .unwrap();
+            let mut session_id = [0u8; a2a_transport::SESSION_ID_LEN];
+            session_id[..8].copy_from_slice(&(idx as u64).to_be_bytes());
+            if peer_org != "org-a" {
+                session_id[8] = 1;
+            }
+            Arc::new(ServerSession {
+                session_id,
+                peer_org_id: peer_org.to_string(),
+                peer_org_key: in_ver,
+                aad: session_record_aad(&session_id, peer_org, "org-b"),
+                cipher: Mutex::new(cipher),
+            })
+        };
+
+        let mut table = ServerSessionTable::default();
+        let other = make_session(0, "org-other");
+        let other_id = other.session_id;
+        table.insert(other);
+
+        for idx in 0..(MAX_SESSIONS_PER_PEER + 128) {
+            table.insert(make_session(idx, "org-a"));
+        }
+
+        assert_eq!(table.len(), MAX_SESSIONS_PER_PEER + 1);
+        assert_eq!(table.order.len(), MAX_SESSIONS_PER_PEER + 1);
+        assert_eq!(table.by_peer["org-a"].len(), MAX_SESSIONS_PER_PEER);
+        assert!(table.get(&other_id).is_some());
+
+        // Single-peer table invariant: both `by_id` and `order` stay capped at MAX_SESSIONS_PER_PEER.
+        let mut single_peer = ServerSessionTable::default();
+        for idx in 0..(MAX_SESSIONS_PER_PEER + 64) {
+            single_peer.insert(make_session(idx, "org-a"));
+        }
+        assert_eq!(single_peer.len(), MAX_SESSIONS_PER_PEER);
+        assert_eq!(single_peer.order.len(), MAX_SESSIONS_PER_PEER);
     }
 }
