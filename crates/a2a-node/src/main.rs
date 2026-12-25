@@ -9,16 +9,17 @@ use a2a_runtime::{
     audit, call, complete_remote_call, default_state_dir, export_peer, find_with_peers,
     import_peer, init, load_agent_surface_config, migrate_legacy_keys, prepare_remote_call,
     resolve_surface_worker_program, rotate_keystore_passphrase, save_agent_surface_config,
-    validate_controlled_workdir, AgentProbeResult, AgentSurfaceConfig, AgentSurfaceRuntime,
-    CustomAgentSpec, CustomPromptMode, HttpRevocationOracle, L0CardFormat, L0Error,
-    LocalAgentRegistry, NodeServer, OracleClientConfig, OracleIssuer, PeerBundle, ProbeContext,
-    ReferenceOracle, ReferenceOracleConfig, RevocationOracleRouter, SurfaceConfig,
-    AGENT_SURFACE_VERSION, BUILTIN_AGENT_IDS, DEFAULT_AGENT_MAX_OUTPUT_BYTES,
-    DEFAULT_AGENT_TIMEOUT_MS, DEFAULT_SURFACE_WORKER_BIN_ENV, PASSPHRASE_ENV_SELECTOR,
+    validate_controlled_workdir, write_restricted_state_file, AgentProbeResult, AgentSurfaceConfig,
+    AgentSurfaceRuntime, CustomAgentSpec, CustomPromptMode, HttpRevocationOracle, L0CardFormat,
+    L0Error, LocalAgentRegistry, NodeClient, NodeServer, OracleClientConfig, OracleIssuer,
+    PeerBundle, PersistentSessionClient, ProbeContext, ReferenceOracle, ReferenceOracleConfig,
+    RevocationOracleRouter, SurfaceConfig, AGENT_SURFACE_VERSION, BUILTIN_AGENT_IDS,
+    DEFAULT_AGENT_MAX_OUTPUT_BYTES, DEFAULT_AGENT_TIMEOUT_MS, DEFAULT_SURFACE_WORKER_BIN_ENV,
+    PASSPHRASE_ENV_SELECTOR,
 };
 use a2a_transport::{
-    bind_blind_relay_with_pins, send_envelope_with_config, serve_outbound_relay,
-    validate_gateway_url, ClientConfig, RelayRegistration,
+    bind_blind_relay_with_pins, send_envelope_with_config, validate_gateway_url, ClientConfig,
+    OutboundRelayTransport, ProviderTransport,
 };
 use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -50,7 +51,8 @@ USAGE:
   a2a-node --version
   a2a-node [--state-dir <path>] init --org <org> --principal <principal> --harness <harness>
   a2a-node [--state-dir <path>] find [--format json|a2a-agent-card] [--peers]
-  a2a-node [--state-dir <path>] call --capability <id> --operation <op> --resource <uri> [--params <json>] [--relay <url>] [--peer <org>] [--allow-insecure-loopback]
+  a2a-node [--state-dir <path>] call --capability <id> --operation <op> --resource <uri> [--params <json>] [--relay <url>] [--session] [--proxy [<url>]] [--proxy-token-env <VAR>] [--peer <org>] [--allow-insecure-loopback]
+  a2a-node [--state-dir <path>] client --relay <url> [--listen <addr>] [--pool-size <n>] [--allow-insecure-loopback] [--stdio]
   a2a-node [--state-dir <path>] audit [--verify]
   a2a-node [--state-dir <path>] keys migrate
   a2a-node [--state-dir <path>] keys rotate --new-passphrase-env <VAR>
@@ -143,8 +145,8 @@ fn run() -> Result<(), (u8, String)> {
                 print!("{HELP}");
                 return Ok(());
             }
-            "init" | "find" | "call" | "audit" | "keys" | "peer" | "agents" | "relay"
-            | "oracle" | "serve" => break,
+            "init" | "find" | "call" | "client" | "audit" | "keys" | "peer" | "agents"
+            | "relay" | "oracle" | "serve" => break,
             "surface-worker" => {
                 return Err((
                     2,
@@ -236,42 +238,102 @@ fn run() -> Result<(), (u8, String)> {
                 .unwrap_or("resource.read");
             let resource = required(&options, "resource")?;
             let params = options.get("params").map(String::as_str).unwrap_or("{}");
-            if let Some(relay_url) = options.get("relay").map(String::as_str) {
+            let peer_org = options.get("peer").map(String::as_str);
+            if options.contains_key("proxy") && options.contains_key("session") {
+                return Err((
+                    2,
+                    "--proxy cannot be combined with --session (the local proxy already uses a2a-session-aead-v1)"
+                        .into(),
+                ));
+            }
+            if options.contains_key("session") && !options.contains_key("relay") {
+                return Err((2, "--session requires --relay <url>".into()));
+            }
+            if let Some(proxy_spec) = options.get("proxy") {
+                if options.contains_key("relay") {
+                    return Err((2, "--proxy cannot be combined with --relay".into()));
+                }
+                let token_override = options
+                    .get("proxy-token-env")
+                    .map(|var| {
+                        std::env::var(var).map_err(|_| {
+                            (
+                                2,
+                                format!("--proxy-token-env `{var}` is not set in the environment"),
+                            )
+                        })
+                    })
+                    .transpose()?;
+                let response = futures_block(call_via_local_proxy(
+                    &state_dir,
+                    proxy_spec,
+                    token_override.as_deref(),
+                    peer_org,
+                    capability,
+                    operation,
+                    resource,
+                    params,
+                ))?;
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&response)
+                        .map_err(|error| (1, error.to_string()))?
+                );
+            } else if let Some(relay_url) = options.get("relay").map(String::as_str) {
                 let config = ClientConfig {
                     allow_insecure_loopback: options.contains_key("allow-insecure-loopback"),
                 };
                 validate_gateway_url(relay_url, config).map_err(|error| (2, error.to_string()))?;
-                let peer_org = options.get("peer").map(String::as_str);
-                let prepared = prepare_remote_call(
-                    &state_dir, peer_org, capability, operation, resource, params, &now,
-                )
-                .map_err(to_exit)?;
-                let response_wire = futures_block(send_envelope_with_config(
-                    relay_url,
-                    prepared.envelope_wire.clone(),
-                    config,
-                ))
-                .map_err(|error| (1, format!("relay transport error: {error}")))?;
-                let reply_now = OffsetDateTime::now_utc()
-                    .format(&Rfc3339)
-                    .map_err(|_| (1, "failed to read clock".to_string()))?;
-                let summary =
-                    complete_remote_call(&state_dir, &prepared, &response_wire, &reply_now)
-                        .map_err(to_exit)?;
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(&json!({
-                        "relay": relay_url,
-                        "peer_org_id": prepared.peer_org_id,
-                        "capability": summary.capability_id,
-                        "operation": summary.operation,
-                        "resource": summary.resource,
-                        "task_id": summary.task_id,
-                        "receipt": summary.receipt,
-                        "result": summary.result,
-                    }))
-                    .map_err(|error| (1, error.to_string()))?
-                );
+                if options.contains_key("session") {
+                    let node_client = Arc::new(NodeClient::load(&state_dir).map_err(to_exit)?);
+                    let persistent =
+                        PersistentSessionClient::new(node_client, relay_url, config, 1)
+                            .map_err(|error| (1, format!("relay transport error: {error}")))?;
+                    let remote = futures_block(
+                        persistent.call(peer_org, capability, operation, resource, params, &now),
+                    )
+                    .map_err(to_exit)?;
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&encode_call_summary(
+                            &remote.call,
+                            &remote.peer_org_id,
+                            relay_url,
+                        ))
+                        .map_err(|error| (1, error.to_string()))?
+                    );
+                } else {
+                    let prepared = prepare_remote_call(
+                        &state_dir, peer_org, capability, operation, resource, params, &now,
+                    )
+                    .map_err(to_exit)?;
+                    let response_wire = futures_block(send_envelope_with_config(
+                        relay_url,
+                        prepared.envelope_wire.clone(),
+                        config,
+                    ))
+                    .map_err(|error| (1, format!("relay transport error: {error}")))?;
+                    let reply_now = OffsetDateTime::now_utc()
+                        .format(&Rfc3339)
+                        .map_err(|_| (1, "failed to read clock".to_string()))?;
+                    let summary =
+                        complete_remote_call(&state_dir, &prepared, &response_wire, &reply_now)
+                            .map_err(to_exit)?;
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&json!({
+                            "relay": relay_url,
+                            "peer_org_id": prepared.peer_org_id,
+                            "capability": summary.capability_id,
+                            "operation": summary.operation,
+                            "resource": summary.resource,
+                            "task_id": summary.task_id,
+                            "receipt": summary.receipt,
+                            "result": summary.result,
+                        }))
+                        .map_err(|error| (1, error.to_string()))?
+                    );
+                }
             } else {
                 let summary = call(&state_dir, capability, operation, resource, params, &now)
                     .map_err(to_exit)?;
@@ -288,6 +350,32 @@ fn run() -> Result<(), (u8, String)> {
                     .map_err(|error| (1, error.to_string()))?
                 );
             }
+        }
+        "client" => {
+            let relay_url = required(&options, "relay")?.to_string();
+            let config = ClientConfig {
+                allow_insecure_loopback: options.contains_key("allow-insecure-loopback"),
+            };
+            validate_gateway_url(&relay_url, config).map_err(|error| (2, error.to_string()))?;
+            let pool_size = positive_u64_option(&options, "pool-size", 4)? as usize;
+            let stdio = options.contains_key("stdio");
+            let listen = options
+                .get("listen")
+                .map(String::as_str)
+                .unwrap_or("127.0.0.1:0")
+                .to_string();
+            let node_client = Arc::new(NodeClient::load(&state_dir).map_err(to_exit)?);
+            let persistent = Arc::new(
+                PersistentSessionClient::new(node_client, &relay_url, config, pool_size)
+                    .map_err(|error| (1, format!("failed to initialize client pool: {error}")))?,
+            );
+            futures_block_multi(async move {
+                if stdio {
+                    run_client_stdio(persistent, &relay_url).await
+                } else {
+                    run_client_proxy(&state_dir, &listen, &relay_url, persistent).await
+                }
+            })?;
         }
         "audit" => {
             let verify = options.contains_key("verify");
@@ -844,6 +932,8 @@ fn parse_options(args: &[String]) -> Result<ParsedOptions, (u8, String)> {
                     | "json"
                     | "clear"
                     | "with-local-oracle"
+                    | "session"
+                    | "stdio"
             ) {
                 single.insert(flag.into(), "true".into());
                 multi.entry(flag.into()).or_default().push("true".into());
@@ -940,6 +1030,8 @@ fn is_value_option(flag: &str) -> bool {
             | "version-arg"
             | "description"
             | "passphrase"
+            | "proxy-token-env"
+            | "pool-size"
     )
 }
 
@@ -950,7 +1042,9 @@ fn is_fatal_relay_error(error: &std::io::Error) -> bool {
             // `ORG_ALREADY_REGISTERED` can occur transiently if an ungraceful
             // TCP drop has not yet cleared on the relay; key/proof mismatches
             // are fatal configuration errors.
-            !error.to_string().contains("ORG_ALREADY_REGISTERED")
+            !error
+                .to_string()
+                .starts_with("relay rejected registration: ORG_ALREADY_REGISTERED:")
         }
         _ => false,
     }
@@ -973,34 +1067,32 @@ async fn run_serve_with_reconnect(
     let ready_relay = relay_url.to_string();
     let retry_org = org_id.to_string();
     let retry_relay = relay_url.to_string();
+    let transport = OutboundRelayTransport::new(
+        relay_url,
+        org_id,
+        relay_key_id,
+        relay_signing_key.clone(),
+        config,
+    );
     run_serve_loop_with(
         once,
         initial_backoff,
         max_backoff,
         |on_ready| {
             let shared = Arc::clone(&shared);
+            let transport = transport.clone();
             async move {
-                serve_outbound_relay(
-                    relay_url,
-                    RelayRegistration {
-                        org_id,
-                        key_id: relay_key_id,
-                        signing_key: relay_signing_key,
-                    },
-                    config,
-                    once.then_some(1),
-                    on_ready,
-                    move |wire| {
-                        let shared = Arc::clone(&shared);
-                        async move {
-                            let req_now = OffsetDateTime::now_utc()
-                                .format(&Rfc3339)
-                                .unwrap_or_else(|_| "1970-01-01T00:00:00Z".into());
-                            shared.handle_wire(&wire, &req_now).await
-                        }
-                    },
-                )
-                .await
+                let handler = Arc::new(move |wire: Vec<u8>| {
+                    let shared = Arc::clone(&shared);
+                    Box::pin(async move {
+                        let req_now = OffsetDateTime::now_utc()
+                            .format(&Rfc3339)
+                            .unwrap_or_else(|_| "1970-01-01T00:00:00Z".into());
+                        shared.handle_wire(&wire, &req_now).await
+                    })
+                        as std::pin::Pin<Box<dyn std::future::Future<Output = Vec<u8>> + Send>>
+                });
+                transport.serve(once.then_some(1), on_ready, handler).await
             }
         },
         move |attempt| {
@@ -1469,6 +1561,611 @@ fn build_agent_surface_for_serve(
     Ok(Some(runtime))
 }
 
+const CLIENT_PROXY_FILE: &str = "client-proxy.json";
+const MAX_PROXY_HTTP_HEADER_BYTES: usize = 16 * 1024;
+const MAX_PROXY_HTTP_BODY_BYTES: usize = 1024 * 1024;
+const MAX_PROXY_CONCURRENT_CONNECTIONS: usize = 64;
+const PROXY_CONNECTION_TIMEOUT: Duration = Duration::from_secs(10);
+
+#[derive(serde::Deserialize, serde::Serialize)]
+struct ClientProxyInfo {
+    url: String,
+    token: String,
+    pid: u32,
+    org_id: String,
+    relay: String,
+}
+
+#[derive(serde::Deserialize)]
+struct ProxyCallInput {
+    #[serde(default)]
+    peer: Option<String>,
+    capability: String,
+    #[serde(default = "default_call_operation")]
+    operation: String,
+    resource: String,
+    #[serde(default)]
+    params: serde_json::Value,
+}
+
+fn default_call_operation() -> String {
+    "resource.read".into()
+}
+
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+fn generate_proxy_token_hex() -> String {
+    let (signing, _) = a2a_crypto::ed25519_generate_keypair();
+    let bytes = signing.to_bytes();
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+fn encode_call_summary(
+    summary: &a2a_runtime::L0CallSummary,
+    peer_org_id: &str,
+    relay_url: &str,
+) -> serde_json::Value {
+    json!({
+        "relay": relay_url,
+        "session_mode": a2a_transport::SESSION_EXTENSION_NAMESPACE,
+        "peer_org_id": peer_org_id,
+        "capability": summary.capability_id,
+        "operation": summary.operation,
+        "resource": summary.resource,
+        "task_id": summary.task_id,
+        "receipt": summary.receipt,
+        "result": summary.result,
+    })
+}
+
+async fn execute_proxy_call_input(
+    persistent: &PersistentSessionClient,
+    input: ProxyCallInput,
+) -> Result<a2a_runtime::RemoteCallSummary, (u8, String)> {
+    let params_str = if input.params.is_null() {
+        "{}".to_string()
+    } else if let Some(raw) = input.params.as_str() {
+        raw.to_string()
+    } else {
+        serde_json::to_string(&input.params).map_err(|error| (2, error.to_string()))?
+    };
+    let now = OffsetDateTime::now_utc()
+        .format(&Rfc3339)
+        .map_err(|_| (1, "failed to read clock".to_string()))?;
+    persistent
+        .call(
+            input.peer.as_deref(),
+            &input.capability,
+            &input.operation,
+            &input.resource,
+            &params_str,
+            &now,
+        )
+        .await
+        .map_err(to_exit)
+}
+
+async fn run_client_stdio(
+    persistent: Arc<PersistentSessionClient>,
+    relay_url: &str,
+) -> Result<(), (u8, String)> {
+    use std::io::BufRead;
+    println!(
+        "{}",
+        json!({
+            "status": "ready",
+            "mode": "stdio",
+            "org_id": persistent.node_client().org_id(),
+            "relay": relay_url,
+            "session_mode": a2a_transport::SESSION_EXTENSION_NAMESPACE,
+        })
+    );
+    let _ = std::io::stdout().flush();
+
+    let (tx, mut rx) = tokio::sync::mpsc::channel::<Result<String, String>>(16);
+    std::thread::spawn(move || {
+        let stdin = std::io::stdin();
+        for line in stdin.lock().lines() {
+            match line {
+                Ok(text) => {
+                    if tx.blocking_send(Ok(text)).is_err() {
+                        break;
+                    }
+                }
+                Err(error) => {
+                    let _ = tx.blocking_send(Err(format!("stdin read error: {error}")));
+                    break;
+                }
+            }
+        }
+    });
+
+    while let Some(item) = rx.recv().await {
+        let line = item.map_err(|msg| (1, msg))?;
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let response = match serde_json::from_str::<ProxyCallInput>(trimmed) {
+            Ok(input) => match execute_proxy_call_input(&persistent, input).await {
+                Ok(remote) => {
+                    let mut body =
+                        encode_call_summary(&remote.call, &remote.peer_org_id, relay_url);
+                    body["ok"] = json!(true);
+                    body
+                }
+                Err((_, message)) => json!({ "ok": false, "error": message }),
+            },
+            Err(error) => json!({ "ok": false, "error": format!("invalid request JSON: {error}") }),
+        };
+        println!("{response}");
+        let _ = std::io::stdout().flush();
+    }
+    Ok(())
+}
+
+async fn run_client_proxy(
+    state_dir: &Path,
+    listen: &str,
+    relay_url: &str,
+    persistent: Arc<PersistentSessionClient>,
+) -> Result<(), (u8, String)> {
+    let addr: std::net::SocketAddr = listen
+        .parse()
+        .map_err(|error| (2, format!("invalid --listen `{listen}`: {error}")))?;
+    if !addr.ip().is_loopback() {
+        return Err((
+            2,
+            format!("client proxy refuses non-loopback listener `{addr}`"),
+        ));
+    }
+    let listener = tokio::net::TcpListener::bind(addr)
+        .await
+        .map_err(|error| (1, format!("failed to bind client proxy on {addr}: {error}")))?;
+    let bound_addr = listener
+        .local_addr()
+        .map_err(|error| (1, format!("failed to read bound address: {error}")))?;
+    let token = generate_proxy_token_hex();
+    let call_url = format!("http://{bound_addr}/call");
+    let proxy_info = ClientProxyInfo {
+        url: call_url.clone(),
+        token: token.clone(),
+        pid: std::process::id(),
+        org_id: persistent.node_client().org_id().to_string(),
+        relay: relay_url.to_string(),
+    };
+    let info_bytes =
+        serde_json::to_vec_pretty(&proxy_info).map_err(|error| (1, error.to_string()))?;
+    write_restricted_state_file(&state_dir.join(CLIENT_PROXY_FILE), &info_bytes)
+        .map_err(to_exit)?;
+
+    println!(
+        "{}",
+        json!({
+            "status": "listening",
+            "listen": bound_addr.to_string(),
+            "url": call_url,
+            "org_id": persistent.node_client().org_id(),
+            "relay": relay_url,
+            "session_mode": a2a_transport::SESSION_EXTENSION_NAMESPACE,
+        })
+    );
+    let _ = std::io::stdout().flush();
+
+    let expected_token = Arc::new(token);
+    let relay_url = Arc::new(relay_url.to_string());
+    let semaphore = Arc::new(tokio::sync::Semaphore::new(
+        MAX_PROXY_CONCURRENT_CONNECTIONS,
+    ));
+    loop {
+        let (stream, _) = listener
+            .accept()
+            .await
+            .map_err(|error| (1, format!("client proxy accept error: {error}")))?;
+        let Ok(permit) = semaphore.clone().acquire_owned().await else {
+            break;
+        };
+        let persistent = Arc::clone(&persistent);
+        let expected_token = Arc::clone(&expected_token);
+        let relay_url = Arc::clone(&relay_url);
+        tokio::spawn(async move {
+            let _permit = permit;
+            let _ =
+                handle_proxy_http_connection(stream, persistent, &expected_token, &relay_url).await;
+        });
+    }
+    Ok(())
+}
+
+async fn write_http_response(
+    stream: &mut tokio::net::TcpStream,
+    status: u16,
+    reason: &str,
+    body: &serde_json::Value,
+) -> std::io::Result<()> {
+    use tokio::io::AsyncWriteExt;
+    let payload = serde_json::to_vec(body).unwrap_or_else(|_| b"{}".to_vec());
+    let header = format!(
+        "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        payload.len()
+    );
+    stream.write_all(header.as_bytes()).await?;
+    stream.write_all(&payload).await?;
+    stream.flush().await
+}
+
+struct ParsedProxyHttpRequest {
+    method: String,
+    path: String,
+    origin_present: bool,
+    auth_header: Option<String>,
+    body: Vec<u8>,
+}
+
+enum ProxyReadError {
+    Response(u16, &'static str, &'static str),
+    Io(std::io::Error),
+}
+
+async fn read_proxy_http_request(
+    stream: &mut tokio::net::TcpStream,
+) -> Result<Option<ParsedProxyHttpRequest>, ProxyReadError> {
+    use tokio::io::AsyncReadExt;
+    let mut buf = Vec::with_capacity(4096);
+    let mut chunk = [0u8; 2048];
+    let header_end = loop {
+        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            break pos;
+        }
+        if buf.len() >= MAX_PROXY_HTTP_HEADER_BYTES {
+            return Err(ProxyReadError::Response(
+                431,
+                "Request Header Fields Too Large",
+                "header too large",
+            ));
+        }
+        let read = stream.read(&mut chunk).await.map_err(ProxyReadError::Io)?;
+        if read == 0 {
+            return Ok(None);
+        }
+        buf.extend_from_slice(&chunk[..read]);
+    };
+
+    let header_text = std::str::from_utf8(&buf[..header_end]).map_err(|_| {
+        ProxyReadError::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "non-utf8 headers",
+        ))
+    })?;
+    let mut lines = header_text.split("\r\n");
+    let request_line = lines.next().unwrap_or("");
+    let mut parts = request_line.split_whitespace();
+    let method = parts.next().unwrap_or("").to_string();
+    let path = parts.next().unwrap_or("").to_string();
+
+    let mut content_length: usize = 0;
+    let mut auth_header: Option<String> = None;
+    let mut origin_present = false;
+    for line in lines {
+        if let Some((name, val)) = line.split_once(':') {
+            if name.eq_ignore_ascii_case("content-length") {
+                content_length = val.trim().parse::<usize>().map_err(|_| {
+                    ProxyReadError::Response(400, "Bad Request", "bad content-length")
+                })?;
+            } else if name.eq_ignore_ascii_case("authorization") {
+                auth_header = Some(val.trim().to_string());
+            } else if name.eq_ignore_ascii_case("origin") {
+                origin_present = true;
+            }
+        }
+    }
+
+    if content_length > MAX_PROXY_HTTP_BODY_BYTES {
+        return Err(ProxyReadError::Response(
+            413,
+            "Payload Too Large",
+            "payload too large",
+        ));
+    }
+
+    let mut body = buf[header_end + 4..].to_vec();
+    while body.len() < content_length {
+        let remaining = content_length - body.len();
+        let to_read = remaining.min(chunk.len());
+        let read = stream
+            .read(&mut chunk[..to_read])
+            .await
+            .map_err(ProxyReadError::Io)?;
+        if read == 0 {
+            return Err(ProxyReadError::Io(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "truncated HTTP body",
+            )));
+        }
+        body.extend_from_slice(&chunk[..read]);
+    }
+    body.truncate(content_length);
+
+    Ok(Some(ParsedProxyHttpRequest {
+        method,
+        path,
+        origin_present,
+        auth_header,
+        body,
+    }))
+}
+
+async fn handle_proxy_http_connection(
+    mut stream: tokio::net::TcpStream,
+    persistent: Arc<PersistentSessionClient>,
+    expected_token: &str,
+    relay_url: &str,
+) -> std::io::Result<()> {
+    let parsed = match tokio::time::timeout(
+        PROXY_CONNECTION_TIMEOUT,
+        read_proxy_http_request(&mut stream),
+    )
+    .await
+    {
+        Ok(Ok(Some(req))) => req,
+        Ok(Ok(None)) => return Ok(()),
+        Ok(Err(ProxyReadError::Response(status, reason, msg))) => {
+            return write_http_response(&mut stream, status, reason, &json!({"error": msg})).await;
+        }
+        Ok(Err(ProxyReadError::Io(err))) => return Err(err),
+        Err(_) => {
+            return write_http_response(
+                &mut stream,
+                408,
+                "Request Timeout",
+                &json!({"error": "request timeout"}),
+            )
+            .await;
+        }
+    };
+
+    if parsed.origin_present {
+        return write_http_response(
+            &mut stream,
+            403,
+            "Forbidden",
+            &json!({"error": "cross-origin requests are forbidden"}),
+        )
+        .await;
+    }
+
+    let presented = parsed
+        .auth_header
+        .as_deref()
+        .and_then(|h| {
+            h.strip_prefix("Bearer ")
+                .or_else(|| h.strip_prefix("bearer "))
+        })
+        .unwrap_or("");
+    if !constant_time_eq(presented.as_bytes(), expected_token.as_bytes()) {
+        return write_http_response(
+            &mut stream,
+            401,
+            "Unauthorized",
+            &json!({"error": "unauthorized"}),
+        )
+        .await;
+    }
+
+    if parsed.method == "GET" && parsed.path == "/health" {
+        return write_http_response(
+            &mut stream,
+            200,
+            "OK",
+            &json!({
+                "status": "ok",
+                "org_id": persistent.node_client().org_id(),
+                "relay": relay_url,
+            }),
+        )
+        .await;
+    }
+
+    if parsed.method != "POST" || parsed.path != "/call" {
+        return write_http_response(
+            &mut stream,
+            404,
+            "Not Found",
+            &json!({"error": "unknown endpoint"}),
+        )
+        .await;
+    }
+
+    let input: ProxyCallInput = match serde_json::from_slice(&parsed.body) {
+        Ok(input) => input,
+        Err(error) => {
+            return write_http_response(
+                &mut stream,
+                400,
+                "Bad Request",
+                &json!({"error": format!("invalid JSON: {error}")}),
+            )
+            .await;
+        }
+    };
+    match execute_proxy_call_input(&persistent, input).await {
+        Ok(remote) => {
+            let payload = encode_call_summary(&remote.call, &remote.peer_org_id, relay_url);
+            write_http_response(&mut stream, 200, "OK", &payload).await
+        }
+        Err((exit_code, message)) => {
+            let status = if exit_code == 2 { 400 } else { 502 };
+            let reason = if status == 400 {
+                "Bad Request"
+            } else {
+                "Bad Gateway"
+            };
+            write_http_response(&mut stream, status, reason, &json!({"error": message})).await
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn call_via_local_proxy(
+    state_dir: &Path,
+    proxy_spec: &str,
+    token_override: Option<&str>,
+    peer_org: Option<&str>,
+    capability: &str,
+    operation: &str,
+    resource: &str,
+    params: &str,
+) -> Result<serde_json::Value, (u8, String)> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let info_path = state_dir.join(CLIENT_PROXY_FILE);
+    let saved_info: Option<ClientProxyInfo> = if info_path.exists() {
+        let raw = fs::read_to_string(&info_path).map_err(|error| {
+            (
+                1,
+                format!("failed to read {}: {error}", info_path.display()),
+            )
+        })?;
+        Some(
+            serde_json::from_str(&raw)
+                .map_err(|error| (1, format!("invalid {}: {error}", info_path.display())))?,
+        )
+    } else {
+        None
+    };
+
+    let url = if proxy_spec == "true" || proxy_spec == "auto" {
+        saved_info
+            .as_ref()
+            .map(|info| info.url.clone())
+            .ok_or_else(|| {
+                (
+                    1,
+                    format!(
+                        "no running client proxy metadata at {}; start `a2a-node client --relay <url>` first",
+                        info_path.display()
+                    ),
+                )
+            })?
+    } else {
+        proxy_spec.to_string()
+    };
+    let token = match token_override {
+        Some(t) => t.to_string(),
+        None => saved_info
+            .as_ref()
+            .map(|info| info.token.clone())
+            .ok_or_else(|| {
+                (
+                    2,
+                    "missing proxy token; start `a2a-node client` in this --state-dir or pass --proxy-token-env"
+                        .into(),
+                )
+            })?,
+    };
+
+    let rest = url.strip_prefix("http://").ok_or_else(|| {
+        (
+            2,
+            format!("local proxy URL must use http:// loopback: `{url}`"),
+        )
+    })?;
+    let (host_port, req_path) = match rest.split_once('/') {
+        Some((hp, p)) => (hp, format!("/{p}")),
+        None => (rest, "/call".to_string()),
+    };
+    let addr: std::net::SocketAddr = host_port.parse().map_err(|error| {
+        (
+            2,
+            format!("invalid loopback proxy socket address `{host_port}`: {error}"),
+        )
+    })?;
+    if !addr.ip().is_loopback() {
+        return Err((2, format!("refusing non-loopback proxy address `{addr}`")));
+    }
+    if req_path.contains(['\r', '\n']) || req_path.chars().any(|c| c.is_control()) {
+        return Err((2, "invalid proxy URL path".into()));
+    }
+    if token.contains(['\r', '\n']) || token.chars().any(|c| c.is_control()) {
+        return Err((2, "invalid proxy authorization token".into()));
+    }
+
+    let params_val: serde_json::Value = if params.trim().is_empty() {
+        json!({})
+    } else {
+        serde_json::from_str(params)
+            .map_err(|error| (2, format!("invalid --params JSON: {error}")))?
+    };
+    let body = serde_json::to_vec(&json!({
+        "peer": peer_org,
+        "capability": capability,
+        "operation": operation,
+        "resource": resource,
+        "params": params_val,
+    }))
+    .map_err(|error| (1, error.to_string()))?;
+
+    let mut stream = tokio::net::TcpStream::connect(addr)
+        .await
+        .map_err(|error| {
+            (
+                1,
+                format!("failed to connect to client proxy at {addr}: {error}"),
+            )
+        })?;
+    let req = format!(
+        "POST {req_path} HTTP/1.1\r\nHost: {host_port}\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        body.len()
+    );
+    stream
+        .write_all(req.as_bytes())
+        .await
+        .map_err(|error| (1, format!("proxy write failed: {error}")))?;
+    stream
+        .write_all(&body)
+        .await
+        .map_err(|error| (1, format!("proxy write failed: {error}")))?;
+    stream
+        .flush()
+        .await
+        .map_err(|error| (1, format!("proxy flush failed: {error}")))?;
+
+    let mut resp = Vec::new();
+    stream
+        .read_to_end(&mut resp)
+        .await
+        .map_err(|error| (1, format!("proxy read failed: {error}")))?;
+    let Some(pos) = resp.windows(4).position(|w| w == b"\r\n\r\n") else {
+        return Err((1, "invalid HTTP response from client proxy".into()));
+    };
+    let head = std::str::from_utf8(&resp[..pos])
+        .map_err(|_| (1, "non-UTF-8 HTTP response from client proxy".to_string()))?;
+    let status_code = head
+        .lines()
+        .next()
+        .and_then(|line| line.split_whitespace().nth(1))
+        .and_then(|code| code.parse::<u16>().ok())
+        .unwrap_or(500);
+    let body_json: serde_json::Value = serde_json::from_slice(&resp[pos + 4..])
+        .map_err(|error| (1, format!("invalid JSON from client proxy: {error}")))?;
+    if status_code != 200 {
+        let msg = body_json
+            .get("error")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("client proxy call failed");
+        return Err((1, msg.to_string()));
+    }
+    Ok(body_json)
+}
+
 fn to_exit(error: L0Error) -> (u8, String) {
     (1, error.to_string())
 }
@@ -1653,5 +2350,26 @@ mod tests {
         .unwrap_err();
         assert_eq!(once_retries, 0);
         assert!(once_err.1.contains("once-drop"));
+    }
+
+    #[test]
+    fn is_fatal_relay_error_only_exempts_exact_org_already_registered_prefix() {
+        let transient = std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "relay rejected registration: ORG_ALREADY_REGISTERED: already connected",
+        );
+        assert!(!is_fatal_relay_error(&transient));
+
+        let non_matching_prefix = std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "relay rejected registration: UNTRUSTED_ORG_KEY: ORG_ALREADY_REGISTERED spoofed",
+        );
+        assert!(is_fatal_relay_error(&non_matching_prefix));
+
+        let untrusted = std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "relay rejected registration: UNTRUSTED_ORG_KEY: mismatch",
+        );
+        assert!(is_fatal_relay_error(&untrusted));
     }
 }

@@ -8,6 +8,7 @@ license-file.workspace = true
 [dependencies]
 a2a-protocol.workspace = true
 a2a-crypto.workspace = true
+async-trait.workspace = true
 base64.workspace = true
 ed25519-dalek.workspace = true
 futures-util.workspace = true

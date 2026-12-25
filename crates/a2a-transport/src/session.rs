@@ -26,13 +26,22 @@ use serde::{Deserialize, Serialize};
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 pub const SESSION_EXTENSION_NAMESPACE: &str = "a2a-session-aead-v1";
+pub const SESSION_HANDSHAKE_MAGIC: &[u8; 4] = b"A2SH";
+pub const SESSION_RECORD_MAGIC: &[u8; 4] = b"A2SR";
+pub const SESSION_ERROR_MAGIC: &[u8; 4] = b"A2SE";
+pub const SESSION_ID_LEN: usize = 16;
+pub const SESSION_CONFIRM_AAD: &[u8] = b"a2a-session-aead-v1/confirm";
+pub type SessionId = [u8; SESSION_ID_LEN];
+
 const HANDSHAKE_DOMAIN: &[u8] = b"a2a-session-aead-v1/handshake\0";
+const RECORD_AAD_DOMAIN: &[u8] = b"a2a-session-aead-v1/record\0";
 const HKDF_SALT: &[u8] = b"a2a-session-aead-v1/salt";
 const HKDF_INFO_PREFIX: &[u8] = b"a2a-session-aead-v1/keys";
 const ROLE_INITIATOR: &str = "initiator";
 const ROLE_RESPONDER: &str = "responder";
 const RECORD_PREFIX_BYTES: usize = 8;
 const REPLAY_WINDOW: u64 = 64;
+const MAX_HANDSHAKE_JSON_BYTES: usize = 16 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -436,6 +445,161 @@ impl SessionCipher {
     pub fn next_send_counter(&self) -> u64 {
         self.send_counter
     }
+}
+
+/// Build the domain-separated AEAD AAD binding one session id and both
+/// authenticated organization identities.
+pub fn session_record_aad(
+    session_id: &SessionId,
+    initiator_org: &str,
+    responder_org: &str,
+) -> Vec<u8> {
+    let mut aad = Vec::with_capacity(
+        RECORD_AAD_DOMAIN.len() + SESSION_ID_LEN + 8 + initiator_org.len() + responder_org.len(),
+    );
+    aad.extend_from_slice(RECORD_AAD_DOMAIN);
+    aad.extend_from_slice(session_id);
+    push_length_prefixed(&mut aad, initiator_org.as_bytes());
+    push_length_prefixed(&mut aad, responder_org.as_bytes());
+    aad
+}
+
+/// Encode `A2SH || SessionHello JSON` for the initiator handshake request.
+pub fn encode_session_handshake_request(hello: &SessionHello) -> Result<Vec<u8>, ErrorCode> {
+    let json = hello.to_text()?;
+    if json.len() > MAX_HANDSHAKE_JSON_BYTES {
+        return Err(ErrorCode::EnvPayloadTooLarge);
+    }
+    let mut frame = Vec::with_capacity(SESSION_HANDSHAKE_MAGIC.len() + json.len());
+    frame.extend_from_slice(SESSION_HANDSHAKE_MAGIC);
+    frame.extend_from_slice(json.as_bytes());
+    Ok(frame)
+}
+
+/// Decode `A2SH || SessionHello JSON` from an initiator handshake request.
+pub fn decode_session_handshake_request(
+    frame: &[u8],
+) -> Result<([u8; 32], SessionHello), ErrorCode> {
+    let body = frame
+        .strip_prefix(SESSION_HANDSHAKE_MAGIC)
+        .ok_or(ErrorCode::EnvPayloadInvalid)?;
+    if body.is_empty() || body.len() > MAX_HANDSHAKE_JSON_BYTES {
+        return Err(ErrorCode::EnvPayloadInvalid);
+    }
+    let text = std::str::from_utf8(body).map_err(|_| ErrorCode::EnvPayloadInvalid)?;
+    SessionHello::parse(text)
+}
+
+/// Encode `A2SH || session_id(16) || hello_len(u32 BE) || SessionHello JSON || confirm_frame`.
+pub fn encode_session_handshake_response(
+    session_id: &SessionId,
+    hello: &SessionHello,
+    confirm_frame: &[u8],
+) -> Result<Vec<u8>, ErrorCode> {
+    let json = hello.to_text()?;
+    if json.len() > MAX_HANDSHAKE_JSON_BYTES || confirm_frame.is_empty() {
+        return Err(ErrorCode::EnvPayloadInvalid);
+    }
+    let mut frame = Vec::with_capacity(
+        SESSION_HANDSHAKE_MAGIC.len() + SESSION_ID_LEN + 4 + json.len() + confirm_frame.len(),
+    );
+    frame.extend_from_slice(SESSION_HANDSHAKE_MAGIC);
+    frame.extend_from_slice(session_id);
+    frame.extend_from_slice(&(json.len() as u32).to_be_bytes());
+    frame.extend_from_slice(json.as_bytes());
+    frame.extend_from_slice(confirm_frame);
+    Ok(frame)
+}
+
+/// Decoded responder handshake frame (`A2SH`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionHandshakeResponse<'a> {
+    pub session_id: SessionId,
+    pub ephemeral_public_key: [u8; 32],
+    pub hello: SessionHello,
+    pub confirm_frame: &'a [u8],
+}
+
+/// Decode `A2SH || session_id(16) || hello_len(u32 BE) || SessionHello JSON || confirm_frame`.
+pub fn decode_session_handshake_response(
+    frame: &[u8],
+) -> Result<SessionHandshakeResponse<'_>, ErrorCode> {
+    let body = frame
+        .strip_prefix(SESSION_HANDSHAKE_MAGIC)
+        .ok_or(ErrorCode::EnvPayloadInvalid)?;
+    if body.len() < SESSION_ID_LEN + 4 {
+        return Err(ErrorCode::EnvPayloadInvalid);
+    }
+    let mut session_id = [0u8; SESSION_ID_LEN];
+    session_id.copy_from_slice(&body[..SESSION_ID_LEN]);
+    let mut len_bytes = [0u8; 4];
+    len_bytes.copy_from_slice(&body[SESSION_ID_LEN..SESSION_ID_LEN + 4]);
+    let hello_len = u32::from_be_bytes(len_bytes) as usize;
+    let hello_start = SESSION_ID_LEN + 4;
+    if hello_len == 0
+        || hello_len > MAX_HANDSHAKE_JSON_BYTES
+        || body.len() <= hello_start + hello_len
+    {
+        return Err(ErrorCode::EnvPayloadInvalid);
+    }
+    let hello_text = std::str::from_utf8(&body[hello_start..hello_start + hello_len])
+        .map_err(|_| ErrorCode::EnvPayloadInvalid)?;
+    let (ephemeral_public_key, hello) = SessionHello::parse(hello_text)?;
+    let confirm_frame = &body[hello_start + hello_len..];
+    Ok(SessionHandshakeResponse {
+        session_id,
+        ephemeral_public_key,
+        hello,
+        confirm_frame,
+    })
+}
+
+/// Encode `A2SR || session_id(16) || sealed_record`.
+pub fn encode_session_record(session_id: &SessionId, sealed: &[u8]) -> Vec<u8> {
+    let mut frame = Vec::with_capacity(SESSION_RECORD_MAGIC.len() + SESSION_ID_LEN + sealed.len());
+    frame.extend_from_slice(SESSION_RECORD_MAGIC);
+    frame.extend_from_slice(session_id);
+    frame.extend_from_slice(sealed);
+    frame
+}
+
+/// Decode `A2SR || session_id(16) || sealed_record`.
+pub fn decode_session_record(frame: &[u8]) -> Result<(SessionId, &[u8]), ErrorCode> {
+    let body = frame
+        .strip_prefix(SESSION_RECORD_MAGIC)
+        .ok_or(ErrorCode::EnvPayloadInvalid)?;
+    if body.len() < SESSION_ID_LEN + RECORD_PREFIX_BYTES + 16 {
+        return Err(ErrorCode::EnvPayloadInvalid);
+    }
+    let mut session_id = [0u8; SESSION_ID_LEN];
+    session_id.copy_from_slice(&body[..SESSION_ID_LEN]);
+    Ok((session_id, &body[SESSION_ID_LEN..]))
+}
+
+/// Encode a transport-level session error frame `A2SE || JSON`.
+pub fn encode_session_error(code: &str, message: &str) -> Vec<u8> {
+    let payload = serde_json::json!({
+        "error": code,
+        "message": message,
+    })
+    .to_string();
+    let mut frame = Vec::with_capacity(SESSION_ERROR_MAGIC.len() + payload.len());
+    frame.extend_from_slice(SESSION_ERROR_MAGIC);
+    frame.extend_from_slice(payload.as_bytes());
+    frame
+}
+
+/// Decode a transport-level `A2SE || JSON` session error frame.
+pub fn decode_session_error(frame: &[u8]) -> Option<(String, String)> {
+    let body = frame.strip_prefix(SESSION_ERROR_MAGIC)?;
+    let value: serde_json::Value = serde_json::from_slice(body).ok()?;
+    let code = value.get("error")?.as_str()?.to_string();
+    let message = value
+        .get("message")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    Some((code, message))
 }
 
 #[cfg(test)]

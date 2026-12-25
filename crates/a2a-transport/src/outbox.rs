@@ -38,22 +38,27 @@ impl EncryptedOutbox {
     }
 
     pub fn enqueue(&mut self, envelope: &Envelope) -> Result<(), ErrorCode> {
+        let bytes = encode_envelope(envelope)?;
+        self.enqueue_raw(&envelope.message_id, &bytes)
+    }
+
+    /// Seal and store arbitrary outbound wire bytes (for example a serialized
+    /// session request) under `message_id` for reconnect/idempotent retry.
+    pub fn enqueue_raw(&mut self, message_id: &str, wire: &[u8]) -> Result<(), ErrorCode> {
+        if message_id.trim().is_empty() || wire.is_empty() {
+            return Err(ErrorCode::EnvPayloadInvalid);
+        }
         if self
             .entries
             .iter()
-            .any(|entry| entry.message_id == envelope.message_id)
+            .any(|entry| entry.message_id == message_id)
         {
             return Ok(());
         }
-        let bytes = encode_envelope(envelope)?;
-        let sealed = hpke_seal(
-            &self.keys.public_key,
-            envelope.message_id.as_bytes(),
-            &bytes,
-        )
-        .map_err(|_| ErrorCode::EnvPayloadInvalid)?;
+        let sealed = hpke_seal(&self.keys.public_key, message_id.as_bytes(), wire)
+            .map_err(|_| ErrorCode::EnvPayloadInvalid)?;
         self.entries.push(StoredEnvelope {
-            message_id: envelope.message_id.clone(),
+            message_id: message_id.to_string(),
             encapsulated_key: URL_SAFE_NO_PAD.encode(sealed.encapsulated_key),
             ciphertext: URL_SAFE_NO_PAD.encode(sealed.ciphertext),
         });

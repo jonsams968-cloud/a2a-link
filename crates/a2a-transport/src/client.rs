@@ -26,6 +26,17 @@ tokio::task_local! {
     static TEST_TLS_ROOTS: std::sync::Arc<rustls::RootCertStore>;
 }
 
+fn ws_error_to_io(err: tokio_tungstenite::tungstenite::Error) -> io::Error {
+    use tokio_tungstenite::tungstenite::Error as WsError;
+    match err {
+        WsError::Io(inner) => inner,
+        WsError::ConnectionClosed | WsError::AlreadyClosed => {
+            io::Error::new(io::ErrorKind::UnexpectedEof, err)
+        }
+        other => io::Error::other(other),
+    }
+}
+
 async fn connect_ws(url: &str) -> io::Result<PooledSocket> {
     ensure_rustls_provider();
     #[cfg(test)]
@@ -42,12 +53,12 @@ async fn connect_ws(url: &str) -> io::Result<PooledSocket> {
             ))),
         )
         .await
-        .map_err(io::Error::other)?;
+        .map_err(ws_error_to_io)?;
         return Ok(socket);
     }
     let (socket, _) = tokio_tungstenite::connect_async(url)
         .await
-        .map_err(io::Error::other)?;
+        .map_err(ws_error_to_io)?;
     Ok(socket)
 }
 
@@ -207,7 +218,7 @@ async fn request_once(socket: &mut PooledSocket, frame: Vec<u8>) -> io::Result<V
     socket
         .send(Message::Binary(frame.into()))
         .await
-        .map_err(io::Error::other)?;
+        .map_err(ws_error_to_io)?;
     loop {
         let response = socket
             .next()
@@ -215,7 +226,7 @@ async fn request_once(socket: &mut PooledSocket, frame: Vec<u8>) -> io::Result<V
             .ok_or_else(|| {
                 io::Error::new(io::ErrorKind::UnexpectedEof, "gateway closed connection")
             })?
-            .map_err(io::Error::other)?;
+            .map_err(ws_error_to_io)?;
         match response {
             Message::Binary(bytes) => return Ok(bytes.to_vec()),
             Message::Text(text) => return Ok(text.as_bytes().to_vec()),
@@ -223,7 +234,7 @@ async fn request_once(socket: &mut PooledSocket, frame: Vec<u8>) -> io::Result<V
                 socket
                     .send(Message::Pong(payload))
                     .await
-                    .map_err(io::Error::other)?;
+                    .map_err(ws_error_to_io)?;
             }
             Message::Pong(_) | Message::Frame(_) => {}
             Message::Close(_) => {
@@ -248,7 +259,7 @@ pub async fn send_envelope_with_config(
     validate_gateway_url(url, config)?;
     let mut socket = connect_ws(url).await?;
     let response = request_once(&mut socket, wire).await;
-    let close_res = socket.close(None).await.map_err(io::Error::other);
+    let close_res = socket.close(None).await.map_err(ws_error_to_io);
     let response = response?;
     close_res?;
     Ok(response)
@@ -390,7 +401,7 @@ where
     socket
         .send(Message::Text(register.into()))
         .await
-        .map_err(io::Error::other)?;
+        .map_err(ws_error_to_io)?;
     let challenge_frame = socket
         .next()
         .await
@@ -400,7 +411,7 @@ where
                 "relay closed before challenge",
             )
         })?
-        .map_err(io::Error::other)?;
+        .map_err(ws_error_to_io)?;
     let Message::Text(challenge_text) = challenge_frame else {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -438,12 +449,12 @@ where
                 .into(),
         ))
         .await
-        .map_err(io::Error::other)?;
+        .map_err(ws_error_to_io)?;
     let ack = socket
         .next()
         .await
         .ok_or_else(|| io::Error::new(io::ErrorKind::UnexpectedEof, "relay closed before ack"))?
-        .map_err(io::Error::other)?;
+        .map_err(ws_error_to_io)?;
     match ack {
         Message::Text(text) => {
             if let Ok(error) = serde_json::from_str::<serde_json::Value>(&text) {
@@ -493,7 +504,7 @@ where
                 let Some(frame) = incoming else {
                     break;
                 };
-                let message = frame.map_err(io::Error::other)?;
+                let message = frame.map_err(ws_error_to_io)?;
                 awaiting_pong = false;
                 match message {
                     Message::Binary(bytes) => {
@@ -512,7 +523,7 @@ where
                         socket
                             .send(Message::Binary(reply.into()))
                             .await
-                            .map_err(io::Error::other)?;
+                            .map_err(ws_error_to_io)?;
                         handled += 1;
                         if max_requests.is_some_and(|limit| handled >= limit) {
                             break;
@@ -522,7 +533,7 @@ where
                         socket
                             .send(Message::Pong(payload))
                             .await
-                            .map_err(io::Error::other)?;
+                            .map_err(ws_error_to_io)?;
                     }
                     Message::Close(_) => break,
                     Message::Pong(_) | Message::Text(_) | Message::Frame(_) => {}
@@ -545,7 +556,7 @@ where
                 socket
                     .send(Message::Ping(Default::default()))
                     .await
-                    .map_err(io::Error::other)?;
+                    .map_err(ws_error_to_io)?;
                 awaiting_pong = true;
             }
         }
