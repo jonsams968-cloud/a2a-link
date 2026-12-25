@@ -9,14 +9,19 @@ SURFACE_DIR="${A2A_DEMO_SURFACE_DIR:-/demo/surface}"
 BIN_DIR="${A2A_DEMO_BIN_DIR:-/demo/bin}"
 export A2A_KEY_PASSPHRASE="${A2A_KEY_PASSPHRASE:-a2a-demo-local-passphrase}"
 
-cargo build --locked -p a2a-node
+cargo build --locked -p a2a-node -p a2a-surface-worker
 BIN="$ROOT/target/debug/a2a-node"
+WORKER_BIN="$ROOT/target/debug/a2a-surface-worker"
 
 mkdir -p "$STATE_DIR" "$SURFACE_DIR" "$BIN_DIR"
 TMP_BIN="$BIN_DIR/.a2a-node.$$.tmp"
 cp "$BIN" "$TMP_BIN"
 chmod 0755 "$TMP_BIN"
 mv -f "$TMP_BIN" "$BIN_DIR/a2a-node"
+TMP_WORKER="$BIN_DIR/.a2a-surface-worker.$$.tmp"
+cp "$WORKER_BIN" "$TMP_WORKER"
+chmod 0755 "$TMP_WORKER"
+mv -f "$TMP_WORKER" "$BIN_DIR/a2a-surface-worker"
 for org in org-a org-b; do
   if [ ! -f "$STATE_DIR/$org/config.json" ]; then
     if [ "$org" = "org-a" ]; then

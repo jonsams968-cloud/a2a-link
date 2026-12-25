@@ -1,4 +1,4 @@
-use crate::recovery::{
+use crate::kernel::recovery::{
     commit_failure_outcome, recover_commit_unknown, recover_missing_effect, OnlineRevocationOracle,
     PrecommitRevocationGuard, ReconciliationOutcome, RecoveryOutcome,
 };

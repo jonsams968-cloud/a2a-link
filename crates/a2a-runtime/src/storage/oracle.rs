@@ -7,10 +7,10 @@
 //! `subject_type` and the caller's `challenge` nonce, and `revocation_epoch`
 //! only moves forward.
 
-use crate::l0::{
+use crate::storage::l0::{
     empty_signature, hex_decode, load_config, load_stored_keys, sign_excluding, DEFAULT_NETWORK_ID,
 };
-use crate::L0Result;
+use crate::support::{L0Error, L0Result};
 use a2a_protocol::{RevocationProof, RevocationSubjectType, SubjectStatus};
 use ed25519_dalek::SigningKey;
 use serde::Deserialize;
@@ -70,7 +70,7 @@ impl OracleIssuer {
         use std::io::Read;
         let trimmed = source.trim();
         if trimmed.is_empty() {
-            return Err(crate::L0Error::State(
+            return Err(L0Error::State(
                 "issuer signing key source must not be empty".into(),
             ));
         }
@@ -80,12 +80,12 @@ impl OracleIssuer {
                     .chars()
                     .all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
             {
-                return Err(crate::L0Error::State(format!(
+                return Err(L0Error::State(format!(
                     "invalid issuer key environment variable `{var}`"
                 )));
             }
             Zeroizing::new(std::env::var(var).map_err(|_| {
-                crate::L0Error::State(format!(
+                L0Error::State(format!(
                     "issuer key environment variable `{var}` is not set"
                 ))
             })?)
@@ -93,29 +93,29 @@ impl OracleIssuer {
             if trimmed.starts_with("0x")
                 || (trimmed.len() == 64 && trimmed.bytes().all(|b| b.is_ascii_hexdigit()))
             {
-                return Err(crate::L0Error::State(
+                return Err(L0Error::State(
                     "bare hex issuer keys are not accepted; pass a key file path or env:VAR".into(),
                 ));
             }
             let metadata = std::fs::metadata(trimmed).map_err(|error| {
-                crate::L0Error::State(format!("failed to read issuer key `{trimmed}`: {error}"))
+                L0Error::State(format!("failed to read issuer key `{trimmed}`: {error}"))
             })?;
             if !metadata.is_file() || metadata.len() > MAX_ISSUER_KEY_FILE_BYTES {
-                return Err(crate::L0Error::State(format!(
+                return Err(L0Error::State(format!(
                     "issuer key file `{trimmed}` must be a regular file of at most {MAX_ISSUER_KEY_FILE_BYTES} bytes"
                 )));
             }
             let file = std::fs::File::open(trimmed).map_err(|error| {
-                crate::L0Error::State(format!("failed to read issuer key `{trimmed}`: {error}"))
+                L0Error::State(format!("failed to read issuer key `{trimmed}`: {error}"))
             })?;
             let mut buffer = String::new();
             file.take(MAX_ISSUER_KEY_FILE_BYTES + 1)
                 .read_to_string(&mut buffer)
                 .map_err(|error| {
-                    crate::L0Error::State(format!("failed to read issuer key `{trimmed}`: {error}"))
+                    L0Error::State(format!("failed to read issuer key `{trimmed}`: {error}"))
                 })?;
             if buffer.len() as u64 > MAX_ISSUER_KEY_FILE_BYTES {
-                return Err(crate::L0Error::State(format!(
+                return Err(L0Error::State(format!(
                     "issuer key file `{trimmed}` exceeds {MAX_ISSUER_KEY_FILE_BYTES} bytes"
                 )));
             }
@@ -128,7 +128,7 @@ impl OracleIssuer {
         let bytes = Zeroizing::new(hex_decode(cleaned)?);
         let seed: Zeroizing<[u8; 32]> =
             Zeroizing::new(bytes.as_slice().try_into().map_err(|_| {
-                crate::L0Error::State("issuer signing key must be exactly 32 bytes of hex".into())
+                L0Error::State("issuer signing key must be exactly 32 bytes of hex".into())
             })?);
         Ok(Self::from_seed(org_id, key_id, *seed))
     }
@@ -221,19 +221,19 @@ impl OracleState {
 impl ReferenceOracle {
     pub fn new(config: ReferenceOracleConfig) -> L0Result<Self> {
         if config.issuers.is_empty() {
-            return Err(crate::L0Error::State(
+            return Err(L0Error::State(
                 "reference oracle requires at least one issuer (--issuer org=state-dir or --issuer-key org=file-or-env:VAR)"
                     .into(),
             ));
         }
         if config.proof_ttl_seconds == 0 || config.proof_ttl_seconds > 86_400 {
-            return Err(crate::L0Error::State(
+            return Err(L0Error::State(
                 "reference oracle proof TTL must be between 1 and 86400 seconds".into(),
             ));
         }
         if let Some(token) = &config.admin_token {
             if token.is_empty() {
-                return Err(crate::L0Error::State(
+                return Err(L0Error::State(
                     "reference oracle admin token must not be empty".into(),
                 ));
             }
@@ -242,13 +242,13 @@ impl ReferenceOracle {
         for issuer in &config.issuers {
             if let Some(network_id) = &issuer.network_id {
                 if network_id.trim().is_empty() {
-                    return Err(crate::L0Error::State(
+                    return Err(L0Error::State(
                         "issuer state directory has an empty network_id".into(),
                     ));
                 }
                 if let Some(existing) = &derived_network {
                     if existing != network_id {
-                        return Err(crate::L0Error::State(
+                        return Err(L0Error::State(
                             "oracle issuers belong to different networks".into(),
                         ));
                     }
@@ -260,13 +260,13 @@ impl ReferenceOracle {
         let network_id = match config.network_id {
             Some(explicit) => {
                 if explicit.trim().is_empty() {
-                    return Err(crate::L0Error::State(
+                    return Err(L0Error::State(
                         "reference oracle network_id must not be empty".into(),
                     ));
                 }
                 if let Some(derived) = &derived_network {
                     if derived != &explicit {
-                        return Err(crate::L0Error::State(format!(
+                        return Err(L0Error::State(format!(
                             "explicit network_id `{explicit}` does not match issuer state network `{derived}`"
                         )));
                     }
@@ -278,12 +278,12 @@ impl ReferenceOracle {
         let mut issuers = BTreeMap::new();
         for issuer in config.issuers {
             if issuer.org_id.trim().is_empty() || issuer.key_id.trim().is_empty() {
-                return Err(crate::L0Error::State(
+                return Err(L0Error::State(
                     "reference oracle issuer org_id and key_id must not be empty".into(),
                 ));
             }
             if issuers.insert(issuer.org_id.clone(), issuer).is_some() {
-                return Err(crate::L0Error::State(
+                return Err(L0Error::State(
                     "reference oracle received duplicate issuer organization".into(),
                 ));
             }
@@ -310,13 +310,13 @@ impl ReferenceOracle {
 
     pub async fn bind(self, listen: &str) -> L0Result<BoundReferenceOracle> {
         let listener = TcpListener::bind(listen).await.map_err(|error| {
-            crate::L0Error::State(format!("failed to bind oracle on {listen}: {error}"))
+            L0Error::State(format!("failed to bind oracle on {listen}: {error}"))
         })?;
-        let addr = listener.local_addr().map_err(|error| {
-            crate::L0Error::State(format!("failed to read oracle address: {error}"))
-        })?;
+        let addr = listener
+            .local_addr()
+            .map_err(|error| L0Error::State(format!("failed to read oracle address: {error}")))?;
         if !addr.ip().is_loopback() && !self.inner.allow_non_loopback {
-            return Err(crate::L0Error::State(format!(
+            return Err(L0Error::State(format!(
                 "refusing to listen on non-loopback address {addr} without --allow-non-loopback"
             )));
         }
@@ -869,8 +869,8 @@ async fn write_response(stream: &mut TcpStream, status: u16, body: &Value) -> st
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::recovery::OnlineRevocationOracle;
-    use crate::HttpRevocationOracle;
+    use crate::kernel::recovery::OnlineRevocationOracle;
+    use crate::kernel::revocation::HttpRevocationOracle;
     use a2a_identity_policy::{verify_revocation_proof, Keyring};
 
     #[tokio::test]

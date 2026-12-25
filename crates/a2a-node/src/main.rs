@@ -8,13 +8,13 @@ use a2a_protocol::{
 use a2a_runtime::{
     audit, call, complete_remote_call, default_state_dir, export_peer, find_with_peers,
     import_peer, init, load_agent_surface_config, migrate_legacy_keys, prepare_remote_call,
-    rotate_keystore_passphrase, save_agent_surface_config, validate_controlled_workdir,
-    AgentProbeResult, AgentSurfaceConfig, AgentSurfaceRuntime, CustomAgentSpec, CustomPromptMode,
-    HttpRevocationOracle, L0CardFormat, L0Error, LocalAgentRegistry, NodeServer,
-    OracleClientConfig, OracleIssuer, PeerBundle, ProbeContext, ReferenceOracle,
-    ReferenceOracleConfig, RevocationOracleRouter, SurfaceConfig, AGENT_SURFACE_VERSION,
-    BUILTIN_AGENT_IDS, DEFAULT_AGENT_MAX_OUTPUT_BYTES, DEFAULT_AGENT_TIMEOUT_MS,
-    PASSPHRASE_ENV_SELECTOR,
+    resolve_surface_worker_program, rotate_keystore_passphrase, save_agent_surface_config,
+    validate_controlled_workdir, AgentProbeResult, AgentSurfaceConfig, AgentSurfaceRuntime,
+    CustomAgentSpec, CustomPromptMode, HttpRevocationOracle, L0CardFormat, L0Error,
+    LocalAgentRegistry, NodeServer, OracleClientConfig, OracleIssuer, PeerBundle, ProbeContext,
+    ReferenceOracle, ReferenceOracleConfig, RevocationOracleRouter, SurfaceConfig,
+    AGENT_SURFACE_VERSION, BUILTIN_AGENT_IDS, DEFAULT_AGENT_MAX_OUTPUT_BYTES,
+    DEFAULT_AGENT_TIMEOUT_MS, DEFAULT_SURFACE_WORKER_BIN_ENV, PASSPHRASE_ENV_SELECTOR,
 };
 use a2a_transport::{
     bind_blind_relay_with_pins, send_envelope_with_config, serve_outbound_relay,
@@ -62,8 +62,7 @@ USAGE:
   a2a-node [--state-dir <path>] agents custom remove --id <id>
   a2a-node relay [--listen <addr>] [--org-keys org=hex,...] [--pin-file <path>]
   a2a-node [--state-dir <path>] oracle [--listen <addr>] [--issuer org=state-dir,...] [--issuer-key org=file-or-env:VAR,...] [--network-id <id>] [--proof-ttl-seconds <n>] [--admin-token-env <VAR>] [--allow-non-loopback]
-  a2a-node [--state-dir <path>] serve --relay <url> [--revocation-oracle <url-or-org=url,...> ...] [--with-local-oracle] [--surface-root <dir>] [--surface-max-output-bytes <n>] [--surface-timeout-ms <ms>] [--agent <id[,id...]|selected>] [--agent-workdir <dir>] [--agent-timeout-ms <ms>] [--agent-max-output-bytes <n>] [--data-scope <scope>] [--allow-insecure-loopback] [--once]
-  a2a-node surface-worker --surface-root <dir> --max-output-bytes <n>
+  a2a-node [--state-dir <path>] serve --relay <url> [--revocation-oracle <url-or-org=url,...> ...] [--with-local-oracle] [--surface-root <dir>] [--surface-worker <path>] [--surface-max-output-bytes <n>] [--surface-timeout-ms <ms>] [--agent <id[,id...]|selected>] [--agent-workdir <dir>] [--agent-timeout-ms <ms>] [--agent-max-output-bytes <n>] [--data-scope <scope>] [--allow-insecure-loopback] [--once]
 
 All state-loading commands read the private-key passphrase from $A2A_KEY_PASSPHRASE by default.
 Use --passphrase-env <VAR> to select another environment variable; never pass a passphrase on the command line.
@@ -73,6 +72,7 @@ Default state directory: $A2A_STATE_DIR or ~/.a2a-link.
 Relay transport requires wss:// unless --allow-insecure-loopback is passed for ws://127.0.0.1 / [::1] IP literals.
 Serve requires an https:// revocation oracle (plaintext http:// only for loopback IP literals with --allow-insecure-loopback).
 Serve accepts repeated `--revocation-oracle` flags and/or comma-separated `org=url` mappings (plus an optional default `<url>`), and auto-reconnects with bounded exponential backoff unless `--once` is set.
+Serve `--surface-root` executes read-only data requests in the isolated `a2a-surface-worker` binary (auto-located beside `a2a-node`, or overridden via `--surface-worker` / `$A2A_SURFACE_WORKER_BIN`, fail-closed).
 The reference oracle serves HTTP on loopback by default and keeps revocation state in memory; use it only for local demos and trials.
 Oracle admin endpoints stay disabled unless --admin-token-env <VAR> is set; non-loopback listeners require --allow-non-loopback.
 Oracle --issuer-key accepts a key file path or env:VAR, never bare hex on the command line.
@@ -144,7 +144,14 @@ fn run() -> Result<(), (u8, String)> {
                 return Ok(());
             }
             "init" | "find" | "call" | "audit" | "keys" | "peer" | "agents" | "relay"
-            | "oracle" | "serve" | "surface-worker" => break,
+            | "oracle" | "serve" => break,
+            "surface-worker" => {
+                return Err((
+                    2,
+                    "the `surface-worker` subcommand was removed from `a2a-node`; invoke the standalone `a2a-surface-worker` binary directly"
+                        .into(),
+                ));
+            }
             other => {
                 return Err((
                     2,
@@ -180,9 +187,6 @@ fn run() -> Result<(), (u8, String)> {
             return Err((2, format!("invalid --passphrase-env `{var}`")));
         }
         std::env::set_var(PASSPHRASE_ENV_SELECTOR, var);
-    }
-    if subcommand == "surface-worker" {
-        return a2a_runtime::run_worker_stdio(&args[index + 1..]);
     }
     let now = OffsetDateTime::now_utc()
         .format(&Rfc3339)
@@ -607,9 +611,19 @@ fn run() -> Result<(), (u8, String)> {
             };
             let surface_config = match options.get("surface-root") {
                 Some(root) => {
-                    let worker_program = std::env::current_exe().map_err(|error| {
+                    let current_exe = std::env::current_exe().map_err(|error| {
                         (1, format!("cannot resolve a2a-node executable: {error}"))
                     })?;
+                    let explicit_worker = options.get("surface-worker").map(PathBuf::from);
+                    let env_worker = std::env::var_os(DEFAULT_SURFACE_WORKER_BIN_ENV)
+                        .filter(|value| !value.is_empty())
+                        .map(PathBuf::from);
+                    let worker_program = resolve_surface_worker_program(
+                        explicit_worker.as_deref(),
+                        env_worker.as_deref(),
+                        &current_exe,
+                    )
+                    .map_err(|error| (2, error.to_string()))?;
                     Some(SurfaceConfig::new(
                         PathBuf::from(root),
                         positive_u64_option(
@@ -621,7 +635,12 @@ fn run() -> Result<(), (u8, String)> {
                         worker_program,
                     ))
                 }
-                None => None,
+                None => {
+                    if options.contains_key("surface-worker") {
+                        return Err((2, "--surface-worker requires --surface-root <dir>".into()));
+                    }
+                    None
+                }
             };
             let mut scrubbed_env_vars = Vec::new();
             if let Some(var) = options.get("passphrase-env") {
@@ -903,6 +922,7 @@ fn is_value_option(flag: &str) -> bool {
             | "revocation-timeout-ms"
             | "revocation-cache-ttl-ms"
             | "surface-root"
+            | "surface-worker"
             | "surface-max-output-bytes"
             | "surface-timeout-ms"
             | "data-scope"

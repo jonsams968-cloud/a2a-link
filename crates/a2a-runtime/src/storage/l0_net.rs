@@ -2,17 +2,26 @@
 //! remote A-class call construction/verification, and the provider-side
 //! `LightweightGateway` handler used by `a2a-node serve`.
 
-use crate::l0::{
+use crate::kernel::lightweight::{
+    envelope_hash, LightweightExecution, LightweightGateway, OwnershipContext,
+    SignedResourcePolicy, VerifiedRequest,
+};
+use crate::kernel::recovery::{
+    authorize_concurrent, OnlineRevocationOracle, PrecommitRevocationGuard,
+};
+use crate::kernel::revocation::{OracleClientConfig, RevocationOracleRouter};
+use crate::storage::l0::{
     append_audit_event, append_line, audit_resume, build_signed_lease, default_a_constraints,
     empty_signature, harness_path, hex_decode, hex_encode, load_json, load_state, offset,
-    parse_action, principal_path, receipts_path, restrict_dir, sign_excluding, unique_suffix,
-    validate_identifier, LoadedState,
+    parse_action, principal_path, receipts_path, sign_excluding, unique_suffix, L0CallSummary,
+    L0CardFormat, LoadedState,
 };
-use crate::recovery::{authorize_concurrent, OnlineRevocationOracle, PrecommitRevocationGuard};
-use crate::revocation::{OracleClientConfig, RevocationOracleRouter};
-use crate::{
-    envelope_hash, L0CallSummary, L0CardFormat, L0Error, L0Result, LightweightExecution,
-    LightweightGateway, OwnershipContext, SignedResourcePolicy, VerifiedRequest,
+use crate::support::{restrict_dir, validate_identifier, L0Error, L0Result};
+use crate::surfaces::agents::AgentSurfaceRuntime;
+use crate::surfaces::executor::{SurfaceExecutionRequest, SurfaceExecutor, SurfaceKind};
+use crate::surfaces::files::{
+    load_surface_descriptor, new_surface_descriptor, persist_surface_descriptor, SurfaceConfig,
+    SurfaceRuntime,
 };
 use a2a_crypto::{operation_digest, sha256_jcs};
 use a2a_identity_policy::{
@@ -122,7 +131,7 @@ fn peer_key_fingerprint(bundle: &PeerBundle) -> L0Result<String> {
 }
 
 fn write_atomic(path: &Path, bytes: &[u8]) -> L0Result<()> {
-    crate::l0::write_atomic_file(path, bytes)?;
+    crate::support::write_atomic_file(path, bytes)?;
     Ok(())
 }
 
@@ -431,7 +440,7 @@ pub fn find_with_peers(dir: &Path, format: L0CardFormat, include_peers: bool) ->
     let now = OffsetDateTime::now_utc()
         .format(&Rfc3339)
         .map_err(|_| L0Error::State("failed to read clock".into()))?;
-    let surface = match crate::surface::load_surface_descriptor(dir)? {
+    let surface = match load_surface_descriptor(dir)? {
         Some(descriptor) => {
             verify_surface_descriptor(&descriptor, &now, &state.keyring())?;
             Some(descriptor)
@@ -917,9 +926,8 @@ pub struct NodeServer {
     revocation_guard: Mutex<PrecommitRevocationGuard>,
     delivery_cache: Mutex<DeliveryCache>,
     peers: RwLock<BTreeMap<String, CachedPeer>>,
-    surface: Option<Arc<crate::surface::SurfaceRuntime>>,
+    surface_executors: Vec<Arc<dyn SurfaceExecutor>>,
     surface_descriptor: Option<a2a_protocol::SurfaceDescriptor>,
-    agent_surface: Option<Arc<crate::agents::AgentSurfaceRuntime>>,
     attestation_keys: BTreeMap<String, BTreeMap<String, VerifyingKey>>,
     remote_data_scope: Option<String>,
 }
@@ -991,7 +999,7 @@ impl NodeServer {
         dir: &Path,
         endpoint: &str,
         config: OracleClientConfig,
-        surface_config: Option<crate::surface::SurfaceConfig>,
+        surface_config: Option<SurfaceConfig>,
     ) -> L0Result<Self> {
         Self::load_with_revocation_routes_and_surface(
             dir,
@@ -1007,7 +1015,7 @@ impl NodeServer {
         dir: &Path,
         endpoints: &[String],
         config: OracleClientConfig,
-        surface_config: Option<crate::surface::SurfaceConfig>,
+        surface_config: Option<SurfaceConfig>,
     ) -> L0Result<Self> {
         let state = load_state(dir)?;
         let revocation = RevocationOracleRouter::from_specs(
@@ -1015,7 +1023,8 @@ impl NodeServer {
             state.config.network_id.clone(),
             config,
         )?;
-        Self::load_with_router_and_surfaces(dir, state, revocation, surface_config, None)
+        let executors = build_surface_executors(surface_config, None)?;
+        Self::load_with_router_and_executors(dir, state, revocation, executors)
     }
 
     /// Load a provider using an already-constructed [`RevocationOracleRouter`],
@@ -1023,19 +1032,30 @@ impl NodeServer {
     pub fn load_with_router(
         dir: &Path,
         revocation: RevocationOracleRouter,
-        surface_config: Option<crate::surface::SurfaceConfig>,
-        agent_surface: Option<crate::agents::AgentSurfaceRuntime>,
+        surface_config: Option<SurfaceConfig>,
+        agent_surface: Option<AgentSurfaceRuntime>,
     ) -> L0Result<Self> {
         let state = load_state(dir)?;
-        Self::load_with_router_and_surfaces(dir, state, revocation, surface_config, agent_surface)
+        let executors = build_surface_executors(surface_config, agent_surface)?;
+        Self::load_with_router_and_executors(dir, state, revocation, executors)
     }
 
-    fn load_with_router_and_surfaces(
+    /// Load a provider using an already-constructed [`RevocationOracleRouter`]
+    /// and a list of pluggable [`SurfaceExecutor`] implementations.
+    pub fn load_with_executors(
+        dir: &Path,
+        revocation: RevocationOracleRouter,
+        surface_executors: Vec<Arc<dyn SurfaceExecutor>>,
+    ) -> L0Result<Self> {
+        let state = load_state(dir)?;
+        Self::load_with_router_and_executors(dir, state, revocation, surface_executors)
+    }
+
+    fn load_with_router_and_executors(
         dir: &Path,
         state: LoadedState,
         revocation: RevocationOracleRouter,
-        surface_config: Option<crate::surface::SurfaceConfig>,
-        agent_surface: Option<crate::agents::AgentSurfaceRuntime>,
+        surface_executors: Vec<Arc<dyn SurfaceExecutor>>,
     ) -> L0Result<Self> {
         let mut gateway = LightweightGateway::new(state.config.org_id.clone());
         if let Some((hash, sequence)) = audit_resume(dir)? {
@@ -1044,35 +1064,36 @@ impl NodeServer {
         let cache_path = dir.join("delivery-cache.wal");
         let delivery_cache = DeliveryCache::load_from(&cache_path, 10_000, 3600)
             .map_err(|error| L0Error::State(format!("invalid delivery cache: {error}")))?;
-        let (surface, surface_descriptor) = match surface_config {
-            Some(surface_config) => {
+        let surface_descriptor = match surface_executors
+            .iter()
+            .find_map(|executor| executor.descriptor_spec())
+        {
+            Some(spec) => {
                 let card = state.cards.first().ok_or_else(|| {
                     L0Error::State("cannot derive surface without a capability card".into())
                 })?;
-                let runtime = crate::surface::SurfaceRuntime::new(&surface_config)
-                    .map_err(|error| L0Error::State(error.to_string()))?;
                 let issued_at = OffsetDateTime::now_utc()
                     .format(&Rfc3339)
                     .map_err(|_| L0Error::State("failed to read clock".into()))?;
                 let expires_at = offset(&issued_at, 30 * 24 * 60 * 60)?;
-                let mut descriptor = crate::surface::new_surface_descriptor(
+                let mut descriptor = new_surface_descriptor(
                     &state.config.network_id,
                     &state.config.org_id,
                     &card.resource,
-                    surface_config.max_output_bytes,
-                    u64::try_from(surface_config.timeout.as_millis()).unwrap_or(60_000),
+                    spec.max_output_bytes,
+                    spec.timeout_ms,
                     &issued_at,
                     &expires_at,
                     empty_signature(&state.config.org_key_id),
                 );
                 sign_surface_descriptor(&mut descriptor, &state.org_key, &state.config.org_key_id)?;
                 verify_surface_descriptor(&descriptor, &issued_at, &state.keyring())?;
-                crate::surface::persist_surface_descriptor(dir, &descriptor).map_err(|error| {
+                persist_surface_descriptor(dir, &descriptor).map_err(|error| {
                     L0Error::State(format!("persist SurfaceDescriptor: {error}"))
                 })?;
-                (Some(Arc::new(runtime)), Some(descriptor))
+                Some(descriptor)
             }
-            None => (None, None),
+            None => None,
         };
         Ok(Self {
             dir: dir.to_path_buf(),
@@ -1083,9 +1104,8 @@ impl NodeServer {
             revocation_guard: Mutex::new(PrecommitRevocationGuard::default()),
             delivery_cache: Mutex::new(delivery_cache),
             peers: RwLock::new(BTreeMap::new()),
-            surface,
+            surface_executors,
             surface_descriptor,
-            agent_surface: agent_surface.map(Arc::new),
             attestation_keys: BTreeMap::new(),
             remote_data_scope: None,
         })
@@ -1107,8 +1127,18 @@ impl NodeServer {
         self.remote_data_scope = Some(scope.into());
     }
 
-    pub fn set_agent_surface(&mut self, agent_surface: crate::agents::AgentSurfaceRuntime) {
-        self.agent_surface = Some(Arc::new(agent_surface));
+    pub fn register_surface_executor(&mut self, executor: Arc<dyn SurfaceExecutor>) {
+        self.surface_executors.push(executor);
+    }
+
+    pub fn surface_executors(&self) -> &[Arc<dyn SurfaceExecutor>] {
+        &self.surface_executors
+    }
+
+    pub fn set_agent_surface(&mut self, agent_surface: AgentSurfaceRuntime) {
+        self.surface_executors
+            .retain(|executor| executor.kind() != SurfaceKind::LocalAgent);
+        self.register_surface_executor(Arc::new(agent_surface));
     }
 
     pub fn surface_descriptor(&self) -> Option<&a2a_protocol::SurfaceDescriptor> {
@@ -1280,8 +1310,7 @@ impl NodeServer {
             &self.revocation,
             &self.revocation_guard,
             &challenge,
-            self.surface.as_deref(),
-            self.agent_surface.as_deref(),
+            &self.surface_executors,
             &self.attestation_keys,
             self.remote_data_scope.as_deref(),
         )
@@ -1338,8 +1367,7 @@ async fn execute_remote_request<O>(
     oracle: &O,
     revocation_guard: &Mutex<PrecommitRevocationGuard>,
     challenge: &RevocationChallenge,
-    surface: Option<&crate::surface::SurfaceRuntime>,
-    agent_surface: Option<&crate::agents::AgentSurfaceRuntime>,
+    surface_executors: &[Arc<dyn SurfaceExecutor>],
     attestation_keys: &BTreeMap<String, BTreeMap<String, VerifyingKey>>,
     remote_data_scope: Option<&str>,
 ) -> Result<String, ErrorCode>
@@ -1521,62 +1549,17 @@ where
         Some(Value::String(op)) => Some(op.as_str()),
         Some(_) => return Err(ErrorCode::PolicyDenied),
     };
-    let surface_result = if requested_op == Some("ask") {
-        let Some(agent_surface) = agent_surface else {
-            return Err(ErrorCode::PolicyDenied);
-        };
-        let params_obj = request
-            .parameters
-            .as_object()
-            .ok_or(ErrorCode::PolicyDenied)?;
-        for key in params_obj.keys() {
-            if !matches!(key.as_str(), "op" | "prompt" | "agent") {
-                return Err(ErrorCode::PolicyDenied);
-            }
-        }
-        let prompt = params_obj
-            .get("prompt")
-            .and_then(Value::as_str)
-            .ok_or(ErrorCode::PolicyDenied)?;
-        let requested_agent = match params_obj.get("agent") {
-            None => None,
-            Some(Value::String(id)) => Some(id.as_str()),
-            Some(_) => return Err(ErrorCode::PolicyDenied),
-        };
-        let reply = agent_surface
-            .ask(requested_agent, prompt)
-            .await
-            .map_err(|error| error.code())?;
-        Some(json!({
-            "status": "ok",
-            "capability": response_capability,
-            "operation": "resource.read",
-            "resource": response_resource,
-            "data": {
-                "operation": "ask",
-                "agent": reply.agent_id,
-                "answer": reply.answer,
-                "truncated": reply.truncated,
-                "duration_ms": reply.duration_ms,
-                "sandbox": {
-                    "a2a_env_scrubbed": true,
-                    "isolated_process_group": true,
-                    "direct_exec": true,
-                    "workdir_bound": true,
-                },
-            },
-        }))
-    } else if let Some(surface) = surface {
-        let op = requested_op.unwrap_or("list");
-        let path = request
-            .parameters
-            .get("path")
-            .and_then(Value::as_str)
-            .unwrap_or(if op == "list" { "." } else { "" });
-        let data = surface
-            .execute(op, path)
-            .await
-            .map_err(|error| error.code())?;
+    let executor_request = SurfaceExecutionRequest {
+        capability_id: &response_capability,
+        resource: &response_resource,
+        operation: "resource.read",
+        parameters: &request.parameters,
+    };
+    let surface_result = if let Some(executor) = surface_executors
+        .iter()
+        .find(|executor| executor.supports_request(&request.parameters))
+    {
+        let data = executor.execute_surface(&executor_request).await?;
         Some(json!({
             "status": "ok",
             "capability": response_capability,
@@ -1720,4 +1703,67 @@ fn seal_response_envelope(
         &state.config.instance_key_id,
     )?;
     encode_envelope(&sealed)
+}
+
+fn build_surface_executors(
+    surface_config: Option<SurfaceConfig>,
+    agent_surface: Option<AgentSurfaceRuntime>,
+) -> L0Result<Vec<Arc<dyn SurfaceExecutor>>> {
+    let mut executors: Vec<Arc<dyn SurfaceExecutor>> = Vec::new();
+    if let Some(config) = surface_config {
+        let runtime =
+            SurfaceRuntime::new(&config).map_err(|error| L0Error::State(error.to_string()))?;
+        executors.push(Arc::new(runtime));
+    }
+    if let Some(agent) = agent_surface {
+        executors.push(Arc::new(agent));
+    }
+    Ok(executors)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct DummyComputeExecutor;
+
+    #[async_trait::async_trait]
+    impl SurfaceExecutor for DummyComputeExecutor {
+        fn kind(&self) -> SurfaceKind {
+            SurfaceKind::Compute
+        }
+
+        fn supports_request(&self, parameters: &Value) -> bool {
+            parameters.get("op").and_then(Value::as_str) == Some("compute")
+        }
+
+        async fn execute_surface(
+            &self,
+            request: &SurfaceExecutionRequest<'_>,
+        ) -> Result<Value, ErrorCode> {
+            Ok(json!({
+                "operation": "compute",
+                "capability": request.capability_id,
+                "echo": request.parameters.get("task").cloned().unwrap_or(Value::Null),
+            }))
+        }
+    }
+
+    #[tokio::test]
+    async fn pluggable_surface_executor_dispatches_custom_compute_kind() {
+        let exec: Arc<dyn SurfaceExecutor> = Arc::new(DummyComputeExecutor);
+        assert_eq!(exec.kind(), SurfaceKind::Compute);
+        assert!(exec.descriptor_spec().is_none());
+        assert!(exec.supports_request(&json!({"op": "compute", "task": "matmul"})));
+        assert!(!exec.supports_request(&json!({"op": "read", "path": "a.txt"})));
+        let req = SurfaceExecutionRequest {
+            capability_id: "cap-gpu",
+            resource: "a2a://gpu.local",
+            operation: "resource.read",
+            parameters: &json!({"op": "compute", "task": "matmul"}),
+        };
+        let out = exec.execute_surface(&req).await.unwrap();
+        assert_eq!(out["operation"], "compute");
+        assert_eq!(out["echo"], "matmul");
+    }
 }

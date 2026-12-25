@@ -134,6 +134,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "a2a-surface-worker"
+version = "0.3.0"
+dependencies = [
+ "libc",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "a2a-transport"
 version = "0.3.0"
 dependencies = [

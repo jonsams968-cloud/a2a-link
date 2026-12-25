@@ -1,4 +1,4 @@
-use crate::recovery::{OnlineRevocationOracle, PrecommitRevocationGuard};
+use crate::kernel::recovery::{OnlineRevocationOracle, PrecommitRevocationGuard};
 use a2a_crypto::{operation_digest, sha256_jcs, sign_jcs};
 use a2a_identity_policy::{
     detect_loop, enforce_proof_provenance, evaluate_policy, signature_value, validate_causal_child,

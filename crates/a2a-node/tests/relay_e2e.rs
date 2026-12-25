@@ -3017,3 +3017,165 @@ fn serve_with_local_oracle_starts_and_authorizes_single_command() {
     assert_eq!(out_json["result"]["data"]["content"], "single-window ok\n");
     assert!(serve.wait().unwrap().success());
 }
+
+#[test]
+fn serve_surface_worker_discovery_fails_closed_and_supports_overrides() {
+    let (dir_a, dir_b) = setup_two_orgs("worker-override");
+    let surface_root = temp_dir("worker-override-surface");
+    fs::write(surface_root.join("hello.txt"), "override worker ok\n").unwrap();
+    let oracle = TestOracle::new(&[("org-a", &dir_a), ("org-b", &dir_b)]);
+
+    // 1. Removed `a2a-node surface-worker` subcommand fails closed.
+    let legacy_subcmd = Command::new(bin())
+        .args([
+            "surface-worker",
+            "--surface-root",
+            surface_root.to_str().unwrap(),
+            "--max-output-bytes",
+            "4096",
+        ])
+        .output()
+        .expect("run legacy surface-worker subcommand");
+    assert!(!legacy_subcmd.status.success());
+
+    // 2. Missing explicit `--surface-worker` fails closed.
+    let missing_worker = surface_root.join("does-not-exist-worker");
+    let missing_out = Command::new(bin())
+        .env("A2A_KEY_PASSPHRASE", TEST_PASSPHRASE)
+        .arg("--state-dir")
+        .arg(&dir_b)
+        .args([
+            "serve",
+            "--relay",
+            "ws://127.0.0.1:9999",
+            "--revocation-oracle",
+            oracle.url(),
+            "--surface-root",
+            surface_root.to_str().unwrap(),
+            "--surface-worker",
+            missing_worker.to_str().unwrap(),
+            "--allow-insecure-loopback",
+            "--once",
+        ])
+        .output()
+        .expect("run serve with missing worker");
+    assert!(!missing_out.status.success());
+    let missing_err = String::from_utf8_lossy(&missing_out.stderr);
+    assert!(
+        missing_err.contains("a2a-surface-worker"),
+        "expected missing worker error, got: {missing_err}"
+    );
+
+    // 3. Self-fallback to `a2a-node` executable itself is explicitly refused.
+    let self_fallback = Command::new(bin())
+        .env("A2A_KEY_PASSPHRASE", TEST_PASSPHRASE)
+        .arg("--state-dir")
+        .arg(&dir_b)
+        .args([
+            "serve",
+            "--relay",
+            "ws://127.0.0.1:9999",
+            "--revocation-oracle",
+            oracle.url(),
+            "--surface-root",
+            surface_root.to_str().unwrap(),
+            "--surface-worker",
+            bin(),
+            "--allow-insecure-loopback",
+            "--once",
+        ])
+        .output()
+        .expect("run serve with self worker");
+    assert!(!self_fallback.status.success());
+    let self_err = String::from_utf8_lossy(&self_fallback.stderr);
+    assert!(
+        self_err.contains("refusing to use a2a-node"),
+        "expected self-fallback rejection, got: {self_err}"
+    );
+
+    // 4. `A2A_SURFACE_WORKER_BIN` override executes requests via standalone worker.
+    let worker_bin = Path::new(bin()).with_file_name(a2a_runtime::SURFACE_WORKER_BIN_NAME);
+    assert!(
+        worker_bin.is_file(),
+        "expected standalone worker binary at {}",
+        worker_bin.display()
+    );
+    let relay_state = temp_dir("worker-override-relay-state");
+    let mut relay_child = Command::new(bin())
+        .arg("--state-dir")
+        .arg(&relay_state)
+        .args(["relay", "--listen", "127.0.0.1:0"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn relay");
+    let relay_ready = read_ready_line(&mut relay_child, "relay");
+    let _relay_guard = ChildGuard(relay_child);
+    let ws_url = relay_ready["ws_url"].as_str().unwrap().to_string();
+
+    let serve = Command::new(bin())
+        .env("A2A_KEY_PASSPHRASE", TEST_PASSPHRASE)
+        .env(
+            a2a_runtime::DEFAULT_SURFACE_WORKER_BIN_ENV,
+            worker_bin.as_os_str(),
+        )
+        .arg("--state-dir")
+        .arg(&dir_b)
+        .args([
+            "serve",
+            "--relay",
+            &ws_url,
+            "--revocation-oracle",
+            oracle.url(),
+            "--surface-root",
+            surface_root.to_str().unwrap(),
+            "--allow-insecure-loopback",
+            "--once",
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn serve with A2A_SURFACE_WORKER_BIN");
+    let mut serve_guard = ChildGuard(serve);
+    let serve_ready = read_ready_line(&mut serve_guard.0, "serve-worker-override");
+    assert_eq!(serve_ready["status"], "connected");
+
+    let call_out = Command::new(bin())
+        .env("A2A_KEY_PASSPHRASE", TEST_PASSPHRASE)
+        .arg("--state-dir")
+        .arg(&dir_a)
+        .args([
+            "call",
+            "--relay",
+            &ws_url,
+            "--allow-insecure-loopback",
+            "--capability",
+            "cap-org-b-harness-b",
+            "--operation",
+            "resource.read",
+            "--resource",
+            "a2a://org-b.local",
+            "--params",
+            r#"{"op":"read","path":"hello.txt"}"#,
+        ])
+        .output()
+        .expect("run call");
+    assert!(
+        call_out.status.success(),
+        "call failed: {}",
+        String::from_utf8_lossy(&call_out.stderr)
+    );
+    let call_json: Value = serde_json::from_slice(&call_out.stdout).unwrap();
+    assert_eq!(
+        call_json["result"]["data"]["content"],
+        "override worker ok\n"
+    );
+    assert_eq!(call_json["result"]["data"]["sandbox"]["env_cleared"], true);
+    assert_eq!(call_json["result"]["data"]["sandbox"]["env_vars_seen"], 0);
+    #[cfg(target_os = "linux")]
+    assert_eq!(
+        call_json["result"]["data"]["sandbox"]["rlimits"]["landlock"],
+        "reserved"
+    );
+    assert!(serve_guard.0.wait().unwrap().success());
+}

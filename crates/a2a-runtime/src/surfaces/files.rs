@@ -1,5 +1,8 @@
+use crate::surfaces::executor::{
+    SurfaceDescriptorSpec, SurfaceExecutionRequest, SurfaceExecutor, SurfaceKind,
+};
 use a2a_protocol::{ErrorCode, SurfaceDescriptor, SurfaceMode};
-use serde::Deserialize;
+use async_trait::async_trait;
 use serde_json::{json, Value};
 use std::fs;
 use std::io::{Read, Write as _};
@@ -10,6 +13,12 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 pub const SURFACE_DESCRIPTOR_FILE: &str = "surface-descriptor.json";
+pub const DEFAULT_SURFACE_WORKER_BIN_ENV: &str = "A2A_SURFACE_WORKER_BIN";
+pub const SURFACE_WORKER_BIN_NAME: &str = if cfg!(windows) {
+    "a2a-surface-worker.exe"
+} else {
+    "a2a-surface-worker"
+};
 const MAX_SURFACE_ENTRIES: usize = 10_000;
 const SURFACE_RESPONSE_WRAPPER_BYTES: u64 = 2048;
 
@@ -95,15 +104,23 @@ impl SurfaceRuntime {
         }
         let root = fs::canonicalize(&config.root).map_err(|_| SurfaceError::RootUnavailable)?;
         let metadata = fs::metadata(&root).map_err(|_| SurfaceError::RootUnavailable)?;
-        if !metadata.is_dir() || !config.worker_program.is_file() {
+        if !metadata.is_dir() {
             return Err(SurfaceError::RootUnavailable);
         }
+        validate_worker_binary(
+            &config.worker_program,
+            std::env::current_exe().ok().as_deref(),
+        )?;
         Ok(Self {
             root,
             max_output_bytes: config.max_output_bytes,
             timeout: config.timeout,
             worker_program: config.worker_program.clone(),
         })
+    }
+
+    pub fn worker_program(&self) -> &Path {
+        &self.worker_program
     }
 
     pub fn root(&self) -> &Path {
@@ -177,6 +194,145 @@ impl SurfaceRuntime {
     }
 }
 
+#[async_trait]
+impl SurfaceExecutor for SurfaceRuntime {
+    fn kind(&self) -> SurfaceKind {
+        SurfaceKind::ReadOnlyData
+    }
+
+    fn descriptor_spec(&self) -> Option<SurfaceDescriptorSpec> {
+        Some(SurfaceDescriptorSpec {
+            mode: SurfaceMode::ReadOnlyData,
+            max_output_bytes: self.max_output_bytes,
+            timeout_ms: u64::try_from(self.timeout.as_millis()).unwrap_or(60_000),
+        })
+    }
+
+    fn supports_request(&self, parameters: &Value) -> bool {
+        match parameters.get("op") {
+            None => true,
+            Some(Value::String(op)) => matches!(op.as_str(), "list" | "read"),
+            Some(_) => false,
+        }
+    }
+
+    async fn execute_surface(
+        &self,
+        request: &SurfaceExecutionRequest<'_>,
+    ) -> Result<Value, ErrorCode> {
+        let op = match request.parameters.get("op") {
+            None => "list",
+            Some(Value::String(op)) => op.as_str(),
+            Some(_) => return Err(ErrorCode::PolicyDenied),
+        };
+        let path = match request.parameters.get("path") {
+            None => {
+                if op == "list" {
+                    "."
+                } else {
+                    ""
+                }
+            }
+            Some(Value::String(path)) => path.as_str(),
+            Some(_) => return Err(ErrorCode::PolicyDenied),
+        };
+        self.execute(op, path).await.map_err(|error| error.code())
+    }
+}
+
+/// Resolve the isolated `a2a-surface-worker` executable path in fail-closed
+/// order: explicit `--surface-worker` override > `A2A_SURFACE_WORKER_BIN` >
+/// sibling `a2a-surface-worker` next to `current_exe`. Never falls back to
+/// `current_exe` (`a2a-node`) itself.
+pub fn resolve_surface_worker_program(
+    explicit: Option<&Path>,
+    env_override: Option<&Path>,
+    current_exe: &Path,
+) -> Result<PathBuf, SurfaceError> {
+    let candidate = if let Some(path) = explicit {
+        if path.as_os_str().is_empty() {
+            return Err(SurfaceError::WorkerFailed(
+                "--surface-worker path must not be empty".into(),
+            ));
+        }
+        path.to_path_buf()
+    } else if let Some(path) = env_override.filter(|path| !path.as_os_str().is_empty()) {
+        path.to_path_buf()
+    } else {
+        let exe_dir = current_exe.parent().ok_or_else(|| {
+            SurfaceError::WorkerFailed(
+                "cannot determine parent directory of current executable".into(),
+            )
+        })?;
+        exe_dir.join(SURFACE_WORKER_BIN_NAME)
+    };
+    validate_worker_binary(&candidate, Some(current_exe))?;
+    Ok(candidate)
+}
+
+fn validate_worker_binary(
+    candidate: &Path,
+    current_exe: Option<&Path>,
+) -> Result<(), SurfaceError> {
+    let metadata = fs::metadata(candidate).map_err(|_| {
+        SurfaceError::WorkerFailed(format!(
+            "a2a-surface-worker binary not found at `{}`; build/install `a2a-surface-worker` alongside `a2a-node` or pass --surface-worker / {DEFAULT_SURFACE_WORKER_BIN_ENV}",
+            candidate.display()
+        ))
+    })?;
+    if !metadata.is_file() {
+        return Err(SurfaceError::WorkerFailed(format!(
+            "surface worker path `{}` is not a regular file",
+            candidate.display()
+        )));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if metadata.permissions().mode() & 0o111 == 0 {
+            return Err(SurfaceError::WorkerFailed(format!(
+                "surface worker `{}` is not executable",
+                candidate.display()
+            )));
+        }
+    }
+    if let Some(exe) = current_exe {
+        let canon_worker = fs::canonicalize(candidate).map_err(|error| {
+            SurfaceError::WorkerFailed(format!(
+                "cannot canonicalize surface worker `{}`: {error}",
+                candidate.display()
+            ))
+        })?;
+        let canon_exe = fs::canonicalize(exe).map_err(|error| {
+            SurfaceError::WorkerFailed(format!(
+                "cannot canonicalize current executable `{}`: {error}",
+                exe.display()
+            ))
+        })?;
+        if canon_worker == canon_exe {
+            return Err(SurfaceError::WorkerFailed(
+                "refusing to use a2a-node executable as surface worker; point to standalone a2a-surface-worker".into(),
+            ));
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let exe_meta = fs::metadata(exe).map_err(|error| {
+                SurfaceError::WorkerFailed(format!(
+                    "cannot stat current executable `{}`: {error}",
+                    exe.display()
+                ))
+            })?;
+            if metadata.dev() == exe_meta.dev() && metadata.ino() == exe_meta.ino() {
+                return Err(SurfaceError::WorkerFailed(
+                    "refusing to use a2a-node executable (hard link) as surface worker; point to standalone a2a-surface-worker".into(),
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 enum StreamRead {
     Stdout(Result<Vec<u8>, ()>),
     Stderr(Result<Vec<u8>, ()>),
@@ -217,7 +373,6 @@ fn run_worker_blocking(
 ) -> Result<Vec<u8>, SurfaceError> {
     let mut command = Command::new(worker_program);
     command
-        .arg("surface-worker")
         .arg("--surface-root")
         .arg(root)
         .arg("--max-output-bytes")
@@ -378,237 +533,6 @@ pub fn validate_relative_path(path: &str) -> Result<(), SurfaceError> {
     Ok(())
 }
 
-/// Entry point for the isolated `a2a-node surface-worker` process. It has no
-/// access to passphrases, keys, state dirs, audit logs, or the network.
-pub fn run_worker_stdio(args: &[String]) -> Result<(), (u8, String)> {
-    let mut root: Option<PathBuf> = None;
-    let mut max_output_bytes: Option<u64> = None;
-    let mut index = 0;
-    while index < args.len() {
-        match args[index].as_str() {
-            "--surface-root" => {
-                root = args.get(index + 1).map(PathBuf::from);
-                index += 2;
-            }
-            "--max-output-bytes" => {
-                max_output_bytes = args.get(index + 1).and_then(|value| value.parse().ok());
-                index += 2;
-            }
-            other => return Err((2, format!("surface-worker: unknown option `{other}`"))),
-        }
-    }
-    let root = root.ok_or((2, "surface-worker: missing --surface-root".to_string()))?;
-    let max = max_output_bytes
-        .filter(|max| *max > 0 && *max <= 4 * 1024 * 1024)
-        .ok_or((2, "surface-worker: invalid --max-output-bytes".to_string()))?;
-    let root = fs::canonicalize(root).map_err(|error| (1, error.to_string()))?;
-    if !fs::metadata(&root)
-        .map(|metadata| metadata.is_dir())
-        .unwrap_or(false)
-    {
-        return Err((1, "surface-worker: surface root is not a directory".into()));
-    }
-    let mut input = String::new();
-    std::io::Read::read_to_string(&mut std::io::stdin(), &mut input)
-        .map_err(|error| (1, error.to_string()))?;
-    match worker_request(&root, max, &input) {
-        Ok(data) => {
-            println!("{}", json!({ "ok": true, "data": data }));
-            Ok(())
-        }
-        Err((code, message)) => {
-            println!(
-                "{}",
-                json!({ "ok": false, "code": code, "message": message })
-            );
-            Err((1, message))
-        }
-    }
-}
-
-fn worker_request(root: &Path, max: u64, input: &str) -> Result<Value, (&'static str, String)> {
-    let env_vars_seen = std::env::vars_os()
-        .filter(|(key, _)| {
-            !(cfg!(windows) && key.to_string_lossy().eq_ignore_ascii_case("SystemRoot"))
-        })
-        .count();
-    let env_cleared = env_vars_seen == 0;
-    let request: WorkerRequest = serde_json::from_str(input).map_err(|_| {
-        (
-            "SURFACE_INVALID_PATH",
-            "invalid surface request".to_string(),
-        )
-    })?;
-    validate_relative_path(&request.path)
-        .map_err(|_| ("SURFACE_INVALID_PATH", "invalid surface path".to_string()))?;
-    let target = root.join(&request.path);
-    let canonical = fs::canonicalize(&target).map_err(|_| {
-        (
-            "SURFACE_PATH_ESCAPE",
-            "surface path does not exist".to_string(),
-        )
-    })?;
-    if !canonical.starts_with(root) {
-        return Err((
-            "SURFACE_PATH_ESCAPE",
-            "surface path escapes the configured root".to_string(),
-        ));
-    }
-    match request.op.as_str() {
-        "list" => {
-            let metadata = fs::metadata(&canonical).map_err(|_| {
-                (
-                    "SURFACE_REQUEST_REJECTED",
-                    "cannot stat surface path".to_string(),
-                )
-            })?;
-            if !metadata.is_dir() {
-                return Err((
-                    "SURFACE_REQUEST_REJECTED",
-                    "list requires a directory".to_string(),
-                ));
-            }
-            let mut entries = Vec::new();
-            let mut entries_seen = 0usize;
-            for entry in fs::read_dir(&canonical).map_err(|_| {
-                (
-                    "SURFACE_REQUEST_REJECTED",
-                    "cannot list directory".to_string(),
-                )
-            })? {
-                let entry = entry.map_err(|_| {
-                    (
-                        "SURFACE_REQUEST_REJECTED",
-                        "cannot read directory".to_string(),
-                    )
-                })?;
-                entries_seen += 1;
-                if entries_seen > MAX_SURFACE_ENTRIES {
-                    return Err((
-                        "SURFACE_OUTPUT_TOO_LARGE",
-                        "surface directory has too many entries".to_string(),
-                    ));
-                }
-                let name = entry.file_name().to_string_lossy().into_owned();
-                let file_type = entry
-                    .file_type()
-                    .map_err(|_| ("SURFACE_REQUEST_REJECTED", "cannot stat entry".to_string()))?;
-                // Never advertise links or special files through the read-only data surface.
-                if !file_type.is_dir() && !file_type.is_file() {
-                    continue;
-                }
-                entries.push(json!({
-                    "name": name,
-                    "kind": if file_type.is_dir() { "dir" } else { "file" },
-                }));
-            }
-            entries.sort_by(|left, right| {
-                left.get("name")
-                    .and_then(Value::as_str)
-                    .cmp(&right.get("name").and_then(Value::as_str))
-            });
-            Ok(json!({
-                "operation": "list",
-                "path": request.path,
-                "entries": entries,
-                "sandbox": {
-                    "env_cleared": env_cleared,
-                    "isolated_process": true,
-                    "env_vars_seen": env_vars_seen,
-                },
-            }))
-        }
-        "read" => {
-            let metadata = fs::metadata(&canonical).map_err(|_| {
-                (
-                    "SURFACE_REQUEST_REJECTED",
-                    "cannot stat surface path".to_string(),
-                )
-            })?;
-            if !metadata.is_file() {
-                return Err((
-                    "SURFACE_REQUEST_REJECTED",
-                    "read requires a regular file".to_string(),
-                ));
-            }
-            if metadata.len() > max {
-                return Err((
-                    "SURFACE_OUTPUT_TOO_LARGE",
-                    "surface file exceeds max_output_bytes".to_string(),
-                ));
-            }
-            let file = fs::File::open(&canonical).map_err(|_| {
-                (
-                    "SURFACE_REQUEST_REJECTED",
-                    "cannot open surface file".to_string(),
-                )
-            })?;
-            let opened = file.metadata().map_err(|_| {
-                (
-                    "SURFACE_REQUEST_REJECTED",
-                    "cannot stat opened surface file".to_string(),
-                )
-            })?;
-            if !opened.is_file() || opened.len() > max {
-                return Err((
-                    if opened.is_file() {
-                        "SURFACE_OUTPUT_TOO_LARGE"
-                    } else {
-                        "SURFACE_REQUEST_REJECTED"
-                    },
-                    if opened.is_file() {
-                        "surface file exceeds max_output_bytes".to_string()
-                    } else {
-                        "read requires a regular file".to_string()
-                    },
-                ));
-            }
-            let mut bytes = Vec::new();
-            std::io::Read::take(file, max + 1)
-                .read_to_end(&mut bytes)
-                .map_err(|_| {
-                    (
-                        "SURFACE_REQUEST_REJECTED",
-                        "cannot read surface file".to_string(),
-                    )
-                })?;
-            if bytes.len() as u64 > max {
-                return Err((
-                    "SURFACE_OUTPUT_TOO_LARGE",
-                    "surface file exceeds max_output_bytes".to_string(),
-                ));
-            }
-            let content = String::from_utf8(bytes).map_err(|_| {
-                (
-                    "SURFACE_REQUEST_REJECTED",
-                    "surface file is not UTF-8 text".to_string(),
-                )
-            })?;
-            Ok(json!({
-                "operation": "read",
-                "path": request.path,
-                "content": content,
-                "sandbox": {
-                    "env_cleared": env_cleared,
-                    "isolated_process": true,
-                    "env_vars_seen": env_vars_seen,
-                },
-            }))
-        }
-        _ => Err((
-            "SURFACE_REQUEST_REJECTED",
-            "only read-only list/read operations are supported".to_string(),
-        )),
-    }
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct WorkerRequest {
-    op: String,
-    path: String,
-}
-
 pub fn surface_descriptor_path(state_dir: &Path) -> PathBuf {
     state_dir.join(SURFACE_DESCRIPTOR_FILE)
 }
@@ -639,7 +563,7 @@ pub fn persist_surface_descriptor(
         return Err(error);
     }
     drop(file);
-    if let Err(error) = crate::l0::replace_file(&temporary, &path) {
+    if let Err(error) = crate::support::replace_file(&temporary, &path) {
         let _ = fs::remove_file(&temporary);
         return Err(error);
     }
@@ -786,65 +710,69 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
-    #[cfg(unix)]
     #[test]
-    fn worker_rejects_fifo_and_symlink_escape_variants() {
-        use std::os::unix::fs::symlink;
-        let dir = std::env::temp_dir().join(format!("a2a-surface-guards-{}", std::process::id()));
+    fn resolve_surface_worker_program_prefers_explicit_then_env_then_sibling_and_fails_closed() {
+        let dir = std::env::temp_dir().join(format!(
+            "a2a-worker-resolve-{}-{:016x}",
+            std::process::id(),
+            rand08::random::<u64>()
+        ));
         let _ = fs::remove_dir_all(&dir);
-        let root = dir.join("root");
-        let root_prefix_sibling = dir.join("root2");
-        let outside = dir.join("outside");
-        fs::create_dir_all(&root).unwrap();
-        fs::create_dir_all(&root_prefix_sibling).unwrap();
-        fs::create_dir_all(&outside).unwrap();
-        fs::write(root_prefix_sibling.join("secret.txt"), "prefix-secret").unwrap();
-        fs::write(outside.join("secret.txt"), "outside-secret").unwrap();
-        symlink(
-            root_prefix_sibling.join("secret.txt"),
-            root.join("prefix-escape.txt"),
-        )
-        .unwrap();
-        symlink(&outside, root.join("linked-dir")).unwrap();
+        fs::create_dir_all(&dir).unwrap();
 
-        let fifo = root.join("pipe.fifo");
-        let status = std::process::Command::new("mkfifo")
-            .arg(&fifo)
-            .status()
-            .expect("mkfifo available");
-        assert!(status.success());
-        assert_eq!(
-            worker_request(&root, 1024, r#"{"op":"read","path":"pipe.fifo"}"#)
-                .unwrap_err()
-                .0,
-            "SURFACE_REQUEST_REJECTED"
-        );
-        let listed = worker_request(&root, 4096, r#"{"op":"list","path":"."}"#).unwrap();
-        let names: Vec<&str> = listed["entries"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .filter_map(|entry| entry["name"].as_str())
-            .collect();
-        assert!(!names.contains(&"pipe.fifo"));
-        assert!(!names.contains(&"linked-dir"));
+        let fake_node = dir.join("a2a-node");
+        let sibling_worker = dir.join(SURFACE_WORKER_BIN_NAME);
+        let env_worker = dir.join("env-worker");
+        let explicit_worker = dir.join("explicit-worker");
+        fs::write(&fake_node, b"node").unwrap();
+        fs::write(&sibling_worker, b"sibling").unwrap();
+        fs::write(&env_worker, b"env").unwrap();
+        fs::write(&explicit_worker, b"explicit").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            for path in [&fake_node, &sibling_worker, &env_worker, &explicit_worker] {
+                fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+            }
+        }
 
+        // Explicit flag takes precedence over env and sibling.
         assert_eq!(
-            worker_request(&root, 1024, r#"{"op":"read","path":"prefix-escape.txt"}"#)
-                .unwrap_err()
-                .0,
-            "SURFACE_PATH_ESCAPE"
+            resolve_surface_worker_program(Some(&explicit_worker), Some(&env_worker), &fake_node)
+                .unwrap(),
+            explicit_worker
         );
+        // Env override takes precedence over sibling.
         assert_eq!(
-            worker_request(
-                &root,
-                1024,
-                r#"{"op":"read","path":"linked-dir/secret.txt"}"#
-            )
-            .unwrap_err()
-            .0,
-            "SURFACE_PATH_ESCAPE"
+            resolve_surface_worker_program(None, Some(&env_worker), &fake_node).unwrap(),
+            env_worker
         );
+        // Default uses sibling next to a2a-node.
+        assert_eq!(
+            resolve_surface_worker_program(None, None, &fake_node).unwrap(),
+            sibling_worker
+        );
+        // Refuses self-fallback to a2a-node executable.
+        assert!(matches!(
+            resolve_surface_worker_program(Some(&fake_node), None, &fake_node),
+            Err(SurfaceError::WorkerFailed(_))
+        ));
+        #[cfg(unix)]
+        {
+            let hardlinked_worker = dir.join("hardlinked-worker");
+            fs::hard_link(&fake_node, &hardlinked_worker).unwrap();
+            assert!(matches!(
+                resolve_surface_worker_program(Some(&hardlinked_worker), None, &fake_node),
+                Err(SurfaceError::WorkerFailed(_))
+            ));
+        }
+        // Fails closed when sibling is missing.
+        fs::remove_file(&sibling_worker).unwrap();
+        assert!(matches!(
+            resolve_surface_worker_program(None, None, &fake_node),
+            Err(SurfaceError::WorkerFailed(_))
+        ));
+
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -882,21 +810,6 @@ mod tests {
             .filter(|entry| entry.file_name().to_string_lossy().ends_with(".tmp"))
             .collect();
         assert!(leftovers.is_empty());
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn worker_rejects_symlink_escape() {
-        let dir = std::env::temp_dir().join(format!("a2a-surface-link-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        let root = dir.join("root");
-        fs::create_dir_all(&root).unwrap();
-        fs::write(dir.join("secret.txt"), "top-secret").unwrap();
-        std::os::unix::fs::symlink(dir.join("secret.txt"), root.join("escape.txt")).unwrap();
-        let error =
-            worker_request(&root, 1024, r#"{"op":"read","path":"escape.txt"}"#).unwrap_err();
-        assert_eq!(error.0, "SURFACE_PATH_ESCAPE");
         let _ = fs::remove_dir_all(&dir);
     }
 }
