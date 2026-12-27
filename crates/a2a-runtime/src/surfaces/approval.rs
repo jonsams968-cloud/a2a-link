@@ -10,7 +10,10 @@
 //! saturation, or responder disconnect fails closed and writes a signed audit
 //! event.
 
-use crate::support::{constant_time_eq, empty_signature, hex_encode, sign_excluding, L0Error};
+use crate::support::{
+    constant_time_eq, empty_signature, hex_encode, sign_excluding, write_atomic_file_restricted,
+    L0Error,
+};
 use crate::surfaces::compute::{ComputeApprovalGate, ComputeJobSpec};
 use crate::surfaces::executor::SurfaceExecutionRequest;
 use a2a_crypto::sha256_jcs;
@@ -25,7 +28,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use time::{format_description::well_known::Rfc3339, Duration as TimeDuration, OffsetDateTime};
@@ -178,10 +181,22 @@ pub trait ApprovalAuditSink: Send + Sync {
     fn record_event(&self, event_name: &str, payload: &Value, now: &str);
 }
 
+/// Live pre-execution guard invoked after approval and right before spawning
+/// a compute subprocess to verify kill switch and peer trust are still active.
+pub trait ApprovalExecutionPrecheck: Send + Sync {
+    fn check_execution_allowed(&self, caller_org_id: Option<&str>) -> Result<(), ErrorCode>;
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 struct PersistedConsumedNonce {
     nonce: String,
     expires_at: String,
+}
+
+#[derive(Default)]
+struct ConsumedNonceState {
+    nonces: HashMap<String, OffsetDateTime>,
+    persisted_lines: usize,
 }
 
 /// Signs, verifies, and atomically consumes single-use [`ApprovalTicket`]s.
@@ -191,7 +206,7 @@ pub struct ApprovalTicketStore {
     org_signing_key: SigningKey,
     org_verifying_key: VerifyingKey,
     consumed_log_path: Option<PathBuf>,
-    consumed_nonces: Mutex<HashMap<String, OffsetDateTime>>,
+    consumed_nonces: Mutex<ConsumedNonceState>,
 }
 
 impl ApprovalTicketStore {
@@ -203,7 +218,8 @@ impl ApprovalTicketStore {
     ) -> Result<Self, L0Error> {
         let org_verifying_key = org_signing_key.verifying_key();
         let consumed_log_path = state_dir.map(|dir| dir.join(APPROVAL_CONSUMED_NONCES_FILE));
-        let mut consumed = HashMap::new();
+        let mut state = ConsumedNonceState::default();
+        let mut stale_lines = false;
         if let Some(ref path) = consumed_log_path {
             if let Ok(raw) = fs::read_to_string(path) {
                 let now = OffsetDateTime::now_utc();
@@ -212,10 +228,16 @@ impl ApprovalTicketStore {
                     if let Ok(entry) = serde_json::from_str::<PersistedConsumedNonce>(line) {
                         if let Ok(exp) = OffsetDateTime::parse(&entry.expires_at, &Rfc3339) {
                             if exp >= cutoff {
-                                consumed.insert(entry.nonce, exp);
+                                state.nonces.insert(entry.nonce, exp);
+                                continue;
                             }
                         }
                     }
+                    stale_lines = true;
+                }
+                state.persisted_lines = state.nonces.len();
+                if stale_lines {
+                    let _ = compact_consumed_nonce_log(path, &state.nonces);
                 }
             }
         }
@@ -225,7 +247,7 @@ impl ApprovalTicketStore {
             org_signing_key,
             org_verifying_key,
             consumed_log_path,
-            consumed_nonces: Mutex::new(consumed),
+            consumed_nonces: Mutex::new(state),
         })
     }
 
@@ -363,27 +385,63 @@ impl ApprovalTicketStore {
             .lock()
             .map_err(|_| ErrorCode::PolicyDenied)?;
         let prune_cutoff = now - TimeDuration::seconds(CLOCK_SKEW_TOLERANCE_SECONDS);
-        guard.retain(|_, exp| *exp >= prune_cutoff);
+        guard.nonces.retain(|_, exp| *exp >= prune_cutoff);
 
-        if guard.contains_key(&ticket.nonce) {
+        if guard.nonces.contains_key(&ticket.nonce) {
             return Err(ErrorCode::ApprovalAlreadyConsumed);
         }
-        if guard.len() >= MAX_CONSUMED_NONCES {
+        if guard.nonces.len() >= MAX_CONSUMED_NONCES {
             return Err(ErrorCode::EnvRateLimited);
         }
+        guard.nonces.insert(ticket.nonce.clone(), expires_dt);
         if let Some(ref path) = self.consumed_log_path {
-            let entry = PersistedConsumedNonce {
-                nonce: ticket.nonce.clone(),
-                expires_at: ticket.expires_at.clone(),
-            };
-            let line = serde_json::to_string(&entry).map_err(|_| ErrorCode::AuditWriteFailed)?;
-            let mut file = open_restricted_append(path).map_err(|_| ErrorCode::AuditWriteFailed)?;
-            writeln!(file, "{line}").map_err(|_| ErrorCode::AuditWriteFailed)?;
-            file.sync_all().map_err(|_| ErrorCode::AuditWriteFailed)?;
+            if guard.persisted_lines >= MAX_CONSUMED_NONCES / 2
+                && guard.persisted_lines > guard.nonces.len().saturating_mul(2)
+            {
+                compact_consumed_nonce_log(path, &guard.nonces)
+                    .map_err(|_| ErrorCode::AuditWriteFailed)?;
+                guard.persisted_lines = guard.nonces.len();
+            } else {
+                let entry = PersistedConsumedNonce {
+                    nonce: ticket.nonce.clone(),
+                    expires_at: ticket.expires_at.clone(),
+                };
+                let line =
+                    serde_json::to_string(&entry).map_err(|_| ErrorCode::AuditWriteFailed)?;
+                let mut file =
+                    open_restricted_append(path).map_err(|_| ErrorCode::AuditWriteFailed)?;
+                writeln!(file, "{line}").map_err(|_| ErrorCode::AuditWriteFailed)?;
+                file.sync_all().map_err(|_| ErrorCode::AuditWriteFailed)?;
+                guard.persisted_lines += 1;
+            }
         }
-        guard.insert(ticket.nonce.clone(), expires_dt);
         Ok(())
     }
+}
+
+fn compact_consumed_nonce_log(
+    path: &Path,
+    nonces: &HashMap<String, OffsetDateTime>,
+) -> std::io::Result<()> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent)?;
+        }
+    }
+    let mut buf = String::new();
+    for (nonce, exp) in nonces {
+        if let Ok(expires_at) = exp.format(&Rfc3339) {
+            let entry = PersistedConsumedNonce {
+                nonce: nonce.clone(),
+                expires_at,
+            };
+            if let Ok(line) = serde_json::to_string(&entry) {
+                buf.push_str(&line);
+                buf.push('\n');
+            }
+        }
+    }
+    write_atomic_file_restricted(path, buf.as_bytes())
 }
 
 fn open_restricted_append(path: &Path) -> std::io::Result<fs::File> {
@@ -439,8 +497,10 @@ pub struct HumanApprovalGate {
     ui_or_control_enabled: AtomicBool,
     interactive_cli_enabled: AtomicBool,
     pending: Mutex<BTreeMap<String, PendingEntry>>,
+    state_version: AtomicU64,
     notify: Arc<Notify>,
     audit_sink: Option<Arc<dyn ApprovalAuditSink>>,
+    precheck: Option<Arc<dyn ApprovalExecutionPrecheck>>,
 }
 
 impl HumanApprovalGate {
@@ -468,9 +528,25 @@ impl HumanApprovalGate {
             ui_or_control_enabled: AtomicBool::new(config.ui_or_control_enabled),
             interactive_cli_enabled: AtomicBool::new(config.interactive_cli_enabled),
             pending: Mutex::new(BTreeMap::new()),
+            state_version: AtomicU64::new(1),
             notify: Arc::new(Notify::new()),
             audit_sink,
+            precheck: None,
         })
+    }
+
+    pub fn with_execution_precheck(mut self, precheck: Arc<dyn ApprovalExecutionPrecheck>) -> Self {
+        self.precheck = Some(precheck);
+        self
+    }
+
+    pub fn state_version(&self) -> u64 {
+        self.state_version.load(Ordering::SeqCst)
+    }
+
+    fn bump_state_version(&self) {
+        self.state_version.fetch_add(1, Ordering::SeqCst);
+        self.notify.notify_waiters();
     }
 
     pub fn notify(&self) -> &Arc<Notify> {
@@ -530,6 +606,7 @@ impl HumanApprovalGate {
                 .min(u64::MAX as u128) as u64;
             out.push(view);
         }
+        let had_expired = !expired_ids.is_empty();
         for id in expired_ids {
             if let Some(entry) = guard.remove(&id) {
                 let _ = entry.responder.send(Err((
@@ -537,6 +614,10 @@ impl HumanApprovalGate {
                     "approval timed out".into(),
                 )));
             }
+        }
+        drop(guard);
+        if had_expired {
+            self.bump_state_version();
         }
         out.sort_by(|a, b| {
             a.created_at
@@ -562,7 +643,7 @@ impl HumanApprovalGate {
                 .remove(approval_id)
                 .ok_or_else(|| ApprovalDecideError::NotFound(approval_id.to_string()))?
         };
-        self.notify.notify_waiters();
+        self.bump_state_version();
 
         let now = OffsetDateTime::now_utc();
         if Instant::now() >= entry.expires_instant || now > entry.expires_at_dt {
@@ -575,6 +656,17 @@ impl HumanApprovalGate {
 
         match decision {
             ApprovalDecisionKind::AllowOnce => {
+                if let Some(ref precheck) = self.precheck {
+                    if let Err(code) =
+                        precheck.check_execution_allowed(Some(&entry.ctx.caller_org_id))
+                    {
+                        let _ = entry.responder.send(Err((
+                            code,
+                            "execution blocked by runtime trust or kill switch".into(),
+                        )));
+                        return Err(ApprovalDecideError::NotFound(approval_id.to_string()));
+                    }
+                }
                 let remaining_secs = ((entry.expires_at_dt - now).whole_seconds().max(1) as u64)
                     .min(MAX_APPROVAL_TTL_SECONDS);
                 let ticket = self
@@ -601,28 +693,47 @@ impl HumanApprovalGate {
         }
     }
 
-    /// Resolve the oldest active pending approval request (used by the
-    /// single-keystroke `--interactive-approval` CLI prompt).
-    pub fn decide_oldest_pending(
+    /// Immediately fail-closed all pending approval requests belonging to
+    /// `caller_org_id` (e.g. when `peer revoke` removes trust for that peer).
+    pub fn reject_pending_for_caller_org(
         &self,
-        decision: ApprovalDecisionKind,
-        reason: Option<&str>,
-    ) -> Result<(String, Option<ApprovalTicket>), ApprovalDecideError> {
-        let target_id = {
-            let guard = self.pending.lock().expect("pending approvals lock");
-            guard
-                .values()
-                .min_by(|a, b| {
-                    a.view
-                        .created_at
-                        .cmp(&b.view.created_at)
-                        .then(a.view.approval_id.cmp(&b.view.approval_id))
-                })
-                .map(|entry| entry.view.approval_id.clone())
+        caller_org_id: &str,
+        code: ErrorCode,
+        reason: &str,
+    ) -> usize {
+        let entries: Vec<(String, PendingEntry)> = {
+            let mut guard = self.pending.lock().expect("pending approvals lock");
+            let matching_keys: Vec<String> = guard
+                .iter()
+                .filter(|(_, entry)| entry.ctx.caller_org_id == caller_org_id)
+                .map(|(k, _)| k.clone())
+                .collect();
+            matching_keys
+                .into_iter()
+                .filter_map(|k| guard.remove(&k).map(|v| (k, v)))
+                .collect()
+        };
+        let count = entries.len();
+        if count > 0 {
+            let now_str = now_rfc3339();
+            for (approval_id, entry) in entries {
+                self.emit_audit(
+                    "approval.peer_revoked",
+                    &json!({
+                        "approval_id": approval_id,
+                        "caller_org_id": entry.ctx.caller_org_id,
+                        "job_id": entry.ctx.target_id,
+                        "request_hash": entry.view.request_hash,
+                        "reason": reason,
+                        "error_code": code.as_str(),
+                    }),
+                    &now_str,
+                );
+                let _ = entry.responder.send(Err((code, reason.to_string())));
+            }
+            self.bump_state_version();
         }
-        .ok_or_else(|| ApprovalDecideError::NotFound("no pending approvals".into()))?;
-        let ticket = self.decide_pending(&target_id, decision, reason)?;
-        Ok((target_id, ticket))
+        count
     }
 
     /// Immediately fail-closed all pending approval requests (e.g. operator
@@ -653,7 +764,7 @@ impl HumanApprovalGate {
                 );
                 let _ = entry.responder.send(Err((code, reason.to_string())));
             }
-            self.notify.notify_waiters();
+            self.bump_state_version();
         }
         count
     }
@@ -728,7 +839,7 @@ impl Drop for PendingCleanupGuard<'_> {
                     }),
                     &now_str,
                 );
-                self.gate.notify.notify_waiters();
+                self.gate.bump_state_version();
             }
         }
     }
@@ -736,6 +847,17 @@ impl Drop for PendingCleanupGuard<'_> {
 
 #[async_trait]
 impl ComputeApprovalGate for HumanApprovalGate {
+    async fn precheck_execution(
+        &self,
+        request: Option<&SurfaceExecutionRequest<'_>>,
+    ) -> Result<(), ErrorCode> {
+        if let Some(ref precheck) = self.precheck {
+            let caller_org = request.and_then(|r| r.caller.as_ref()).map(|c| c.org_id);
+            precheck.check_execution_allowed(caller_org)?;
+        }
+        Ok(())
+    }
+
     async fn authorize_job(
         &self,
         request: Option<&SurfaceExecutionRequest<'_>>,
@@ -746,6 +868,11 @@ impl ComputeApprovalGate for HumanApprovalGate {
         let request_hash = compute_approval_request_hash(&ctx)?;
         let now_dt = OffsetDateTime::now_utc();
         let now_str = now_dt.format(&Rfc3339).unwrap_or_else(|_| now_rfc3339());
+
+        if let Some(ref precheck) = self.precheck {
+            let caller_org = request.and_then(|r| r.caller.as_ref()).map(|c| c.org_id);
+            precheck.check_execution_allowed(caller_org)?;
+        }
 
         // 1. Explicit single-use `ApprovalTicket` path (never falls back to UI
         //    prompt if a malformed/invalid/replayed/tampered ticket was given).
@@ -917,7 +1044,7 @@ impl ComputeApprovalGate for HumanApprovalGate {
             }),
             &now_str,
         );
-        self.notify.notify_waiters();
+        self.bump_state_version();
 
         let mut cleanup = PendingCleanupGuard {
             gate: self,
@@ -948,6 +1075,26 @@ impl ComputeApprovalGate for HumanApprovalGate {
                     }),
                     &finish_now,
                 );
+                if let Some(ref precheck) = self.precheck {
+                    let caller_org = request.and_then(|r| r.caller.as_ref()).map(|c| c.org_id);
+                    if let Err(code) = precheck.check_execution_allowed(caller_org) {
+                        self.emit_audit(
+                            "approval.rejected",
+                            &json!({
+                                "ticket_id": ticket.ticket_id,
+                                "approval_id": approval_id,
+                                "caller_org_id": ctx.caller_org_id,
+                                "job_id": job.id,
+                                "request_hash": request_hash,
+                                "reason": "precheck failed after approval",
+                                "error_code": code.as_str(),
+                            }),
+                            &finish_now,
+                        );
+                        self.bump_state_version();
+                        return Err(code);
+                    }
+                }
                 match self
                     .ticket_store
                     .verify_and_consume_ticket(&ticket, &ctx, finish_now_dt)
@@ -964,7 +1111,7 @@ impl ComputeApprovalGate for HumanApprovalGate {
                             }),
                             &finish_now,
                         );
-                        self.notify.notify_waiters();
+                        self.bump_state_version();
                         Ok(())
                     }
                     Err(code) => {
@@ -980,7 +1127,7 @@ impl ComputeApprovalGate for HumanApprovalGate {
                             }),
                             &finish_now,
                         );
-                        self.notify.notify_waiters();
+                        self.bump_state_version();
                         Err(code)
                     }
                 }
@@ -998,7 +1145,7 @@ impl ComputeApprovalGate for HumanApprovalGate {
                     }),
                     &finish_now,
                 );
-                self.notify.notify_waiters();
+                self.bump_state_version();
                 Err(code)
             }
             Ok(Err(_closed)) => {
@@ -1015,7 +1162,7 @@ impl ComputeApprovalGate for HumanApprovalGate {
                     }),
                     &finish_now,
                 );
-                self.notify.notify_waiters();
+                self.bump_state_version();
                 Err(ErrorCode::ApprovalRequired)
             }
             Err(_timeout) => {
@@ -1032,7 +1179,7 @@ impl ComputeApprovalGate for HumanApprovalGate {
                     }),
                     &finish_now,
                 );
-                self.notify.notify_waiters();
+                self.bump_state_version();
                 Err(ErrorCode::ApprovalExpired)
             }
         }
@@ -1418,5 +1565,161 @@ mod tests {
         assert!(events
             .iter()
             .any(|(name, _)| name == "approval.disconnected"));
+    }
+
+    #[tokio::test]
+    async fn reject_pending_for_caller_org_and_execution_precheck_abort_revoked_and_killed_jobs() {
+        struct TogglePrecheck {
+            kill_switch: AtomicBool,
+            revoked_org: Mutex<Option<String>>,
+        }
+
+        impl ApprovalExecutionPrecheck for TogglePrecheck {
+            fn check_execution_allowed(
+                &self,
+                caller_org_id: Option<&str>,
+            ) -> Result<(), ErrorCode> {
+                if self.kill_switch.load(Ordering::SeqCst) {
+                    return Err(ErrorCode::PolicyDenied);
+                }
+                if let (Some(revoked), Some(caller)) =
+                    (self.revoked_org.lock().unwrap().as_deref(), caller_org_id)
+                {
+                    if revoked == caller {
+                        return Err(ErrorCode::ApprovalRevoked);
+                    }
+                }
+                Ok(())
+            }
+        }
+
+        let dir = temp_dir("precheck-revoke");
+        let sk = test_signing_key();
+        let store =
+            Arc::new(ApprovalTicketStore::new("org-b", "org-b-key", sk, Some(&dir)).unwrap());
+        let sink = Arc::new(RecordingAuditSink::default());
+        let precheck = Arc::new(TogglePrecheck {
+            kill_switch: AtomicBool::new(false),
+            revoked_org: Mutex::new(None),
+        });
+        let gate = Arc::new(
+            HumanApprovalGate::new(
+                Arc::clone(&store),
+                HumanApprovalGateConfig {
+                    ttl: Duration::from_secs(10),
+                    max_pending: 8,
+                    ui_or_control_enabled: true,
+                    interactive_cli_enabled: false,
+                },
+                Some(sink.clone()),
+            )
+            .unwrap()
+            .with_execution_precheck(Arc::clone(&precheck) as Arc<dyn ApprovalExecutionPrecheck>),
+        );
+        let job = sample_job();
+        let mut validated = BTreeMap::new();
+        validated.insert("model".into(), json!("llama3-8b"));
+        validated.insert("steps".into(), json!(8));
+
+        // 1. Pending request from org-a and org-c; revoking org-a rejects ONLY org-a.
+        let gate_a = Arc::clone(&gate);
+        let job_a = job.clone();
+        let val_a = validated.clone();
+        let task_a = tokio::spawn(async move {
+            let p = json!({ "op": "run_job", "job_id": "gpu-train" });
+            let req = SurfaceExecutionRequest {
+                capability_id: "cap-b",
+                resource: "a2a://org-b.local",
+                operation: "resource.read",
+                parameters: &p,
+                caller: Some(SurfaceCallerContext {
+                    org_id: "org-a",
+                    principal_id: "alice",
+                    harness_id: "h-a",
+                    instance_id: "i-a",
+                    task_id: "t-a",
+                    trace_id: "tr-a",
+                }),
+            };
+            gate_a.authorize_job(Some(&req), &job_a, &val_a).await
+        });
+
+        let gate_c = Arc::clone(&gate);
+        let job_c = job.clone();
+        let val_c = validated.clone();
+        let task_c = tokio::spawn(async move {
+            let p = json!({ "op": "run_job", "job_id": "gpu-train" });
+            let req = SurfaceExecutionRequest {
+                capability_id: "cap-b",
+                resource: "a2a://org-b.local",
+                operation: "resource.read",
+                parameters: &p,
+                caller: Some(SurfaceCallerContext {
+                    org_id: "org-c",
+                    principal_id: "carol",
+                    harness_id: "h-c",
+                    instance_id: "i-c",
+                    task_id: "t-c",
+                    trace_id: "tr-c",
+                }),
+            };
+            gate_c.authorize_job(Some(&req), &job_c, &val_c).await
+        });
+
+        while gate.pending_approvals().len() < 2 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let v_before = gate.state_version();
+        assert_eq!(
+            gate.reject_pending_for_caller_org(
+                "org-a",
+                ErrorCode::ApprovalRevoked,
+                "peer trust revoked"
+            ),
+            1
+        );
+        assert!(gate.state_version() > v_before);
+        assert_eq!(task_a.await.unwrap(), Err(ErrorCode::ApprovalRevoked));
+        assert_eq!(gate.pending_approvals().len(), 1);
+
+        // Allow org-c, but engage kill_switch before precheck_execution runs.
+        let id_c = gate.pending_approvals()[0].approval_id.clone();
+        gate.decide_pending(&id_c, ApprovalDecisionKind::AllowOnce, None)
+            .unwrap();
+        assert_eq!(task_c.await.unwrap(), Ok(()));
+
+        precheck.kill_switch.store(true, Ordering::SeqCst);
+        let p_after = json!({ "op": "run_job", "job_id": "gpu-train" });
+        let req_after = SurfaceExecutionRequest {
+            capability_id: "cap-b",
+            resource: "a2a://org-b.local",
+            operation: "resource.read",
+            parameters: &p_after,
+            caller: Some(SurfaceCallerContext {
+                org_id: "org-c",
+                principal_id: "carol",
+                harness_id: "h-c",
+                instance_id: "i-c",
+                task_id: "t-c2",
+                trace_id: "tr-c2",
+            }),
+        };
+        assert_eq!(
+            gate.precheck_execution(Some(&req_after)).await,
+            Err(ErrorCode::PolicyDenied)
+        );
+
+        // 2. Expired consumed nonce log entries are compacted on reload.
+        let nonce_log = dir.join(APPROVAL_CONSUMED_NONCES_FILE);
+        fs::write(
+            &nonce_log,
+            "{\"nonce\":\"expired-1\",\"expires_at\":\"2020-01-01T00:00:00Z\"}\n",
+        )
+        .unwrap();
+        let _reloaded =
+            ApprovalTicketStore::new("org-b", "org-b-key", test_signing_key(), Some(&dir)).unwrap();
+        assert!(fs::read_to_string(&nonce_log).unwrap().trim().is_empty());
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

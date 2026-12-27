@@ -17,12 +17,12 @@ use a2a_runtime::{
     save_agent_surface_config, save_compute_surface_config, save_node_profile,
     validate_controlled_workdir, validate_surface_root, write_restricted_state_file,
     AgentProbeResult, AgentSurfaceConfig, AgentSurfaceRuntime, ApprovalAuditSink,
-    ApprovalDecisionKind, ApprovalTicketStore, ComputeApprovalGate, ComputeApprovalPolicy,
-    ComputeDevice, ComputeJobAdminView, ComputeJobSpec, ComputeParamSpec, ComputeParamType,
-    ComputeSurfaceExecutor, CustomAgentSpec, CustomPromptMode, HttpRevocationOracle,
-    HumanApprovalGate, HumanApprovalGateConfig, L0CardFormat, L0Error, LocalAgentRegistry,
-    NodeClient, NodeServer, OracleClientConfig, OracleIssuer, PairingEndpoints, PeerBundle,
-    PersistentSessionClient, ProbeContext, ReferenceOracle, ReferenceOracleConfig,
+    ApprovalDecisionKind, ApprovalExecutionPrecheck, ApprovalTicketStore, ComputeApprovalGate,
+    ComputeApprovalPolicy, ComputeDevice, ComputeJobAdminView, ComputeJobSpec, ComputeParamSpec,
+    ComputeParamType, ComputeSurfaceExecutor, CustomAgentSpec, CustomPromptMode,
+    HttpRevocationOracle, HumanApprovalGate, HumanApprovalGateConfig, L0CardFormat, L0Error,
+    LocalAgentRegistry, NodeClient, NodeServer, OracleClientConfig, OracleIssuer, PairingEndpoints,
+    PeerBundle, PersistentSessionClient, ProbeContext, ReferenceOracle, ReferenceOracleConfig,
     RevocationOracleRouter, SurfaceConfig, AGENT_SURFACE_VERSION, BUILTIN_AGENT_IDS,
     COMPUTE_SURFACE_VERSION, DEFAULT_AGENT_MAX_OUTPUT_BYTES, DEFAULT_AGENT_TIMEOUT_MS,
     DEFAULT_APPROVAL_TTL_SECONDS, DEFAULT_COMPUTE_MAX_OUTPUT_BYTES, DEFAULT_COMPUTE_TIMEOUT_MS,
@@ -1167,6 +1167,10 @@ fn run() -> Result<(), (u8, String)> {
                         server: Arc::downgrade(&shared),
                         audit_notify: Arc::clone(&audit_notify),
                     });
+                let exec_precheck: Arc<dyn ApprovalExecutionPrecheck> =
+                    Arc::new(NodeServerApprovalPrecheck {
+                        server: Arc::downgrade(&shared),
+                    });
                 let approval_gate = Arc::new(
                     HumanApprovalGate::new(
                         ticket_store,
@@ -1178,7 +1182,8 @@ fn run() -> Result<(), (u8, String)> {
                         },
                         Some(audit_sink),
                     )
-                    .map_err(to_exit)?,
+                    .map_err(to_exit)?
+                    .with_execution_precheck(exec_precheck),
                 );
                 if let Some(compute_surface) = compute_surface {
                     let gated_compute = compute_surface
@@ -1549,6 +1554,44 @@ impl ApprovalAuditSink for NodeServerApprovalAuditSink {
     }
 }
 
+struct NodeServerApprovalPrecheck {
+    server: std::sync::Weak<NodeServer>,
+}
+
+impl ApprovalExecutionPrecheck for NodeServerApprovalPrecheck {
+    fn check_execution_allowed(&self, caller_org_id: Option<&str>) -> Result<(), ErrorCode> {
+        let Some(server) = self.server.upgrade() else {
+            return Err(ErrorCode::PolicyDenied);
+        };
+        if server.is_kill_switch_active() {
+            return Err(ErrorCode::PolicyDenied);
+        }
+        if let Some(org_id) = caller_org_id {
+            if org_id != "local" && !server.has_cached_peer_or_load(org_id) {
+                return Err(ErrorCode::ApprovalRevoked);
+            }
+        }
+        Ok(())
+    }
+}
+
+fn sanitize_terminal_text(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        let code = ch as u32;
+        let is_bidi = matches!(
+            code,
+            0x061C | 0x200E | 0x200F | 0x202A..=0x202E | 0x2066..=0x2069
+        );
+        if ch.is_control() || is_bidi {
+            out.push_str(&format!("\\u{{{code:04x}}}"));
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
 fn spawn_interactive_approval_loop(
     gate: Arc<HumanApprovalGate>,
     mut shutdown_rx: tokio::sync::watch::Receiver<bool>,
@@ -1579,30 +1622,46 @@ fn spawn_interactive_approval_loop(
     });
 
     tokio::spawn(async move {
-        let mut prompted: BTreeSet<String> = BTreeSet::new();
+        let mut active_prompt_id: Option<String> = None;
         let notify = Arc::clone(gate.notify());
         loop {
             let pending = gate.pending_approvals();
-            let active_ids: BTreeSet<String> =
-                pending.iter().map(|p| p.approval_id.clone()).collect();
-            prompted.retain(|id| active_ids.contains(id));
-            for item in &pending {
-                if prompted.insert(item.approval_id.clone()) {
+            if let Some(ref active_id) = active_prompt_id {
+                if !pending.iter().any(|p| &p.approval_id == active_id) {
+                    eprintln!(
+                        "[APPROVAL STALE] id={} is no longer pending (expired, cancelled, or resolved)",
+                        sanitize_terminal_text(active_id)
+                    );
+                    let _ = std::io::stderr().flush();
+                    active_prompt_id = None;
+                }
+            }
+            if active_prompt_id.is_none() {
+                if let Some(item) = pending.first() {
+                    active_prompt_id = Some(item.approval_id.clone());
                     let secs = (item.remaining_ms / 1000).max(1);
                     let params_json =
                         serde_json::to_string(&item.params_summary).unwrap_or_else(|_| "{}".into());
+                    let queued_note = if pending.len() > 1 {
+                        format!(" (+{} queued)", pending.len() - 1)
+                    } else {
+                        String::new()
+                    };
+                    let safe_id = sanitize_terminal_text(&item.approval_id);
                     eprintln!(
-                        "[APPROVAL REQUIRED] id={} caller={}/{}/{} op={} job={} params={} expires_in={}s\nAllow once? [y/N] (or \"{} y\" / \"{} n\"):",
-                        item.approval_id,
-                        item.caller_org_id,
-                        item.caller_principal_id,
-                        item.caller_harness_id,
-                        item.operation,
-                        item.job_id,
-                        params_json,
+                        "[APPROVAL REQUIRED] id={} caller={}/{}/{} op={} job={} params={} expires_in={}s{}\nAllow once for {}? [y/N] (or \"{} y\" / \"{} n\"):",
+                        safe_id,
+                        sanitize_terminal_text(&item.caller_org_id),
+                        sanitize_terminal_text(&item.caller_principal_id),
+                        sanitize_terminal_text(&item.caller_harness_id),
+                        sanitize_terminal_text(&item.operation),
+                        sanitize_terminal_text(&item.job_id),
+                        sanitize_terminal_text(&params_json),
                         secs,
-                        item.approval_id,
-                        item.approval_id
+                        queued_note,
+                        safe_id,
+                        safe_id,
+                        safe_id
                     );
                     let _ = std::io::stderr().flush();
                 }
@@ -1633,24 +1692,58 @@ fn spawn_interactive_approval_loop(
                             } else {
                                 ApprovalDecisionKind::Deny
                             };
-                            let res = match explicit_id {
-                                Some(id) => gate
-                                    .decide_pending(id, decision, Some("rejected via interactive CLI"))
-                                    .map(|ticket| (id.to_string(), ticket)),
-                                None => gate.decide_oldest_pending(
-                                    decision,
-                                    Some("rejected via interactive CLI"),
-                                ),
+                            let target_id = match explicit_id {
+                                Some(id) => Some(id.to_string()),
+                                None => active_prompt_id.clone(),
                             };
-                            match res {
-                                Ok((id, Some(ticket))) => {
-                                    eprintln!("[APPROVAL GRANTED] id={id} ticket={}", ticket.ticket_id);
+                            let Some(target_id) = target_id else {
+                                eprintln!("[APPROVAL IGNORED] no active prompted approval");
+                                continue;
+                            };
+                            // Refresh pending before deciding so any just-expired item is pruned.
+                            let still_pending = gate
+                                .pending_approvals()
+                                .iter()
+                                .any(|p| p.approval_id == target_id);
+                            if !still_pending {
+                                eprintln!(
+                                    "[APPROVAL IGNORED] target {} is no longer pending",
+                                    sanitize_terminal_text(&target_id)
+                                );
+                                if active_prompt_id.as_deref() == Some(target_id.as_str()) {
+                                    active_prompt_id = None;
                                 }
-                                Ok((id, None)) => {
-                                    eprintln!("[APPROVAL DENIED] id={id}");
+                                continue;
+                            }
+                            match gate.decide_pending(
+                                &target_id,
+                                decision,
+                                Some("rejected via interactive CLI"),
+                            ) {
+                                Ok(Some(ticket)) => {
+                                    eprintln!(
+                                        "[APPROVAL GRANTED] id={} ticket={}",
+                                        sanitize_terminal_text(&target_id),
+                                        sanitize_terminal_text(&ticket.ticket_id)
+                                    );
+                                    if active_prompt_id.as_deref() == Some(target_id.as_str()) {
+                                        active_prompt_id = None;
+                                    }
+                                }
+                                Ok(None) => {
+                                    eprintln!(
+                                        "[APPROVAL DENIED] id={}",
+                                        sanitize_terminal_text(&target_id)
+                                    );
+                                    if active_prompt_id.as_deref() == Some(target_id.as_str()) {
+                                        active_prompt_id = None;
+                                    }
                                 }
                                 Err(err) => {
                                     eprintln!("[APPROVAL IGNORED] {err}");
+                                    if active_prompt_id.as_deref() == Some(target_id.as_str()) {
+                                        active_prompt_id = None;
+                                    }
                                 }
                             }
                         }
@@ -4102,5 +4195,22 @@ mod tests {
         assert!(!is_allowed_loopback_launch_url(
             "http://evil.example.com:8080/"
         ));
+    }
+
+    #[test]
+    fn sanitize_terminal_text_escapes_c0_c1_csi_and_bidi_controls() {
+        let evil = "ok\n\r\x1b[31mCSI\u{009b}31mRLO\u{202e}evil\u{2066}";
+        let clean = sanitize_terminal_text(evil);
+        assert!(!clean.contains('\n'));
+        assert!(!clean.contains('\r'));
+        assert!(!clean.contains('\x1b'));
+        assert!(!clean.contains('\u{009b}'));
+        assert!(!clean.contains('\u{202e}'));
+        assert!(!clean.contains('\u{2066}'));
+        assert!(clean.contains(r"\u{000a}"));
+        assert!(clean.contains(r"\u{001b}"));
+        assert!(clean.contains(r"\u{009b}"));
+        assert!(clean.contains(r"\u{202e}"));
+        assert!(clean.contains(r"\u{2066}"));
     }
 }

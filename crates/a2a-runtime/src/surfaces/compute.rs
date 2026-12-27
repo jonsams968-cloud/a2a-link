@@ -344,6 +344,13 @@ impl ComputeSurfaceError {
 /// single-use `ApprovalTicket`.
 #[async_trait]
 pub trait ComputeApprovalGate: Send + Sync {
+    async fn precheck_execution(
+        &self,
+        _request: Option<&SurfaceExecutionRequest<'_>>,
+    ) -> Result<(), ErrorCode> {
+        Ok(())
+    }
+
     async fn authorize_job(
         &self,
         request: Option<&SurfaceExecutionRequest<'_>>,
@@ -1215,7 +1222,17 @@ impl ComputeSurfaceExecutor {
             ComputeApprovalPolicy::ReadOnlyControlled => (initial_workdir, initial_args),
         };
 
-        // Re-validate executable immediately prior to spawn.
+        // Re-validate executable and live runtime trust/kill-switch state immediately prior to spawn.
+        if let Some(ref gate) = self.approval_gate {
+            gate.precheck_execution(surface_request)
+                .await
+                .map_err(|code| {
+                    ComputeSurfaceError::ApprovalRejected(
+                        code,
+                        format!("runtime precheck rejected job `{job_id}`"),
+                    )
+                })?;
+        }
         let target = resolve_compute_executable(&registered.spec.executable, &self.probe_ctx)?;
         let mut full_args = target.prefix_args;
         full_args.extend(rendered_args);

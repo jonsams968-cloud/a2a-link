@@ -82,8 +82,8 @@ pub use surfaces::agents::{
 };
 pub use surfaces::approval::{
     compute_approval_request_hash, ApprovalAuditSink, ApprovalDecideError, ApprovalDecisionKind,
-    ApprovalRequestContext, ApprovalTicket, ApprovalTicketStore, HumanApprovalGate,
-    HumanApprovalGateConfig, PendingApprovalView, APPROVAL_CONSUMED_NONCES_FILE,
+    ApprovalExecutionPrecheck, ApprovalRequestContext, ApprovalTicket, ApprovalTicketStore,
+    HumanApprovalGate, HumanApprovalGateConfig, PendingApprovalView, APPROVAL_CONSUMED_NONCES_FILE,
     APPROVAL_TICKET_EXTENSION, DEFAULT_APPROVAL_TTL_SECONDS, DEFAULT_MAX_PENDING_APPROVALS,
     MAX_APPROVAL_TTL_SECONDS, MAX_PENDING_APPROVALS_LIMIT,
 };

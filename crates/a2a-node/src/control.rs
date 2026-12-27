@@ -1289,9 +1289,19 @@ fn handle_peer_revoke(handle: &ControlRuntimeHandle, body: &[u8]) -> (u16, Value
         .session_client
         .as_ref()
         .map_or(0, |c| c.clear_peer_sessions(&req.org_id));
+    let rejected_pending_approvals = handle.approval_gate.as_ref().map_or(0, |gate| {
+        gate.reject_pending_for_caller_org(
+            &req.org_id,
+            ErrorCode::ApprovalRevoked,
+            "peer trust revoked",
+        )
+    });
     if let Err(err) = handle.record_audit(
         "peer.revoked",
-        &json!({ "revoked_org_id": req.org_id }),
+        &json!({
+            "revoked_org_id": req.org_id,
+            "rejected_pending_approvals": rejected_pending_approvals,
+        }),
         &now,
     ) {
         return map_l0_error(err);
@@ -1304,6 +1314,7 @@ fn handle_peer_revoke(handle: &ControlRuntimeHandle, body: &[u8]) -> (u16, Value
             "removed_files": summary.removed_files,
             "invalidated_server_sessions": invalidated_server_sessions,
             "invalidated_client_sessions": invalidated_client_sessions,
+            "rejected_pending_approvals": rejected_pending_approvals,
         }),
     )
 }
@@ -2061,7 +2072,7 @@ async fn handle_audit_sse_stream(
     let mut byte_offset: u64 = 0;
     let mut prev_hash: Option<String> = None;
     let mut prev_seq: usize = 0;
-    let mut last_pending_snapshot: Option<String> = None;
+    let mut last_approval_version: Option<u64> = None;
     let approval_notify = handle
         .approval_gate
         .as_ref()
@@ -2070,9 +2081,13 @@ async fn handle_audit_sse_stream(
     loop {
         if let Some(ref gate) = handle.approval_gate {
             let pending = gate.pending_approvals();
-            let snapshot = serde_json::to_string(&json!({ "pending": pending }))
+            let current_version = gate.state_version();
+            if last_approval_version != Some(current_version) {
+                let snapshot = serde_json::to_string(&json!({
+                    "version": current_version,
+                    "pending": pending,
+                }))
                 .unwrap_or_else(|_| "{\"pending\":[]}".into());
-            if last_pending_snapshot.as_deref() != Some(snapshot.as_str()) {
                 let frame = format!("event: approval\ndata: {snapshot}\n\n");
                 if tokio::time::timeout(Duration::from_secs(5), stream.write_all(frame.as_bytes()))
                     .await
@@ -2081,7 +2096,7 @@ async fn handle_audit_sse_stream(
                 {
                     return Ok(());
                 }
-                last_pending_snapshot = Some(snapshot);
+                last_approval_version = Some(current_version);
             }
         }
 
@@ -3077,6 +3092,66 @@ mod tests {
             Err(a2a_protocol::ErrorCode::ApprovalHumanRequired)
         );
         let _ = ApprovalDecisionKind::AllowOnce;
+
+        // 7. Embedded UI uses incremental DOM sync & submitting state guard (never rebuilds buttons on countdown).
+        assert!(UI_APP_JS.contains("syncApprovalDom"));
+        assert!(UI_APP_JS.contains("updateApprovalCountdowns"));
+        assert!(UI_APP_JS.contains("submittingApprovalIds"));
+
+        // 8. SSE stream emits `event: approval` only when `state_version` changes (no 200ms churn).
+        let gate_sse = Arc::clone(&gate);
+        let job_sse = job.clone();
+        let val_sse = validated.clone();
+        let sse_req_task = tokio::spawn(async move {
+            let p = json!({ "op": "run_job", "job_id": "gpu-gated", "params": { "steps": 12 } });
+            let req = SurfaceExecutionRequest {
+                capability_id: "cap-1",
+                resource: "a2a://local",
+                operation: "resource.read",
+                parameters: &p,
+                caller: None,
+            };
+            gate_sse.authorize_job(Some(&req), &job_sse, &val_sse).await
+        });
+        while gate.pending_approvals().is_empty() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let mut sse_stream2 = TcpStream::connect(addr).await.unwrap();
+        sse_stream2
+            .write_all(
+                format!(
+                    "GET /api/v1/audit/stream HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {token}\r\n\r\n"
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+        let mut collected2 = String::new();
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(750);
+        let mut buf2 = [0u8; 4096];
+        while tokio::time::Instant::now() < deadline {
+            if let Ok(Ok(n)) =
+                tokio::time::timeout(Duration::from_millis(100), sse_stream2.read(&mut buf2)).await
+            {
+                if n == 0 {
+                    break;
+                }
+                collected2.push_str(&String::from_utf8_lossy(&buf2[..n]));
+            }
+        }
+        let approval_frame_count = collected2.matches("event: approval").count();
+        assert_eq!(
+            approval_frame_count, 1,
+            "expected exactly 1 approval SSE frame over 750ms idle wait, got {approval_frame_count}: {collected2}"
+        );
+        drop(sse_stream2);
+        let sse_id = gate.pending_approvals()[0].approval_id.clone();
+        gate.decide_pending(&sse_id, ApprovalDecisionKind::Deny, None)
+            .unwrap();
+        assert_eq!(
+            sse_req_task.await.unwrap(),
+            Err(a2a_protocol::ErrorCode::ApprovalHumanRequired)
+        );
 
         let _ = tx.send(true);
         let _ = task.await;

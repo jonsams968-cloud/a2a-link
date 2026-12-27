@@ -6648,3 +6648,301 @@ fn approval_gate_interactive_cli_e2e_covers_allow_deny_and_disconnect_fail_close
     assert_eq!(run_ok(&dir_a, &["audit", "--verify"])["verified"], true);
     assert_eq!(run_ok(&dir_b, &["audit", "--verify"])["verified"], true);
 }
+
+#[test]
+fn approval_gate_peer_revoke_aborts_pending_approval_and_blocks_subprocess_spawn() {
+    let (dir_a, dir_b) = setup_two_orgs("approval-revoke-e2e");
+    let oracle = TestOracle::new(&[("org-a", &dir_a), ("org-b", &dir_b)]);
+    let bin_dir = temp_dir("approval-revoke-bin");
+    let workdir = temp_dir("approval-revoke-work");
+    let executed_marker = workdir.join("should-not-exist.marker");
+
+    #[cfg(unix)]
+    let exe = {
+        let p = bin_dir.join("compute-revoke-check");
+        write_mock_script(
+            &p,
+            &format!(
+                "#!/bin/sh\ntouch '{}'\necho ran\n",
+                executed_marker.display()
+            ),
+        );
+        p
+    };
+    #[cfg(windows)]
+    let exe = {
+        let mock = windows_compute_e2e_mock_exe();
+        let p = bin_dir.join("compute-revoke-check.exe");
+        fs::copy(&mock, &p).unwrap();
+        p
+    };
+    fs::write(workdir.join("prompt.txt"), "revoke test").unwrap();
+
+    let spec = json!({
+        "id": "gpu-revoke",
+        "executable": exe,
+        "args_template": [],
+        "params": [],
+        "workdir": workdir,
+        "device": "gpu",
+        "approval_policy": "require_approval",
+        "timeout_ms": 2000,
+        "max_output_bytes": 2048
+    });
+    let spec_file = bin_dir.join("revoke-job.json");
+    fs::write(&spec_file, serde_json::to_vec_pretty(&spec).unwrap()).unwrap();
+    assert!(Command::new(bin())
+        .arg("--state-dir")
+        .arg(&dir_b)
+        .args([
+            "compute",
+            "register",
+            "--from-json",
+            spec_file.to_str().unwrap(),
+        ])
+        .status()
+        .unwrap()
+        .success());
+
+    let relay_state = temp_dir("approval-revoke-relay");
+    let mut relay_guard = ChildGuard(
+        Command::new(bin())
+            .arg("--state-dir")
+            .arg(&relay_state)
+            .args(["relay", "--listen", "127.0.0.1:0"])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn relay"),
+    );
+    let relay_ready = read_ready_line(&mut relay_guard.0, "relay");
+    let ws_url = relay_ready["ws_url"].as_str().unwrap().to_string();
+
+    let mut serve_guard = ChildGuard(
+        Command::new(bin())
+            .env("A2A_KEY_PASSPHRASE", TEST_PASSPHRASE)
+            .arg("--state-dir")
+            .arg(&dir_b)
+            .args([
+                "serve",
+                "--relay",
+                &ws_url,
+                "--revocation-oracle",
+                oracle.url(),
+                "--compute",
+                "--ui",
+                "--no-open",
+                "--approval-timeout-ms",
+                "10000",
+                "--allow-insecure-loopback",
+            ])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn serve"),
+    );
+    let ctrl_ready = read_ready_line(&mut serve_guard.0, "serve ctrl");
+    let ctrl_url = ctrl_ready["url"].as_str().unwrap().to_string();
+    let ctrl_addr = ctrl_url.strip_prefix("http://").unwrap().to_string();
+    let _ = read_ready_line(&mut serve_guard.0, "serve conn");
+    let ctrl_info: Value =
+        serde_json::from_str(&fs::read_to_string(dir_b.join("control-api.json")).unwrap()).unwrap();
+    let token = ctrl_info["token"].as_str().unwrap().to_string();
+
+    let call_child = Command::new(bin())
+        .env("A2A_KEY_PASSPHRASE", TEST_PASSPHRASE)
+        .arg("--state-dir")
+        .arg(&dir_a)
+        .args([
+            "call",
+            "--session",
+            "--relay",
+            &ws_url,
+            "--allow-insecure-loopback",
+            "--capability",
+            "cap-org-b-harness-b",
+            "--operation",
+            "resource.read",
+            "--resource",
+            "a2a://org-b.local",
+            "--params",
+            r#"{"op":"run_job","job_id":"gpu-revoke"}"#,
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn call");
+
+    // Wait until pending approval is queued for org-a.
+    let mut queued_id = String::new();
+    for _ in 0..100 {
+        let (st, body) = http_control_raw(
+            &ctrl_addr,
+            "GET",
+            "/api/v1/approvals",
+            &ctrl_addr,
+            None,
+            None,
+            Some(&token),
+            None,
+        );
+        assert_eq!(st, 200);
+        if let Some(first) = body["pending"].as_array().and_then(|a| a.first()) {
+            queued_id = first["approval_id"].as_str().unwrap().to_string();
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(!queued_id.is_empty());
+
+    // Revoke org-a trust via Control API -> must abort pending approval immediately.
+    let revoke_body = json!({ "org_id": "org-a" }).to_string();
+    let (rev_st, rev_resp) = http_control_raw(
+        &ctrl_addr,
+        "POST",
+        "/api/v1/peers/revoke",
+        &ctrl_addr,
+        Some(&ctrl_url),
+        Some("same-origin"),
+        Some(&token),
+        Some(&revoke_body),
+    );
+    assert_eq!(rev_st, 200);
+    assert_eq!(rev_resp["rejected_pending_approvals"], 1);
+
+    // Caller must fail closed with ApprovalRevoked and subprocess must never spawn.
+    let call_out = call_child.wait_with_output().unwrap();
+    assert!(!call_out.status.success());
+    assert!(
+        String::from_utf8_lossy(&call_out.stderr).contains("ApprovalRevoked"),
+        "expected ApprovalRevoked after peer revoke, got: {}",
+        String::from_utf8_lossy(&call_out.stderr)
+    );
+    assert!(!executed_marker.exists());
+    assert_eq!(run_ok(&dir_b, &["audit", "--verify"])["verified"], true);
+}
+
+#[test]
+fn approval_gate_interactive_cli_stale_prompt_never_auto_approves_next_request() {
+    let (dir_a, dir_b) = setup_two_orgs("approval-stale-cli");
+    let oracle = TestOracle::new(&[("org-a", &dir_a), ("org-b", &dir_b)]);
+    let bin_dir = temp_dir("approval-stale-bin");
+    let workdir = temp_dir("approval-stale-work");
+    register_gated_compute_job(&dir_b, &bin_dir, &workdir);
+
+    let relay_state = temp_dir("approval-stale-relay");
+    let mut relay_guard = ChildGuard(
+        Command::new(bin())
+            .arg("--state-dir")
+            .arg(&relay_state)
+            .args(["relay", "--listen", "127.0.0.1:0"])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn relay"),
+    );
+    let relay_ready = read_ready_line(&mut relay_guard.0, "relay");
+    let ws_url = relay_ready["ws_url"].as_str().unwrap().to_string();
+
+    let mut serve_child = Command::new(bin())
+        .env("A2A_KEY_PASSPHRASE", TEST_PASSPHRASE)
+        .arg("--state-dir")
+        .arg(&dir_b)
+        .args([
+            "serve",
+            "--relay",
+            &ws_url,
+            "--revocation-oracle",
+            oracle.url(),
+            "--compute",
+            "--interactive-approval",
+            "--approval-timeout-ms",
+            "500",
+            "--allow-insecure-loopback",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn interactive serve");
+
+    let _ = read_ready_line(&mut serve_child, "serve connected");
+    let mut child_stdin = serve_child.stdin.take().unwrap();
+    let child_stderr = serve_child.stderr.take().unwrap();
+    let _serve_guard = ChildGuard(serve_child);
+
+    let (ev_tx, ev_rx) = std::sync::mpsc::channel::<String>();
+    std::thread::spawn(move || {
+        let mut reader = BufReader::new(child_stderr);
+        let mut line = String::new();
+        while reader.read_line(&mut line).unwrap_or(0) > 0 {
+            if line.contains("[APPROVAL") {
+                let _ = ev_tx.send(line.clone());
+            }
+            line.clear();
+        }
+    });
+
+    // Request A arrives and times out -> emits [APPROVAL STALE].
+    let call_a = Command::new(bin())
+        .env("A2A_KEY_PASSPHRASE", TEST_PASSPHRASE)
+        .arg("--state-dir")
+        .arg(&dir_a)
+        .args([
+            "call",
+            "--session",
+            "--relay",
+            &ws_url,
+            "--allow-insecure-loopback",
+            "--capability",
+            "cap-org-b-harness-b",
+            "--operation",
+            "resource.read",
+            "--resource",
+            "a2a://org-b.local",
+            "--params",
+            r#"{"op":"run_job","job_id":"gpu-gated","params":{"model":"qwen-7b","steps":1}}"#,
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+
+    let first_prompt = ev_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert!(first_prompt.contains("[APPROVAL REQUIRED]"));
+    let id_a = first_prompt
+        .split("id=")
+        .nth(1)
+        .unwrap()
+        .split_whitespace()
+        .next()
+        .unwrap()
+        .to_string();
+    assert!(!call_a.wait_with_output().unwrap().status.success());
+
+    // Sending explicit `<id_a> y` after A expired must be ignored.
+    writeln!(child_stdin, "{id_a} y").unwrap();
+    child_stdin.flush().unwrap();
+    let mut saw_ignored = false;
+    for _ in 0..8 {
+        if let Ok(line) = ev_rx.recv_timeout(Duration::from_millis(500)) {
+            if line.contains("[APPROVAL IGNORED]") || line.contains("[APPROVAL STALE]") {
+                saw_ignored = true;
+                break;
+            }
+        }
+    }
+    assert!(
+        saw_ignored,
+        "expected stale/ignored message for expired id_a"
+    );
+
+    // Bare `y` when no prompt is active must be ignored and never approve future requests.
+    writeln!(child_stdin, "y").unwrap();
+    child_stdin.flush().unwrap();
+    let pre_y = ev_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+    assert!(
+        pre_y.contains("[APPROVAL IGNORED]"),
+        "bare y with no active prompt must be ignored, got: {pre_y}"
+    );
+}
