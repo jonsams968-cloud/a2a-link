@@ -1,0 +1,211 @@
+import { invoke } from "@tauri-apps/api/core";
+import { listen, type UnlistenFn } from "@tauri-apps/api/event";
+import type {
+  AgentsResponse,
+  AuditEventRow,
+  AuditResponse,
+  ComputeResponse,
+  ConnectionProbeResult,
+  NodeStatusResponse,
+  PairingRecord,
+  PendingApproval,
+  SurfacesResponse,
+  TrustedPeer,
+} from "../types/a2a";
+
+export function isTauriRuntime(): boolean {
+  return typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
+}
+
+export async function probeLocalNode(): Promise<ConnectionProbeResult> {
+  if (!isTauriRuntime()) {
+    return {
+      connected: false,
+      mode: "demo",
+      error: "浏览器预览模式：未检测到 Tauri 运行时，已切换至离线演示模式",
+    };
+  }
+  return invoke<ConnectionProbeResult>("probe_local_node");
+}
+
+export async function connectManual(url: string, token: string): Promise<ConnectionProbeResult> {
+  if (!isTauriRuntime()) {
+    throw new Error("手动连接本地节点仅在桌面端运行时可用");
+  }
+  return invoke<ConnectionProbeResult>("connect_manual", { url, token });
+}
+
+export async function disconnectNode(): Promise<void> {
+  if (!isTauriRuntime()) return;
+  await invoke("disconnect_node");
+}
+
+export async function fetchStatus(): Promise<NodeStatusResponse> {
+  return invoke<NodeStatusResponse>("control_status");
+}
+
+export async function engageKillSwitch(reason?: string): Promise<{ invalidated_sessions?: number }> {
+  return invoke("control_kill", { reason: reason || null });
+}
+
+export async function resumeNode(): Promise<unknown> {
+  return invoke("control_resume");
+}
+
+export async function fetchPeers(): Promise<{ peers: TrustedPeer[] }> {
+  return invoke("control_peers");
+}
+
+export async function revokePeer(orgId: string): Promise<unknown> {
+  return invoke("control_revoke_peer", { orgId });
+}
+
+export async function fetchPairings(): Promise<{ pairings: PairingRecord[] }> {
+  return invoke("control_pairings");
+}
+
+export async function createPairing(
+  ttl: string,
+  allowInsecureLoopback: boolean,
+): Promise<{ pairing_id: string; code: string; expires_at: string }> {
+  return invoke("control_create_pairing", { ttl, allowInsecureLoopback });
+}
+
+export async function acceptPairing(
+  code: string,
+  allowInsecureLoopback: boolean,
+): Promise<{ peer_org_id: string; kind: string; imported_cards?: number; ack_code?: string }> {
+  return invoke("control_accept_pairing", { code, allowInsecureLoopback });
+}
+
+export async function revokePairing(pairingId: string): Promise<unknown> {
+  return invoke("control_revoke_pairing", { pairingId });
+}
+
+export async function fetchAgents(): Promise<AgentsResponse> {
+  return invoke("control_agents");
+}
+
+export async function selectAgents(payload: Record<string, unknown>): Promise<{ live_reloaded?: boolean }> {
+  return invoke("control_select_agents", { payload });
+}
+
+export async function fetchSurfaces(): Promise<SurfacesResponse> {
+  return invoke("control_surfaces");
+}
+
+export async function updateSurfaces(payload: Record<string, unknown>): Promise<{ live_reloaded?: boolean }> {
+  return invoke("control_put_surfaces", { payload });
+}
+
+export async function fetchCompute(): Promise<ComputeResponse> {
+  return invoke("control_compute");
+}
+
+export async function fetchApprovals(): Promise<{ pending: PendingApproval[] }> {
+  return invoke("control_approvals");
+}
+
+export async function decideApproval(
+  approvalId: string,
+  decision: "allow_once" | "deny",
+  reason?: string,
+): Promise<unknown> {
+  return invoke("control_decide_approval", {
+    approvalId,
+    decision,
+    reason: reason || null,
+  });
+}
+
+export async function fetchAudit(limit = 200): Promise<AuditResponse> {
+  return invoke("control_audit", { limit });
+}
+
+export async function syncTrayState(
+  mode: "live" | "demo",
+  pendingCount: number,
+  killActive: boolean,
+): Promise<void> {
+  if (!isTauriRuntime()) return;
+  await invoke("set_tray_state", { mode, pendingCount, killActive }).catch(() => {});
+}
+
+export async function notifyNativeApproval(
+  approvalId: string,
+  title: string,
+  body: string,
+): Promise<void> {
+  if (!isTauriRuntime()) return;
+  await invoke("notify_approval", { approvalId, title, body }).catch(() => {});
+}
+
+export async function focusMainWindow(): Promise<void> {
+  if (!isTauriRuntime()) return;
+  await invoke("focus_main_window").catch(() => {});
+}
+
+export async function getMinimizeToTray(): Promise<boolean> {
+  if (!isTauriRuntime()) return true;
+  return invoke<boolean>("get_minimize_to_tray");
+}
+
+export async function setMinimizeToTray(enabled: boolean): Promise<void> {
+  if (!isTauriRuntime()) return;
+  await invoke("set_minimize_to_tray", { enabled });
+}
+
+export async function getAutostartEnabled(): Promise<boolean> {
+  if (!isTauriRuntime()) return false;
+  return invoke<boolean>("get_autostart").catch(() => false);
+}
+
+export async function setAutostartEnabled(enabled: boolean): Promise<void> {
+  if (!isTauriRuntime()) return;
+  await invoke("set_autostart", { enabled });
+}
+
+export async function subscribeDesktopEvents(handlers: {
+  onSseStatus?: (state: string) => void;
+  onSseAudit?: (row: AuditEventRow) => void;
+  onSseApproval?: (pending: PendingApproval[]) => void;
+  onRefreshRequested?: () => void;
+}): Promise<() => void> {
+  if (!isTauriRuntime()) return () => {};
+  const unlisteners: UnlistenFn[] = [];
+
+  if (handlers.onSseStatus) {
+    unlisteners.push(
+      await listen<{ state: string }>("a2a://sse-status", (e) => {
+        handlers.onSseStatus?.(e.payload.state);
+      }),
+    );
+  }
+  if (handlers.onSseAudit) {
+    unlisteners.push(
+      await listen<AuditEventRow>("a2a://sse-audit", (e) => {
+        handlers.onSseAudit?.(e.payload);
+      }),
+    );
+  }
+  if (handlers.onSseApproval) {
+    unlisteners.push(
+      await listen<{ pending?: PendingApproval[] }>("a2a://sse-approval", (e) => {
+        if (Array.isArray(e.payload?.pending)) {
+          handlers.onSseApproval?.(e.payload.pending);
+        }
+      }),
+    );
+  }
+  if (handlers.onRefreshRequested) {
+    unlisteners.push(
+      await listen("a2a://refresh-requested", () => {
+        handlers.onRefreshRequested?.();
+      }),
+    );
+  }
+
+  return () => {
+    for (const unlisten of unlisteners) unlisten();
+  };
+}
