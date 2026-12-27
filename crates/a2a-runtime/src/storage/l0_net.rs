@@ -196,19 +196,19 @@ pub fn write_restricted_state_file(path: &Path, bytes: &[u8]) -> L0Result<()> {
     Ok(())
 }
 
-fn peers_dir(dir: &Path) -> PathBuf {
+pub(crate) fn peers_dir(dir: &Path) -> PathBuf {
     dir.join("peers")
 }
 
-fn peer_path(dir: &Path, org_id: &str) -> PathBuf {
+pub(crate) fn peer_path(dir: &Path, org_id: &str) -> PathBuf {
     peers_dir(dir).join(format!("{org_id}.json"))
 }
 
-fn peer_pin_path(dir: &Path, org_id: &str) -> PathBuf {
+pub(crate) fn peer_pin_path(dir: &Path, org_id: &str) -> PathBuf {
     peers_dir(dir).join(format!("{org_id}.pin"))
 }
 
-fn peer_key_fingerprint(bundle: &PeerBundle) -> L0Result<String> {
+pub(crate) fn peer_key_fingerprint(bundle: &PeerBundle) -> L0Result<String> {
     sha256_jcs(&bundle.org_public_key)
         .map_err(|_| L0Error::State("failed to fingerprint peer org key".into()))
 }
@@ -280,7 +280,7 @@ fn parse_verifying_key_hex(label: &str, hex: &str) -> L0Result<VerifyingKey> {
     verifying_key_from_bytes(&arr).map_err(L0Error::Protocol)
 }
 
-fn verify_peer_bundle(
+pub(crate) fn verify_peer_bundle(
     bundle: &PeerBundle,
 ) -> L0Result<(VerifyingKey, VerifyingKey, VerifyingKey, Vec<u8>)> {
     validate_identifier("org", &bundle.org_id)?;
@@ -1781,6 +1781,28 @@ impl ServerSessionTable {
     fn len(&self) -> usize {
         self.by_id.len()
     }
+
+    fn remove_peer(&mut self, org_id: &str) -> usize {
+        let Some(ids) = self.by_peer.remove(org_id) else {
+            return 0;
+        };
+        let mut removed = 0usize;
+        for id in &ids {
+            if self.by_id.remove(id).is_some() {
+                removed += 1;
+            }
+        }
+        self.order.retain(|id| !ids.contains(id));
+        removed
+    }
+
+    fn clear(&mut self) -> usize {
+        let count = self.by_id.len();
+        self.by_id.clear();
+        self.by_peer.clear();
+        self.order.clear();
+        count
+    }
 }
 
 /// Provider-side L0 runtime handling forwarded encrypted envelopes and
@@ -1796,8 +1818,8 @@ pub struct NodeServer {
     delivery_cache: Mutex<DeliveryCache>,
     peers: RwLock<BTreeMap<String, CachedPeer>>,
     sessions: Mutex<ServerSessionTable>,
-    surface_executors: Vec<Arc<dyn SurfaceExecutor>>,
-    surface_descriptor: Option<a2a_protocol::SurfaceDescriptor>,
+    surface_executors: RwLock<Vec<Arc<dyn SurfaceExecutor>>>,
+    surface_descriptor: RwLock<Option<a2a_protocol::SurfaceDescriptor>>,
     attestation_keys: BTreeMap<String, BTreeMap<String, VerifyingKey>>,
     remote_data_scope: Option<String>,
 }
@@ -1975,8 +1997,8 @@ impl NodeServer {
             delivery_cache: Mutex::new(delivery_cache),
             peers: RwLock::new(BTreeMap::new()),
             sessions: Mutex::new(ServerSessionTable::default()),
-            surface_executors,
-            surface_descriptor,
+            surface_executors: RwLock::new(surface_executors),
+            surface_descriptor: RwLock::new(surface_descriptor),
             attestation_keys: BTreeMap::new(),
             remote_data_scope: None,
         })
@@ -1984,6 +2006,25 @@ impl NodeServer {
 
     pub fn session_count(&self) -> usize {
         self.sessions.lock().expect("server session lock").len()
+    }
+
+    /// Immediately evict `org_id` from the in-memory peer cache and terminate
+    /// all active `a2a-session-aead-v1` sessions belonging to that peer.
+    pub fn invalidate_peer(&self, org_id: &str) -> usize {
+        self.peers.write().expect("peer cache lock").remove(org_id);
+        self.sessions
+            .lock()
+            .expect("server session lock")
+            .remove_peer(org_id)
+    }
+
+    /// Terminate all active `a2a-session-aead-v1` sessions (e.g. Kill Switch).
+    pub fn clear_all_sessions(&self) -> usize {
+        self.sessions.lock().expect("server session lock").clear()
+    }
+
+    pub fn has_cached_peer_or_load(&self, org_id: &str) -> bool {
+        self.cached_peer(org_id).is_ok()
     }
 
     /// Inject an external proof root, scoped to the attesting organization and
@@ -2003,21 +2044,155 @@ impl NodeServer {
     }
 
     pub fn register_surface_executor(&mut self, executor: Arc<dyn SurfaceExecutor>) {
-        self.surface_executors.push(executor);
+        self.surface_executors
+            .write()
+            .expect("surface executors lock")
+            .push(executor);
     }
 
-    pub fn surface_executors(&self) -> &[Arc<dyn SurfaceExecutor>] {
-        &self.surface_executors
+    pub fn surface_executors(&self) -> Vec<Arc<dyn SurfaceExecutor>> {
+        self.surface_executors
+            .read()
+            .expect("surface executors lock")
+            .clone()
     }
 
     pub fn set_agent_surface(&mut self, agent_surface: AgentSurfaceRuntime) {
-        self.surface_executors
-            .retain(|executor| executor.kind() != SurfaceKind::LocalAgent);
-        self.register_surface_executor(Arc::new(agent_surface));
+        self.update_agent_surface(Some(agent_surface));
     }
 
-    pub fn surface_descriptor(&self) -> Option<&a2a_protocol::SurfaceDescriptor> {
-        self.surface_descriptor.as_ref()
+    /// Live-reload or clear the allowlisted local CLI agent surface.
+    pub fn update_agent_surface(&self, agent_surface: Option<AgentSurfaceRuntime>) {
+        let mut guard = self
+            .surface_executors
+            .write()
+            .expect("surface executors lock");
+        guard.retain(|executor| executor.kind() != SurfaceKind::LocalAgent);
+        if let Some(surface) = agent_surface {
+            guard.push(Arc::new(surface));
+        }
+    }
+
+    /// Live-reload or clear the read-only file surface and refresh `surface-descriptor.json`.
+    pub fn update_file_surface(
+        &self,
+        surface_config: Option<SurfaceConfig>,
+    ) -> L0Result<Option<a2a_protocol::SurfaceDescriptor>> {
+        let new_runtime = match surface_config {
+            Some(config) => {
+                let runtime = SurfaceRuntime::new(&config)
+                    .map_err(|error| L0Error::State(error.to_string()))?;
+                Some(Arc::new(runtime))
+            }
+            None => None,
+        };
+        let new_descriptor = if let Some(ref runtime) = new_runtime {
+            if let Some(spec) = runtime.descriptor_spec() {
+                let card = self.state.cards.first().ok_or_else(|| {
+                    L0Error::State("cannot derive surface without a capability card".into())
+                })?;
+                let issued_at = OffsetDateTime::now_utc()
+                    .format(&Rfc3339)
+                    .map_err(|_| L0Error::State("failed to read clock".into()))?;
+                let expires_at = offset(&issued_at, 30 * 24 * 60 * 60)?;
+                let mut descriptor = new_surface_descriptor(
+                    &self.state.config.network_id,
+                    &self.state.config.org_id,
+                    &card.resource,
+                    spec.max_output_bytes,
+                    spec.timeout_ms,
+                    &issued_at,
+                    &expires_at,
+                    empty_signature(&self.state.config.org_key_id),
+                );
+                sign_surface_descriptor(
+                    &mut descriptor,
+                    &self.state.org_key,
+                    &self.state.config.org_key_id,
+                )?;
+                verify_surface_descriptor(&descriptor, &issued_at, &self.state.keyring())?;
+                persist_surface_descriptor(&self.dir, &descriptor).map_err(|error| {
+                    L0Error::State(format!("persist SurfaceDescriptor: {error}"))
+                })?;
+                Some(descriptor)
+            } else {
+                None
+            }
+        } else {
+            let desc_path = crate::surfaces::files::surface_descriptor_path(&self.dir);
+            if desc_path.exists() {
+                let _ = fs::remove_file(&desc_path);
+            }
+            None
+        };
+        {
+            let mut guard = self
+                .surface_executors
+                .write()
+                .expect("surface executors lock");
+            guard.retain(|executor| executor.kind() != SurfaceKind::ReadOnlyData);
+            if let Some(runtime) = new_runtime {
+                guard.push(runtime);
+            }
+        }
+        *self
+            .surface_descriptor
+            .write()
+            .expect("surface descriptor lock") = new_descriptor.clone();
+        Ok(new_descriptor)
+    }
+
+    pub fn surface_descriptor(&self) -> Option<a2a_protocol::SurfaceDescriptor> {
+        self.surface_descriptor
+            .read()
+            .expect("surface descriptor lock")
+            .clone()
+    }
+
+    /// Record a signed control-plane audit event through the same `LightweightGateway`
+    /// audit chain used by remote requests so `audit --verify` stays linearizable.
+    pub fn record_control_audit_event(
+        &self,
+        event_name: &str,
+        payload: &Value,
+        now: &str,
+    ) -> L0Result<AuditEvent> {
+        let mut guard = self
+            .gateway
+            .lock()
+            .map_err(|_| L0Error::State("gateway lock".into()))?;
+        let previous = audit_resume(&self.dir)?;
+        let prev_hash = previous.as_ref().map(|(h, _)| h.clone());
+        let prev_seq = previous.as_ref().map(|(_, s)| *s).unwrap_or(0);
+        guard.resume_audit_chain(prev_hash.clone(), prev_seq);
+        let payload_hash =
+            sha256_jcs(payload).map_err(|_| L0Error::Protocol(ErrorCode::AuditWriteFailed))?;
+        let mut event = AuditEvent {
+            record_type: "AuditEvent".into(),
+            catalog_version: "a2a-audit/v0.2.1".into(),
+            event_id: format!("event-{}", unique_suffix(now)),
+            network_id: self.state.config.network_id.clone(),
+            trace_id: format!("control-{}", unique_suffix(now)),
+            task_id: None,
+            event_name: event_name.to_string(),
+            actor: self.state.identity(),
+            occurred_at: now.to_string(),
+            event_payload_hash: payload_hash,
+            previous_event_hash: prev_hash,
+            retention_class: "standard".into(),
+            signature: empty_signature(&self.state.config.org_key_id),
+        };
+        event.signature = sign_excluding(
+            &event,
+            &["signature"],
+            &self.state.org_key,
+            &self.state.config.org_key_id,
+        )?;
+        append_audit_event(&self.dir, &event)?;
+        let new_hash =
+            sha256_jcs(&event).map_err(|_| L0Error::Protocol(ErrorCode::AuditWriteFailed))?;
+        guard.resume_audit_chain(Some(new_hash), prev_seq + 1);
+        Ok(event)
     }
 
     pub fn revocation_oracle(&self) -> &RevocationOracleRouter {
@@ -2499,18 +2674,30 @@ fn load_cached_peer(
     org_id: &str,
 ) -> L0Result<CachedPeer> {
     let path = peer_path(dir, org_id);
+    if !path.exists() {
+        peers.write().expect("peer cache lock").remove(org_id);
+        return Err(L0Error::State(format!(
+            "unknown peer `{org_id}`; import its peer bundle with `peer import --file <path>` first"
+        )));
+    }
     let modified = fs::metadata(&path)
         .ok()
         .and_then(|meta| meta.modified().ok());
-    {
+    if let Some(current_modified) = modified {
         let cache = peers.read().expect("peer cache lock");
         if let Some(cached) = cache.get(org_id) {
-            if cached.modified == modified {
+            if cached.modified == Some(current_modified) {
                 return Ok(cached.clone());
             }
         }
     }
-    let bundle = load_peer_by_org(dir, org_id)?;
+    let bundle = match load_peer_by_org(dir, org_id) {
+        Ok(bundle) => bundle,
+        Err(error) => {
+            peers.write().expect("peer cache lock").remove(org_id);
+            return Err(error);
+        }
+    };
     let (org_key, human_key, instance_key, encryption_public) = verify_peer_bundle(&bundle)?;
     let entry = CachedPeer {
         modified,
@@ -2544,7 +2731,7 @@ async fn execute_remote_request<O>(
     oracle: &O,
     revocation_guard: &Mutex<PrecommitRevocationGuard>,
     challenge: &RevocationChallenge,
-    surface_executors: &[Arc<dyn SurfaceExecutor>],
+    surface_executors: &RwLock<Vec<Arc<dyn SurfaceExecutor>>>,
     attestation_keys: &BTreeMap<String, BTreeMap<String, VerifyingKey>>,
     remote_data_scope: Option<&str>,
 ) -> Result<String, ErrorCode>
@@ -2617,7 +2804,7 @@ async fn execute_remote_payload_core<O>(
     oracle: &O,
     revocation_guard: &Mutex<PrecommitRevocationGuard>,
     challenge: &RevocationChallenge,
-    surface_executors: &[Arc<dyn SurfaceExecutor>],
+    surface_executors: &RwLock<Vec<Arc<dyn SurfaceExecutor>>>,
     attestation_keys: &BTreeMap<String, BTreeMap<String, VerifyingKey>>,
     remote_data_scope: Option<&str>,
 ) -> Result<(TaskReceipt, Value), ErrorCode>
@@ -2794,7 +2981,11 @@ where
         operation: "resource.read",
         parameters: &request.parameters,
     };
-    let surface_result = if let Some(executor) = surface_executors
+    let executor_snapshot = surface_executors
+        .read()
+        .map_err(|_| ErrorCode::PolicyDenied)?
+        .clone();
+    let surface_result = if let Some(executor) = executor_snapshot
         .iter()
         .find(|executor| executor.supports_request(&request.parameters))
     {
@@ -2813,6 +3004,9 @@ where
     };
     let outcome = {
         let mut guard = gateway.lock().map_err(|_| ErrorCode::PolicyDenied)?;
+        if let Ok(Some((disk_hash, disk_seq))) = audit_resume(dir) {
+            guard.resume_audit_chain(Some(disk_hash), disk_seq);
+        }
         let surface_result = surface_result.clone();
         let outcome = guard.commit_prepared(&execution, prepared, move |parameters| {
             if let Some(result) = surface_result.clone() {

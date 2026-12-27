@@ -4692,3 +4692,652 @@ fn mcp_stdio_with_node_oracle_relay_and_surface_worker_e2e() {
     assert_eq!(audit_a["verified"], true);
     assert_eq!(audit_b["verified"], true);
 }
+
+#[allow(clippy::too_many_arguments)]
+fn http_control_raw(
+    address: &str,
+    method: &str,
+    path: &str,
+    host_header: &str,
+    origin_header: Option<&str>,
+    sec_fetch_site: Option<&str>,
+    token: Option<&str>,
+    body: Option<&str>,
+) -> (u16, Value) {
+    let mut stream = std::net::TcpStream::connect(address).expect("connect control API");
+    stream
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    let body_str = body.unwrap_or("");
+    let mut request =
+        format!("{method} {path} HTTP/1.1\r\nHost: {host_header}\r\nConnection: close\r\n");
+    if let Some(origin) = origin_header {
+        request.push_str(&format!("Origin: {origin}\r\n"));
+    }
+    if let Some(fetch_site) = sec_fetch_site {
+        request.push_str(&format!("Sec-Fetch-Site: {fetch_site}\r\n"));
+    }
+    if let Some(token) = token {
+        request.push_str(&format!("Authorization: Bearer {token}\r\n"));
+    }
+    if !body_str.is_empty() || matches!(method, "POST" | "PUT") {
+        request.push_str("Content-Type: application/json\r\n");
+        request.push_str(&format!("Content-Length: {}\r\n", body_str.len()));
+    }
+    request.push_str("\r\n");
+    request.push_str(body_str);
+    stream.write_all(request.as_bytes()).unwrap();
+    let mut response = Vec::new();
+    stream.read_to_end(&mut response).unwrap();
+    let text = String::from_utf8(response).unwrap();
+    let (head, resp_body) = text.split_once("\r\n\r\n").expect("http response");
+    let status = head
+        .split_whitespace()
+        .nth(1)
+        .and_then(|value| value.parse::<u16>().ok())
+        .expect("status code");
+    let value = if resp_body.trim().is_empty() {
+        Value::Null
+    } else {
+        serde_json::from_str(resp_body).expect("json response")
+    };
+    (status, value)
+}
+
+#[test]
+fn pairing_cli_replaces_manual_peer_exchange_and_enables_session_call_until_peer_revoke() {
+    let dir_a = temp_dir("pair-e2e-a");
+    let dir_b = temp_dir("pair-e2e-b");
+    run_ok(
+        &dir_a,
+        &[
+            "setup",
+            "--org",
+            "org-a",
+            "--principal",
+            "alice",
+            "--harness",
+            "harness-a",
+            "--non-interactive",
+            "--json",
+        ],
+    );
+    run_ok(
+        &dir_b,
+        &[
+            "setup",
+            "--org",
+            "org-b",
+            "--principal",
+            "bob",
+            "--harness",
+            "harness-b",
+            "--with-local-oracle",
+            "--non-interactive",
+            "--json",
+        ],
+    );
+
+    let oracle_a = TestOracle::new(&[("org-a", &dir_a)]);
+
+    let relay_state = temp_dir("pair-e2e-relay");
+    let mut relay_guard = ChildGuard(
+        Command::new(bin())
+            .arg("--state-dir")
+            .arg(&relay_state)
+            .args(["relay", "--listen", "127.0.0.1:0"])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn relay"),
+    );
+    let relay_ready = read_ready_line(&mut relay_guard.0, "relay");
+    let ws_url = relay_ready["ws_url"].as_str().unwrap().to_string();
+
+    // One-time pairing flow (B -> A offer, A -> B ack).
+    let created = run_ok(
+        &dir_b,
+        &[
+            "pair",
+            "create",
+            "--ttl",
+            "5m",
+            "--relay",
+            &ws_url,
+            "--allow-insecure-loopback",
+        ],
+    );
+    let offer = created["code"].as_str().unwrap();
+    let acc_a = run_ok(
+        &dir_a,
+        &["pair", "accept", offer, "--allow-insecure-loopback"],
+    );
+    let ack = acc_a["ack_code"].as_str().unwrap();
+    let acc_b = run_ok(
+        &dir_b,
+        &["pair", "accept", ack, "--allow-insecure-loopback"],
+    );
+    assert_eq!(acc_b["peer_org_id"], "org-a");
+
+    let mut serve_guard = ChildGuard(
+        Command::new(bin())
+            .env("A2A_KEY_PASSPHRASE", TEST_PASSPHRASE)
+            .arg("--state-dir")
+            .arg(&dir_b)
+            .args([
+                "serve",
+                "--relay",
+                &ws_url,
+                "--with-local-oracle",
+                "--revocation-oracle",
+                &format!("org-a={}", oracle_a.url()),
+                "--allow-insecure-loopback",
+                "--control-listen",
+                "127.0.0.1:0",
+            ])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn serve"),
+    );
+    let ctrl_ready = read_ready_line(&mut serve_guard.0, "serve control");
+    assert_eq!(ctrl_ready["status"], "control_listening");
+    let ctrl_url = ctrl_ready["url"].as_str().unwrap().to_string();
+    let ctrl_addr = ctrl_url.strip_prefix("http://").unwrap().to_string();
+    let serve_ready = read_ready_line(&mut serve_guard.0, "serve connected");
+    assert_eq!(serve_ready["status"], "connected");
+
+    let ctrl_info: Value =
+        serde_json::from_str(&fs::read_to_string(dir_b.join("control-api.json")).unwrap()).unwrap();
+    let ctrl_token = ctrl_info["token"].as_str().unwrap().to_string();
+
+    // Cross-device session call works immediately after pairing.
+    let call_ok = run_ok(
+        &dir_a,
+        &[
+            "call",
+            "--relay",
+            &ws_url,
+            "--session",
+            "--peer",
+            "org-b",
+            "--capability",
+            "cap-org-b-harness-b",
+            "--operation",
+            "resource.read",
+            "--resource",
+            "a2a://org-b.local",
+            "--params",
+            r#"{"paired":true}"#,
+            "--allow-insecure-loopback",
+        ],
+    );
+    assert_eq!(call_ok["receipt"]["task_state"], "succeeded");
+
+    // Revoke org-a on B via Control API -> immediately blocks subsequent calls.
+    let (status, revoke_body) = http_control_raw(
+        &ctrl_addr,
+        "POST",
+        "/api/v1/peers/revoke",
+        &ctrl_addr,
+        None,
+        None,
+        Some(&ctrl_token),
+        Some(r#"{"org_id":"org-a"}"#),
+    );
+    assert_eq!(status, 200);
+    assert_eq!(revoke_body["ok"], true);
+    assert_eq!(revoke_body["revoked_org_id"], "org-a");
+
+    let blocked = run(
+        &dir_a,
+        &[
+            "call",
+            "--relay",
+            &ws_url,
+            "--session",
+            "--peer",
+            "org-b",
+            "--capability",
+            "cap-org-b-harness-b",
+            "--operation",
+            "resource.read",
+            "--resource",
+            "a2a://org-b.local",
+            "--allow-insecure-loopback",
+        ],
+    );
+    assert!(
+        !blocked.status.success(),
+        "revoked peer call unexpectedly succeeded"
+    );
+}
+
+#[test]
+fn control_api_e2e_enforces_security_kill_switch_live_surfaces_and_sse_audit_stream() {
+    let (dir_a, dir_b) = setup_two_orgs("ctrl-e2e");
+    let oracle_a = TestOracle::new(&[("org-a", &dir_a)]);
+
+    let relay_state = temp_dir("ctrl-e2e-relay");
+    let mut relay_guard = ChildGuard(
+        Command::new(bin())
+            .arg("--state-dir")
+            .arg(&relay_state)
+            .args(["relay", "--listen", "127.0.0.1:0"])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn relay"),
+    );
+    let relay_ready = read_ready_line(&mut relay_guard.0, "relay");
+    let ws_url = relay_ready["ws_url"].as_str().unwrap().to_string();
+
+    let surface_dir = temp_dir("ctrl-e2e-surface");
+    fs::write(surface_dir.join("scene.txt"), "Hello from live surface\n").unwrap();
+
+    // Prepare a cross-platform mock agent for live agent selection test.
+    let agent_workdir = temp_dir("ctrl-e2e-workdir");
+    #[cfg(unix)]
+    let mock_exe = {
+        let dir = temp_dir("ctrl-e2e-mock");
+        let path = dir.join("mockagent");
+        write_mock_script(
+            &path,
+            "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo \"mockagent 1.0\"; exit 0; fi\ncat\n",
+        );
+        path
+    };
+    #[cfg(windows)]
+    let mock_exe = windows_e2e_mock_exe();
+    run_ok(
+        &dir_b,
+        &[
+            "agents",
+            "custom",
+            "add",
+            "--id",
+            "mockagent",
+            "--command",
+            mock_exe.to_str().unwrap(),
+            "--prompt-mode",
+            "stdin",
+        ],
+    );
+
+    let mut serve_guard = ChildGuard(
+        Command::new(bin())
+            .env("A2A_KEY_PASSPHRASE", TEST_PASSPHRASE)
+            .arg("--state-dir")
+            .arg(&dir_b)
+            .args([
+                "serve",
+                "--relay",
+                &ws_url,
+                "--with-local-oracle",
+                "--revocation-oracle",
+                &format!("org-a={}", oracle_a.url()),
+                "--allow-insecure-loopback",
+                "--control-listen",
+                "127.0.0.1:0",
+            ])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn serve"),
+    );
+    let ctrl_ready = read_ready_line(&mut serve_guard.0, "serve control");
+    assert_eq!(ctrl_ready["status"], "control_listening");
+    let ctrl_url = ctrl_ready["url"].as_str().unwrap().to_string();
+    let ctrl_addr = ctrl_url.strip_prefix("http://").unwrap().to_string();
+    let serve_ready = read_ready_line(&mut serve_guard.0, "serve connected");
+    assert_eq!(serve_ready["status"], "connected");
+
+    let info_path = dir_b.join("control-api.json");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = fs::metadata(&info_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+    }
+    let ctrl_info: Value = serde_json::from_str(&fs::read_to_string(&info_path).unwrap()).unwrap();
+    let token = ctrl_info["token"].as_str().unwrap().to_string();
+
+    // 1. Security baseline checks: 401 on missing/bad token, 403 on bad Host / Origin / Sec-Fetch-Site.
+    assert_eq!(
+        http_control_raw(
+            &ctrl_addr,
+            "GET",
+            "/api/v1/status",
+            &ctrl_addr,
+            None,
+            None,
+            None,
+            None
+        )
+        .0,
+        401
+    );
+    assert_eq!(
+        http_control_raw(
+            &ctrl_addr,
+            "GET",
+            "/api/v1/status",
+            &ctrl_addr,
+            None,
+            None,
+            Some("wrong-token"),
+            None,
+        )
+        .0,
+        401
+    );
+    assert_eq!(
+        http_control_raw(
+            &ctrl_addr,
+            "GET",
+            "/api/v1/status",
+            "evil.example.com:8080",
+            None,
+            None,
+            Some(&token),
+            None,
+        )
+        .0,
+        403
+    );
+    assert_eq!(
+        http_control_raw(
+            &ctrl_addr,
+            "GET",
+            "/api/v1/status",
+            "localhost:8080",
+            None,
+            None,
+            Some(&token),
+            None,
+        )
+        .0,
+        403
+    );
+    assert_eq!(
+        http_control_raw(
+            &ctrl_addr,
+            "POST",
+            "/api/v1/control/kill",
+            &ctrl_addr,
+            Some("https://evil.example.com"),
+            None,
+            Some(&token),
+            Some("{}"),
+        )
+        .0,
+        403
+    );
+    assert_eq!(
+        http_control_raw(
+            &ctrl_addr,
+            "POST",
+            "/api/v1/control/kill",
+            &ctrl_addr,
+            None,
+            Some("cross-site"),
+            Some(&token),
+            Some("{}"),
+        )
+        .0,
+        403
+    );
+
+    // 2. Valid status check + never leaks secrets.
+    let (status, status_body) = http_control_raw(
+        &ctrl_addr,
+        "GET",
+        "/api/v1/status",
+        &ctrl_addr,
+        Some(&ctrl_url),
+        None,
+        Some(&token),
+        None,
+    );
+    assert_eq!(status, 200);
+    assert_eq!(status_body["node"]["org_id"], "org-b");
+    assert_eq!(status_body["relay"]["state"], "connected");
+    let status_text = serde_json::to_string(&status_body).unwrap();
+    assert!(!status_text.contains(&token));
+    assert!(!status_text.contains(TEST_PASSPHRASE));
+
+    // 3. Live-reload --surface-root whitelist via PUT /api/v1/surfaces (and reject overlap).
+    let (bad_surf_status, _) = http_control_raw(
+        &ctrl_addr,
+        "PUT",
+        "/api/v1/surfaces",
+        &ctrl_addr,
+        None,
+        None,
+        Some(&token),
+        Some(&serde_json::to_string(&json!({ "surface_roots": [dir_b] })).unwrap()),
+    );
+    assert_eq!(bad_surf_status, 400);
+
+    let (surf_status, surf_body) = http_control_raw(
+        &ctrl_addr,
+        "PUT",
+        "/api/v1/surfaces",
+        &ctrl_addr,
+        None,
+        None,
+        Some(&token),
+        Some(&serde_json::to_string(&json!({ "surface_roots": [surface_dir] })).unwrap()),
+    );
+    assert_eq!(surf_status, 200);
+    assert_eq!(surf_body["live_reloaded"], true);
+
+    let read_surface = run_ok(
+        &dir_a,
+        &[
+            "call",
+            "--relay",
+            &ws_url,
+            "--session",
+            "--peer",
+            "org-b",
+            "--capability",
+            "cap-org-b-harness-b",
+            "--operation",
+            "resource.read",
+            "--resource",
+            "a2a://org-b.local",
+            "--params",
+            r#"{"op":"read","path":"scene.txt"}"#,
+            "--allow-insecure-loopback",
+        ],
+    );
+    assert_eq!(
+        read_surface["result"]["data"]["content"],
+        "Hello from live surface\n"
+    );
+
+    // 4. Live-reload local agent selection via POST /api/v1/agents/select.
+    let (agent_status, agent_body) = http_control_raw(
+        &ctrl_addr,
+        "POST",
+        "/api/v1/agents/select",
+        &ctrl_addr,
+        None,
+        None,
+        Some(&token),
+        Some(
+            &serde_json::to_string(&json!({
+                "selected_agents": ["mockagent"],
+                "default_agent": "mockagent",
+                "allowed_workdir": agent_workdir,
+            }))
+            .unwrap(),
+        ),
+    );
+    assert_eq!(agent_status, 200);
+    assert_eq!(agent_body["live_reloaded"], true);
+
+    let ask_agent = run_ok(
+        &dir_a,
+        &[
+            "call",
+            "--relay",
+            &ws_url,
+            "--session",
+            "--peer",
+            "org-b",
+            "--capability",
+            "cap-org-b-harness-b",
+            "--operation",
+            "resource.read",
+            "--resource",
+            "a2a://org-b.local",
+            "--params",
+            r#"{"op":"ask","agent":"mockagent","prompt":"PING"}"#,
+            "--allow-insecure-loopback",
+        ],
+    );
+    assert_eq!(ask_agent["receipt"]["task_state"], "succeeded");
+
+    // 5. Open SSE /api/v1/audit/stream and verify real-time event streaming during Kill Switch!
+    let mut sse_stream = std::net::TcpStream::connect(&ctrl_addr).expect("connect SSE");
+    sse_stream
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    let sse_req = format!(
+        "GET /api/v1/audit/stream?after_seq=0 HTTP/1.1\r\nHost: {ctrl_addr}\r\nAuthorization: Bearer {token}\r\n\r\n"
+    );
+    sse_stream.write_all(sse_req.as_bytes()).unwrap();
+
+    // 6. Trip Kill Switch -> immediately disconnects Relay & blocks remote calls.
+    let (kill_status, kill_body) = http_control_raw(
+        &ctrl_addr,
+        "POST",
+        "/api/v1/control/kill",
+        &ctrl_addr,
+        None,
+        None,
+        Some(&token),
+        Some(r#"{"reason":"emergency test"}"#),
+    );
+    assert_eq!(kill_status, 200);
+    assert_eq!(kill_body["kill_switch"]["active"], true);
+
+    // Wait briefly for relay disconnect to settle, then verify call fails while killed.
+    std::thread::sleep(Duration::from_millis(250));
+    let (_, paused_status) = http_control_raw(
+        &ctrl_addr,
+        "GET",
+        "/api/v1/status",
+        &ctrl_addr,
+        None,
+        None,
+        Some(&token),
+        None,
+    );
+    assert_eq!(paused_status["kill_switch"]["active"], true);
+    assert_eq!(paused_status["relay"]["state"], "paused");
+
+    let killed_call = run(
+        &dir_a,
+        &[
+            "call",
+            "--relay",
+            &ws_url,
+            "--peer",
+            "org-b",
+            "--capability",
+            "cap-org-b-harness-b",
+            "--operation",
+            "resource.read",
+            "--resource",
+            "a2a://org-b.local",
+            "--allow-insecure-loopback",
+        ],
+    );
+    assert!(
+        !killed_call.status.success(),
+        "call succeeded while kill switch was active"
+    );
+
+    // Read SSE stream chunks and confirm `control.kill_switch_engaged` was streamed!
+    let mut sse_buf = [0u8; 8192];
+    let mut sse_collected = String::new();
+    let deadline = std::time::Instant::now() + Duration::from_secs(3);
+    while std::time::Instant::now() < deadline {
+        match sse_stream.read(&mut sse_buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                sse_collected.push_str(&String::from_utf8_lossy(&sse_buf[..n]));
+                if sse_collected.contains("control.kill_switch_engaged") {
+                    break;
+                }
+            }
+            Err(_) => break,
+        }
+    }
+    assert!(
+        sse_collected.contains("event: audit")
+            && sse_collected.contains("control.kill_switch_engaged"),
+        "SSE audit stream missed kill switch event: {sse_collected}"
+    );
+    drop(sse_stream);
+
+    // 7. Resume Relay -> remote calls succeed again!
+    let (resume_status, resume_body) = http_control_raw(
+        &ctrl_addr,
+        "POST",
+        "/api/v1/control/resume",
+        &ctrl_addr,
+        None,
+        None,
+        Some(&token),
+        Some("{}"),
+    );
+    assert_eq!(resume_status, 200);
+    assert_eq!(resume_body["kill_switch"]["active"], false);
+
+    let reconnected_line = read_ready_line(&mut serve_guard.0, "serve reconnected");
+    assert_eq!(reconnected_line["status"], "connected");
+
+    let resumed_call = run_ok(
+        &dir_a,
+        &[
+            "call",
+            "--relay",
+            &ws_url,
+            "--session",
+            "--peer",
+            "org-b",
+            "--capability",
+            "cap-org-b-harness-b",
+            "--operation",
+            "resource.read",
+            "--resource",
+            "a2a://org-b.local",
+            "--params",
+            r#"{"resumed":true}"#,
+            "--allow-insecure-loopback",
+        ],
+    );
+    assert_eq!(resumed_call["receipt"]["task_state"], "succeeded");
+
+    // 8. Verified audit query endpoint returns full verified chain.
+    let (audit_status, audit_body) = http_control_raw(
+        &ctrl_addr,
+        "GET",
+        "/api/v1/audit?verify=true",
+        &ctrl_addr,
+        None,
+        None,
+        Some(&token),
+        None,
+    );
+    assert_eq!(audit_status, 200);
+    assert_eq!(audit_body["verified"], true);
+    assert!(audit_body["total_events"].as_u64().unwrap() >= 4);
+
+    assert_eq!(run_ok(&dir_a, &["audit", "--verify"])["verified"], true);
+    assert_eq!(run_ok(&dir_b, &["audit", "--verify"])["verified"], true);
+}

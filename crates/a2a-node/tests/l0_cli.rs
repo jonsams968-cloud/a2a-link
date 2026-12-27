@@ -483,3 +483,185 @@ fn keystore_passphrase_rotation_reencrypts_and_invalidates_old_passphrase() {
     let call_json: Value = serde_json::from_slice(&call_output.stdout).unwrap();
     assert_eq!(call_json["receipt"]["task_state"], "succeeded");
 }
+
+#[test]
+fn setup_initializes_discovers_agents_and_persists_profile_idempotently() {
+    let dir = state_dir("setup-flow");
+    let surface_dir = state_dir("setup-surface");
+    fs::create_dir_all(&surface_dir).unwrap();
+
+    let first = run_ok(
+        &dir,
+        &[
+            "setup",
+            "--org",
+            "org-setup",
+            "--principal",
+            "alice",
+            "--harness",
+            "harness-setup",
+            "--relay",
+            "wss://relay.example.test:9443",
+            "--with-local-oracle",
+            "--surface-root",
+            surface_dir.to_str().unwrap(),
+            "--non-interactive",
+            "--json",
+        ],
+    );
+    assert_eq!(first["newly_initialized"], true);
+    assert_eq!(first["org_id"], "org-setup");
+    assert_eq!(first["with_local_oracle"], true);
+    assert_eq!(first["surface_roots"].as_array().unwrap().len(), 1);
+    assert!(first["discovered_agents"].is_array());
+    assert!(dir.join("node-profile.json").is_file());
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = fs::metadata(dir.join("node-profile.json"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600);
+    }
+
+    // Re-running setup does not overwrite keys and updates profile safely.
+    let second = run_ok(
+        &dir,
+        &[
+            "setup",
+            "--relay",
+            "wss://relay2.example.test:9443",
+            "--non-interactive",
+            "--json",
+        ],
+    );
+    assert_eq!(second["newly_initialized"], false);
+    assert_eq!(second["org_id"], "org-setup");
+    assert_eq!(second["org_key_fingerprint"], first["org_key_fingerprint"]);
+    assert_eq!(
+        second["default_relay_url"],
+        "wss://relay2.example.test:9443"
+    );
+
+    // Rejects overlapping state_dir as --surface-root.
+    let overlap = run(
+        &dir,
+        &[
+            "setup",
+            "--surface-root",
+            dir.to_str().unwrap(),
+            "--non-interactive",
+        ],
+    );
+    assert!(!overlap.status.success());
+
+    // Rejects non-loopback cleartext ws:// relay.
+    let bad_relay = run(
+        &dir,
+        &[
+            "setup",
+            "--relay",
+            "ws://evil.example.com:9000",
+            "--non-interactive",
+        ],
+    );
+    assert!(!bad_relay.status.success());
+
+    let audit = run_ok(&dir, &["audit", "--verify"]);
+    assert_eq!(audit["verified"], true);
+}
+
+#[test]
+fn pair_create_accept_and_peer_revoke_cli_roundtrip_and_red_team() {
+    let dir_a = state_dir("pair-cli-a");
+    let dir_b = state_dir("pair-cli-b");
+    run_ok(
+        &dir_a,
+        &[
+            "init",
+            "--org",
+            "org-a",
+            "--principal",
+            "alice",
+            "--harness",
+            "harness-a",
+        ],
+    );
+    run_ok(
+        &dir_b,
+        &[
+            "init",
+            "--org",
+            "org-b",
+            "--principal",
+            "bob",
+            "--harness",
+            "harness-b",
+        ],
+    );
+
+    let created = run_ok(
+        &dir_a,
+        &[
+            "pair",
+            "create",
+            "--ttl",
+            "5m",
+            "--relay",
+            "wss://relay.example.test:9443",
+        ],
+    );
+    let offer_code = created["code"].as_str().unwrap();
+    assert!(offer_code.starts_with("a2a-pair-v1."));
+
+    // Tampered code is rejected fail-closed.
+    let mut tampered_bytes = offer_code.as_bytes().to_vec();
+    let idx = tampered_bytes.len() - 4;
+    tampered_bytes[idx] = if tampered_bytes[idx] == b'A' {
+        b'B'
+    } else {
+        b'A'
+    };
+    let tampered = String::from_utf8(tampered_bytes).unwrap();
+    assert!(!run(&dir_b, &["pair", "accept", &tampered]).status.success());
+
+    // Valid offer accepted on B; produces reciprocal ack_code.
+    let accepted_b = run_ok(&dir_b, &["pair", "accept", offer_code]);
+    assert_eq!(accepted_b["kind"], "offer");
+    assert_eq!(accepted_b["peer_org_id"], "org-a");
+    let ack_code = accepted_b["ack_code"].as_str().unwrap();
+    assert!(ack_code.starts_with("a2a-pair-ack-v1."));
+
+    // Replaying offer on B fails closed.
+    assert!(!run(&dir_b, &["pair", "accept", offer_code])
+        .status
+        .success());
+
+    // Valid ack accepted on A; completes mutual trust.
+    let accepted_a = run_ok(&dir_a, &["pair", "accept", ack_code]);
+    assert_eq!(accepted_a["kind"], "ack");
+    assert_eq!(accepted_a["peer_org_id"], "org-b");
+
+    // Replaying ack on A fails closed.
+    assert!(!run(&dir_a, &["pair", "accept", ack_code]).status.success());
+
+    let peers_a = run_ok(&dir_a, &["peer", "list"]);
+    assert_eq!(peers_a["peers"].as_array().unwrap().len(), 1);
+    assert_eq!(peers_a["peers"][0]["org_id"], "org-b");
+    assert_eq!(
+        peers_a["peers"][0]["metadata"]["relay_url"],
+        "wss://relay.example.test:9443"
+    );
+
+    // Revoke peer trust via CLI.
+    let revoked = run_ok(&dir_a, &["peer", "revoke", "org-b"]);
+    assert_eq!(revoked["revoked_org"], "org-b");
+    let peers_after = run_ok(&dir_a, &["peer", "list"]);
+    assert!(peers_after["peers"].as_array().unwrap().is_empty());
+
+    assert_eq!(run_ok(&dir_a, &["audit", "--verify"])["verified"], true);
+    assert_eq!(run_ok(&dir_b, &["audit", "--verify"])["verified"], true);
+}

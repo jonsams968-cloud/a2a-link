@@ -51,6 +51,16 @@ pub use storage::l0_net::{
 pub use storage::oracle::{
     BoundReferenceOracle, OracleIssuer, ReferenceOracle, ReferenceOracleConfig,
 };
+pub use storage::pairing::{
+    accept_pairing_code, create_pairing_offer, list_pairings, list_peers, load_local_node_summary,
+    load_node_profile, node_profile_path, parse_ttl_seconds, record_local_audit_event,
+    revoke_pairing, revoke_peer, save_node_profile, update_surface_roots, validate_node_profile,
+    validate_surface_root, LocalNodeSummary, NodeProfile, PairingAcceptSummary,
+    PairingCreateSummary, PairingEndpoints, PairingKind, PairingPublicView, PairingStatus,
+    PeerMetadata, PeerRevokeSummary, PeerSummary, DEFAULT_PAIRING_TTL_SECONDS,
+    MAX_PAIRING_CODE_BYTES, MAX_PAIRING_TTL_SECONDS, MIN_PAIRING_TTL_SECONDS, PAIRING_ACK_PREFIX,
+    PAIRING_OFFER_PREFIX, PAIRING_PROTOCOL_VERSION,
+};
 
 pub use surfaces::agents::{
     agent_surface_config_path, collect_search_dirs, load_agent_surface_config,

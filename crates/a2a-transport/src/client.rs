@@ -377,6 +377,39 @@ pub async fn serve_outbound_relay_with_heartbeat<R, F, Fut>(
     max_requests: Option<usize>,
     heartbeat_interval: Option<Duration>,
     on_ready: R,
+    handler: F,
+) -> io::Result<()>
+where
+    R: FnOnce(),
+    F: FnMut(Vec<u8>) -> Fut,
+    Fut: Future<Output = Vec<u8>>,
+{
+    serve_outbound_relay_with_shutdown(
+        url,
+        registration,
+        config,
+        max_requests,
+        heartbeat_interval,
+        None,
+        on_ready,
+        handler,
+    )
+    .await
+}
+
+/// Connect outbound to a blind relay, register `org_id`, send periodic
+/// WebSocket Ping frames at `heartbeat_interval`, and serve forwarded frames
+/// until `max_requests` are processed, the socket closes, or `shutdown` flips
+/// to `true` (e.g. local Kill Switch).
+#[allow(clippy::too_many_arguments)]
+pub async fn serve_outbound_relay_with_shutdown<R, F, Fut>(
+    url: &str,
+    registration: RelayRegistration<'_>,
+    config: ClientConfig,
+    max_requests: Option<usize>,
+    heartbeat_interval: Option<Duration>,
+    mut shutdown: Option<tokio::sync::watch::Receiver<bool>>,
+    on_ready: R,
     mut handler: F,
 ) -> io::Result<()>
 where
@@ -384,6 +417,9 @@ where
     F: FnMut(Vec<u8>) -> Fut,
     Fut: Future<Output = Vec<u8>>,
 {
+    if shutdown.as_ref().is_some_and(|rx| *rx.borrow()) {
+        return Ok(());
+    }
     validate_gateway_url(url, config)?;
     let org_id = registration.org_id;
     if org_id.trim().is_empty() || registration.key_id.trim().is_empty() {
@@ -558,6 +594,22 @@ where
                     .await
                     .map_err(ws_error_to_io)?;
                 awaiting_pong = true;
+            }
+            _ = async {
+                if let Some(rx) = shutdown.as_mut() {
+                    loop {
+                        if *rx.borrow() {
+                            return;
+                        }
+                        if rx.changed().await.is_err() {
+                            std::future::pending::<()>().await;
+                        }
+                    }
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            } => {
+                break;
             }
         }
     }

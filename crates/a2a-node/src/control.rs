@@ -1,0 +1,1726 @@
+//! Loopback-only secure Control Server for `a2a-node` (`serve --control-listen`
+//! and `a2a-node control`).
+//!
+//! Enforces the `ONE-214` security baseline:
+//! - Loopback IP listeners only (`127.0.0.1` / `::1`, no non-loopback mode)
+//! - `0600` random 256-bit Bearer token written to `control-api.json`
+//! - Strict `Host` check (exact bound loopback IP/port literal; blocks DNS rebinding)
+//! - Strict `Origin` & `Sec-Fetch-Site` check (blocks cross-origin CSRF)
+//! - Bounded header/body sizes, HTTP smuggling guards, concurrency caps & timeouts
+//! - Never returns private keys, passphrases, or control tokens in any API payload
+
+use a2a_protocol::{AuditEvent, SurfaceDescriptor};
+use a2a_runtime::{
+    accept_pairing_code, audit, create_pairing_offer, list_pairings, list_peers,
+    load_agent_surface_config, load_local_node_summary, load_node_profile, parse_ttl_seconds,
+    record_local_audit_event, resolve_surface_worker_program, revoke_pairing, revoke_peer,
+    save_agent_surface_config, update_surface_roots, validate_controlled_workdir,
+    write_restricted_state_file, AgentSurfaceRuntime, L0Error, LocalAgentRegistry, NodeServer,
+    PairingEndpoints, ProbeContext, SurfaceConfig, AGENT_SURFACE_VERSION,
+    DEFAULT_AGENT_MAX_OUTPUT_BYTES, DEFAULT_AGENT_TIMEOUT_MS, DEFAULT_PAIRING_TTL_SECONDS,
+    DEFAULT_SURFACE_WORKER_BIN_ENV,
+};
+use a2a_transport::SessionRelayClient;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use time::{format_description::well_known::Rfc3339, OffsetDateTime};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::{watch, Notify, Semaphore};
+use zeroize::Zeroizing;
+
+pub const CONTROL_API_FILE: &str = "control-api.json";
+const MAX_CONTROL_HEADER_BYTES: usize = 16 * 1024;
+const MAX_CONTROL_BODY_BYTES: usize = 512 * 1024;
+const MAX_CONTROL_CONCURRENT_CONNECTIONS: usize = 64;
+const MAX_CONTROL_SSE_STREAMS: usize = 8;
+const CONTROL_CONNECTION_TIMEOUT: Duration = Duration::from_secs(10);
+const SSE_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(15);
+const SSE_POLL_INTERVAL: Duration = Duration::from_millis(200);
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ControlApiInfo {
+    pub url: String,
+    pub token: String,
+    pub pid: u32,
+    pub org_id: String,
+    pub started_at: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct RelayStatusSnapshot {
+    pub configured: bool,
+    pub state: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relay_url: Option<String>,
+    pub reconnect_attempts: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub updated_at: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct OracleStatusSnapshot {
+    pub configured: bool,
+    pub with_local_oracle: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local_oracle_url: Option<String>,
+    pub endpoints: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct KillSwitchState {
+    pub active: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub updated_at: Option<String>,
+}
+
+pub struct ControlRuntimeHandle {
+    pub state_dir: PathBuf,
+    pub node_server: Option<Arc<NodeServer>>,
+    pub session_client: Option<Arc<SessionRelayClient>>,
+    pub relay_status: Mutex<RelayStatusSnapshot>,
+    pub oracle_status: Mutex<OracleStatusSnapshot>,
+    pub kill_switch_tx: Option<watch::Sender<bool>>,
+    pub kill_switch_state: Mutex<KillSwitchState>,
+    pub surface_worker_override: Option<PathBuf>,
+    pub surface_max_output_bytes: u64,
+    pub surface_timeout_ms: u64,
+    pub agent_scrubbed_env_vars: Vec<String>,
+    pub agent_timeout_ms: u64,
+    pub agent_max_output_bytes: u64,
+    pub audit_notify: Arc<Notify>,
+}
+
+impl ControlRuntimeHandle {
+    pub fn standalone(state_dir: PathBuf) -> Self {
+        let profile = load_node_profile(&state_dir).ok().flatten();
+        let relay_url = profile.as_ref().and_then(|p| p.default_relay_url.clone());
+        let endpoints = profile
+            .as_ref()
+            .map(|p| p.revocation_oracle_urls.clone())
+            .unwrap_or_default();
+        let with_local_oracle = profile.as_ref().is_some_and(|p| p.with_local_oracle);
+        let max_bytes = profile
+            .as_ref()
+            .and_then(|p| p.surface_max_output_bytes)
+            .unwrap_or(a2a_protocol::DEFAULT_SURFACE_MAX_OUTPUT_BYTES as u64);
+        let timeout_ms = profile
+            .as_ref()
+            .and_then(|p| p.surface_timeout_ms)
+            .unwrap_or(a2a_protocol::DEFAULT_SURFACE_TIMEOUT_MS);
+        Self {
+            state_dir,
+            node_server: None,
+            session_client: None,
+            relay_status: Mutex::new(RelayStatusSnapshot {
+                configured: relay_url.is_some(),
+                state: if relay_url.is_some() {
+                    "disconnected".into()
+                } else {
+                    "unconfigured".into()
+                },
+                relay_url,
+                reconnect_attempts: 0,
+                last_error: None,
+                updated_at: Some(now_rfc3339()),
+            }),
+            oracle_status: Mutex::new(OracleStatusSnapshot {
+                configured: with_local_oracle || !endpoints.is_empty(),
+                with_local_oracle,
+                local_oracle_url: None,
+                endpoints,
+            }),
+            kill_switch_tx: None,
+            kill_switch_state: Mutex::new(KillSwitchState::default()),
+            surface_worker_override: None,
+            surface_max_output_bytes: max_bytes,
+            surface_timeout_ms: timeout_ms,
+            agent_scrubbed_env_vars: Vec::new(),
+            agent_timeout_ms: DEFAULT_AGENT_TIMEOUT_MS,
+            agent_max_output_bytes: DEFAULT_AGENT_MAX_OUTPUT_BYTES,
+            audit_notify: Arc::new(Notify::new()),
+        }
+    }
+
+    pub fn set_relay_state(
+        &self,
+        state: &str,
+        reconnect_attempts: u32,
+        last_error: Option<String>,
+    ) {
+        let mut guard = self.relay_status.lock().expect("relay status lock");
+        guard.state = state.to_string();
+        guard.reconnect_attempts = reconnect_attempts;
+        guard.last_error = last_error;
+        guard.updated_at = Some(now_rfc3339());
+    }
+
+    fn record_audit(
+        &self,
+        event_name: &str,
+        payload: &Value,
+        now: &str,
+    ) -> Result<AuditEvent, L0Error> {
+        let event = if let Some(ref server) = self.node_server {
+            server.record_control_audit_event(event_name, payload, now)?
+        } else {
+            record_local_audit_event(&self.state_dir, event_name, payload, now)?
+        };
+        self.audit_notify.notify_waiters();
+        Ok(event)
+    }
+}
+
+pub struct BoundControlServer {
+    listener: TcpListener,
+    addr: SocketAddr,
+    token: Zeroizing<String>,
+    info_path: PathBuf,
+    handle: Arc<ControlRuntimeHandle>,
+}
+
+struct ControlInfoFileGuard {
+    path: PathBuf,
+}
+
+impl Drop for ControlInfoFileGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.path);
+    }
+}
+
+impl BoundControlServer {
+    pub async fn bind(
+        listen: &str,
+        handle: Arc<ControlRuntimeHandle>,
+    ) -> Result<Self, (u8, String)> {
+        let addr: SocketAddr = listen
+            .parse()
+            .map_err(|error| (2, format!("invalid --control-listen `{listen}`: {error}")))?;
+        if !addr.ip().is_loopback() {
+            return Err((
+                2,
+                format!("control API refuses non-loopback listener `{addr}`"),
+            ));
+        }
+        // Validate local node state can at least be read cleanly before binding.
+        let summary =
+            load_local_node_summary(&handle.state_dir).map_err(|error| (1, error.to_string()))?;
+
+        let listener = TcpListener::bind(addr)
+            .await
+            .map_err(|error| (1, format!("failed to bind control API on {addr}: {error}")))?;
+        let bound_addr = listener.local_addr().map_err(|error| {
+            (
+                1,
+                format!("failed to read control API bound address: {error}"),
+            )
+        })?;
+        if !bound_addr.ip().is_loopback() {
+            return Err((
+                2,
+                format!("control API bound non-loopback address `{bound_addr}`; aborting"),
+            ));
+        }
+
+        let token = generate_control_token_hex();
+        let url = format!("http://{bound_addr}");
+        let info = ControlApiInfo {
+            url,
+            token: token.as_str().to_string(),
+            pid: std::process::id(),
+            org_id: summary.org_id,
+            started_at: now_rfc3339(),
+        };
+        let info_path = handle.state_dir.join(CONTROL_API_FILE);
+        let bytes = serde_json::to_vec_pretty(&info).map_err(|error| (1, error.to_string()))?;
+        write_restricted_state_file(&info_path, &bytes).map_err(|error| (1, error.to_string()))?;
+
+        Ok(Self {
+            listener,
+            addr: bound_addr,
+            token,
+            info_path,
+            handle,
+        })
+    }
+
+    pub fn local_addr(&self) -> SocketAddr {
+        self.addr
+    }
+
+    pub fn url(&self) -> String {
+        format!("http://{}", self.addr)
+    }
+
+    pub fn info_path(&self) -> &Path {
+        &self.info_path
+    }
+
+    #[cfg(test)]
+    pub(crate) fn token_for_test(&self) -> &str {
+        self.token.as_str()
+    }
+
+    pub async fn run_until_shutdown(
+        self,
+        mut shutdown: Option<watch::Receiver<bool>>,
+    ) -> Result<(), (u8, String)> {
+        let _cleanup = ControlInfoFileGuard {
+            path: self.info_path.clone(),
+        };
+        let expected_hosts = Arc::new(allowed_hosts_for_addr(self.addr));
+        let expected_origin = Arc::new(format!("http://{}", self.addr));
+        let expected_token = Arc::new(self.token);
+        let api_semaphore = Arc::new(Semaphore::new(MAX_CONTROL_CONCURRENT_CONNECTIONS));
+        let sse_semaphore = Arc::new(Semaphore::new(MAX_CONTROL_SSE_STREAMS));
+
+        loop {
+            let accepted = tokio::select! {
+                res = self.listener.accept() => res,
+                _ = async {
+                    if let Some(rx) = shutdown.as_mut() {
+                        loop {
+                            if *rx.borrow() {
+                                return;
+                            }
+                            if rx.changed().await.is_err() {
+                                std::future::pending::<()>().await;
+                            }
+                        }
+                    } else {
+                        std::future::pending::<()>().await;
+                    }
+                } => {
+                    return Ok(());
+                }
+            };
+            let (stream, _) =
+                accepted.map_err(|error| (1, format!("control API accept error: {error}")))?;
+            let Ok(permit) = api_semaphore.clone().try_acquire_owned() else {
+                drop(stream);
+                continue;
+            };
+            let handle = Arc::clone(&self.handle);
+            let expected_hosts = Arc::clone(&expected_hosts);
+            let expected_origin = Arc::clone(&expected_origin);
+            let expected_token = Arc::clone(&expected_token);
+            let sse_semaphore = Arc::clone(&sse_semaphore);
+            tokio::spawn(async move {
+                let _permit = permit;
+                let _ = handle_control_connection(
+                    stream,
+                    handle,
+                    &expected_hosts,
+                    &expected_origin,
+                    expected_token.as_str(),
+                    sse_semaphore,
+                )
+                .await;
+            });
+        }
+    }
+}
+
+fn allowed_hosts_for_addr(addr: SocketAddr) -> Vec<String> {
+    let mut hosts = vec![addr.to_string()];
+    if addr.port() == 80 {
+        match addr.ip() {
+            std::net::IpAddr::V4(ip) => hosts.push(ip.to_string()),
+            std::net::IpAddr::V6(ip) => hosts.push(format!("[{ip}]")),
+        }
+    }
+    hosts
+}
+
+fn generate_control_token_hex() -> Zeroizing<String> {
+    let (signing, _) = a2a_crypto::ed25519_generate_keypair();
+    let bytes = Zeroizing::new(signing.to_bytes());
+    let mut out = Zeroizing::new(String::with_capacity(64));
+    for byte in bytes.iter() {
+        out.push_str(&format!("{byte:02x}"));
+    }
+    out
+}
+
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    let mut diff = a.len() ^ b.len();
+    for i in 0..a.len().max(b.len()) {
+        let left = a.get(i).copied().unwrap_or(0);
+        let right = b.get(i).copied().unwrap_or(0);
+        diff |= usize::from(left ^ right);
+    }
+    diff == 0
+}
+
+fn now_rfc3339() -> String {
+    OffsetDateTime::now_utc()
+        .format(&Rfc3339)
+        .unwrap_or_else(|_| "1970-01-01T00:00:00Z".into())
+}
+
+struct ParsedControlRequest {
+    method: String,
+    path: String,
+    query: Option<String>,
+    host: Option<String>,
+    origin: Option<String>,
+    sec_fetch_site: Option<String>,
+    auth_header: Option<String>,
+    content_type: Option<String>,
+    body: Vec<u8>,
+}
+
+enum ReadControlError {
+    Response(u16, &'static str, &'static str),
+    Io(std::io::Error),
+}
+
+async fn read_control_http_request(
+    stream: &mut TcpStream,
+) -> Result<Option<ParsedControlRequest>, ReadControlError> {
+    let mut buf = Vec::with_capacity(4096);
+    let mut chunk = [0u8; 2048];
+    let header_end = loop {
+        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            if pos > MAX_CONTROL_HEADER_BYTES {
+                return Err(ReadControlError::Response(
+                    431,
+                    "Request Header Fields Too Large",
+                    "header too large",
+                ));
+            }
+            break pos;
+        }
+        if buf.len() >= MAX_CONTROL_HEADER_BYTES {
+            return Err(ReadControlError::Response(
+                431,
+                "Request Header Fields Too Large",
+                "header too large",
+            ));
+        }
+        let read = stream
+            .read(&mut chunk)
+            .await
+            .map_err(ReadControlError::Io)?;
+        if read == 0 {
+            return Ok(None);
+        }
+        buf.extend_from_slice(&chunk[..read]);
+    };
+
+    let header_text = std::str::from_utf8(&buf[..header_end]).map_err(|_| {
+        ReadControlError::Response(400, "Bad Request", "request headers must be UTF-8")
+    })?;
+    let mut lines = header_text.split("\r\n");
+    let request_line = lines.next().unwrap_or("");
+    let mut parts = request_line.split_whitespace();
+    let method = parts.next().unwrap_or("").to_string();
+    let target = parts.next().unwrap_or("");
+    let version = parts.next().unwrap_or("");
+    if method.is_empty() || target.is_empty() || !version.starts_with("HTTP/1.") {
+        return Err(ReadControlError::Response(
+            400,
+            "Bad Request",
+            "malformed HTTP request line",
+        ));
+    }
+    let (path, query) = match target.split_once('?') {
+        Some((p, q)) => (p.to_string(), Some(q.to_string())),
+        None => (target.to_string(), None),
+    };
+
+    let mut content_length: Option<usize> = None;
+    let mut host: Option<String> = None;
+    let mut origin: Option<String> = None;
+    let mut sec_fetch_site: Option<String> = None;
+    let mut auth_header: Option<String> = None;
+    let mut content_type: Option<String> = None;
+
+    for line in lines {
+        if line.is_empty() {
+            continue;
+        }
+        let Some((name, val)) = line.split_once(':') else {
+            return Err(ReadControlError::Response(
+                400,
+                "Bad Request",
+                "malformed header",
+            ));
+        };
+        let lower = name.trim().to_ascii_lowercase();
+        let trimmed = val.trim().to_string();
+        match lower.as_str() {
+            "transfer-encoding" => {
+                return Err(ReadControlError::Response(
+                    501,
+                    "Not Implemented",
+                    "Transfer-Encoding is not supported",
+                ));
+            }
+            "content-length" => {
+                if content_length.is_some() {
+                    return Err(ReadControlError::Response(
+                        400,
+                        "Bad Request",
+                        "duplicate Content-Length",
+                    ));
+                }
+                let parsed = trimmed.parse::<usize>().map_err(|_| {
+                    ReadControlError::Response(400, "Bad Request", "invalid Content-Length")
+                })?;
+                content_length = Some(parsed);
+            }
+            "host" => {
+                if host.is_some() {
+                    return Err(ReadControlError::Response(
+                        400,
+                        "Bad Request",
+                        "duplicate Host header",
+                    ));
+                }
+                host = Some(trimmed);
+            }
+            "origin" => {
+                if origin.is_some() {
+                    return Err(ReadControlError::Response(
+                        403,
+                        "Forbidden",
+                        "duplicate Origin header",
+                    ));
+                }
+                origin = Some(trimmed);
+            }
+            "sec-fetch-site" => {
+                if sec_fetch_site.is_some() {
+                    return Err(ReadControlError::Response(
+                        403,
+                        "Forbidden",
+                        "duplicate Sec-Fetch-Site header",
+                    ));
+                }
+                sec_fetch_site = Some(trimmed);
+            }
+            "authorization" => {
+                if auth_header.is_some() {
+                    return Err(ReadControlError::Response(
+                        400,
+                        "Bad Request",
+                        "duplicate Authorization header",
+                    ));
+                }
+                auth_header = Some(trimmed);
+            }
+            "content-type" => {
+                if content_type.is_some() {
+                    return Err(ReadControlError::Response(
+                        400,
+                        "Bad Request",
+                        "duplicate Content-Type header",
+                    ));
+                }
+                content_type = Some(trimmed);
+            }
+            _ => {}
+        }
+    }
+
+    let content_length = content_length.unwrap_or(0);
+    if content_length > MAX_CONTROL_BODY_BYTES {
+        return Err(ReadControlError::Response(
+            413,
+            "Payload Too Large",
+            "payload too large",
+        ));
+    }
+
+    let mut body = buf[header_end + 4..].to_vec();
+    while body.len() < content_length {
+        let remaining = content_length - body.len();
+        let to_read = remaining.min(chunk.len());
+        let read = stream
+            .read(&mut chunk[..to_read])
+            .await
+            .map_err(ReadControlError::Io)?;
+        if read == 0 {
+            return Err(ReadControlError::Response(
+                400,
+                "Bad Request",
+                "truncated HTTP body",
+            ));
+        }
+        body.extend_from_slice(&chunk[..read]);
+    }
+    body.truncate(content_length);
+
+    Ok(Some(ParsedControlRequest {
+        method,
+        path,
+        query,
+        host,
+        origin,
+        sec_fetch_site,
+        auth_header,
+        content_type,
+        body,
+    }))
+}
+
+async fn write_json_response(
+    stream: &mut TcpStream,
+    status: u16,
+    reason: &str,
+    body: &Value,
+) -> std::io::Result<()> {
+    let payload = serde_json::to_vec(body).unwrap_or_else(|_| b"{}".to_vec());
+    let header = format!(
+        "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\nReferrer-Policy: no-referrer\r\nConnection: close\r\n\r\n",
+        payload.len()
+    );
+    match tokio::time::timeout(CONTROL_CONNECTION_TIMEOUT, async {
+        stream.write_all(header.as_bytes()).await?;
+        stream.write_all(&payload).await?;
+        stream.flush().await
+    })
+    .await
+    {
+        Ok(res) => res,
+        Err(_) => Err(std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            "control response write timed out",
+        )),
+    }
+}
+
+fn reason_phrase(status: u16) -> &'static str {
+    match status {
+        200 => "OK",
+        400 => "Bad Request",
+        401 => "Unauthorized",
+        403 => "Forbidden",
+        404 => "Not Found",
+        405 => "Method Not Allowed",
+        408 => "Request Timeout",
+        409 => "Conflict",
+        413 => "Payload Too Large",
+        415 => "Unsupported Media Type",
+        429 => "Too Many Requests",
+        431 => "Request Header Fields Too Large",
+        500 => "Internal Server Error",
+        501 => "Not Implemented",
+        _ => "Error",
+    }
+}
+
+async fn handle_control_connection(
+    mut stream: TcpStream,
+    handle: Arc<ControlRuntimeHandle>,
+    expected_hosts: &[String],
+    expected_origin: &str,
+    expected_token: &str,
+    sse_semaphore: Arc<Semaphore>,
+) -> std::io::Result<()> {
+    let parsed = match tokio::time::timeout(
+        CONTROL_CONNECTION_TIMEOUT,
+        read_control_http_request(&mut stream),
+    )
+    .await
+    {
+        Ok(Ok(Some(req))) => req,
+        Ok(Ok(None)) => return Ok(()),
+        Ok(Err(ReadControlError::Response(status, reason, msg))) => {
+            return write_json_response(&mut stream, status, reason, &json!({ "error": msg }))
+                .await;
+        }
+        Ok(Err(ReadControlError::Io(err))) => return Err(err),
+        Err(_) => {
+            return write_json_response(
+                &mut stream,
+                408,
+                "Request Timeout",
+                &json!({ "error": "request timeout" }),
+            )
+            .await;
+        }
+    };
+
+    // 1. Strict Host header validation (anti-DNS rebinding).
+    let Some(ref host) = parsed.host else {
+        return write_json_response(
+            &mut stream,
+            400,
+            "Bad Request",
+            &json!({ "error": "Host header is required" }),
+        )
+        .await;
+    };
+    if !expected_hosts.iter().any(|allowed| allowed == host) {
+        return write_json_response(
+            &mut stream,
+            403,
+            "Forbidden",
+            &json!({ "error": "forbidden Host header" }),
+        )
+        .await;
+    }
+
+    // 2. Strict Sec-Fetch-Site and Origin validation (anti-CSRF).
+    if let Some(ref fetch_site) = parsed.sec_fetch_site {
+        if fetch_site.eq_ignore_ascii_case("cross-site") {
+            return write_json_response(
+                &mut stream,
+                403,
+                "Forbidden",
+                &json!({ "error": "cross-site requests are forbidden" }),
+            )
+            .await;
+        }
+    }
+    if let Some(ref origin) = parsed.origin {
+        if origin != expected_origin {
+            return write_json_response(
+                &mut stream,
+                403,
+                "Forbidden",
+                &json!({ "error": "cross-origin requests are forbidden" }),
+            )
+            .await;
+        }
+    }
+
+    // 3. Constant-time Bearer token check.
+    let presented = parsed
+        .auth_header
+        .as_deref()
+        .and_then(|h| {
+            h.strip_prefix("Bearer ")
+                .or_else(|| h.strip_prefix("bearer "))
+        })
+        .unwrap_or("");
+    if !constant_time_eq(presented.as_bytes(), expected_token.as_bytes()) {
+        return write_json_response(
+            &mut stream,
+            401,
+            "Unauthorized",
+            &json!({ "error": "unauthorized" }),
+        )
+        .await;
+    }
+
+    if parsed.method == "GET" && parsed.path == "/api/v1/audit/stream" {
+        return handle_audit_sse_stream(stream, &handle, parsed.query.as_deref(), sse_semaphore)
+            .await;
+    }
+
+    let (status, body) = route_control_request(&handle, &parsed);
+    write_json_response(&mut stream, status, reason_phrase(status), &body).await
+}
+
+fn require_json_body(req: &ParsedControlRequest) -> Result<(), (u16, Value)> {
+    if req.body.is_empty() {
+        return Ok(());
+    }
+    let media_type = req
+        .content_type
+        .as_deref()
+        .and_then(|ct| ct.split(';').next())
+        .map(str::trim)
+        .unwrap_or("");
+    if media_type.eq_ignore_ascii_case("application/json") {
+        Ok(())
+    } else {
+        Err((
+            415,
+            json!({ "error": "Content-Type must be application/json" }),
+        ))
+    }
+}
+
+fn parse_query_params(query: Option<&str>) -> BTreeMap<String, String> {
+    let mut map = BTreeMap::new();
+    let Some(raw) = query else {
+        return map;
+    };
+    for pair in raw.split('&').filter(|s| !s.is_empty()) {
+        if let Some((k, v)) = pair.split_once('=') {
+            map.insert(k.to_string(), v.to_string());
+        } else {
+            map.insert(pair.to_string(), "true".to_string());
+        }
+    }
+    map
+}
+
+fn route_control_request(
+    handle: &ControlRuntimeHandle,
+    req: &ParsedControlRequest,
+) -> (u16, Value) {
+    match (req.method.as_str(), req.path.as_str()) {
+        ("GET", "/api/v1/status") => handle_status(handle),
+        ("POST", "/api/v1/control/kill") => {
+            if let Err(err) = require_json_body(req) {
+                return err;
+            }
+            handle_kill_switch(handle, &req.body)
+        }
+        ("POST", "/api/v1/control/resume") => {
+            if let Err(err) = require_json_body(req) {
+                return err;
+            }
+            handle_resume(handle)
+        }
+        ("GET", "/api/v1/peers") => handle_peers_list(handle),
+        ("POST", "/api/v1/peers/revoke") => {
+            if let Err(err) = require_json_body(req) {
+                return err;
+            }
+            handle_peer_revoke(handle, &req.body)
+        }
+        ("GET", "/api/v1/pairings") => handle_pairings_list(handle),
+        ("POST", "/api/v1/pairings/create") => {
+            if let Err(err) = require_json_body(req) {
+                return err;
+            }
+            handle_pairing_create(handle, &req.body)
+        }
+        ("POST", "/api/v1/pairings/accept") => {
+            if let Err(err) = require_json_body(req) {
+                return err;
+            }
+            handle_pairing_accept(handle, &req.body)
+        }
+        ("POST", "/api/v1/pairings/revoke") => {
+            if let Err(err) = require_json_body(req) {
+                return err;
+            }
+            handle_pairing_revoke(handle, &req.body)
+        }
+        ("GET", "/api/v1/agents") => handle_agents_list(handle),
+        ("POST", "/api/v1/agents/select") => {
+            if let Err(err) = require_json_body(req) {
+                return err;
+            }
+            handle_agents_select(handle, &req.body)
+        }
+        ("GET", "/api/v1/surfaces") => handle_surfaces_get(handle),
+        ("PUT", "/api/v1/surfaces") => {
+            if let Err(err) = require_json_body(req) {
+                return err;
+            }
+            handle_surfaces_put(handle, &req.body)
+        }
+        ("GET", "/api/v1/audit") => handle_audit_get(handle, req.query.as_deref()),
+        (
+            _,
+            "/api/v1/status"
+            | "/api/v1/control/kill"
+            | "/api/v1/control/resume"
+            | "/api/v1/peers"
+            | "/api/v1/peers/revoke"
+            | "/api/v1/pairings"
+            | "/api/v1/pairings/create"
+            | "/api/v1/pairings/accept"
+            | "/api/v1/pairings/revoke"
+            | "/api/v1/agents"
+            | "/api/v1/agents/select"
+            | "/api/v1/surfaces"
+            | "/api/v1/audit"
+            | "/api/v1/audit/stream",
+        ) => (405, json!({ "error": "method not allowed" })),
+        _ => (404, json!({ "error": "not found" })),
+    }
+}
+
+fn map_l0_error(error: L0Error) -> (u16, Value) {
+    let status = match error {
+        L0Error::State(_) | L0Error::Json(_) | L0Error::Protocol(_) | L0Error::Unsupported(_) => {
+            400
+        }
+        L0Error::Io(_) => 500,
+    };
+    (status, json!({ "error": error.to_string() }))
+}
+
+fn handle_status(handle: &ControlRuntimeHandle) -> (u16, Value) {
+    let node = match load_local_node_summary(&handle.state_dir) {
+        Ok(summary) => summary,
+        Err(err) => return map_l0_error(err),
+    };
+    let relay = handle
+        .relay_status
+        .lock()
+        .expect("relay status lock")
+        .clone();
+    let oracle = handle
+        .oracle_status
+        .lock()
+        .expect("oracle status lock")
+        .clone();
+    let kill_switch = handle
+        .kill_switch_state
+        .lock()
+        .expect("kill switch state lock")
+        .clone();
+    let active_server_sessions = handle.node_server.as_ref().map_or(0, |s| s.session_count());
+    let peers_count = list_peers(&handle.state_dir).map(|p| p.len()).unwrap_or(0);
+    let selected_agents_count = load_agent_surface_config(&handle.state_dir)
+        .ok()
+        .flatten()
+        .map(|c| c.selected_agents.len())
+        .unwrap_or(0);
+    let surface_roots_count = load_node_profile(&handle.state_dir)
+        .ok()
+        .flatten()
+        .map(|p| p.surface_roots.len())
+        .unwrap_or(0);
+
+    (
+        200,
+        json!({
+            "node": node,
+            "relay": relay,
+            "oracle": oracle,
+            "kill_switch": kill_switch,
+            "sessions": {
+                "active_server_sessions": active_server_sessions,
+            },
+            "counts": {
+                "peers": peers_count,
+                "selected_agents": selected_agents_count,
+                "surface_roots": surface_roots_count,
+            }
+        }),
+    )
+}
+
+#[derive(Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+struct KillSwitchRequest {
+    #[serde(default)]
+    reason: Option<String>,
+}
+
+fn handle_kill_switch(handle: &ControlRuntimeHandle, body: &[u8]) -> (u16, Value) {
+    let req: KillSwitchRequest = if body.is_empty() {
+        KillSwitchRequest::default()
+    } else {
+        match serde_json::from_slice(body) {
+            Ok(v) => v,
+            Err(err) => return (400, json!({ "error": format!("invalid JSON: {err}") })),
+        }
+    };
+    let now = now_rfc3339();
+    if let Some(ref tx) = handle.kill_switch_tx {
+        let _ = tx.send(true);
+    }
+    let invalidated_sessions = handle
+        .node_server
+        .as_ref()
+        .map_or(0, |s| s.clear_all_sessions());
+    if let Some(ref client) = handle.session_client {
+        client.clear_sessions();
+    }
+    let state = {
+        let mut ks = handle
+            .kill_switch_state
+            .lock()
+            .expect("kill switch state lock");
+        ks.active = true;
+        ks.reason = req.reason.clone();
+        ks.updated_at = Some(now.clone());
+        ks.clone()
+    };
+    {
+        let mut relay = handle.relay_status.lock().expect("relay status lock");
+        if relay.configured {
+            relay.state = "paused".into();
+            relay.last_error = Some("paused by kill switch".into());
+            relay.updated_at = Some(now.clone());
+        }
+    }
+    let _ = handle.record_audit(
+        "control.kill_switch_engaged",
+        &json!({
+            "reason": req.reason,
+            "invalidated_sessions": invalidated_sessions,
+        }),
+        &now,
+    );
+    (
+        200,
+        json!({
+            "ok": true,
+            "kill_switch": state,
+            "invalidated_sessions": invalidated_sessions,
+        }),
+    )
+}
+
+fn handle_resume(handle: &ControlRuntimeHandle) -> (u16, Value) {
+    let now = now_rfc3339();
+    let state = {
+        let mut ks = handle
+            .kill_switch_state
+            .lock()
+            .expect("kill switch state lock");
+        ks.active = false;
+        ks.reason = None;
+        ks.updated_at = Some(now.clone());
+        ks.clone()
+    };
+    {
+        let mut relay = handle.relay_status.lock().expect("relay status lock");
+        if relay.configured && relay.state == "paused" {
+            relay.state = "reconnecting".into();
+            relay.last_error = None;
+            relay.updated_at = Some(now.clone());
+        }
+    }
+    if let Some(ref tx) = handle.kill_switch_tx {
+        let _ = tx.send(false);
+    }
+    let _ = handle.record_audit("control.kill_switch_resumed", &json!({}), &now);
+    (
+        200,
+        json!({
+            "ok": true,
+            "kill_switch": state,
+        }),
+    )
+}
+
+fn handle_peers_list(handle: &ControlRuntimeHandle) -> (u16, Value) {
+    match list_peers(&handle.state_dir) {
+        Ok(peers) => (200, json!({ "peers": peers })),
+        Err(err) => map_l0_error(err),
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PeerRevokeRequest {
+    org_id: String,
+}
+
+fn handle_peer_revoke(handle: &ControlRuntimeHandle, body: &[u8]) -> (u16, Value) {
+    let req: PeerRevokeRequest = match serde_json::from_slice(body) {
+        Ok(v) => v,
+        Err(err) => return (400, json!({ "error": format!("invalid JSON: {err}") })),
+    };
+    let now = now_rfc3339();
+    let summary = match revoke_peer(&handle.state_dir, &req.org_id, &now) {
+        Ok(summary) => summary,
+        Err(err) => return map_l0_error(err),
+    };
+    let invalidated_server_sessions = handle
+        .node_server
+        .as_ref()
+        .map_or(0, |s| s.invalidate_peer(&req.org_id));
+    let invalidated_client_sessions = handle
+        .session_client
+        .as_ref()
+        .map_or(0, |c| c.clear_peer_sessions(&req.org_id));
+    handle.audit_notify.notify_waiters();
+    (
+        200,
+        json!({
+            "ok": true,
+            "revoked_org_id": summary.org_id,
+            "removed_files": summary.removed_files,
+            "invalidated_server_sessions": invalidated_server_sessions,
+            "invalidated_client_sessions": invalidated_client_sessions,
+        }),
+    )
+}
+
+fn handle_pairings_list(handle: &ControlRuntimeHandle) -> (u16, Value) {
+    let now = now_rfc3339();
+    match list_pairings(&handle.state_dir, &now) {
+        Ok(pairings) => (200, json!({ "pairings": pairings })),
+        Err(err) => map_l0_error(err),
+    }
+}
+
+#[derive(Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+struct PairingCreateRequest {
+    #[serde(default)]
+    ttl_seconds: Option<u64>,
+    #[serde(default)]
+    ttl: Option<String>,
+    #[serde(default)]
+    relay_url: Option<String>,
+    #[serde(default)]
+    oracle_url: Option<String>,
+    #[serde(default)]
+    allow_insecure_loopback: bool,
+}
+
+fn handle_pairing_create(handle: &ControlRuntimeHandle, body: &[u8]) -> (u16, Value) {
+    let req: PairingCreateRequest = if body.is_empty() {
+        PairingCreateRequest::default()
+    } else {
+        match serde_json::from_slice(body) {
+            Ok(v) => v,
+            Err(err) => return (400, json!({ "error": format!("invalid JSON: {err}") })),
+        }
+    };
+    let ttl_seconds = if let Some(ttl_str) = req.ttl.as_deref() {
+        match parse_ttl_seconds(ttl_str) {
+            Ok(s) => s,
+            Err(err) => return map_l0_error(err),
+        }
+    } else {
+        req.ttl_seconds.unwrap_or(DEFAULT_PAIRING_TTL_SECONDS)
+    };
+    let relay_url = req.relay_url.or_else(|| {
+        handle
+            .relay_status
+            .lock()
+            .expect("relay status lock")
+            .relay_url
+            .clone()
+    });
+    let oracle_url = req.oracle_url.or_else(|| {
+        let guard = handle.oracle_status.lock().expect("oracle status lock");
+        guard
+            .endpoints
+            .first()
+            .cloned()
+            .or_else(|| guard.local_oracle_url.clone())
+    });
+    let now = now_rfc3339();
+    match create_pairing_offer(
+        &handle.state_dir,
+        ttl_seconds,
+        PairingEndpoints {
+            relay_url,
+            oracle_url,
+        },
+        req.allow_insecure_loopback,
+        &now,
+    ) {
+        Ok(created) => (
+            200,
+            json!({
+                "ok": true,
+                "pairing_id": created.pairing_id,
+                "code": created.code,
+                "issued_at": created.issued_at,
+                "expires_at": created.expires_at,
+                "ttl_seconds": created.ttl_seconds,
+                "endpoints": created.endpoints,
+            }),
+        ),
+        Err(err) => map_l0_error(err),
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PairingAcceptRequest {
+    code: String,
+    #[serde(default)]
+    allow_insecure_loopback: bool,
+}
+
+fn handle_pairing_accept(handle: &ControlRuntimeHandle, body: &[u8]) -> (u16, Value) {
+    let req: PairingAcceptRequest = match serde_json::from_slice(body) {
+        Ok(v) => v,
+        Err(err) => return (400, json!({ "error": format!("invalid JSON: {err}") })),
+    };
+    let now = now_rfc3339();
+    match accept_pairing_code(
+        &handle.state_dir,
+        &req.code,
+        req.allow_insecure_loopback,
+        &now,
+    ) {
+        Ok(accepted) => {
+            handle.audit_notify.notify_waiters();
+            (
+                200,
+                json!({
+                    "ok": true,
+                    "kind": accepted.kind,
+                    "pairing_id": accepted.pairing_id,
+                    "peer_org_id": accepted.peer_org_id,
+                    "imported_cards": accepted.imported_cards,
+                    "endpoints": accepted.endpoints,
+                    "ack_code": accepted.ack_code,
+                }),
+            )
+        }
+        Err(err) => map_l0_error(err),
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PairingRevokeRequest {
+    pairing_id: String,
+}
+
+fn handle_pairing_revoke(handle: &ControlRuntimeHandle, body: &[u8]) -> (u16, Value) {
+    let req: PairingRevokeRequest = match serde_json::from_slice(body) {
+        Ok(v) => v,
+        Err(err) => return (400, json!({ "error": format!("invalid JSON: {err}") })),
+    };
+    match revoke_pairing(&handle.state_dir, &req.pairing_id) {
+        Ok(view) => (200, json!({ "ok": true, "pairing": view })),
+        Err(err) => map_l0_error(err),
+    }
+}
+
+fn handle_agents_list(handle: &ControlRuntimeHandle) -> (u16, Value) {
+    let ctx = ProbeContext::from_env();
+    let existing = match load_agent_surface_config(&handle.state_dir) {
+        Ok(cfg) => cfg,
+        Err(err) => return map_l0_error(err),
+    };
+    let registry = match &existing {
+        Some(cfg) => match LocalAgentRegistry::from_config(cfg, ctx.clone()) {
+            Ok(reg) => reg,
+            Err(err) => return map_l0_error(err),
+        },
+        None => LocalAgentRegistry::with_builtins(ctx.clone()),
+    };
+    let agents = registry.discover(&ctx, existing.as_ref());
+    (
+        200,
+        json!({
+            "selected_agents": existing.as_ref().map(|c| c.selected_agents.clone()).unwrap_or_default(),
+            "default_agent": existing.as_ref().and_then(|c| c.default_agent.clone()),
+            "allowed_workdir": existing.as_ref().and_then(|c| c.allowed_workdir.clone()),
+            "custom_agents": existing.as_ref().map(|c| c.custom_agents.clone()).unwrap_or_default(),
+            "agents": agents,
+        }),
+    )
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AgentsSelectRequest {
+    #[serde(default)]
+    selected_agents: Option<Vec<String>>,
+    #[serde(default)]
+    default_agent: Option<String>,
+    #[serde(default)]
+    allowed_workdir: Option<String>,
+    #[serde(default)]
+    clear: bool,
+}
+
+fn handle_agents_select(handle: &ControlRuntimeHandle, body: &[u8]) -> (u16, Value) {
+    let req: AgentsSelectRequest = match serde_json::from_slice(body) {
+        Ok(v) => v,
+        Err(err) => return (400, json!({ "error": format!("invalid JSON: {err}") })),
+    };
+    let ctx = ProbeContext::from_env();
+    let mut config = match load_agent_surface_config(&handle.state_dir) {
+        Ok(cfg) => cfg.unwrap_or_default(),
+        Err(err) => return map_l0_error(err),
+    };
+    let registry = match LocalAgentRegistry::from_config(&config, ctx.clone()) {
+        Ok(reg) => reg,
+        Err(err) => return map_l0_error(err),
+    };
+
+    if req.clear {
+        config.selected_agents.clear();
+        config.default_agent = None;
+    } else if let Some(ids) = req.selected_agents {
+        let mut seen = BTreeSet::new();
+        let mut deduped = Vec::new();
+        for id in ids {
+            let trimmed = id.trim();
+            if trimmed.is_empty() || registry.get(trimmed).is_none() {
+                return (
+                    400,
+                    json!({ "error": format!("unknown or invalid agent `{id}`") }),
+                );
+            }
+            if seen.insert(trimmed.to_string()) {
+                deduped.push(trimmed.to_string());
+            }
+        }
+        config.selected_agents = deduped;
+        if req.default_agent.is_none() {
+            config.default_agent = config.selected_agents.first().cloned();
+        }
+    }
+
+    if let Some(default_id) = req.default_agent {
+        if !config.selected_agents.iter().any(|id| id == &default_id) {
+            return (
+                400,
+                json!({
+                    "error": format!(
+                        "default_agent `{default_id}` must be in selected_agents {:?}",
+                        config.selected_agents
+                    )
+                }),
+            );
+        }
+        config.default_agent = Some(default_id);
+    }
+
+    if let Some(workdir) = req.allowed_workdir {
+        match validate_controlled_workdir(Path::new(&workdir), Some(&handle.state_dir)) {
+            Ok(normalized) => config.allowed_workdir = Some(normalized),
+            Err(err) => return (400, json!({ "error": err.to_string() })),
+        }
+    }
+
+    config.version = AGENT_SURFACE_VERSION.into();
+    if let Err(err) = save_agent_surface_config(&handle.state_dir, &config) {
+        return map_l0_error(err);
+    }
+
+    let mut live_reloaded = false;
+    if let Some(ref server) = handle.node_server {
+        if config.selected_agents.is_empty() {
+            server.update_agent_surface(None);
+            live_reloaded = true;
+        } else if let Some(ref workdir) = config.allowed_workdir {
+            match AgentSurfaceRuntime::new(
+                &registry,
+                &config.selected_agents,
+                config.default_agent.as_deref(),
+                workdir,
+                Some(&handle.state_dir),
+                Duration::from_millis(handle.agent_timeout_ms),
+                handle.agent_max_output_bytes,
+                handle.agent_scrubbed_env_vars.clone(),
+                &ctx,
+            ) {
+                Ok(runtime) => {
+                    server.update_agent_surface(Some(runtime));
+                    live_reloaded = true;
+                }
+                Err(err) => return (400, json!({ "error": err.to_string() })),
+            }
+        }
+    }
+
+    let now = now_rfc3339();
+    let _ = handle.record_audit(
+        "control.agents_updated",
+        &json!({
+            "selected_agents": config.selected_agents,
+            "default_agent": config.default_agent,
+            "live_reloaded": live_reloaded,
+        }),
+        &now,
+    );
+
+    (
+        200,
+        json!({
+            "ok": true,
+            "selected_agents": config.selected_agents,
+            "default_agent": config.default_agent,
+            "allowed_workdir": config.allowed_workdir,
+            "live_reloaded": live_reloaded,
+        }),
+    )
+}
+
+fn resolve_worker_program_opt(override_path: Option<&Path>) -> Option<PathBuf> {
+    let current_exe = std::env::current_exe().ok()?;
+    let env_worker = std::env::var_os(DEFAULT_SURFACE_WORKER_BIN_ENV)
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from);
+    resolve_surface_worker_program(override_path, env_worker.as_deref(), &current_exe).ok()
+}
+
+fn handle_surfaces_get(handle: &ControlRuntimeHandle) -> (u16, Value) {
+    let profile = match load_node_profile(&handle.state_dir) {
+        Ok(p) => p.unwrap_or_default(),
+        Err(err) => return map_l0_error(err),
+    };
+    let surface_descriptor: Option<SurfaceDescriptor> = handle
+        .node_server
+        .as_ref()
+        .and_then(|s| s.surface_descriptor())
+        .or_else(|| {
+            a2a_runtime::load_surface_descriptor(&handle.state_dir)
+                .ok()
+                .flatten()
+        });
+    let active_surface_root = profile.surface_roots.first().cloned();
+    let worker_available =
+        resolve_worker_program_opt(handle.surface_worker_override.as_deref()).is_some();
+    (
+        200,
+        json!({
+            "surface_roots": profile.surface_roots,
+            "active_surface_root": active_surface_root,
+            "max_output_bytes": profile.surface_max_output_bytes.unwrap_or(handle.surface_max_output_bytes),
+            "timeout_ms": profile.surface_timeout_ms.unwrap_or(handle.surface_timeout_ms),
+            "worker_available": worker_available,
+            "surface_descriptor": surface_descriptor,
+        }),
+    )
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SurfacesUpdateRequest {
+    surface_roots: Vec<PathBuf>,
+    #[serde(default)]
+    max_output_bytes: Option<u64>,
+    #[serde(default)]
+    timeout_ms: Option<u64>,
+}
+
+fn handle_surfaces_put(handle: &ControlRuntimeHandle, body: &[u8]) -> (u16, Value) {
+    let req: SurfacesUpdateRequest = match serde_json::from_slice(body) {
+        Ok(v) => v,
+        Err(err) => return (400, json!({ "error": format!("invalid JSON: {err}") })),
+    };
+
+    let worker_program = if handle.node_server.is_some() && !req.surface_roots.is_empty() {
+        match resolve_worker_program_opt(handle.surface_worker_override.as_deref()) {
+            Some(prog) => Some(prog),
+            None => {
+                return (
+                    400,
+                    json!({
+                        "error": "cannot activate surface-root: a2a-surface-worker executable not found"
+                    }),
+                )
+            }
+        }
+    } else {
+        None
+    };
+
+    let profile = match update_surface_roots(
+        &handle.state_dir,
+        &req.surface_roots,
+        req.max_output_bytes,
+        req.timeout_ms,
+    ) {
+        Ok(p) => p,
+        Err(err) => return map_l0_error(err),
+    };
+
+    let mut live_reloaded = false;
+    let mut updated_descriptor = None;
+    if let Some(ref server) = handle.node_server {
+        let cfg = profile.surface_roots.first().map(|root| {
+            SurfaceConfig::new(
+                root.clone(),
+                profile
+                    .surface_max_output_bytes
+                    .unwrap_or(handle.surface_max_output_bytes),
+                Duration::from_millis(
+                    profile
+                        .surface_timeout_ms
+                        .unwrap_or(handle.surface_timeout_ms),
+                ),
+                worker_program.expect("worker resolved for non-empty surface_roots"),
+            )
+        });
+        match server.update_file_surface(cfg) {
+            Ok(desc) => {
+                updated_descriptor = desc;
+                live_reloaded = true;
+            }
+            Err(err) => return map_l0_error(err),
+        }
+    }
+
+    let now = now_rfc3339();
+    let _ = handle.record_audit(
+        "control.surfaces_updated",
+        &json!({
+            "surface_roots": profile.surface_roots,
+            "live_reloaded": live_reloaded,
+        }),
+        &now,
+    );
+
+    (
+        200,
+        json!({
+            "ok": true,
+            "surface_roots": profile.surface_roots,
+            "active_surface_root": profile.surface_roots.first(),
+            "max_output_bytes": profile.surface_max_output_bytes.unwrap_or(handle.surface_max_output_bytes),
+            "timeout_ms": profile.surface_timeout_ms.unwrap_or(handle.surface_timeout_ms),
+            "surface_descriptor": updated_descriptor,
+            "live_reloaded": live_reloaded,
+        }),
+    )
+}
+
+fn handle_audit_get(handle: &ControlRuntimeHandle, query: Option<&str>) -> (u16, Value) {
+    let params = parse_query_params(query);
+    let verify = params
+        .get("verify")
+        .map(|v| v != "false" && v != "0")
+        .unwrap_or(true);
+    let limit = params
+        .get("limit")
+        .and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or(200)
+        .clamp(1, 1000);
+    let after_seq = params
+        .get("after_seq")
+        .and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or(0);
+
+    let (summary, events) = match audit(&handle.state_dir, verify) {
+        Ok(res) => res,
+        Err(err) => return map_l0_error(err),
+    };
+    let indexed: Vec<Value> = events
+        .into_iter()
+        .enumerate()
+        .map(|(idx, event)| (idx + 1, event))
+        .filter(|(seq, _)| *seq > after_seq)
+        .take(limit)
+        .map(|(seq, event)| json!({ "sequence": seq, "event": event }))
+        .collect();
+
+    (
+        200,
+        json!({
+            "verified": summary.verified,
+            "total_events": summary.events,
+            "last_event_hash": summary.last_event_hash,
+            "events": indexed,
+        }),
+    )
+}
+
+async fn handle_audit_sse_stream(
+    mut stream: TcpStream,
+    handle: &ControlRuntimeHandle,
+    query: Option<&str>,
+    sse_semaphore: Arc<Semaphore>,
+) -> std::io::Result<()> {
+    let Ok(_permit) = sse_semaphore.try_acquire_owned() else {
+        return write_json_response(
+            &mut stream,
+            429,
+            "Too Many Requests",
+            &json!({ "error": "too many active audit streams" }),
+        )
+        .await;
+    };
+    let params = parse_query_params(query);
+    let mut cursor = params
+        .get("after_seq")
+        .and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or(0);
+
+    let headers = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\nReferrer-Policy: no-referrer\r\nConnection: close\r\n\r\n";
+    stream.write_all(headers.as_bytes()).await?;
+    stream.flush().await?;
+
+    let mut heartbeat = tokio::time::interval(SSE_HEARTBEAT_INTERVAL);
+    heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+
+    loop {
+        match audit(&handle.state_dir, true) {
+            Ok((summary, events)) => {
+                if events.len() > cursor {
+                    for (idx, event) in events.into_iter().enumerate().skip(cursor) {
+                        let seq = idx + 1;
+                        let frame_data = json!({
+                            "sequence": seq,
+                            "verified": summary.verified,
+                            "event": event,
+                        });
+                        let payload = format!("id: {seq}\nevent: audit\ndata: {frame_data}\n\n");
+                        if tokio::time::timeout(
+                            Duration::from_secs(5),
+                            stream.write_all(payload.as_bytes()),
+                        )
+                        .await
+                        .is_err()
+                        {
+                            return Ok(());
+                        }
+                        cursor = seq;
+                    }
+                    if stream.flush().await.is_err() {
+                        return Ok(());
+                    }
+                }
+            }
+            Err(err) => {
+                let payload = format!(
+                    "event: error\ndata: {}\n\n",
+                    json!({ "verified": false, "error": err.to_string() })
+                );
+                let _ = stream.write_all(payload.as_bytes()).await;
+                let _ = stream.flush().await;
+                return Ok(());
+            }
+        }
+
+        tokio::select! {
+            _ = handle.audit_notify.notified() => {}
+            _ = tokio::time::sleep(SSE_POLL_INTERVAL) => {}
+            _ = heartbeat.tick() => {
+                if stream.write_all(b": keepalive\n\n").await.is_err() || stream.flush().await.is_err() {
+                    return Ok(());
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use a2a_runtime::init;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    fn test_state_dir(label: &str) -> PathBuf {
+        let (k, _) = a2a_crypto::ed25519_generate_keypair();
+        let suffix: String = k.to_bytes()[..8]
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        let dir = std::env::temp_dir().join(format!(
+            "a2a-control-test-{label}-{}-{suffix}",
+            std::process::id(),
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        std::env::set_var("A2A_KEY_PASSPHRASE", "test-passphrase-for-control");
+        init(
+            &dir,
+            "org-ctrl",
+            "alice",
+            "harness-ctrl",
+            "2026-12-27T12:00:00Z",
+        )
+        .unwrap();
+        dir
+    }
+
+    async fn raw_http(addr: SocketAddr, request: &str) -> (u16, String, Value) {
+        let mut stream = TcpStream::connect(addr).await.unwrap();
+        stream.write_all(request.as_bytes()).await.unwrap();
+        stream.shutdown().await.unwrap();
+        let mut buf = Vec::new();
+        stream.read_to_end(&mut buf).await.unwrap();
+        let text = String::from_utf8_lossy(&buf).to_string();
+        let (headers, body) = text.split_once("\r\n\r\n").unwrap();
+        let status = headers
+            .lines()
+            .next()
+            .unwrap()
+            .split_whitespace()
+            .nth(1)
+            .unwrap()
+            .parse::<u16>()
+            .unwrap();
+        let parsed: Value = serde_json::from_str(body).unwrap_or(json!({ "raw": body }));
+        (status, headers.to_string(), parsed)
+    }
+
+    #[tokio::test]
+    async fn control_server_refuses_non_loopback_and_enforces_host_origin_and_bearer() {
+        let dir = test_state_dir("security");
+        let handle = Arc::new(ControlRuntimeHandle::standalone(dir.clone()));
+
+        // Non-loopback listener is unconditionally refused.
+        assert!(BoundControlServer::bind("0.0.0.0:0", Arc::clone(&handle))
+            .await
+            .is_err());
+
+        let server = BoundControlServer::bind("127.0.0.1:0", Arc::clone(&handle))
+            .await
+            .unwrap();
+        let addr = server.local_addr();
+        let token = server.token_for_test().to_string();
+        let info_path = server.info_path().to_path_buf();
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&info_path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+
+        let (tx, rx) = watch::channel(false);
+        let task = tokio::spawn(async move {
+            let _ = server.run_until_shutdown(Some(rx)).await;
+        });
+
+        // 1. Missing Bearer token -> 401
+        let (status, _, _) = raw_http(
+            addr,
+            &format!("GET /api/v1/status HTTP/1.1\r\nHost: {addr}\r\n\r\n"),
+        )
+        .await;
+        assert_eq!(status, 401);
+
+        // 2. Wrong Bearer token -> 401
+        let (status, _, _) = raw_http(
+            addr,
+            &format!("GET /api/v1/status HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer wrong\r\n\r\n"),
+        )
+        .await;
+        assert_eq!(status, 401);
+
+        // 3. DNS rebinding Host -> 403
+        let (status, _, _) = raw_http(
+            addr,
+            &format!("GET /api/v1/status HTTP/1.1\r\nHost: evil.example.com:{}\r\nAuthorization: Bearer {token}\r\n\r\n", addr.port()),
+        )
+        .await;
+        assert_eq!(status, 403);
+
+        // 4. Cross-origin CSRF Origin -> 403
+        let (status, _, _) = raw_http(
+            addr,
+            &format!("POST /api/v1/control/kill HTTP/1.1\r\nHost: {addr}\r\nOrigin: https://evil.example.com\r\nAuthorization: Bearer {token}\r\nContent-Length: 0\r\n\r\n"),
+        )
+        .await;
+        assert_eq!(status, 403);
+
+        // 5. Same-origin + valid Bearer token -> 200 and no secrets leaked
+        let (status, _, body) = raw_http(
+            addr,
+            &format!("GET /api/v1/status HTTP/1.1\r\nHost: {addr}\r\nOrigin: http://{addr}\r\nAuthorization: Bearer {token}\r\n\r\n"),
+        )
+        .await;
+        assert_eq!(status, 200);
+        assert_eq!(body["node"]["org_id"], "org-ctrl");
+        let serialized = serde_json::to_string(&body).unwrap();
+        assert!(!serialized.contains(&token));
+        assert!(!serialized.contains("test-passphrase-for-control"));
+        assert!(!serialized.contains("private"));
+
+        // 6. Transfer-Encoding smuggling -> 501
+        let (status, _, _) = raw_http(
+            addr,
+            &format!("POST /api/v1/control/kill HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {token}\r\nTransfer-Encoding: chunked\r\n\r\n"),
+        )
+        .await;
+        assert_eq!(status, 501);
+
+        let _ = tx.send(true);
+        let _ = task.await;
+        assert!(!info_path.exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+}
