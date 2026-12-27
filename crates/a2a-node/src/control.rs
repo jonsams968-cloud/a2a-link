@@ -9,28 +9,29 @@
 //! - Bounded header/body sizes, HTTP smuggling guards, concurrency caps & timeouts
 //! - Never returns private keys, passphrases, or control tokens in any API payload
 
-use a2a_protocol::{AuditEvent, SurfaceDescriptor};
+use a2a_protocol::{AuditEvent, SurfaceDescriptor, TaskReceipt};
 use a2a_runtime::{
     accept_pairing_code_deferred_audit, audit_verify_incremental, audit_with_verifying_key,
-    create_pairing_offer, list_pairings, list_peers, load_agent_surface_config,
-    load_local_node_summary_with_key, load_node_profile, parse_ttl_seconds,
-    resolve_surface_worker_program, revoke_pairing, revoke_peer_deferred_audit,
-    save_agent_surface_config, update_surface_roots, validate_controlled_workdir,
-    validate_surface_root, write_restricted_state_file, AgentSurfaceRuntime, L0Error,
-    LocalAgentRegistry, LocalAuditSigner, NodeServer, PairingEndpoints, ProbeContext,
-    SurfaceConfig, SurfaceRuntime, AGENT_SURFACE_VERSION, DEFAULT_AGENT_MAX_OUTPUT_BYTES,
+    create_pairing_offer, inspect_compute_jobs, list_pairings, list_peers,
+    load_agent_surface_config, load_compute_surface_config, load_local_node_summary_with_key,
+    load_node_profile, parse_ttl_seconds, resolve_surface_worker_program, revoke_pairing,
+    revoke_peer_deferred_audit, save_agent_surface_config, summarize_compute_job,
+    update_surface_roots, validate_controlled_workdir, validate_surface_root,
+    write_restricted_state_file, AgentSurfaceRuntime, L0Error, LocalAgentRegistry,
+    LocalAuditSigner, NodeServer, PairingEndpoints, ProbeContext, SurfaceConfig, SurfaceKind,
+    SurfaceRuntime, AGENT_SURFACE_VERSION, DEFAULT_AGENT_MAX_OUTPUT_BYTES,
     DEFAULT_AGENT_TIMEOUT_MS, DEFAULT_PAIRING_TTL_SECONDS, DEFAULT_SURFACE_WORKER_BIN_ENV,
 };
 use a2a_transport::SessionRelayClient;
 use ed25519_dalek::VerifyingKey;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use time::{format_description::well_known::Rfc3339, OffsetDateTime};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -45,6 +46,24 @@ const MAX_CONTROL_SSE_STREAMS: usize = 8;
 const CONTROL_CONNECTION_TIMEOUT: Duration = Duration::from_secs(10);
 const SSE_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(15);
 const SSE_POLL_INTERVAL: Duration = Duration::from_millis(200);
+const BOOTSTRAP_CODE_TTL: Duration = Duration::from_secs(60);
+
+const UI_INDEX_HTML: &str = include_str!("ui/index.html");
+const UI_APP_CSS: &str = include_str!("ui/app.css");
+const UI_APP_JS: &str = include_str!("ui/app.js");
+const UI_FAVICON_SVG: &str = include_str!("ui/favicon.svg");
+const UI_CSP_HEADER: &str = "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self'; connect-src 'self'; font-src 'self'; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'";
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ControlServerOptions {
+    pub ui_enabled: bool,
+    pub bootstrap_enabled: bool,
+}
+
+struct BootstrapTicket {
+    code: Zeroizing<String>,
+    expires_at: Instant,
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ControlApiInfo {
@@ -219,6 +238,9 @@ pub struct BoundControlServer {
     token: Zeroizing<String>,
     info_path: PathBuf,
     handle: Arc<ControlRuntimeHandle>,
+    ui_enabled: bool,
+    bootstrap_ticket: Arc<Mutex<Option<BootstrapTicket>>>,
+    bootstrap_code_plain: Option<Zeroizing<String>>,
 }
 
 struct ControlInfoFileGuard {
@@ -235,6 +257,14 @@ impl BoundControlServer {
     pub async fn bind(
         listen: &str,
         handle: Arc<ControlRuntimeHandle>,
+    ) -> Result<Self, (u8, String)> {
+        Self::bind_with_options(listen, handle, ControlServerOptions::default()).await
+    }
+
+    pub async fn bind_with_options(
+        listen: &str,
+        handle: Arc<ControlRuntimeHandle>,
+        options: ControlServerOptions,
     ) -> Result<Self, (u8, String)> {
         let addr: SocketAddr = listen
             .parse()
@@ -279,12 +309,30 @@ impl BoundControlServer {
         let bytes = serde_json::to_vec_pretty(&info).map_err(|error| (1, error.to_string()))?;
         write_restricted_state_file(&info_path, &bytes).map_err(|error| (1, error.to_string()))?;
 
+        let (bootstrap_ticket, bootstrap_code_plain) =
+            if options.ui_enabled && options.bootstrap_enabled {
+                let code = generate_control_token_hex();
+                let copy = Zeroizing::new(code.as_str().to_string());
+                (
+                    Arc::new(Mutex::new(Some(BootstrapTicket {
+                        code,
+                        expires_at: Instant::now() + BOOTSTRAP_CODE_TTL,
+                    }))),
+                    Some(copy),
+                )
+            } else {
+                (Arc::new(Mutex::new(None)), None)
+            };
+
         Ok(Self {
             listener,
             addr: bound_addr,
             token,
             info_path,
             handle,
+            ui_enabled: options.ui_enabled,
+            bootstrap_ticket,
+            bootstrap_code_plain,
         })
     }
 
@@ -296,6 +344,17 @@ impl BoundControlServer {
         format!("http://{}", self.addr)
     }
 
+    pub fn take_browser_launch_url(&mut self) -> Zeroizing<String> {
+        match self.bootstrap_code_plain.take() {
+            Some(code) => Zeroizing::new(format!("{}/#code={}", self.url(), code.as_str())),
+            None => Zeroizing::new(self.url()),
+        }
+    }
+
+    pub fn clear_bootstrap_ticket(&self) {
+        *self.bootstrap_ticket.lock().expect("bootstrap ticket lock") = None;
+    }
+
     pub fn info_path(&self) -> &Path {
         &self.info_path
     }
@@ -303,6 +362,11 @@ impl BoundControlServer {
     #[cfg(test)]
     pub(crate) fn token_for_test(&self) -> &str {
         self.token.as_str()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn bootstrap_code_for_test(&self) -> Option<&str> {
+        self.bootstrap_code_plain.as_deref().map(String::as_str)
     }
 
     pub async fn run_until_shutdown(
@@ -315,6 +379,8 @@ impl BoundControlServer {
         let expected_hosts = Arc::new(allowed_hosts_for_addr(self.addr));
         let expected_origin = Arc::new(format!("http://{}", self.addr));
         let expected_token = Arc::new(self.token);
+        let ui_enabled = self.ui_enabled;
+        let bootstrap_ticket = Arc::clone(&self.bootstrap_ticket);
         let api_semaphore = Arc::new(Semaphore::new(MAX_CONTROL_CONCURRENT_CONNECTIONS));
         let sse_semaphore = Arc::new(Semaphore::new(MAX_CONTROL_SSE_STREAMS));
 
@@ -348,6 +414,7 @@ impl BoundControlServer {
             let expected_hosts = Arc::clone(&expected_hosts);
             let expected_origin = Arc::clone(&expected_origin);
             let expected_token = Arc::clone(&expected_token);
+            let bootstrap_ticket = Arc::clone(&bootstrap_ticket);
             let sse_semaphore = Arc::clone(&sse_semaphore);
             tokio::spawn(async move {
                 let _permit = permit;
@@ -357,6 +424,8 @@ impl BoundControlServer {
                     &expected_hosts,
                     &expected_origin,
                     expected_token.as_str(),
+                    ui_enabled,
+                    bootstrap_ticket,
                     sse_semaphore,
                 )
                 .await;
@@ -613,6 +682,33 @@ async fn read_control_http_request(
     }))
 }
 
+async fn write_static_response(
+    stream: &mut TcpStream,
+    content_type: &str,
+    body: &[u8],
+    head_only: bool,
+) -> std::io::Result<()> {
+    let header = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nContent-Security-Policy: {UI_CSP_HEADER}\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\nReferrer-Policy: no-referrer\r\nConnection: close\r\n\r\n",
+        body.len()
+    );
+    match tokio::time::timeout(CONTROL_CONNECTION_TIMEOUT, async {
+        stream.write_all(header.as_bytes()).await?;
+        if !head_only {
+            stream.write_all(body).await?;
+        }
+        stream.flush().await
+    })
+    .await
+    {
+        Ok(res) => res,
+        Err(_) => Err(std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            "control static response write timed out",
+        )),
+    }
+}
+
 async fn write_json_response(
     stream: &mut TcpStream,
     status: u16,
@@ -621,7 +717,7 @@ async fn write_json_response(
 ) -> std::io::Result<()> {
     let payload = serde_json::to_vec(body).unwrap_or_else(|_| b"{}".to_vec());
     let header = format!(
-        "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\nReferrer-Policy: no-referrer\r\nConnection: close\r\n\r\n",
+        "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nContent-Security-Policy: default-src 'none'; frame-ancestors 'none'\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\nReferrer-Policy: no-referrer\r\nConnection: close\r\n\r\n",
         payload.len()
     );
     match tokio::time::timeout(CONTROL_CONNECTION_TIMEOUT, async {
@@ -659,12 +755,15 @@ fn reason_phrase(status: u16) -> &'static str {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn handle_control_connection(
     mut stream: TcpStream,
     handle: Arc<ControlRuntimeHandle>,
     expected_hosts: &[String],
     expected_origin: &str,
     expected_token: &str,
+    ui_enabled: bool,
+    bootstrap_ticket: Arc<Mutex<Option<BootstrapTicket>>>,
     sse_semaphore: Arc<Semaphore>,
 ) -> std::io::Result<()> {
     let parsed = match tokio::time::timeout(
@@ -737,6 +836,63 @@ async fn handle_control_connection(
         }
     }
 
+    // 2a. Embedded local Web UI static assets (no Bearer token required, zero secrets/node data).
+    if ui_enabled {
+        let static_asset = match parsed.path.as_str() {
+            "/" => Some(("text/html; charset=utf-8", UI_INDEX_HTML.as_bytes())),
+            "/app.css" => Some(("text/css; charset=utf-8", UI_APP_CSS.as_bytes())),
+            "/app.js" => Some((
+                "application/javascript; charset=utf-8",
+                UI_APP_JS.as_bytes(),
+            )),
+            "/favicon.svg" => Some(("image/svg+xml; charset=utf-8", UI_FAVICON_SVG.as_bytes())),
+            _ => None,
+        };
+        if let Some((content_type, body)) = static_asset {
+            return match parsed.method.as_str() {
+                "GET" => write_static_response(&mut stream, content_type, body, false).await,
+                "HEAD" => write_static_response(&mut stream, content_type, body, true).await,
+                _ => {
+                    write_json_response(
+                        &mut stream,
+                        405,
+                        "Method Not Allowed",
+                        &json!({ "error": "method not allowed" }),
+                    )
+                    .await
+                }
+            };
+        }
+
+        if parsed.path == "/api/v1/auth/bootstrap" {
+            if parsed.method != "POST" {
+                return write_json_response(
+                    &mut stream,
+                    405,
+                    "Method Not Allowed",
+                    &json!({ "error": "method not allowed" }),
+                )
+                .await;
+            }
+            if parsed.origin.as_deref() != Some(expected_origin) {
+                return write_json_response(
+                    &mut stream,
+                    403,
+                    "Forbidden",
+                    &json!({ "error": "Origin header is required for bootstrap" }),
+                )
+                .await;
+            }
+            if let Err((status, body)) = require_json_body(&parsed) {
+                return write_json_response(&mut stream, status, reason_phrase(status), &body)
+                    .await;
+            }
+            let (status, body) =
+                handle_auth_bootstrap(&parsed.body, &bootstrap_ticket, expected_token);
+            return write_json_response(&mut stream, status, reason_phrase(status), &body).await;
+        }
+    }
+
     // 3. Constant-time Bearer token check.
     let presented = parsed
         .auth_header
@@ -773,6 +929,37 @@ async fn handle_control_connection(
             ),
         };
     write_json_response(&mut stream, status, reason_phrase(status), &body).await
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AuthBootstrapRequest {
+    code: String,
+}
+
+fn handle_auth_bootstrap(
+    body: &[u8],
+    bootstrap_ticket: &Mutex<Option<BootstrapTicket>>,
+    expected_token: &str,
+) -> (u16, Value) {
+    let req: AuthBootstrapRequest = match serde_json::from_slice(body) {
+        Ok(v) => v,
+        Err(err) => return (400, json!({ "error": format!("invalid JSON: {err}") })),
+    };
+    let mut guard = bootstrap_ticket.lock().expect("bootstrap ticket lock");
+    let Some(ref ticket) = *guard else {
+        return (401, json!({ "error": "invalid or expired bootstrap code" }));
+    };
+    if Instant::now() > ticket.expires_at {
+        *guard = None;
+        return (401, json!({ "error": "invalid or expired bootstrap code" }));
+    }
+    if !constant_time_eq(req.code.as_bytes(), ticket.code.as_bytes()) {
+        return (401, json!({ "error": "invalid or expired bootstrap code" }));
+    }
+    // Single-use burn on successful verification.
+    *guard = None;
+    (200, json!({ "token": expected_token }))
 }
 
 fn require_json_body(req: &ParsedControlRequest) -> Result<(), (u16, Value)> {
@@ -868,6 +1055,7 @@ fn route_control_request(
             }
             handle_surfaces_put(handle, &req.body)
         }
+        ("GET", "/api/v1/compute") => handle_compute_get(handle),
         ("GET", "/api/v1/audit") => handle_audit_get(handle, req.query.as_deref()),
         (
             _,
@@ -883,6 +1071,7 @@ fn route_control_request(
             | "/api/v1/agents"
             | "/api/v1/agents/select"
             | "/api/v1/surfaces"
+            | "/api/v1/compute"
             | "/api/v1/audit"
             | "/api/v1/audit/stream",
         ) => (405, json!({ "error": "method not allowed" })),
@@ -927,6 +1116,11 @@ fn handle_status(handle: &ControlRuntimeHandle) -> (u16, Value) {
         .flatten()
         .map(|p| p.surface_roots.len())
         .unwrap_or(0);
+    let compute_jobs_count = load_compute_surface_config(&handle.state_dir)
+        .ok()
+        .flatten()
+        .map(|c| c.jobs.len())
+        .unwrap_or(0);
 
     (
         200,
@@ -942,6 +1136,7 @@ fn handle_status(handle: &ControlRuntimeHandle) -> (u16, Value) {
                 "peers": peers_count,
                 "selected_agents": selected_agents_count,
                 "surface_roots": surface_roots_count,
+                "compute_jobs": compute_jobs_count,
             }
         }),
     )
@@ -1578,6 +1773,92 @@ fn handle_surfaces_put(handle: &ControlRuntimeHandle, body: &[u8]) -> (u16, Valu
     )
 }
 
+fn handle_compute_get(handle: &ControlRuntimeHandle) -> (u16, Value) {
+    let config = match load_compute_surface_config(&handle.state_dir) {
+        Ok(cfg) => cfg,
+        Err(L0Error::Io(_)) => {
+            return (
+                500,
+                json!({ "error": "failed to read compute surface configuration" }),
+            );
+        }
+        Err(_) => {
+            return (
+                400,
+                json!({
+                    "error": "invalid compute surface configuration; inspect with `a2a-node compute list`"
+                }),
+            );
+        }
+    };
+    let active_on_node = handle.node_server.as_ref().is_some_and(|server| {
+        server
+            .surface_executors()
+            .iter()
+            .any(|executor| executor.kind() == SurfaceKind::Compute)
+    });
+    let Some(config) = config else {
+        return (
+            200,
+            json!({
+                "configured": false,
+                "active_on_node": active_on_node,
+                "jobs": [],
+            }),
+        );
+    };
+    let ctx = ProbeContext::from_env();
+    let views = inspect_compute_jobs(&config, Some(&handle.state_dir), &ctx);
+    let sanitized: Vec<Value> = config
+        .jobs
+        .iter()
+        .zip(views.iter())
+        .map(|(spec, view)| {
+            let summary = summarize_compute_job(spec);
+            json!({
+                "id": summary.id,
+                "device": summary.device,
+                "device_label": summary.device_label,
+                "approval_policy": summary.approval_policy,
+                "timeout_ms": summary.timeout_ms,
+                "max_output_bytes": summary.max_output_bytes,
+                "description": summary.description,
+                "params": summary.params,
+                "ready": view.ready,
+            })
+        })
+        .collect();
+    (
+        200,
+        json!({
+            "configured": true,
+            "active_on_node": active_on_node,
+            "jobs": sanitized,
+        }),
+    )
+}
+
+fn load_receipt_summaries(state_dir: &Path) -> HashMap<String, Value> {
+    let mut map = HashMap::new();
+    let path = state_dir.join("receipts.jsonl");
+    let Ok(raw) = fs::read_to_string(path) else {
+        return map;
+    };
+    for line in raw.lines().filter(|l| !l.trim().is_empty()) {
+        if let Ok(receipt) = serde_json::from_str::<TaskReceipt>(line) {
+            let error_code = receipt.error.as_ref().map(|e| format!("{:?}", e.code));
+            map.insert(
+                receipt.task_id,
+                json!({
+                    "task_state": receipt.task_state,
+                    "error_code": error_code,
+                }),
+            );
+        }
+    }
+    map
+}
+
 fn handle_audit_get(handle: &ControlRuntimeHandle, query: Option<&str>) -> (u16, Value) {
     let params = parse_query_params(query);
     let verify = params
@@ -1593,19 +1874,38 @@ fn handle_audit_get(handle: &ControlRuntimeHandle, query: Option<&str>) -> (u16,
         .get("after_seq")
         .and_then(|v| v.parse::<usize>().ok())
         .unwrap_or(0);
+    let desc = params.get("order").is_some_and(|v| v == "desc");
 
     let vk = handle.org_verifying_key();
     let (summary, events) = match audit_with_verifying_key(&handle.state_dir, verify, vk.as_ref()) {
         Ok(res) => res,
         Err(err) => return map_l0_error(err),
     };
-    let indexed: Vec<Value> = events
+    let receipts = load_receipt_summaries(&handle.state_dir);
+    let mut filtered: Vec<(usize, AuditEvent)> = events
         .into_iter()
         .enumerate()
         .map(|(idx, event)| (idx + 1, event))
         .filter(|(seq, _)| *seq > after_seq)
+        .collect();
+    if desc {
+        filtered.reverse();
+    }
+    let indexed: Vec<Value> = filtered
+        .into_iter()
         .take(limit)
-        .map(|(seq, event)| json!({ "sequence": seq, "event": event }))
+        .map(|(seq, event)| {
+            let receipt = event
+                .task_id
+                .as_deref()
+                .and_then(|id| receipts.get(id))
+                .cloned();
+            let mut item = json!({ "sequence": seq, "event": event });
+            if let Some(r) = receipt {
+                item["receipt"] = r;
+            }
+            item
+        })
         .collect();
 
     (
@@ -1649,7 +1949,7 @@ async fn handle_audit_sse_stream(
         .and_then(|v| v.parse::<usize>().ok())
         .unwrap_or(0);
 
-    let headers = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\nReferrer-Policy: no-referrer\r\nConnection: close\r\n\r\n";
+    let headers = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Security-Policy: default-src 'none'; frame-ancestors 'none'\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\nReferrer-Policy: no-referrer\r\nConnection: close\r\n\r\n";
     stream.write_all(headers.as_bytes()).await?;
     stream.flush().await?;
 
@@ -1986,5 +2286,383 @@ mod tests {
         let _ = task.await;
         let _ = fs::remove_dir_all(&dir_a);
         let _ = fs::remove_dir_all(&dir_b);
+    }
+
+    async fn raw_http_text(addr: SocketAddr, request: &str) -> (u16, String, String) {
+        let mut stream = TcpStream::connect(addr).await.unwrap();
+        stream.write_all(request.as_bytes()).await.unwrap();
+        stream.shutdown().await.unwrap();
+        let mut buf = Vec::new();
+        stream.read_to_end(&mut buf).await.unwrap();
+        let text = String::from_utf8_lossy(&buf).to_string();
+        let (headers, body) = text.split_once("\r\n\r\n").unwrap();
+        let status = headers
+            .lines()
+            .next()
+            .unwrap()
+            .split_whitespace()
+            .nth(1)
+            .unwrap()
+            .parse::<u16>()
+            .unwrap();
+        (status, headers.to_string(), body.to_string())
+    }
+
+    #[test]
+    fn embedded_ui_assets_are_self_contained_and_under_100kb() {
+        let total_bytes =
+            UI_INDEX_HTML.len() + UI_APP_CSS.len() + UI_APP_JS.len() + UI_FAVICON_SVG.len();
+        assert!(
+            total_bytes < 100 * 1024,
+            "embedded UI assets ({total_bytes} bytes) exceed 100KB budget"
+        );
+        for (name, content) in [
+            ("index.html", UI_INDEX_HTML),
+            ("app.css", UI_APP_CSS),
+            ("app.js", UI_APP_JS),
+        ] {
+            assert!(
+                !content.contains("https://") && !content.contains("cdn."),
+                "{name} must not reference external URLs or CDNs"
+            );
+            assert!(
+                !content.contains("innerHTML")
+                    && !content.contains("outerHTML")
+                    && !content.contains("insertAdjacentHTML")
+                    && !content.contains("document.write")
+                    && !content.contains("eval("),
+                "{name} contains unsafe DOM/eval sink"
+            );
+        }
+        let stripped_js = UI_APP_JS.replace("http://www.w3.org/2000/svg", "");
+        assert!(
+            !stripped_js.contains("http://"),
+            "app.js must not contain external http:// links"
+        );
+        assert!(
+            !UI_INDEX_HTML.contains("http://") && !UI_APP_CSS.contains("http://"),
+            "HTML/CSS must not contain external http:// links"
+        );
+        // Regression assertions for P1 QR format bit order and P2 UI fixes.
+        assert!(UI_APP_JS.contains("if (i < 6) mod[i][8] = bit;"));
+        assert!(UI_APP_JS.contains("else if (i < 8) mod[i + 1][8] = bit;"));
+        assert!(UI_APP_JS.contains("else mod[size - 15 + i][8] = bit;"));
+        assert!(UI_APP_JS.contains("desc.descriptor_id"));
+        assert!(!UI_APP_JS.contains("desc.surface_id"));
+        assert!(UI_APP_JS.contains("if (resp.status === 401)"));
+        assert!(UI_APP_JS.contains("SSE stream closed by server"));
+        assert!(UI_INDEX_HTML.contains("a2a-pair-v1."));
+        assert!(UI_INDEX_HTML.contains("a2a-pair-ack-v1."));
+    }
+
+    #[tokio::test]
+    async fn embedded_ui_enforces_csp_origin_host_bootstrap_and_compute_sanitization() {
+        let dir = test_state_dir("ui-security");
+        // Write a compute-surface.json containing sensitive host paths, args_template, and env.
+        let secret_workdir = dir
+            .parent()
+            .unwrap()
+            .join(format!("a2a-ui-compute-workdir-{}", std::process::id()));
+        fs::create_dir_all(&secret_workdir).unwrap();
+        let mock_exe = std::env::current_exe().unwrap();
+        let cfg = a2a_runtime::ComputeSurfaceConfig {
+            version: a2a_runtime::COMPUTE_SURFACE_VERSION.into(),
+            jobs: vec![a2a_runtime::ComputeJobSpec {
+                id: "infer-gpu".into(),
+                executable: mock_exe,
+                args_template: vec!["--secret-flag=do-not-leak".into(), "{prompt}".into()],
+                params: vec![a2a_runtime::ComputeParamSpec {
+                    name: "prompt".into(),
+                    schema: a2a_runtime::ComputeParamType::Text {
+                        max_bytes: Some(256),
+                    },
+                    required: true,
+                    default: None,
+                    description: Some("Inference prompt".into()),
+                }],
+                workdir: secret_workdir.clone(),
+                device: a2a_runtime::ComputeDevice::Gpu,
+                device_label: Some("RTX-Test".into()),
+                approval_policy: a2a_runtime::ComputeApprovalPolicy::RequireApproval,
+                timeout_ms: 15_000,
+                max_output_bytes: 32_768,
+                description: Some("Mock GPU template".into()),
+                env: BTreeMap::from([("SECRET_MODEL_KEY".into(), "super-secret-value".into())]),
+            }],
+        };
+        a2a_runtime::save_compute_surface_config(&dir, &cfg).unwrap();
+
+        let handle = Arc::new(ControlRuntimeHandle::standalone(dir.clone()).unwrap());
+        let mut server = BoundControlServer::bind_with_options(
+            "127.0.0.1:0",
+            Arc::clone(&handle),
+            ControlServerOptions {
+                ui_enabled: true,
+                bootstrap_enabled: true,
+            },
+        )
+        .await
+        .unwrap();
+        let addr = server.local_addr();
+        let token = server.token_for_test().to_string();
+        let boot_code = server.bootstrap_code_for_test().unwrap().to_string();
+        let launch_url = server.take_browser_launch_url();
+        assert!(launch_url.contains("#code="));
+        assert!(server.bootstrap_code_for_test().is_none());
+
+        let (tx, rx) = watch::channel(false);
+        let task = tokio::spawn(async move {
+            let _ = server.run_until_shutdown(Some(rx)).await;
+        });
+
+        // 1. Static UI serves with strict CSP and never exposes token.
+        let (status, headers, body) = raw_http_text(
+            addr,
+            &format!("GET / HTTP/1.1\r\nHost: {addr}\r\nSec-Fetch-Site: none\r\n\r\n"),
+        )
+        .await;
+        assert_eq!(status, 200);
+        let lower_headers = headers.to_ascii_lowercase();
+        assert!(lower_headers.contains("content-security-policy: default-src 'self'"));
+        assert!(lower_headers.contains("x-frame-options: deny"));
+        assert!(lower_headers.contains("x-content-type-options: nosniff"));
+        assert!(lower_headers.contains("cache-control: no-store"));
+        assert!(!body.contains(&token));
+        assert!(!body.contains(&boot_code));
+
+        // 2. Host / Sec-Fetch-Site / Origin gates apply to static UI routes too.
+        let (bad_host, _, _) = raw_http_text(
+            addr,
+            &format!(
+                "GET / HTTP/1.1\r\nHost: evil.example.com:{}\r\n\r\n",
+                addr.port()
+            ),
+        )
+        .await;
+        assert_eq!(bad_host, 403);
+
+        let (bad_fetch, _, _) = raw_http_text(
+            addr,
+            &format!("GET /app.js HTTP/1.1\r\nHost: {addr}\r\nSec-Fetch-Site: cross-site\r\n\r\n"),
+        )
+        .await;
+        assert_eq!(bad_fetch, 403);
+
+        let (bad_method, _, _) = raw_http_text(
+            addr,
+            &format!("POST / HTTP/1.1\r\nHost: {addr}\r\nContent-Length: 0\r\n\r\n"),
+        )
+        .await;
+        assert_eq!(bad_method, 405);
+
+        // 3. One-time bootstrap code exchange: cross-origin rejected, wrong code rejected,
+        //    first valid call succeeds, replay rejected.
+        let bad_boot_payload = serde_json::to_string(&json!({ "code": "wrong" })).unwrap();
+        let (wrong_boot, _, _) = raw_http(
+            addr,
+            &format!(
+                "POST /api/v1/auth/bootstrap HTTP/1.1\r\nHost: {addr}\r\nOrigin: http://{addr}\r\nSec-Fetch-Site: same-origin\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                bad_boot_payload.len(),
+                bad_boot_payload
+            ),
+        )
+        .await;
+        assert_eq!(wrong_boot, 401);
+
+        let boot_payload = serde_json::to_string(&json!({ "code": boot_code })).unwrap();
+        let (no_origin_boot, _, _) = raw_http(
+            addr,
+            &format!(
+                "POST /api/v1/auth/bootstrap HTTP/1.1\r\nHost: {addr}\r\nSec-Fetch-Site: none\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                boot_payload.len(),
+                boot_payload
+            ),
+        )
+        .await;
+        assert_eq!(no_origin_boot, 403);
+
+        let (csrf_boot, _, _) = raw_http(
+            addr,
+            &format!(
+                "POST /api/v1/auth/bootstrap HTTP/1.1\r\nHost: {addr}\r\nOrigin: https://evil.example.com\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                boot_payload.len(),
+                boot_payload
+            ),
+        )
+        .await;
+        assert_eq!(csrf_boot, 403);
+
+        let (ok_boot, _, ok_boot_body) = raw_http(
+            addr,
+            &format!(
+                "POST /api/v1/auth/bootstrap HTTP/1.1\r\nHost: {addr}\r\nOrigin: http://{addr}\r\nSec-Fetch-Site: same-origin\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                boot_payload.len(),
+                boot_payload
+            ),
+        )
+        .await;
+        assert_eq!(ok_boot, 200);
+        assert_eq!(ok_boot_body["token"], token);
+
+        let (replay_boot, _, _) = raw_http(
+            addr,
+            &format!(
+                "POST /api/v1/auth/bootstrap HTTP/1.1\r\nHost: {addr}\r\nOrigin: http://{addr}\r\nSec-Fetch-Site: same-origin\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                boot_payload.len(),
+                boot_payload
+            ),
+        )
+        .await;
+        assert_eq!(replay_boot, 401);
+
+        // 4. GET /api/v1/compute returns sanitized job summaries without host paths/args/env.
+        let (unauth_compute, _, _) = raw_http(
+            addr,
+            &format!("GET /api/v1/compute HTTP/1.1\r\nHost: {addr}\r\n\r\n"),
+        )
+        .await;
+        assert_eq!(unauth_compute, 401);
+
+        let (compute_status, _, compute_body) = raw_http(
+            addr,
+            &format!(
+                "GET /api/v1/compute HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {token}\r\n\r\n"
+            ),
+        )
+        .await;
+        assert_eq!(compute_status, 200);
+        assert_eq!(compute_body["configured"], true);
+        assert_eq!(compute_body["jobs"][0]["id"], "infer-gpu");
+        assert_eq!(compute_body["jobs"][0]["ready"], true);
+        let compute_text = serde_json::to_string(&compute_body).unwrap();
+        assert!(!compute_text.contains("executable"));
+        assert!(!compute_text.contains("workdir"));
+        assert!(!compute_text.contains("args_template"));
+        assert!(!compute_text.contains("do-not-leak"));
+        assert!(!compute_text.contains("SECRET_MODEL_KEY"));
+        assert!(!compute_text.contains("super-secret-value"));
+        assert!(!compute_text.contains(&secret_workdir.to_string_lossy().to_string()));
+
+        // 5. Reverse-chronological audit query works.
+        let _ = raw_http(
+            addr,
+            &format!(
+                "POST /api/v1/control/kill HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{{}}"
+            ),
+        )
+        .await;
+        let _ = raw_http(
+            addr,
+            &format!(
+                "POST /api/v1/control/resume HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{{}}"
+            ),
+        )
+        .await;
+        let (audit_status, _, audit_desc) = raw_http(
+            addr,
+            &format!(
+                "GET /api/v1/audit?verify=true&order=desc HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {token}\r\n\r\n"
+            ),
+        )
+        .await;
+        assert_eq!(audit_status, 200);
+        assert_eq!(audit_desc["verified"], true);
+        assert_eq!(audit_desc["events"][0]["sequence"], 2);
+        assert_eq!(audit_desc["events"][1]["sequence"], 1);
+
+        // 6. Malformed compute-surface.json does not leak sensitive paths, args, or env keys in GET /api/v1/compute.
+        let bad_compute = json!({
+            "version": a2a_runtime::COMPUTE_SURFACE_VERSION,
+            "jobs": [{
+                "id": "bad-job",
+                "executable": "relative/path/secret-bin-name",
+                "args_template": ["--secret-flag"],
+                "workdir": "/secret/host/workdir/path",
+                "device": "cpu",
+                "env": { "SECRET_API_KEY_NAME": "secret-val" }
+            }]
+        });
+        fs::write(
+            dir.join(a2a_runtime::COMPUTE_SURFACE_CONFIG_FILE),
+            serde_json::to_vec(&bad_compute).unwrap(),
+        )
+        .unwrap();
+        let (bad_comp_st, _, bad_comp_body) = raw_http(
+            addr,
+            &format!(
+                "GET /api/v1/compute HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {token}\r\n\r\n"
+            ),
+        )
+        .await;
+        assert_eq!(bad_comp_st, 400);
+        let bad_comp_text = serde_json::to_string(&bad_comp_body).unwrap();
+        assert!(!bad_comp_text.contains("secret-bin-name"));
+        assert!(!bad_comp_text.contains("/secret/host/workdir/path"));
+        assert!(!bad_comp_text.contains("SECRET_API_KEY_NAME"));
+        assert!(!bad_comp_text.contains("--secret-flag"));
+
+        // 7. SSE audit stream sets strict CSP header.
+        let mut sse_stream = TcpStream::connect(addr).await.unwrap();
+        sse_stream
+            .write_all(
+                format!(
+                    "GET /api/v1/audit/stream HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {token}\r\n\r\n"
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+        let mut sse_buf = [0u8; 1024];
+        let n = sse_stream.read(&mut sse_buf).await.unwrap();
+        let sse_head = String::from_utf8_lossy(&sse_buf[..n]).to_ascii_lowercase();
+        assert!(sse_head
+            .contains("content-security-policy: default-src 'none'; frame-ancestors 'none'"));
+        drop(sse_stream);
+
+        let _ = tx.send(true);
+        let _ = task.await;
+        let _ = fs::remove_dir_all(&secret_workdir);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn clear_bootstrap_ticket_invalidates_ticket_when_browser_open_fails() {
+        let dir = test_state_dir("boot-clear");
+        let handle = Arc::new(ControlRuntimeHandle::standalone(dir.clone()).unwrap());
+        let mut server = BoundControlServer::bind_with_options(
+            "127.0.0.1:0",
+            Arc::clone(&handle),
+            ControlServerOptions {
+                ui_enabled: true,
+                bootstrap_enabled: true,
+            },
+        )
+        .await
+        .unwrap();
+        let addr = server.local_addr();
+        let code = server.bootstrap_code_for_test().unwrap().to_string();
+        let _launch = server.take_browser_launch_url();
+        assert!(server.bootstrap_code_for_test().is_none());
+        server.clear_bootstrap_ticket();
+
+        let (tx, rx) = watch::channel(false);
+        let task = tokio::spawn(async move {
+            let _ = server.run_until_shutdown(Some(rx)).await;
+        });
+        let payload = serde_json::to_string(&json!({ "code": code })).unwrap();
+        let (st, _, _) = raw_http(
+            addr,
+            &format!(
+                "POST /api/v1/auth/bootstrap HTTP/1.1\r\nHost: {addr}\r\nOrigin: http://{addr}\r\nSec-Fetch-Site: same-origin\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                payload.len(),
+                payload
+            ),
+        )
+        .await;
+        assert_eq!(st, 401);
+
+        let _ = tx.send(true);
+        let _ = task.await;
+        let _ = fs::remove_dir_all(&dir);
     }
 }
