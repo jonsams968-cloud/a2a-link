@@ -6125,3 +6125,824 @@ fn embedded_ui_cli_and_serve_ui_e2e_enforce_security_and_all_four_panels() {
         "control.kill_switch_engaged"
     );
 }
+
+fn register_gated_compute_job(state_dir: &Path, bin_dir: &Path, workdir: &Path) {
+    fs::write(workdir.join("prompt.txt"), "Approval gated input").unwrap();
+    #[cfg(unix)]
+    let exe = {
+        let p = bin_dir.join("compute-gated");
+        write_mock_script(&p, "#!/bin/sh\nprintf 'gated-ran args=%s\\n' \"$*\"\n");
+        p
+    };
+    #[cfg(windows)]
+    let exe = {
+        let mock = windows_compute_e2e_mock_exe();
+        let p = bin_dir.join("compute-gated.exe");
+        fs::copy(&mock, &p).unwrap();
+        p
+    };
+
+    let spec = json!({
+        "id": "gpu-gated",
+        "executable": exe,
+        "args_template": ["--model", "{model}", "--steps", "{steps}"],
+        "params": [
+            {
+                "name": "model",
+                "schema": { "type": "enum", "values": ["llama3-8b", "qwen-7b"] },
+                "required": true
+            },
+            {
+                "name": "steps",
+                "schema": { "type": "integer", "min": 1, "max": 100 },
+                "required": true
+            }
+        ],
+        "workdir": workdir,
+        "device": "gpu",
+        "device_label": "cuda:0",
+        "approval_policy": "require_approval",
+        "timeout_ms": 2000,
+        "max_output_bytes": 4096,
+        "description": "Stage 3 human approval gated GPU job"
+    });
+    let spec_file = bin_dir.join("gated-job.json");
+    fs::write(&spec_file, serde_json::to_vec_pretty(&spec).unwrap()).unwrap();
+    let reg_out = Command::new(bin())
+        .arg("--state-dir")
+        .arg(state_dir)
+        .args([
+            "compute",
+            "register",
+            "--from-json",
+            spec_file.to_str().unwrap(),
+        ])
+        .output()
+        .expect("register gated compute job");
+    assert!(
+        reg_out.status.success(),
+        "register failed: {}",
+        String::from_utf8_lossy(&reg_out.stderr)
+    );
+}
+
+#[test]
+fn approval_gate_ui_and_ticket_e2e_covers_allow_deny_timeout_replay_tamper_and_queue_dos() {
+    let (dir_a, dir_b) = setup_two_orgs("approval-ui-e2e");
+    let oracle = TestOracle::new(&[("org-a", &dir_a), ("org-b", &dir_b)]);
+    let bin_dir = temp_dir("approval-ui-bin");
+    let workdir = temp_dir("approval-ui-work");
+    register_gated_compute_job(&dir_b, &bin_dir, &workdir);
+
+    let relay_state = temp_dir("approval-ui-relay");
+    let mut relay_guard = ChildGuard(
+        Command::new(bin())
+            .arg("--state-dir")
+            .arg(&relay_state)
+            .args(["relay", "--listen", "127.0.0.1:0"])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn relay"),
+    );
+    let relay_ready = read_ready_line(&mut relay_guard.0, "relay");
+    let ws_url = relay_ready["ws_url"].as_str().unwrap().to_string();
+
+    let mut serve_guard = ChildGuard(
+        Command::new(bin())
+            .env("A2A_KEY_PASSPHRASE", TEST_PASSPHRASE)
+            .arg("--state-dir")
+            .arg(&dir_b)
+            .args([
+                "serve",
+                "--relay",
+                &ws_url,
+                "--revocation-oracle",
+                oracle.url(),
+                "--compute",
+                "--ui",
+                "--no-open",
+                "--approval-timeout-ms",
+                "10000",
+                "--approval-max-pending",
+                "2",
+                "--allow-insecure-loopback",
+            ])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn serve with approval gate"),
+    );
+    let ctrl_ready = read_ready_line(&mut serve_guard.0, "serve control");
+    assert_eq!(ctrl_ready["status"], "control_listening");
+    let ctrl_url = ctrl_ready["url"].as_str().unwrap().to_string();
+    let ctrl_addr = ctrl_url.strip_prefix("http://").unwrap().to_string();
+    let conn_ready = read_ready_line(&mut serve_guard.0, "serve connected");
+    assert_eq!(conn_ready["status"], "connected");
+
+    let ctrl_info: Value =
+        serde_json::from_str(&fs::read_to_string(dir_b.join("control-api.json")).unwrap()).unwrap();
+    let token = ctrl_info["token"].as_str().unwrap().to_string();
+
+    let spawn_call = |params_json: &str| -> Child {
+        Command::new(bin())
+            .env("A2A_KEY_PASSPHRASE", TEST_PASSPHRASE)
+            .arg("--state-dir")
+            .arg(&dir_a)
+            .args([
+                "call",
+                "--session",
+                "--relay",
+                &ws_url,
+                "--allow-insecure-loopback",
+                "--capability",
+                "cap-org-b-harness-b",
+                "--operation",
+                "resource.read",
+                "--resource",
+                "a2a://org-b.local",
+                "--params",
+                params_json,
+            ])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn caller")
+    };
+
+    let wait_pending_count = |expected_min: usize| -> Vec<Value> {
+        for _ in 0..160 {
+            let (st, body) = http_control_raw(
+                &ctrl_addr,
+                "GET",
+                "/api/v1/approvals",
+                &ctrl_addr,
+                None,
+                None,
+                Some(&token),
+                None,
+            );
+            assert_eq!(st, 200);
+            let list = body["pending"].as_array().cloned().unwrap_or_default();
+            if list.len() >= expected_min {
+                return list;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        panic!("timed out waiting for {expected_min} pending approvals");
+    };
+
+    // Open SSE stream to confirm real-time `event: approval` pushes to `a2a-node ui`.
+    let mut sse_stream = std::net::TcpStream::connect(&ctrl_addr).expect("connect SSE");
+    sse_stream
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    sse_stream
+        .write_all(
+            format!(
+                "GET /api/v1/audit/stream HTTP/1.1\r\nHost: {ctrl_addr}\r\nAuthorization: Bearer {token}\r\n\r\n"
+            )
+            .as_bytes(),
+        )
+        .unwrap();
+
+    // 1. AllowOnce via UI API -> dual-signed receipt & audit trail.
+    let valid_params =
+        r#"{"op":"run_job","job_id":"gpu-gated","params":{"model":"llama3-8b","steps":8}}"#;
+    let call_allow = spawn_call(valid_params);
+    let pending = wait_pending_count(1);
+    let approval_id = pending[0]["approval_id"].as_str().unwrap().to_string();
+    assert_eq!(pending[0]["caller_org_id"], "org-a");
+    assert_eq!(pending[0]["job_id"], "gpu-gated");
+    assert_eq!(pending[0]["params_summary"]["steps"], 8);
+    assert!(pending[0]["remaining_ms"].as_u64().unwrap() > 0);
+
+    let mut sse_buf = [0u8; 4096];
+    let mut sse_text = String::new();
+    for _ in 0..10 {
+        match sse_stream.read(&mut sse_buf) {
+            Ok(n) if n > 0 => {
+                sse_text.push_str(&String::from_utf8_lossy(&sse_buf[..n]));
+                if sse_text.contains("event: approval") && sse_text.contains(&approval_id) {
+                    break;
+                }
+            }
+            _ => std::thread::sleep(Duration::from_millis(50)),
+        }
+    }
+    assert!(
+        sse_text.contains("event: approval") && sse_text.contains(&approval_id),
+        "SSE stream did not emit pending approval: {sse_text}"
+    );
+    drop(sse_stream);
+
+    let allow_body = json!({
+        "approval_id": approval_id,
+        "decision": "allow_once"
+    })
+    .to_string();
+    let (decide_st, decide_resp) = http_control_raw(
+        &ctrl_addr,
+        "POST",
+        "/api/v1/approvals/decide",
+        &ctrl_addr,
+        Some(&ctrl_url),
+        Some("same-origin"),
+        Some(&token),
+        Some(&allow_body),
+    );
+    assert_eq!(decide_st, 200);
+    let minted_ticket = decide_resp["ticket"].clone();
+    assert!(minted_ticket["request_hash"]
+        .as_str()
+        .unwrap()
+        .starts_with("sha256:"));
+
+    let allow_out = call_allow.wait_with_output().unwrap();
+    assert!(
+        allow_out.status.success(),
+        "approved compute call failed: {}",
+        String::from_utf8_lossy(&allow_out.stderr)
+    );
+    let allow_json: Value = serde_json::from_slice(&allow_out.stdout).unwrap();
+    assert_eq!(allow_json["receipt"]["task_state"], "succeeded");
+    assert_eq!(allow_json["result"]["data"]["job_id"], "gpu-gated");
+    assert!(allow_json["result"]["data"]["stdout"]
+        .as_str()
+        .unwrap()
+        .contains("--model llama3-8b --steps 8"));
+
+    // 2. Red-team replay of the consumed ticket must fail closed with ApprovalAlreadyConsumed.
+    let replay_payload = json!({
+        "op": "run_job",
+        "job_id": "gpu-gated",
+        "params": { "model": "llama3-8b", "steps": 8 },
+        "approval_ticket": minted_ticket,
+    })
+    .to_string();
+    let replay_out = spawn_call(&replay_payload).wait_with_output().unwrap();
+    assert!(!replay_out.status.success());
+    assert!(
+        String::from_utf8_lossy(&replay_out.stderr).contains("ApprovalAlreadyConsumed"),
+        "expected ApprovalAlreadyConsumed, got: {}",
+        String::from_utf8_lossy(&replay_out.stderr)
+    );
+
+    // 3. Red-team parameter tampering (steps=99) must fail closed with ApprovalDigestMismatch.
+    let tamper_payload = json!({
+        "op": "run_job",
+        "job_id": "gpu-gated",
+        "params": { "model": "llama3-8b", "steps": 99 },
+        "approval_ticket": decide_resp["ticket"],
+    })
+    .to_string();
+    let tamper_out = spawn_call(&tamper_payload).wait_with_output().unwrap();
+    assert!(!tamper_out.status.success());
+    assert!(
+        String::from_utf8_lossy(&tamper_out.stderr).contains("ApprovalDigestMismatch"),
+        "expected ApprovalDigestMismatch, got: {}",
+        String::from_utf8_lossy(&tamper_out.stderr)
+    );
+
+    // 4. Human Deny returns explicit ApprovalHumanRequired.
+    let call_deny = spawn_call(valid_params);
+    let deny_pending = wait_pending_count(1);
+    let deny_id = deny_pending[0]["approval_id"].as_str().unwrap().to_string();
+    let deny_body = json!({
+        "approval_id": deny_id,
+        "decision": "deny",
+        "reason": "operator rejected job"
+    })
+    .to_string();
+    let (deny_st, _) = http_control_raw(
+        &ctrl_addr,
+        "POST",
+        "/api/v1/approvals/decide",
+        &ctrl_addr,
+        Some(&ctrl_url),
+        Some("same-origin"),
+        Some(&token),
+        Some(&deny_body),
+    );
+    assert_eq!(deny_st, 200);
+    let deny_out = call_deny.wait_with_output().unwrap();
+    assert!(!deny_out.status.success());
+    assert!(
+        String::from_utf8_lossy(&deny_out.stderr).contains("ApprovalHumanRequired"),
+        "expected ApprovalHumanRequired, got: {}",
+        String::from_utf8_lossy(&deny_out.stderr)
+    );
+
+    // 5. Queue capacity protection (max_pending = 2 -> 3rd concurrent request fails with EnvRateLimited).
+    let q1 = spawn_call(valid_params);
+    let q2 = spawn_call(valid_params);
+    let queued = wait_pending_count(2);
+    assert_eq!(queued.len(), 2);
+
+    let q3_out = spawn_call(valid_params).wait_with_output().unwrap();
+    assert!(!q3_out.status.success());
+    assert!(
+        String::from_utf8_lossy(&q3_out.stderr).contains("EnvRateLimited"),
+        "expected EnvRateLimited on queue saturation, got: {}",
+        String::from_utf8_lossy(&q3_out.stderr)
+    );
+
+    for item in queued {
+        let id = item["approval_id"].as_str().unwrap();
+        let body = json!({ "approval_id": id, "decision": "deny" }).to_string();
+        let (st, _) = http_control_raw(
+            &ctrl_addr,
+            "POST",
+            "/api/v1/approvals/decide",
+            &ctrl_addr,
+            Some(&ctrl_url),
+            Some("same-origin"),
+            Some(&token),
+            Some(&body),
+        );
+        assert_eq!(st, 200);
+    }
+    assert!(!q1.wait_with_output().unwrap().status.success());
+    assert!(!q2.wait_with_output().unwrap().status.success());
+
+    assert_eq!(run_ok(&dir_a, &["audit", "--verify"])["verified"], true);
+    assert_eq!(run_ok(&dir_b, &["audit", "--verify"])["verified"], true);
+
+    drop(serve_guard);
+
+    // 6. Short approval timeout automatically fails closed with ApprovalExpired.
+    let mut timeout_serve = ChildGuard(
+        Command::new(bin())
+            .env("A2A_KEY_PASSPHRASE", TEST_PASSPHRASE)
+            .arg("--state-dir")
+            .arg(&dir_b)
+            .args([
+                "serve",
+                "--relay",
+                &ws_url,
+                "--revocation-oracle",
+                oracle.url(),
+                "--compute",
+                "--ui",
+                "--no-open",
+                "--approval-timeout-ms",
+                "400",
+                "--allow-insecure-loopback",
+            ])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn short-timeout serve"),
+    );
+    let _ = read_ready_line(&mut timeout_serve.0, "timeout ctrl");
+    let _ = read_ready_line(&mut timeout_serve.0, "timeout connected");
+    let timeout_out = spawn_call(valid_params).wait_with_output().unwrap();
+    assert!(!timeout_out.status.success());
+    assert!(
+        String::from_utf8_lossy(&timeout_out.stderr).contains("ApprovalExpired"),
+        "expected ApprovalExpired, got: {}",
+        String::from_utf8_lossy(&timeout_out.stderr)
+    );
+    assert_eq!(run_ok(&dir_b, &["audit", "--verify"])["verified"], true);
+}
+
+#[test]
+fn approval_gate_interactive_cli_e2e_covers_allow_deny_and_disconnect_fail_closed() {
+    let (dir_a, dir_b) = setup_two_orgs("approval-cli-e2e");
+    let oracle = TestOracle::new(&[("org-a", &dir_a), ("org-b", &dir_b)]);
+    let bin_dir = temp_dir("approval-cli-bin");
+    let workdir = temp_dir("approval-cli-work");
+    register_gated_compute_job(&dir_b, &bin_dir, &workdir);
+
+    let relay_state = temp_dir("approval-cli-relay");
+    let mut relay_guard = ChildGuard(
+        Command::new(bin())
+            .arg("--state-dir")
+            .arg(&relay_state)
+            .args(["relay", "--listen", "127.0.0.1:0"])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn relay"),
+    );
+    let relay_ready = read_ready_line(&mut relay_guard.0, "relay");
+    let ws_url = relay_ready["ws_url"].as_str().unwrap().to_string();
+
+    let mut serve_child = Command::new(bin())
+        .env("A2A_KEY_PASSPHRASE", TEST_PASSPHRASE)
+        .arg("--state-dir")
+        .arg(&dir_b)
+        .args([
+            "serve",
+            "--relay",
+            &ws_url,
+            "--revocation-oracle",
+            oracle.url(),
+            "--compute",
+            "--interactive-approval",
+            "--approval-timeout-ms",
+            "10000",
+            "--allow-insecure-loopback",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn interactive-approval serve");
+
+    let serve_ready = read_ready_line(&mut serve_child, "serve connected");
+    assert_eq!(serve_ready["status"], "connected");
+    let mut child_stdin = serve_child.stdin.take().expect("piped stdin");
+    let child_stderr = serve_child.stderr.take().expect("piped stderr");
+    let _serve_guard = ChildGuard(serve_child);
+
+    let (prompt_tx, prompt_rx) = std::sync::mpsc::channel::<String>();
+    std::thread::spawn(move || {
+        let mut reader = BufReader::new(child_stderr);
+        let mut line = String::new();
+        while reader.read_line(&mut line).unwrap_or(0) > 0 {
+            if line.contains("[APPROVAL REQUIRED]") {
+                let _ = prompt_tx.send(line.clone());
+            }
+            line.clear();
+        }
+    });
+
+    let spawn_call = || -> Child {
+        Command::new(bin())
+            .env("A2A_KEY_PASSPHRASE", TEST_PASSPHRASE)
+            .arg("--state-dir")
+            .arg(&dir_a)
+            .args([
+                "call",
+                "--session",
+                "--relay",
+                &ws_url,
+                "--allow-insecure-loopback",
+                "--capability",
+                "cap-org-b-harness-b",
+                "--operation",
+                "resource.read",
+                "--resource",
+                "a2a://org-b.local",
+                "--params",
+                r#"{"op":"run_job","job_id":"gpu-gated","params":{"model":"qwen-7b","steps":4}}"#,
+            ])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn call")
+    };
+
+    // 1. CLI `y` allows once and produces signed receipt.
+    let call_yes = spawn_call();
+    let prompt_line = prompt_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("expected CLI approval prompt");
+    assert!(prompt_line.contains("caller=org-a/alice/harness-a"));
+    assert!(prompt_line.contains("job=gpu-gated"));
+    writeln!(child_stdin, "y").unwrap();
+    child_stdin.flush().unwrap();
+    let yes_out = call_yes.wait_with_output().unwrap();
+    assert!(
+        yes_out.status.success(),
+        "CLI allow failed: {}",
+        String::from_utf8_lossy(&yes_out.stderr)
+    );
+    let yes_json: Value = serde_json::from_slice(&yes_out.stdout).unwrap();
+    assert_eq!(yes_json["receipt"]["task_state"], "succeeded");
+    assert!(yes_json["result"]["data"]["stdout"]
+        .as_str()
+        .unwrap()
+        .contains("--model qwen-7b --steps 4"));
+
+    // 2. CLI `n` denies fail-closed with ApprovalHumanRequired.
+    let call_no = spawn_call();
+    let _ = prompt_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("expected second CLI approval prompt");
+    writeln!(child_stdin, "n").unwrap();
+    child_stdin.flush().unwrap();
+    let no_out = call_no.wait_with_output().unwrap();
+    assert!(!no_out.status.success());
+    assert!(
+        String::from_utf8_lossy(&no_out.stderr).contains("ApprovalHumanRequired"),
+        "expected ApprovalHumanRequired: {}",
+        String::from_utf8_lossy(&no_out.stderr)
+    );
+
+    // 3. Operator disconnect (closing stdin EOF) fails closed immediately with ApprovalRequired.
+    let call_eof = spawn_call();
+    let _ = prompt_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("expected third CLI approval prompt");
+    drop(child_stdin);
+    let eof_out = call_eof.wait_with_output().unwrap();
+    assert!(!eof_out.status.success());
+    assert!(
+        String::from_utf8_lossy(&eof_out.stderr).contains("ApprovalRequired"),
+        "expected ApprovalRequired on stdin EOF: {}",
+        String::from_utf8_lossy(&eof_out.stderr)
+    );
+
+    assert_eq!(run_ok(&dir_a, &["audit", "--verify"])["verified"], true);
+    assert_eq!(run_ok(&dir_b, &["audit", "--verify"])["verified"], true);
+}
+
+#[test]
+fn approval_gate_peer_revoke_aborts_pending_approval_and_blocks_subprocess_spawn() {
+    let (dir_a, dir_b) = setup_two_orgs("approval-revoke-e2e");
+    let oracle = TestOracle::new(&[("org-a", &dir_a), ("org-b", &dir_b)]);
+    let bin_dir = temp_dir("approval-revoke-bin");
+    let workdir = temp_dir("approval-revoke-work");
+    let executed_marker = workdir.join("should-not-exist.marker");
+
+    #[cfg(unix)]
+    let exe = {
+        let p = bin_dir.join("compute-revoke-check");
+        write_mock_script(
+            &p,
+            &format!(
+                "#!/bin/sh\ntouch '{}'\necho ran\n",
+                executed_marker.display()
+            ),
+        );
+        p
+    };
+    #[cfg(windows)]
+    let exe = {
+        let mock = windows_compute_e2e_mock_exe();
+        let p = bin_dir.join("compute-revoke-check.exe");
+        fs::copy(&mock, &p).unwrap();
+        p
+    };
+    fs::write(workdir.join("prompt.txt"), "revoke test").unwrap();
+
+    let spec = json!({
+        "id": "gpu-revoke",
+        "executable": exe,
+        "args_template": [],
+        "params": [],
+        "workdir": workdir,
+        "device": "gpu",
+        "approval_policy": "require_approval",
+        "timeout_ms": 2000,
+        "max_output_bytes": 2048
+    });
+    let spec_file = bin_dir.join("revoke-job.json");
+    fs::write(&spec_file, serde_json::to_vec_pretty(&spec).unwrap()).unwrap();
+    assert!(Command::new(bin())
+        .arg("--state-dir")
+        .arg(&dir_b)
+        .args([
+            "compute",
+            "register",
+            "--from-json",
+            spec_file.to_str().unwrap(),
+        ])
+        .status()
+        .unwrap()
+        .success());
+
+    let relay_state = temp_dir("approval-revoke-relay");
+    let mut relay_guard = ChildGuard(
+        Command::new(bin())
+            .arg("--state-dir")
+            .arg(&relay_state)
+            .args(["relay", "--listen", "127.0.0.1:0"])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn relay"),
+    );
+    let relay_ready = read_ready_line(&mut relay_guard.0, "relay");
+    let ws_url = relay_ready["ws_url"].as_str().unwrap().to_string();
+
+    let mut serve_guard = ChildGuard(
+        Command::new(bin())
+            .env("A2A_KEY_PASSPHRASE", TEST_PASSPHRASE)
+            .arg("--state-dir")
+            .arg(&dir_b)
+            .args([
+                "serve",
+                "--relay",
+                &ws_url,
+                "--revocation-oracle",
+                oracle.url(),
+                "--compute",
+                "--ui",
+                "--no-open",
+                "--approval-timeout-ms",
+                "10000",
+                "--allow-insecure-loopback",
+            ])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn serve"),
+    );
+    let ctrl_ready = read_ready_line(&mut serve_guard.0, "serve ctrl");
+    let ctrl_url = ctrl_ready["url"].as_str().unwrap().to_string();
+    let ctrl_addr = ctrl_url.strip_prefix("http://").unwrap().to_string();
+    let _ = read_ready_line(&mut serve_guard.0, "serve conn");
+    let ctrl_info: Value =
+        serde_json::from_str(&fs::read_to_string(dir_b.join("control-api.json")).unwrap()).unwrap();
+    let token = ctrl_info["token"].as_str().unwrap().to_string();
+
+    let call_child = Command::new(bin())
+        .env("A2A_KEY_PASSPHRASE", TEST_PASSPHRASE)
+        .arg("--state-dir")
+        .arg(&dir_a)
+        .args([
+            "call",
+            "--session",
+            "--relay",
+            &ws_url,
+            "--allow-insecure-loopback",
+            "--capability",
+            "cap-org-b-harness-b",
+            "--operation",
+            "resource.read",
+            "--resource",
+            "a2a://org-b.local",
+            "--params",
+            r#"{"op":"run_job","job_id":"gpu-revoke"}"#,
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn call");
+
+    // Wait until pending approval is queued for org-a.
+    let mut queued_id = String::new();
+    for _ in 0..100 {
+        let (st, body) = http_control_raw(
+            &ctrl_addr,
+            "GET",
+            "/api/v1/approvals",
+            &ctrl_addr,
+            None,
+            None,
+            Some(&token),
+            None,
+        );
+        assert_eq!(st, 200);
+        if let Some(first) = body["pending"].as_array().and_then(|a| a.first()) {
+            queued_id = first["approval_id"].as_str().unwrap().to_string();
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(!queued_id.is_empty());
+
+    // Revoke org-a trust via Control API -> must abort pending approval immediately.
+    let revoke_body = json!({ "org_id": "org-a" }).to_string();
+    let (rev_st, rev_resp) = http_control_raw(
+        &ctrl_addr,
+        "POST",
+        "/api/v1/peers/revoke",
+        &ctrl_addr,
+        Some(&ctrl_url),
+        Some("same-origin"),
+        Some(&token),
+        Some(&revoke_body),
+    );
+    assert_eq!(rev_st, 200);
+    assert_eq!(rev_resp["rejected_pending_approvals"], 1);
+
+    // Caller must fail closed with ApprovalRevoked and subprocess must never spawn.
+    let call_out = call_child.wait_with_output().unwrap();
+    assert!(!call_out.status.success());
+    assert!(
+        String::from_utf8_lossy(&call_out.stderr).contains("ApprovalRevoked"),
+        "expected ApprovalRevoked after peer revoke, got: {}",
+        String::from_utf8_lossy(&call_out.stderr)
+    );
+    assert!(!executed_marker.exists());
+    assert_eq!(run_ok(&dir_b, &["audit", "--verify"])["verified"], true);
+}
+
+#[test]
+fn approval_gate_interactive_cli_stale_prompt_never_auto_approves_next_request() {
+    let (dir_a, dir_b) = setup_two_orgs("approval-stale-cli");
+    let oracle = TestOracle::new(&[("org-a", &dir_a), ("org-b", &dir_b)]);
+    let bin_dir = temp_dir("approval-stale-bin");
+    let workdir = temp_dir("approval-stale-work");
+    register_gated_compute_job(&dir_b, &bin_dir, &workdir);
+
+    let relay_state = temp_dir("approval-stale-relay");
+    let mut relay_guard = ChildGuard(
+        Command::new(bin())
+            .arg("--state-dir")
+            .arg(&relay_state)
+            .args(["relay", "--listen", "127.0.0.1:0"])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn relay"),
+    );
+    let relay_ready = read_ready_line(&mut relay_guard.0, "relay");
+    let ws_url = relay_ready["ws_url"].as_str().unwrap().to_string();
+
+    let mut serve_child = Command::new(bin())
+        .env("A2A_KEY_PASSPHRASE", TEST_PASSPHRASE)
+        .arg("--state-dir")
+        .arg(&dir_b)
+        .args([
+            "serve",
+            "--relay",
+            &ws_url,
+            "--revocation-oracle",
+            oracle.url(),
+            "--compute",
+            "--interactive-approval",
+            "--approval-timeout-ms",
+            "500",
+            "--allow-insecure-loopback",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn interactive serve");
+
+    let _ = read_ready_line(&mut serve_child, "serve connected");
+    let mut child_stdin = serve_child.stdin.take().unwrap();
+    let child_stderr = serve_child.stderr.take().unwrap();
+    let _serve_guard = ChildGuard(serve_child);
+
+    let (ev_tx, ev_rx) = std::sync::mpsc::channel::<String>();
+    std::thread::spawn(move || {
+        let mut reader = BufReader::new(child_stderr);
+        let mut line = String::new();
+        while reader.read_line(&mut line).unwrap_or(0) > 0 {
+            if line.contains("[APPROVAL") {
+                let _ = ev_tx.send(line.clone());
+            }
+            line.clear();
+        }
+    });
+
+    // Request A arrives and times out -> emits [APPROVAL STALE].
+    let call_a = Command::new(bin())
+        .env("A2A_KEY_PASSPHRASE", TEST_PASSPHRASE)
+        .arg("--state-dir")
+        .arg(&dir_a)
+        .args([
+            "call",
+            "--session",
+            "--relay",
+            &ws_url,
+            "--allow-insecure-loopback",
+            "--capability",
+            "cap-org-b-harness-b",
+            "--operation",
+            "resource.read",
+            "--resource",
+            "a2a://org-b.local",
+            "--params",
+            r#"{"op":"run_job","job_id":"gpu-gated","params":{"model":"qwen-7b","steps":1}}"#,
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+
+    let first_prompt = ev_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert!(first_prompt.contains("[APPROVAL REQUIRED]"));
+    let id_a = first_prompt
+        .split("id=")
+        .nth(1)
+        .unwrap()
+        .split_whitespace()
+        .next()
+        .unwrap()
+        .to_string();
+    assert!(!call_a.wait_with_output().unwrap().status.success());
+
+    // Sending explicit `<id_a> y` after A expired must be ignored.
+    writeln!(child_stdin, "{id_a} y").unwrap();
+    child_stdin.flush().unwrap();
+    let mut saw_ignored = false;
+    for _ in 0..8 {
+        if let Ok(line) = ev_rx.recv_timeout(Duration::from_millis(500)) {
+            if line.contains("[APPROVAL IGNORED]") || line.contains("[APPROVAL STALE]") {
+                saw_ignored = true;
+                break;
+            }
+        }
+    }
+    assert!(
+        saw_ignored,
+        "expected stale/ignored message for expired id_a"
+    );
+
+    // Bare `y` when no prompt is active must be ignored and never approve future requests.
+    writeln!(child_stdin, "y").unwrap();
+    child_stdin.flush().unwrap();
+    let pre_y = ev_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+    assert!(
+        pre_y.contains("[APPROVAL IGNORED]"),
+        "bare y with no active prompt must be ignored, got: {pre_y}"
+    );
+}

@@ -1043,3 +1043,180 @@ fn main() {
     relay_task.abort();
     oracle_task.abort();
 }
+
+#[test]
+fn stdio_mcp_keeps_bc_and_ungated_require_approval_compute_fail_closed() {
+    use a2a_runtime::{
+        save_compute_surface_config, ComputeApprovalPolicy, ComputeDevice, ComputeJobSpec,
+        ComputeSurfaceConfig, ComputeSurfaceExecutor, NodeServer, OracleClientConfig, OracleIssuer,
+        ProbeContext, ReferenceOracle, ReferenceOracleConfig, RevocationOracleRouter,
+        COMPUTE_SURFACE_VERSION,
+    };
+    use a2a_transport::{
+        bind_blind_relay, ClientConfig, OutboundRelayTransport, ProviderTransport,
+    };
+    use std::collections::BTreeMap;
+    use std::sync::Arc;
+
+    ensure_test_env();
+    let dir_a = state_dir_for("mcp-gate-a", "org-a", "alice", "harness-a");
+    let dir_b = state_dir_for("mcp-gate-b", "org-b", "bob", "harness-b");
+    let workdir = std::env::temp_dir().join(format!(
+        "a2a-mcp-gate-work-{}-{}",
+        std::process::id(),
+        COUNTER.fetch_add(1, Ordering::SeqCst)
+    ));
+    std::fs::create_dir_all(&workdir).unwrap();
+
+    let exe = std::env::current_exe().unwrap();
+    let cfg = ComputeSurfaceConfig {
+        version: COMPUTE_SURFACE_VERSION.into(),
+        jobs: vec![ComputeJobSpec {
+            id: "gated-compute".into(),
+            executable: exe,
+            args_template: vec![],
+            params: vec![],
+            workdir: workdir.clone(),
+            device: ComputeDevice::Gpu,
+            device_label: None,
+            approval_policy: ComputeApprovalPolicy::RequireApproval,
+            timeout_ms: 1000,
+            max_output_bytes: 2048,
+            description: Some("Requires human approval".into()),
+            env: BTreeMap::new(),
+        }],
+    };
+    save_compute_surface_config(&dir_b, &cfg).unwrap();
+
+    let export_now = time::OffsetDateTime::now_utc()
+        .format(&time::format_description::well_known::Rfc3339)
+        .unwrap();
+    let exported_a = a2a_runtime::export_peer(&dir_a, &export_now).unwrap();
+    let exported_b = a2a_runtime::export_peer(&dir_b, &export_now).unwrap();
+    let _ = a2a_runtime::import_peer(&dir_a, &exported_b).unwrap();
+    let _ = a2a_runtime::import_peer(&dir_b, &exported_a).unwrap();
+
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    let oracle_issuer = OracleIssuer::from_state_dir(&dir_b).unwrap();
+    let oracle_issuer_a = OracleIssuer::from_state_dir(&dir_a).unwrap();
+    let (ws_url, oracle_task, relay_task, serve_task) = rt.block_on(async {
+        let oracle = ReferenceOracle::new(ReferenceOracleConfig {
+            listen: "127.0.0.1:0".into(),
+            network_id: Some(oracle_issuer.network_id().unwrap().to_string()),
+            issuers: vec![oracle_issuer, oracle_issuer_a],
+            proof_ttl_seconds: 60,
+            admin_token: None,
+            allow_non_loopback: false,
+        })
+        .unwrap();
+        let bound_oracle = oracle.bind("127.0.0.1:0").await.unwrap();
+        let oracle_url = bound_oracle.query_url();
+        let oracle_task = tokio::spawn(async move {
+            let _ = bound_oracle.run().await;
+        });
+
+        let bound_relay = bind_blind_relay("127.0.0.1:0").await.unwrap();
+        let ws_url = format!("ws://{}", bound_relay.local_addr());
+        let relay_task = tokio::spawn(async move {
+            let _ = bound_relay.run().await;
+        });
+
+        let oracle_cfg = OracleClientConfig {
+            allow_insecure_loopback: true,
+            ..OracleClientConfig::default()
+        };
+        let router = RevocationOracleRouter::from_specs(
+            [oracle_url.as_str()],
+            a2a_runtime::DEFAULT_NETWORK_ID.to_string(),
+            oracle_cfg,
+        )
+        .unwrap();
+        let exec =
+            ComputeSurfaceExecutor::new(&cfg, Some(&dir_b), vec![], ProbeContext::from_env())
+                .unwrap();
+        let server = Arc::new(
+            NodeServer::load_with_executors(&dir_b, router, vec![Arc::new(exec)]).unwrap(),
+        );
+        let org_b = server.org_id().to_string();
+        let key_id_b = server.relay_key_id().to_string();
+        let sk_b = server.relay_signing_key();
+        let transport = OutboundRelayTransport::new(
+            &ws_url,
+            &org_b,
+            &key_id_b,
+            sk_b,
+            ClientConfig {
+                allow_insecure_loopback: true,
+            },
+        );
+        let (ready_tx, ready_rx) = tokio::sync::oneshot::channel::<()>();
+        let serve_task = tokio::spawn(async move {
+            let mut tx = Some(ready_tx);
+            let _ = transport
+                .serve(
+                    None,
+                    Box::new(move || {
+                        if let Some(tx) = tx.take() {
+                            let _ = tx.send(());
+                        }
+                    }),
+                    Arc::new(move |wire| {
+                        let server = Arc::clone(&server);
+                        Box::pin(async move {
+                            let req_now = time::OffsetDateTime::now_utc()
+                                .format(&time::format_description::well_known::Rfc3339)
+                                .unwrap();
+                            server.handle_wire(&wire, &req_now).await
+                        })
+                    }),
+                )
+                .await;
+        });
+        ready_rx.await.unwrap();
+        (ws_url, oracle_task, relay_task, serve_task)
+    });
+
+    let responses = exchange_with_args(
+        &dir_a,
+        &["--relay", &ws_url, "--allow-insecure-loopback"],
+        &[
+            json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": { "protocolVersion": "2024-11-05", "capabilities": {} }
+            }),
+            tool_call(
+                "a2a_call",
+                json!({
+                    "capability": "cap-org-b-harness-b",
+                    "operation": "fund.transfer",
+                    "resource": "a2a://org-b.local",
+                    "params": { "amount": 100 }
+                }),
+            ),
+            tool_call(
+                "a2a_call",
+                json!({
+                    "capability": "cap-org-b-harness-b",
+                    "operation": "resource.read",
+                    "resource": "a2a://org-b.local",
+                    "params": { "op": "run_job", "job_id": "gated-compute" }
+                }),
+            ),
+        ],
+    );
+    assert_eq!(responses[1]["result"]["isError"], true);
+    assert!(text_of(&responses[1]).contains("only executes A-class"));
+    assert_eq!(responses[2]["result"]["isError"], true);
+    assert!(text_of(&responses[2]).contains("ApprovalRequired"));
+
+    serve_task.abort();
+    relay_task.abort();
+    oracle_task.abort();
+    let _ = std::fs::remove_dir_all(&workdir);
+}

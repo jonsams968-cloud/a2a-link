@@ -3,8 +3,12 @@
 //! `a2a-surface-worker`, and sandboxed local CLI agent surface).
 
 pub mod agents;
+pub mod approval;
 pub mod compute;
 pub mod executor;
 pub mod files;
 
-pub use executor::{SurfaceDescriptorSpec, SurfaceExecutionRequest, SurfaceExecutor, SurfaceKind};
+pub use executor::{
+    SurfaceCallerContext, SurfaceDescriptorSpec, SurfaceExecutionRequest, SurfaceExecutor,
+    SurfaceKind,
+};

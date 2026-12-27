@@ -16,10 +16,18 @@ let surfaceRootsDraft = [];
 let auditRows = [];
 let currentAgents = [];
 let toastTimer = null;
+let pendingApprovals = [];
+let approvalSyncedAtMs = 0;
+let approvalCountdownTimer = null;
+const submittingApprovalIds = new Set();
+const approvalCardNodes = new Map();
+let approvalCountBadgeNode = null;
+let approvalListNode = null;
 
 // Extension registry for Stage 3 (v0.5-3 Approval Gate) live SSE events.
 const sseEventHandlers = {
   audit: handleAuditSseEvent,
+  approval: handleApprovalSseEvent,
 };
 
 // --- DOM Helpers ---
@@ -130,6 +138,16 @@ function signOut(message) {
   stopAuditSse();
   lastAuditSeq = 0;
   auditRows = [];
+  pendingApprovals = [];
+  submittingApprovalIds.clear();
+  approvalCardNodes.clear();
+  approvalCountBadgeNode = null;
+  approvalListNode = null;
+  if (approvalCountdownTimer) {
+    clearInterval(approvalCountdownTimer);
+    approvalCountdownTimer = null;
+  }
+  syncApprovalDom();
   $("app-main").hidden = true;
   $("topbar-status").hidden = true;
   $("auth-gate").hidden = false;
@@ -146,6 +164,7 @@ async function refreshAll() {
   try {
     await Promise.all([
       loadStatus(),
+      loadApprovals(),
       loadPeersAndPairings(),
       loadAgents(),
       loadSurfaces(),
@@ -154,6 +173,189 @@ async function refreshAll() {
     ]);
   } catch (err) {
     showToast(err.message || "刷新失败", true);
+  }
+}
+
+// --- Stage 3: Live Human Approval Gate Banner ---
+async function loadApprovals() {
+  const data = await apiFetch("/api/v1/approvals");
+  applyPendingApprovals(data.pending || []);
+}
+
+function handleApprovalSseEvent(payload) {
+  if (!payload || !Array.isArray(payload.pending)) return;
+  applyPendingApprovals(payload.pending);
+}
+
+function applyPendingApprovals(items) {
+  pendingApprovals = Array.isArray(items) ? items : [];
+  approvalSyncedAtMs = Date.now();
+  if (approvalCountdownTimer) {
+    clearInterval(approvalCountdownTimer);
+    approvalCountdownTimer = null;
+  }
+  syncApprovalDom();
+  updateApprovalCountdowns();
+  if (pendingApprovals.length > 0) {
+    approvalCountdownTimer = setInterval(updateApprovalCountdowns, 1000);
+  }
+}
+
+function computeRemainingSeconds(item) {
+  const elapsed = Math.max(0, Date.now() - approvalSyncedAtMs);
+  const baseMs =
+    typeof item.remaining_ms === "number"
+      ? item.remaining_ms
+      : Math.max(0, Date.parse(item.expires_at || "") - Date.now());
+  return Math.max(0, Math.ceil((baseMs - elapsed) / 1000));
+}
+
+function updateApprovalCountdowns() {
+  for (const item of pendingApprovals) {
+    const entry = approvalCardNodes.get(item.approval_id);
+    if (!entry) continue;
+    const secs = computeRemainingSeconds(item);
+    setBadge(entry.countdownBadge, `剩余倒计时 ${secs}s`, secs <= 10 ? "is-danger" : "is-warn");
+  }
+}
+
+function setApprovalButtonsDisabled(entry, disabled) {
+  entry.allowBtn.disabled = disabled;
+  entry.denyBtn.disabled = disabled;
+}
+
+function buildApprovalCard(item) {
+  const card = el("div", "approval-item");
+  card.dataset.approvalId = item.approval_id;
+  const rowHead = el("div", "approval-head");
+  rowHead.appendChild(
+    el("strong", "", `${item.operation || "compute.run_job"} · ${item.job_id || "-"}`)
+  );
+  const secs = computeRemainingSeconds(item);
+  const countdownBadge = el(
+    "span",
+    `badge ${secs <= 10 ? "is-danger" : "is-warn"}`,
+    `剩余倒计时 ${secs}s`
+  );
+  rowHead.appendChild(countdownBadge);
+  card.appendChild(rowHead);
+
+  card.appendChild(
+    el(
+      "div",
+      "mono muted",
+      `调用方: ${item.caller_org_id || "-"} · ${item.caller_principal_id || "-"} / ${
+        item.caller_harness_id || "-"
+      } (${item.caller_instance_id || "-"}) · 设备: ${item.device || "-"}${
+        item.device_label ? ` (${item.device_label})` : ""
+      }`
+    )
+  );
+
+  card.appendChild(
+    el(
+      "div",
+      "mono muted",
+      `approval_id: ${item.approval_id} · request_hash: ${item.request_hash || "-"}`
+    )
+  );
+
+  card.appendChild(
+    el("pre", "approval-params", JSON.stringify(item.params_summary || {}, null, 2))
+  );
+
+  const actions = el("div", "row-actions");
+  const allowBtn = el("button", "btn btn-success btn-sm", "允许一次");
+  allowBtn.type = "button";
+  const denyBtn = el("button", "btn btn-danger btn-sm", "拒绝");
+  denyBtn.type = "button";
+
+  const entry = { card, countdownBadge, allowBtn, denyBtn };
+  const submitDecision = async (decision) => {
+    if (submittingApprovalIds.has(item.approval_id)) return;
+    submittingApprovalIds.add(item.approval_id);
+    setApprovalButtonsDisabled(entry, true);
+    try {
+      await apiFetch("/api/v1/approvals/decide", {
+        method: "POST",
+        body: {
+          approval_id: item.approval_id,
+          decision,
+          reason: decision === "deny" ? "rejected in local web console" : undefined,
+        },
+      });
+      showToast(
+        decision === "allow_once"
+          ? `已签名放行一次性票据 (${item.job_id})`
+          : `已拒绝操作 (${item.job_id})`
+      );
+      submittingApprovalIds.delete(item.approval_id);
+      await Promise.all([loadApprovals(), loadStatus(), loadAudit()]);
+    } catch (err) {
+      submittingApprovalIds.delete(item.approval_id);
+      setApprovalButtonsDisabled(entry, false);
+      showToast(err.message || "审批提交失败", true);
+      await loadApprovals();
+    }
+  };
+
+  allowBtn.addEventListener("click", () => submitDecision("allow_once"));
+  denyBtn.addEventListener("click", () => submitDecision("deny"));
+  actions.appendChild(allowBtn);
+  actions.appendChild(denyBtn);
+  card.appendChild(actions);
+  return entry;
+}
+
+function syncApprovalDom() {
+  const slot = $("approval-gate-slot");
+  if (!authToken || pendingApprovals.length === 0) {
+    slot.hidden = true;
+    clearNode(slot);
+    approvalCardNodes.clear();
+    approvalCountBadgeNode = null;
+    approvalListNode = null;
+    return;
+  }
+  slot.hidden = false;
+
+  if (!approvalListNode || !approvalCountBadgeNode) {
+    clearNode(slot);
+    const head = el("div", "card-head");
+    const titleWrap = el("div");
+    titleWrap.appendChild(el("h2", "", "跨节点高敏操作待审批（Approval Gate）"));
+    titleWrap.appendChild(
+      el(
+        "p",
+        "muted",
+        "单次票据仅绑定本次调用方与规范化参数摘要；超时、拒绝或断连均严格 fail-closed 阻断。"
+      )
+    );
+    head.appendChild(titleWrap);
+    approvalCountBadgeNode = el("span", "badge is-warn", "");
+    head.appendChild(approvalCountBadgeNode);
+    slot.appendChild(head);
+    approvalListNode = el("div", "approval-list");
+    slot.appendChild(approvalListNode);
+  }
+
+  approvalCountBadgeNode.textContent = `待审批 ${pendingApprovals.length} 项`;
+  const nextIds = new Set(pendingApprovals.map((item) => item.approval_id));
+  for (const [id, entry] of approvalCardNodes.entries()) {
+    if (!nextIds.has(id)) {
+      entry.card.remove();
+      approvalCardNodes.delete(id);
+      submittingApprovalIds.delete(id);
+    }
+  }
+  for (const item of pendingApprovals) {
+    let entry = approvalCardNodes.get(item.approval_id);
+    if (!entry) {
+      entry = buildApprovalCard(item);
+      approvalCardNodes.set(item.approval_id, entry);
+      approvalListNode.appendChild(entry.card);
+    }
+    setApprovalButtonsDisabled(entry, submittingApprovalIds.has(item.approval_id));
   }
 }
 
@@ -221,6 +423,7 @@ async function loadStatus() {
     ["Selected Agents", counts.selected_agents ?? 0],
     ["Surface Roots", counts.surface_roots ?? 0],
     ["Compute Jobs", counts.compute_jobs ?? 0],
+    ["Pending Approvals", counts.pending_approvals ?? 0],
   ]);
 }
 
@@ -625,6 +828,7 @@ function renderAuditTable() {
   const filtered = auditRows.filter((row) => {
     const ev = row.event || {};
     const name = ev.event_name || "";
+    if (kind === "approval" && !name.startsWith("approval.")) return false;
     if (kind === "policy" && !name.startsWith("policy.") && !name.startsWith("cap.")) return false;
     if (kind === "control" && !name.startsWith("control.")) return false;
     if (kind === "pairing" && !name.startsWith("peer.")) return false;

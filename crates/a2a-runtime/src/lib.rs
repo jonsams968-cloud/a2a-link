@@ -6,6 +6,7 @@ mod support;
 pub mod surfaces;
 
 pub use surfaces::agents;
+pub use surfaces::approval;
 pub use surfaces::compute;
 pub use surfaces::files as surface;
 
@@ -79,6 +80,13 @@ pub use surfaces::agents::{
     AGENT_SURFACE_VERSION, BUILTIN_AGENT_IDS, DEFAULT_AGENT_MAX_OUTPUT_BYTES,
     DEFAULT_AGENT_TIMEOUT_MS, MAX_AGENT_OUTPUT_BYTES, MAX_AGENT_PROMPT_BYTES, MAX_AGENT_TIMEOUT_MS,
 };
+pub use surfaces::approval::{
+    compute_approval_request_hash, ApprovalAuditSink, ApprovalDecideError, ApprovalDecisionKind,
+    ApprovalExecutionPrecheck, ApprovalRequestContext, ApprovalTicket, ApprovalTicketStore,
+    HumanApprovalGate, HumanApprovalGateConfig, PendingApprovalView, APPROVAL_CONSUMED_NONCES_FILE,
+    APPROVAL_TICKET_EXTENSION, DEFAULT_APPROVAL_TTL_SECONDS, DEFAULT_MAX_PENDING_APPROVALS,
+    MAX_APPROVAL_TTL_SECONDS, MAX_PENDING_APPROVALS_LIMIT,
+};
 pub use surfaces::compute::{
     compute_surface_config_path, inspect_compute_jobs, load_compute_surface_config,
     save_compute_surface_config, summarize_compute_job, validate_compute_job_spec,
@@ -91,7 +99,8 @@ pub use surfaces::compute::{
     MAX_COMPUTE_TEXT_BYTES, MAX_COMPUTE_TIMEOUT_MS,
 };
 pub use surfaces::executor::{
-    SurfaceDescriptorSpec, SurfaceExecutionRequest, SurfaceExecutor, SurfaceKind,
+    SurfaceCallerContext, SurfaceDescriptorSpec, SurfaceExecutionRequest, SurfaceExecutor,
+    SurfaceKind,
 };
 pub use surfaces::files::{
     load_surface_descriptor, new_surface_descriptor, persist_surface_descriptor,

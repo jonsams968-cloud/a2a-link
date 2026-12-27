@@ -9,7 +9,7 @@
 //! - Bounded header/body sizes, HTTP smuggling guards, concurrency caps & timeouts
 //! - Never returns private keys, passphrases, or control tokens in any API payload
 
-use a2a_protocol::{AuditEvent, SurfaceDescriptor, TaskReceipt};
+use a2a_protocol::{AuditEvent, ErrorCode, SurfaceDescriptor, TaskReceipt};
 use a2a_runtime::{
     accept_pairing_code_deferred_audit, audit_verify_incremental, audit_with_verifying_key,
     create_pairing_offer, inspect_compute_jobs, list_pairings, list_peers,
@@ -17,10 +17,11 @@ use a2a_runtime::{
     load_node_profile, parse_ttl_seconds, resolve_surface_worker_program, revoke_pairing,
     revoke_peer_deferred_audit, save_agent_surface_config, summarize_compute_job,
     update_surface_roots, validate_controlled_workdir, validate_surface_root,
-    write_restricted_state_file, AgentSurfaceRuntime, L0Error, LocalAgentRegistry,
-    LocalAuditSigner, NodeServer, PairingEndpoints, ProbeContext, SurfaceConfig, SurfaceKind,
-    SurfaceRuntime, AGENT_SURFACE_VERSION, DEFAULT_AGENT_MAX_OUTPUT_BYTES,
-    DEFAULT_AGENT_TIMEOUT_MS, DEFAULT_PAIRING_TTL_SECONDS, DEFAULT_SURFACE_WORKER_BIN_ENV,
+    write_restricted_state_file, AgentSurfaceRuntime, ApprovalDecideError, ApprovalDecisionKind,
+    HumanApprovalGate, L0Error, LocalAgentRegistry, LocalAuditSigner, NodeServer, PairingEndpoints,
+    ProbeContext, SurfaceConfig, SurfaceKind, SurfaceRuntime, AGENT_SURFACE_VERSION,
+    DEFAULT_AGENT_MAX_OUTPUT_BYTES, DEFAULT_AGENT_TIMEOUT_MS, DEFAULT_APPROVAL_TTL_SECONDS,
+    DEFAULT_MAX_PENDING_APPROVALS, DEFAULT_PAIRING_TTL_SECONDS, DEFAULT_SURFACE_WORKER_BIN_ENV,
 };
 use a2a_transport::SessionRelayClient;
 use ed25519_dalek::VerifyingKey;
@@ -127,6 +128,7 @@ pub struct ControlRuntimeHandle {
     pub agent_timeout_ms: u64,
     pub agent_max_output_bytes: u64,
     pub audit_notify: Arc<Notify>,
+    pub approval_gate: Option<Arc<HumanApprovalGate>>,
 }
 
 impl ControlRuntimeHandle {
@@ -182,6 +184,7 @@ impl ControlRuntimeHandle {
             agent_timeout_ms: DEFAULT_AGENT_TIMEOUT_MS,
             agent_max_output_bytes: DEFAULT_AGENT_MAX_OUTPUT_BYTES,
             audit_notify: Arc::new(Notify::new()),
+            approval_gate: None,
         })
     }
 
@@ -1056,6 +1059,13 @@ fn route_control_request(
             handle_surfaces_put(handle, &req.body)
         }
         ("GET", "/api/v1/compute") => handle_compute_get(handle),
+        ("GET", "/api/v1/approvals") => handle_approvals_get(handle),
+        ("POST", "/api/v1/approvals/decide") => {
+            if let Err(err) = require_json_body(req) {
+                return err;
+            }
+            handle_approvals_decide(handle, &req.body)
+        }
         ("GET", "/api/v1/audit") => handle_audit_get(handle, req.query.as_deref()),
         (
             _,
@@ -1072,6 +1082,8 @@ fn route_control_request(
             | "/api/v1/agents/select"
             | "/api/v1/surfaces"
             | "/api/v1/compute"
+            | "/api/v1/approvals"
+            | "/api/v1/approvals/decide"
             | "/api/v1/audit"
             | "/api/v1/audit/stream",
         ) => (405, json!({ "error": "method not allowed" })),
@@ -1121,6 +1133,10 @@ fn handle_status(handle: &ControlRuntimeHandle) -> (u16, Value) {
         .flatten()
         .map(|c| c.jobs.len())
         .unwrap_or(0);
+    let pending_approvals_count = handle
+        .approval_gate
+        .as_ref()
+        .map_or(0, |g| g.pending_approvals().len());
 
     (
         200,
@@ -1137,6 +1153,7 @@ fn handle_status(handle: &ControlRuntimeHandle) -> (u16, Value) {
                 "selected_agents": selected_agents_count,
                 "surface_roots": surface_roots_count,
                 "compute_jobs": compute_jobs_count,
+                "pending_approvals": pending_approvals_count,
             }
         }),
     )
@@ -1177,6 +1194,9 @@ fn handle_kill_switch(handle: &ControlRuntimeHandle, body: &[u8]) -> (u16, Value
         });
         if let Some(ref client) = handle.session_client {
             client.clear_sessions();
+        }
+        if let Some(ref gate) = handle.approval_gate {
+            gate.reject_all_pending(ErrorCode::ApprovalRequired, "paused by kill switch");
         }
         if let Some(ref tx) = handle.kill_switch_tx {
             let _ = tx.send(true);
@@ -1269,9 +1289,19 @@ fn handle_peer_revoke(handle: &ControlRuntimeHandle, body: &[u8]) -> (u16, Value
         .session_client
         .as_ref()
         .map_or(0, |c| c.clear_peer_sessions(&req.org_id));
+    let rejected_pending_approvals = handle.approval_gate.as_ref().map_or(0, |gate| {
+        gate.reject_pending_for_caller_org(
+            &req.org_id,
+            ErrorCode::ApprovalRevoked,
+            "peer trust revoked",
+        )
+    });
     if let Err(err) = handle.record_audit(
         "peer.revoked",
-        &json!({ "revoked_org_id": req.org_id }),
+        &json!({
+            "revoked_org_id": req.org_id,
+            "rejected_pending_approvals": rejected_pending_approvals,
+        }),
         &now,
     ) {
         return map_l0_error(err);
@@ -1284,6 +1314,7 @@ fn handle_peer_revoke(handle: &ControlRuntimeHandle, body: &[u8]) -> (u16, Value
             "removed_files": summary.removed_files,
             "invalidated_server_sessions": invalidated_server_sessions,
             "invalidated_client_sessions": invalidated_client_sessions,
+            "rejected_pending_approvals": rejected_pending_approvals,
         }),
     )
 }
@@ -1838,6 +1869,89 @@ fn handle_compute_get(handle: &ControlRuntimeHandle) -> (u16, Value) {
     )
 }
 
+fn handle_approvals_get(handle: &ControlRuntimeHandle) -> (u16, Value) {
+    let Some(ref gate) = handle.approval_gate else {
+        return (
+            200,
+            json!({
+                "enabled": false,
+                "interactive_cli": false,
+                "max_pending": DEFAULT_MAX_PENDING_APPROVALS,
+                "default_ttl_seconds": DEFAULT_APPROVAL_TTL_SECONDS,
+                "pending": [],
+            }),
+        );
+    };
+    (
+        200,
+        json!({
+            "enabled": gate.has_interactive_responder(),
+            "interactive_cli": gate.interactive_cli_enabled(),
+            "max_pending": gate.max_pending(),
+            "default_ttl_seconds": gate.ttl_seconds(),
+            "pending": gate.pending_approvals(),
+        }),
+    )
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ApprovalDecideRequest {
+    approval_id: String,
+    decision: String,
+    #[serde(default)]
+    reason: Option<String>,
+}
+
+fn handle_approvals_decide(handle: &ControlRuntimeHandle, body: &[u8]) -> (u16, Value) {
+    let Some(ref gate) = handle.approval_gate else {
+        return (
+            409,
+            json!({ "error": "approval gate is not active on this node" }),
+        );
+    };
+    let req: ApprovalDecideRequest = match serde_json::from_slice(body) {
+        Ok(v) => v,
+        Err(err) => return (400, json!({ "error": format!("invalid JSON: {err}") })),
+    };
+    if req.approval_id.trim().is_empty() {
+        return (400, json!({ "error": "approval_id must not be empty" }));
+    }
+    let decision = match req.decision.as_str() {
+        "allow_once" => ApprovalDecisionKind::AllowOnce,
+        "deny" => ApprovalDecisionKind::Deny,
+        other => {
+            return (
+                400,
+                json!({ "error": format!("unknown decision `{other}`; expected allow_once or deny") }),
+            )
+        }
+    };
+    match gate.decide_pending(req.approval_id.trim(), decision, req.reason.as_deref()) {
+        Ok(ticket) => {
+            handle.audit_notify.notify_waiters();
+            (
+                200,
+                json!({
+                    "ok": true,
+                    "approval_id": req.approval_id.trim(),
+                    "decision": decision.as_str(),
+                    "ticket": ticket,
+                }),
+            )
+        }
+        Err(ApprovalDecideError::NotFound(id)) => (
+            404,
+            json!({ "error": format!("pending approval `{id}` not found or already resolved") }),
+        ),
+        Err(ApprovalDecideError::Expired(id)) => (
+            409,
+            json!({ "error": format!("pending approval `{id}` already expired") }),
+        ),
+        Err(ApprovalDecideError::Internal(msg)) => (500, json!({ "error": msg })),
+    }
+}
+
 fn load_receipt_summaries(state_dir: &Path) -> HashMap<String, Value> {
     let mut map = HashMap::new();
     let path = state_dir.join("receipts.jsonl");
@@ -1958,8 +2072,34 @@ async fn handle_audit_sse_stream(
     let mut byte_offset: u64 = 0;
     let mut prev_hash: Option<String> = None;
     let mut prev_seq: usize = 0;
+    let mut last_approval_version: Option<u64> = None;
+    let approval_notify = handle
+        .approval_gate
+        .as_ref()
+        .map(|gate| Arc::clone(gate.notify()));
 
     loop {
+        if let Some(ref gate) = handle.approval_gate {
+            let pending = gate.pending_approvals();
+            let current_version = gate.state_version();
+            if last_approval_version != Some(current_version) {
+                let snapshot = serde_json::to_string(&json!({
+                    "version": current_version,
+                    "pending": pending,
+                }))
+                .unwrap_or_else(|_| "{\"pending\":[]}".into());
+                let frame = format!("event: approval\ndata: {snapshot}\n\n");
+                if tokio::time::timeout(Duration::from_secs(5), stream.write_all(frame.as_bytes()))
+                    .await
+                    .is_err()
+                    || stream.flush().await.is_err()
+                {
+                    return Ok(());
+                }
+                last_approval_version = Some(current_version);
+            }
+        }
+
         let dir = handle.state_dir.clone();
         let hash_clone = prev_hash.clone();
         let inc_res = tokio::task::spawn_blocking(move || {
@@ -2026,6 +2166,13 @@ async fn handle_audit_sse_stream(
 
         tokio::select! {
             _ = handle.audit_notify.notified() => {}
+            _ = async {
+                if let Some(ref notify) = approval_notify {
+                    notify.notified().await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            } => {}
             _ = tokio::time::sleep(SSE_POLL_INTERVAL) => {}
             _ = heartbeat.tick() => {
                 if stream.write_all(b": keepalive\n\n").await.is_err() || stream.flush().await.is_err() {
@@ -2660,6 +2807,351 @@ mod tests {
         )
         .await;
         assert_eq!(st, 401);
+
+        let _ = tx.send(true);
+        let _ = task.await;
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn approval_api_enforces_auth_csrf_and_handles_allow_deny_sse_and_replay() {
+        use a2a_runtime::{
+            ApprovalDecisionKind, ApprovalTicket, ApprovalTicketStore, ComputeApprovalGate,
+            ComputeApprovalPolicy, ComputeDevice, ComputeJobSpec, ComputeParamSpec,
+            ComputeParamType, HumanApprovalGate, HumanApprovalGateConfig, SurfaceCallerContext,
+            SurfaceExecutionRequest,
+        };
+
+        let dir = test_state_dir("approval-api");
+        let sk = ed25519_dalek::SigningKey::from_bytes(&[7u8; 32]);
+        let summary = a2a_runtime::load_local_node_summary(&dir).unwrap();
+        let store =
+            Arc::new(ApprovalTicketStore::new(&summary.org_id, "key-1", sk, Some(&dir)).unwrap());
+        let gate = Arc::new(
+            HumanApprovalGate::new(
+                store,
+                HumanApprovalGateConfig {
+                    ttl: Duration::from_secs(30),
+                    max_pending: 4,
+                    ui_or_control_enabled: true,
+                    interactive_cli_enabled: false,
+                },
+                None,
+            )
+            .unwrap(),
+        );
+
+        let mut handle = ControlRuntimeHandle::standalone(dir.clone()).unwrap();
+        handle.approval_gate = Some(Arc::clone(&gate));
+        let handle = Arc::new(handle);
+
+        let server = BoundControlServer::bind_with_options(
+            "127.0.0.1:0",
+            Arc::clone(&handle),
+            ControlServerOptions {
+                ui_enabled: true,
+                bootstrap_enabled: false,
+            },
+        )
+        .await
+        .unwrap();
+        let addr = server.local_addr();
+        let token = server.token_for_test().to_string();
+        let (tx, rx) = watch::channel(false);
+        let task = tokio::spawn(async move {
+            let _ = server.run_until_shutdown(Some(rx)).await;
+        });
+
+        // 1. Auth & CSRF enforcement on /api/v1/approvals and /api/v1/approvals/decide.
+        let (unauth_st, _, _) = raw_http(
+            addr,
+            &format!("GET /api/v1/approvals HTTP/1.1\r\nHost: {addr}\r\n\r\n"),
+        )
+        .await;
+        assert_eq!(unauth_st, 401);
+
+        let csrf_body = serde_json::to_string(&json!({
+            "approval_id": "appr-1",
+            "decision": "allow_once"
+        }))
+        .unwrap();
+        let (csrf_st, _, _) = raw_http(
+            addr,
+            &format!(
+                "POST /api/v1/approvals/decide HTTP/1.1\r\nHost: {addr}\r\nOrigin: https://evil.example.com\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                csrf_body.len(),
+                csrf_body
+            ),
+        )
+        .await;
+        assert_eq!(csrf_st, 403);
+
+        // 2. Open SSE stream and trigger a pending approval.
+        let mut sse_stream = TcpStream::connect(addr).await.unwrap();
+        sse_stream
+            .write_all(
+                format!(
+                    "GET /api/v1/audit/stream HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {token}\r\n\r\n"
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+
+        let job = ComputeJobSpec {
+            id: "gpu-gated".into(),
+            executable: PathBuf::from("/usr/bin/true"),
+            args_template: vec!["--steps".into(), "{steps}".into()],
+            params: vec![ComputeParamSpec {
+                name: "steps".into(),
+                schema: ComputeParamType::Integer {
+                    min: Some(1),
+                    max: Some(100),
+                },
+                required: true,
+                default: None,
+                description: None,
+            }],
+            workdir: dir.clone(),
+            device: ComputeDevice::Gpu,
+            device_label: Some("cuda:0".into()),
+            approval_policy: ComputeApprovalPolicy::RequireApproval,
+            timeout_ms: 2_000,
+            max_output_bytes: 2048,
+            description: None,
+            env: BTreeMap::new(),
+        };
+        let mut validated = BTreeMap::new();
+        validated.insert("steps".into(), json!(12));
+
+        let gate_allow = Arc::clone(&gate);
+        let job_allow = job.clone();
+        let val_allow = validated.clone();
+        let allow_task = tokio::spawn(async move {
+            let p = json!({ "op": "run_job", "job_id": "gpu-gated", "params": { "steps": 12 } });
+            let req = SurfaceExecutionRequest {
+                capability_id: "cap-1",
+                resource: "a2a://local",
+                operation: "resource.read",
+                parameters: &p,
+                caller: Some(SurfaceCallerContext {
+                    org_id: "org-caller",
+                    principal_id: "alice",
+                    harness_id: "h-a",
+                    instance_id: "i-a",
+                    task_id: "t-1",
+                    trace_id: "tr-1",
+                }),
+            };
+            gate_allow
+                .authorize_job(Some(&req), &job_allow, &val_allow)
+                .await
+        });
+
+        let mut approval_id = String::new();
+        for _ in 0..50 {
+            let (st, _, body) = raw_http(
+                addr,
+                &format!(
+                    "GET /api/v1/approvals HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {token}\r\n\r\n"
+                ),
+            )
+            .await;
+            assert_eq!(st, 200);
+            if let Some(first) = body["pending"].as_array().and_then(|arr| arr.first()) {
+                approval_id = first["approval_id"].as_str().unwrap().to_string();
+                assert_eq!(first["caller_org_id"], "org-caller");
+                assert_eq!(first["job_id"], "gpu-gated");
+                assert_eq!(first["params_summary"]["steps"], 12);
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(!approval_id.is_empty());
+
+        // SSE stream must have received `event: approval` with our job_id.
+        let mut sse_buf = vec![0u8; 4096];
+        let mut collected = String::new();
+        for _ in 0..10 {
+            match tokio::time::timeout(Duration::from_millis(300), sse_stream.read(&mut sse_buf))
+                .await
+            {
+                Ok(Ok(n)) if n > 0 => {
+                    collected.push_str(&String::from_utf8_lossy(&sse_buf[..n]));
+                    if collected.contains("event: approval") && collected.contains(&approval_id) {
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        assert!(
+            collected.contains("event: approval") && collected.contains(&approval_id),
+            "SSE stream missed approval event: {collected}"
+        );
+        drop(sse_stream);
+
+        // 3. Approve once via POST /api/v1/approvals/decide -> returns ticket & resolves task.
+        let allow_payload = serde_json::to_string(&json!({
+            "approval_id": approval_id,
+            "decision": "allow_once",
+        }))
+        .unwrap();
+        let (allow_st, _, allow_body) = raw_http(
+            addr,
+            &format!(
+                "POST /api/v1/approvals/decide HTTP/1.1\r\nHost: {addr}\r\nOrigin: http://{addr}\r\nSec-Fetch-Site: same-origin\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                allow_payload.len(),
+                allow_payload
+            ),
+        )
+        .await;
+        assert_eq!(allow_st, 200);
+        assert_eq!(allow_body["decision"], "allow_once");
+        let minted_ticket: ApprovalTicket =
+            serde_json::from_value(allow_body["ticket"].clone()).unwrap();
+        assert_eq!(allow_task.await.unwrap(), Ok(()));
+
+        // 4. Replaying minted ticket fails closed with ApprovalAlreadyConsumed.
+        let replay_params = json!({
+            "op": "run_job",
+            "job_id": "gpu-gated",
+            "params": { "steps": 12 },
+            "approval_ticket": minted_ticket,
+        });
+        let replay_req = SurfaceExecutionRequest {
+            capability_id: "cap-1",
+            resource: "a2a://local",
+            operation: "resource.read",
+            parameters: &replay_params,
+            caller: Some(SurfaceCallerContext {
+                org_id: "org-caller",
+                principal_id: "alice",
+                harness_id: "h-a",
+                instance_id: "i-a",
+                task_id: "t-2",
+                trace_id: "tr-2",
+            }),
+        };
+        assert_eq!(
+            gate.authorize_job(Some(&replay_req), &job, &validated)
+                .await,
+            Err(a2a_protocol::ErrorCode::ApprovalAlreadyConsumed)
+        );
+
+        // 5. Embedded UI size invariant (< 100 KB total) & zero inline scripts.
+        let total_ui_bytes =
+            UI_INDEX_HTML.len() + UI_APP_CSS.len() + UI_APP_JS.len() + UI_FAVICON_SVG.len();
+        assert!(
+            total_ui_bytes < 100 * 1024,
+            "embedded UI assets ({total_ui_bytes} B) exceeded 100KB budget"
+        );
+        assert!(!UI_INDEX_HTML.contains("<script>"));
+        assert!(!UI_APP_JS.contains("innerHTML"));
+
+        // 6. Deny flow via POST /api/v1/approvals/decide.
+        let gate_deny = Arc::clone(&gate);
+        let job_deny = job.clone();
+        let val_deny = validated.clone();
+        let deny_task = tokio::spawn(async move {
+            let p = json!({ "op": "run_job", "job_id": "gpu-gated", "params": { "steps": 12 } });
+            let req = SurfaceExecutionRequest {
+                capability_id: "cap-1",
+                resource: "a2a://local",
+                operation: "resource.read",
+                parameters: &p,
+                caller: None,
+            };
+            gate_deny
+                .authorize_job(Some(&req), &job_deny, &val_deny)
+                .await
+        });
+        while gate.pending_approvals().is_empty() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let deny_id = gate.pending_approvals()[0].approval_id.clone();
+        let deny_payload = serde_json::to_string(&json!({
+            "approval_id": deny_id,
+            "decision": "deny",
+            "reason": "operator denied",
+        }))
+        .unwrap();
+        let (deny_st, _, deny_body) = raw_http(
+            addr,
+            &format!(
+                "POST /api/v1/approvals/decide HTTP/1.1\r\nHost: {addr}\r\nOrigin: http://{addr}\r\nSec-Fetch-Site: same-origin\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                deny_payload.len(),
+                deny_payload
+            ),
+        )
+        .await;
+        assert_eq!(deny_st, 200);
+        assert_eq!(deny_body["decision"], "deny");
+        assert_eq!(
+            deny_task.await.unwrap(),
+            Err(a2a_protocol::ErrorCode::ApprovalHumanRequired)
+        );
+        let _ = ApprovalDecisionKind::AllowOnce;
+
+        // 7. Embedded UI uses incremental DOM sync & submitting state guard (never rebuilds buttons on countdown).
+        assert!(UI_APP_JS.contains("syncApprovalDom"));
+        assert!(UI_APP_JS.contains("updateApprovalCountdowns"));
+        assert!(UI_APP_JS.contains("submittingApprovalIds"));
+
+        // 8. SSE stream emits `event: approval` only when `state_version` changes (no 200ms churn).
+        let gate_sse = Arc::clone(&gate);
+        let job_sse = job.clone();
+        let val_sse = validated.clone();
+        let sse_req_task = tokio::spawn(async move {
+            let p = json!({ "op": "run_job", "job_id": "gpu-gated", "params": { "steps": 12 } });
+            let req = SurfaceExecutionRequest {
+                capability_id: "cap-1",
+                resource: "a2a://local",
+                operation: "resource.read",
+                parameters: &p,
+                caller: None,
+            };
+            gate_sse.authorize_job(Some(&req), &job_sse, &val_sse).await
+        });
+        while gate.pending_approvals().is_empty() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let mut sse_stream2 = TcpStream::connect(addr).await.unwrap();
+        sse_stream2
+            .write_all(
+                format!(
+                    "GET /api/v1/audit/stream HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {token}\r\n\r\n"
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+        let mut collected2 = String::new();
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(750);
+        let mut buf2 = [0u8; 4096];
+        while tokio::time::Instant::now() < deadline {
+            if let Ok(Ok(n)) =
+                tokio::time::timeout(Duration::from_millis(100), sse_stream2.read(&mut buf2)).await
+            {
+                if n == 0 {
+                    break;
+                }
+                collected2.push_str(&String::from_utf8_lossy(&buf2[..n]));
+            }
+        }
+        let approval_frame_count = collected2.matches("event: approval").count();
+        assert_eq!(
+            approval_frame_count, 1,
+            "expected exactly 1 approval SSE frame over 750ms idle wait, got {approval_frame_count}: {collected2}"
+        );
+        drop(sse_stream2);
+        let sse_id = gate.pending_approvals()[0].approval_id.clone();
+        gate.decide_pending(&sse_id, ApprovalDecisionKind::Deny, None)
+            .unwrap();
+        assert_eq!(
+            sse_req_task.await.unwrap(),
+            Err(a2a_protocol::ErrorCode::ApprovalHumanRequired)
+        );
 
         let _ = tx.send(true);
         let _ = task.await;
