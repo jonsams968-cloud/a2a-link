@@ -1,6 +1,6 @@
 {
   "name": "@a2a-link/sdk",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "description": "Zero-runtime-dependency TypeScript SDK for A2A-Link (a2a-protocol/v0.2.1)",
   "license": "SEE LICENSE IN LICENSE",
   "type": "module",
@@ -12,11 +12,18 @@
       "default": "./dist/src/index.js"
     }
   },
+  "files": [
+    "dist/src/**/*.js",
+    "dist/src/**/*.d.ts",
+    "LICENSE",
+    "README.md"
+  ],
   "engines": {
     "node": ">=22.0.0"
   },
   "scripts": {
     "build": "tsc -p tsconfig.json",
+    "prepack": "npm run build",
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "test:unit": "npm run build && node --test dist/test/vectors.test.js dist/test/crypto.test.js",
     "test:interop": "npm run build && node --test dist/test/interop.test.js",

@@ -1,6 +1,6 @@
 # A2A-Link Execution Roadmap
 
-This document tracks the vertical-slice delivery plan for **A2A-Link** (Rust reference implementation, `a2a-protocol/v0.2.1`). M0 + M1 (W1–W8) + M2 (M2-1/2/3) + **Wave 1–3** (`PR #12` / `PR #14` / `PR #15` / `PR #16`) are all merged on `main` (`6d30434`, 148 Rust + 21 TypeScript = 169/169 tests passing), while `spec/v0.2.1/` remains strictly frozen.
+This document tracks the vertical-slice delivery plan for **A2A-Link** (Rust reference implementation, `a2a-protocol/v0.2.1`). M0 + M1 (W1–W8) + M2 (M2-1/2/3) + **Wave 1–3** (`v0.3.0`) + **`v0.4.0`** (`ONE-212` / `ONE-221` / `ONE-213` / `ONE-222` / `ONE-214` / `ONE-215`, merged through `main@a77bd11`, 201 Rust + 21 TypeScript = **222/222 tests passing**) are complete, while `spec/v0.2.1/` remains strictly frozen.
 
 ## Current Baseline
 
@@ -21,7 +21,14 @@ This document tracks the vertical-slice delivery plan for **A2A-Link** (Rust ref
 | **Wave 1** | Caller-signed `CapabilityGrant`, Peer Pinning + `KeyRotation` (`assertPeerContinuity`), Relay nonce challenge (`--org-keys`/`--pin-file`, `buildRelayRegistrationProof`), O(1) WAL delivery cache + blobs, O(1) `audit.tail.json` sidecar, `VerifiedRequest` single-parse hot path | **Merged on `main`** | PR #12 (`87ea24f`) |
 | **Wave 2A** | Transport concurrency & speed: WebSocket connection pool, mutually authenticated extension session AEAD (`a2a-session-aead-v1`), lock-free/fine-grained `NodeServer` concurrency, lightweight `A2RH` relay routing headers + `./scripts/bench-wave2a.sh` release benchmarks (up to 17.5×) | **Merged on `main`** | PR #14 (`d87333b`) |
 | **Wave 2B** | Production security anchors: real HTTP(S) online revocation oracle client (4-way `join_all` + TTL/epoch verification + circuit breaker + `serve` gate), scrypt + ChaCha20-Poly1305 encrypted `keys/keystore.json` + `keys migrate` / `keys rotate` | **Merged on `main`** | PR #15 (`033d229`) |
-| **Wave 3** | Surface-scoped Harness Gateway: `SurfaceDescriptor v0.1` (`spec/surface/surface-descriptor-v0.1.json`, 12 required fields), `claimed` vs `attested` provenance (`--data-scope`), sandboxed `surface-worker` read-only data surface (`serve --surface-root <dir>`) | **Merged on `main`** | PR #16 (`6d30434`) |
+| **Wave 3 (`v0.3.0`)** | Surface-scoped Harness Gateway: `SurfaceDescriptor v0.1` (`spec/surface/surface-descriptor-v0.1.json`, 12 required fields), `claimed` vs `attested` provenance (`--data-scope`), sandboxed `surface-worker` read-only data surface (`serve --surface-root <dir>`) | **Merged on `main`** | PR #16 (`6d30434`), `v0.3.0` (`38ea5c3`) |
+| **v0.4-1A** | Native host builds by default (`.cargo/config.musl.toml` optional), Windows/macOS file & path compatibility, Windows CI job, 5-platform `release.yml`, `a2a-node oracle` reference server + one-command Docker Compose demo | **Merged on `main`** | `ONE-212` |
+| **v0.4-1A-fix** | Native `wss://` TLS (`rustls-tls-webpki-roots` + `rustls` ring provider), per-org `--revocation-oracle` routing, 25s WebSocket Ping keepalive & bounded exponential backoff auto-reconnect | **Merged on `main`** | `ONE-221` |
+| **v0.4-1B** | Standalone zero-network/zero-DB/zero-keystore `a2a-surface-worker` binary (with Linux `RLIMIT_AS`/`RLIMIT_CPU`/`RLIMIT_NOFILE` + reserved Landlock hook) and 3-layer `a2a-runtime` decoupling (`kernel` / `storage` / `surfaces`) | **Merged on `main`** | PR #24 (`448beba`) |
+| **v0.4-1C** | Orca-style local CLI agent auto-discovery (`codex`, `agy`, `gemini`, `opencode`, `claude`, `custom`), manual selection (`agents discover/select/custom`), `serve --agent`, `--with-local-oracle`, transient oracle timeout retry | **Merged on `main`** | `ONE-222` |
+| **v0.4-2A** | `ConnectionPool` + `a2a-session-aead-v1` + `EncryptedOutbox` + `PersistentSessionClient` + `a2a-node client` local proxy wired into `call`/`serve` hot path (`hotpath_bench`: `370.3 req/s`, `76.3×` vs cold CLI baseline) | **Merged on `main`** | PR #25 (`881f220`) |
+| **v0.4-2B** | Cross-device Relay calls in `a2a-mcp` (`a2a_find(include_peers)` + warm pooled `a2a_call` for `list`/`read`/`ask` + `--passphrase-env`/`--relay`/`--pool-size`), `a2a-node call --data-scope / --attestation-file`, `serve --attestation-key` | **Merged on `main`** | PR #26 (`a77bd11`) |
+| **v0.4-3 (`v0.4.0`)** | Public & KB documentation sync, `@a2a-link/sdk@0.4.0` npm packaging compliance (`LICENSE` + `.d.ts` + zero runtime deps), `0.4.0` workspace bump & release pipeline verification | **Release Prep** | `ONE-216` |
 
 ---
 
@@ -29,10 +36,10 @@ This document tracks the vertical-slice delivery plan for **A2A-Link** (Rust ref
 
 > **Quality Gate for Every PR**:
 > 1. `python3 spec/v0.2.1/a2a-v0.2-verify.py` → `PASS`
-> 2. `cargo test --workspace` → 0 failures
+> 2. `cargo test --workspace --locked` → 0 failures
 > 3. `cargo fmt --all -- --check` → clean
-> 4. `cargo clippy --workspace --all-targets -- -D warnings` → 0 warnings
-> 5. Independent code & security review (0 P0 findings before merge to `main`)
+> 4. `cargo clippy --workspace --all-targets --locked -- -D warnings` → 0 warnings
+> 5. Independent code & security review (0 P0/P1 findings before merge to `main`)
 
 ### W3–W4: Lightweight A-Class Cross-Org Mesh & Outbound Relay
 - **Crates**: `a2a-transport`, `a2a-runtime`, `a2a-conformance`
@@ -42,7 +49,6 @@ This document tracks the vertical-slice delivery plan for **A2A-Link** (Rust ref
   - Causal chain verification (`parent_envelope_hash`, `hop.remaining <= 4`), loop detection, and bounded delegation (`depth <= 2`).
   - A-class fast path runtime (no checkpoint, no dual approval, no fencing).
 - **Mandatory Acceptance Vectors**: `P-01` (2-org A-class read-only), `P-02` (NAT outbound WSS reconnect), `P-03` (at-least-once duplicate delivery returns cached receipt), `P-04` (finite `A→B→C` delegation, depth=2), `P-05` (policy-allowed `A→B→A` callback), `V-08b`, `V-08c1/2/3`, `V-10a1/a2/b/c`, `V-11a`.
-- **Planned Owners (after quota recovery)**: Primary implementation **皮卡**; independent PR review & conformance verification **小秋** (or **飞书Ai机器人**).
 
 ### W5: Dual Human Approval Flow & Single Reference Dangerous Adapter (PostgreSQL)
 - **Crates**: `a2a-adapter`, `a2a-adapter-postgres`, `a2a-runtime`
@@ -51,7 +57,6 @@ This document tracks the vertical-slice delivery plan for **A2A-Link** (Rust ref
   - Two-boundary commit orchestration (Boundary A linearizable DB commit of `commit_intent` + single-use capability/approval consumption; Boundary B fenced adapter commit).
   - Cross-org dual human approval flow (Org A responsible owner + Org B resource owner binding the exact 16-field `operation_digest`, distinct org-local `policy_hash`es).
 - **Mandatory Acceptance Vectors**: `V-04d1/d2`, `V-05a/b`, `V-09a/b1/b2`, `V-25`, `V-25N`.
-- **Planned Owners**: Primary implementation **皮卡**; adapter & SQL concurrency/fencing audit **小秋**.
 
 ### W6: Online Revocation, Dispatch-Aware Fencing & `commit_unknown` Recovery
 - **Crates**: `a2a-runtime`, `a2a-node`, `a2a-conformance`
@@ -61,7 +66,6 @@ This document tracks the vertical-slice delivery plan for **A2A-Link** (Rust ref
   - Authoritative `commit_unknown` recovery worker (`committed` / `not_committed` / `manual_required` on recovery deadline) + decoupled `reconciliation_state` (`pending | confirmed | disputed`) with bilateral receipt counter-signatures.
   - Runnable `a2a-node` binary wiring 2 independent logical orgs + static genesis + mock OIDC/JWKS + 1 relay + PostgreSQL adapter.
 - **Mandatory Acceptance Vectors**: `V-12a/b/c/d`, `V-17a1/a2/b/c1/c2`, `V-22a/b/c/d`, `V-23a/b/c/c2/d/e/f/g/h`.
-- **Planned Owners**: Primary implementation **皮卡**; fault-injection & recovery tests **小秋**.
 
 ### W7–W8: Conformance Closure, Chaos Drills, CI & Operations Runbooks
 - **W7 (PR #6)** — delivered:
@@ -69,7 +73,7 @@ This document tracks the vertical-slice delivery plan for **A2A-Link** (Rust ref
     `recover_pending_unknowns` sweep, reconciliation-state persistence that never
     rewrites a committed effect, hardened local-only compose template.
   - Full 82-vector conformance matrix (`crates/a2a-conformance/tests/conformance_matrix.rs`)
-    asserting 82/82 with 72 live-test mappings and 10 frozen M2/M3 deferrals;
+    asserting 82/82 with 73 live-test mappings and 9 frozen M3 deferrals;
     human-readable mirror in `docs/CONFORMANCE_MATRIX.md`.
   - Chaos & fault drills: online revocation unreachable fail-closed, mid-commit
     crash + cold-start recovery convergence, stale fencing, offline reconnect
@@ -90,8 +94,6 @@ This document tracks the vertical-slice delivery plan for **A2A-Link** (Rust ref
   - `a2a-mcp` thin stdio JSON-RPC MCP server exposing `a2a_find`, `a2a_call`
     (B/C fail-closed) and `a2a_audit`, with end-to-end tests.
   - README L0 quick start and MCP usage examples.
-- **Planned Owners**: joint closure **皮卡** + **小秋** + **飞书Ai机器人**, final
-  acceptance sign-off by **美术指导** → **迪克**.
 
 ---
 
@@ -108,8 +110,7 @@ This document tracks the vertical-slice delivery plan for **A2A-Link** (Rust ref
   - `V-06a` closed by a live test (conformance now 73/82 covered, 9 deferred): aggregate usage past `approval_threshold` yields `policy.aggregate_impact` + `require_approval`, hard caps still raise `POLICY_TRACE_BUDGET_EXCEEDED`; Risk C and irreversible side effects are always denied; Risk B opt-in requires native fencing plus authoritative query support.
   - `revocation_slo.rs` covers four-tuple `(org_id, subject_type, subject_id, epoch)` + challenge cache isolation, fail-closed oracle modes, and a machine-readable p50/p95/p99 baseline.
   - Transport P2 hardening: `--allow-insecure-loopback` accepts only loopback IP literals (`127.0.0.0/8`, `::1`), not `localhost`; relay rejects a second live provider registration for the same org.
-  - M2-3 (PR #10) remains the next planned work item.
-- **M2-3 (PR #10 — Second-Language SDK & Cross-Implementation Interop)**:
+- **M2-3 (PR #10 & PR #11 — Second-Language SDK & Cross-Implementation Interop)**:
   - Zero-runtime-dependency TypeScript SDK (`sdk/typescript/`) using only Node 22 built-in `node:crypto` + `WebSocket`.
   - Strict recursive I-JSON parser, RFC 8785 JCS canonicalization, 16-field `OperationDigestInput` passing the frozen V-21a golden vector byte-for-byte (`1457 bytes`, `sha256:kh9KHMmTiPT-qRxxC9xdnfhdWbnjgJG2N-9hEpVXdPs`) and `V-21b`–`V-21h`.
   - Ed25519 JCS signing/verification and RFC 9180 HPKE Base Mode (`DHKEM_X25519_HKDF_SHA256_HKDF_SHA256_CHACHA20_POLY1305`, `info="a2a-link/v0.2"`, AAD `a2a-hpke-aad/v0.2`) interoperating directly with Rust `a2a-crypto` / `a2a-transport`.
@@ -117,7 +118,7 @@ This document tracks the vertical-slice delivery plan for **A2A-Link** (Rust ref
 
 ---
 
-## Architecture Evolution & Hardening Waves (`main@6d30434`)
+## Architecture Evolution & Hardening Waves (`v0.3.0`)
 
 ### Decided Evolution Principle: Hardware Substrate × Reachable Surfaces × Deterministic Guardrails
 
@@ -125,27 +126,39 @@ This document tracks the vertical-slice delivery plan for **A2A-Link** (Rust ref
 - **Separation of discovery, planning, and side effects**: Local harnesses plan freely inside per-surface sandboxes, while every external side effect must cross the deterministic policy gateway with `OperationDigest` parameter binding and fail-closed enforcement.
 - **Frozen core preserved**: `spec/v0.2.1/` remains zero-touch; extension schemas (such as `SurfaceDescriptor v0.1`) link into `CapabilityCard` / `CapabilityGrant` / `DecisionRequest` via `(network_id, resource_org_id, resource)`.
 
-### Wave Execution Roadmap
+### Wave Execution Summary
 
-- **Wave 1 (PR #12 — `87ea24f`, Merged on `main`)**:
-  - **Caller-signed `CapabilityGrant`**: Removed provider self-signing on remote A-class calls (`RemoteRequestPayload` + `a2a-l0-caller-grant/v1`); provider validates every grant field and caller org signature.
-  - **Peer Pinning & `KeyRotation`**: `peer import` persists `.pin` fingerprints atomically; key changes require a valid `KeyRotation` chain (`assertPeerContinuity` in TS). Pre-Wave-1 state dirs missing `.pin` fail closed until `peer import` is re-run.
-  - **Challenge-Authenticated Relay**: `relay` issues one-time 32-byte nonces (`a2a-relay-register-v1`) verified against `--org-keys` or persistent `--pin-file` (`relay-pins.json`).
-  - **O(1) WAL & Hot-Path Caching**: `DeliveryCache` uses append-only `delivery-cache.wal` + validated hex `.blob` files (reclaimed via `compact()`); `NodeServer` caches verified state/peers, parses each envelope once via `VerifiedRequest`, and maintains O(1) `audit.tail.json` (`audit --verify` remains full-chain).
-- **Wave 2A (PR #14 — `d87333b`, Merged on `main`)**:
-  - Client WebSocket `ConnectionPool` with reconnect; extension-namespace `a2a-session-aead-v1` mutually Ed25519-authenticated X25519+HKDF+ChaCha20-Poly1305 session AEAD with monotonic nonces, `allows → aead_open → record` 64-entry replay window, low-order X25519 rejection, and `ZeroizeOnDrop` (single-shot HPKE preserved).
-  - Removed `NodeServer` global `Mutex` bottleneck; `DeliveryInflightGuard` RAII + lock-free/double-checked TOFU relay pin persistence (`--pin-file` defaults inside `--state-dir`); `A2RH` light routing header forwarding + `./scripts/bench-wave2a.sh` release benchmark (up to **17.5×** throughput).
-- **Wave 2B (PR #15 — `033d229`, Merged on `main`)**:
-  - Real HTTP(S) online revocation oracle client (`--revocation-oracle` / `A2A_REVOCATION_ORACLE_URL`, loopback-only `http://` with `--allow-insecure-loopback`, IPv6 literal & chunked HTTP support), 4-way `join_all` concurrent checks (`PrecommitRevocationGuard` bounded FIFO), strict binding + Ed25519 signature verification before `verified_epochs`/cache/circuit-breaker updates, and lock-free `NodeServer` oracle I/O.
-  - Encrypted private keys at rest in `keys/keystore.json` (`0600`, scrypt + random salt/nonce + ChaCha20-Poly1305 + AAD, `Zeroizing` key buffers), failing closed on any residual plaintext `keys/*.key` with crash-safe `keys migrate` and passphrase rotation `keys rotate --new-passphrase-env <VAR>`.
-- **Wave 3 (PR #16 — `6d30434`, Merged on `main`)**:
-  - Standalone 12-field `SurfaceDescriptor v0.1` (`spec/surface/surface-descriptor-v0.1.json`, `a2a-surface/v0.1`) signed with Ed25519 JCS and projected into `A2A Agent Card` (`x-a2a-link.surface`, `discoveryOnly: true`); near-zero config via `a2a-node serve --surface-root <dir>` (with `--surface-max-output-bytes`, `--surface-timeout-ms`, `--data-scope`).
-  - Explicit `claimed` vs `attested` `ProofProvenance` (`ProofAttestation` + `attestation_ref`): `attested:` / `high_sensitivity:` scopes fail closed without valid third-party attestation.
-  - Scenario A restricted read-only data surface (`a2a-node surface-worker`) executing every `list`/`read` in an `env_clear()` child process with canonicalized root confinement, symlink/traversal rejection, output cap, and timeout kill; Scenario B (local GPU/compute surface) remains the next hardware extension target.
+- **Wave 1 (PR #12 — `87ea24f`, Merged on `main`)**: Caller-signed `CapabilityGrant`, Peer Pinning + `KeyRotation` (`assertPeerContinuity` in TS), Relay 32-byte nonce challenge (`--org-keys`, `--pin-file`), O(1) WAL delivery cache + `.blob` compaction, `VerifiedRequest` single-parse hot path, O(1) `audit.tail.json`.
+- **Wave 2A (PR #14 — `d87333b`, Merged on `main`)**: Client WebSocket `ConnectionPool`, mutually Ed25519-authenticated `a2a-session-aead-v1` (64-entry replay window, low-order X25519 rejection, `ZeroizeOnDrop`), lock-free `NodeServer` concurrency, `A2RH` light routing headers (`./scripts/bench-wave2a.sh` up to **17.5×**).
+- **Wave 2B (PR #15 — `033d229`, Merged on `main`)**: Real HTTP(S) online revocation oracle client (4-way `join_all`, binding + signature verification before epoch/cache/breaker updates), scrypt + ChaCha20-Poly1305 encrypted `keys/keystore.json` (`0600`), fail-closed legacy plaintext keys with `keys migrate` / `keys rotate`.
+- **Wave 3 (PR #16 — `6d30434`, Merged on `main`)**: Standalone 12-field `SurfaceDescriptor v0.1` (`spec/surface/surface-descriptor-v0.1.json`), `claimed` vs `attested` provenance (`--data-scope`), Scenario A restricted read-only data surface (`serve --surface-root <dir>`).
 
 ---
 
-## Remaining Scope (M3–M4)
+## v0.4.0 Execution Summary (`main@a77bd11`)
 
+- **v0.4-1A (`ONE-212`) — Native Builds, Cross-Platform CI/Release & Reference Oracle**:
+  - Removed default `aarch64-unknown-linux-musl` target from `.cargo/config.toml` (moved to optional `.cargo/config.musl.toml`), fixed Windows file replacement / canonicalized verbatim paths / Unix-only test cfg guards, added Windows CI runner (`windows-latest`), expanded `.github/workflows/release.yml` to 5 platforms (`linux-x86_64`, `linux-aarch64`, `windows-x86_64`, `macos-arm64`, `macos-x86_64`), implemented `a2a-node oracle` + one-command Docker Compose demo (`demo-relay` + `demo-oracle` + `demo-serve`).
+- **v0.4-1A-fix (`ONE-221`) — Native `wss://` TLS, Multi-Org Oracle Routing & Keepalive**:
+  - Enabled `tokio-tungstenite` `rustls-tls-webpki-roots` and idempotent `rustls` ring provider registration, added per-org `--revocation-oracle org=url` routing in `a2a-node serve`, and added 25s WebSocket Ping keepalive plus bounded exponential backoff (`1s..30s`) auto-reconnect on non-`--once` `serve`.
+- **v0.4-1B (PR #24 — `448beba`, `ONE-213`) — Standalone `a2a-surface-worker` & 3-Layer `a2a-runtime` Decoupling**:
+  - Extracted `crates/a2a-surface-worker` into a standalone minimal binary (`std` + `serde`/`serde_json` + Linux-only `libc`, zero network/DB/keystore deps) with irreversible Linux `RLIMIT_AS` / `RLIMIT_CPU` / `RLIMIT_NOFILE` caps and a reserved Landlock hook; removed `a2a-node surface-worker`; decomposed `a2a-runtime` into `kernel/`, `storage/`, and `surfaces/` (`SurfaceExecutor` trait).
+- **v0.4-1C (`ONE-222`) — Orca-Style Local Agent Discovery & Pluggable Executor**:
+  - Added `LocalAgentAdapter` registry and adapters for `codex`, `agy`, `gemini`, `opencode`, `claude` (external CLI wrapper only, zero Anthropic SDK/code), and allowlisted `custom` commands; added `a2a-node agents discover|select|custom`, `serve --agent`, `serve --with-local-oracle`, and bounded transient timeout retry in `HttpRevocationOracle`.
+- **v0.4-2A (PR #25 — `881f220`, `ONE-214`) — Session AEAD, ConnectionPool & Outbox Wired into Hot Path**:
+  - Wired `ConnectionPool`, `a2a-session-aead-v1`, `EncryptedOutbox`, `NodeClient`, `PersistentSessionClient`, `a2a-node client` local HTTP/stdio proxy, and `call --session` / `call --proxy` into real `call`/`serve` execution (`hotpath_bench`: **370.3 req/s**, **76.3×** vs cold CLI baseline), keeping single-shot HPKE and `@a2a-link/sdk` 100% compatible.
+- **v0.4-2B (PR #26 — `a77bd11`, `ONE-215`) — Cross-Device `a2a-mcp` Relay & CLI Attestation**:
+  - Extended `a2a-mcp` with a warm `PersistentSessionClient` pool, `--passphrase-env`, `--relay`, `--allow-relay-override`, `--allow-insecure-loopback`, `--pool-size`, `a2a_find(include_peers)`, and `a2a_call` (`peer` / `params` for remote read-only `list`/`read` and allowlisted agent `ask`); added `a2a-node call --data-scope / --attestation-file` and `serve --attestation-key`.
+- **v0.4-3 (`ONE-216`) — Release Closure**:
+  - Synced `README.md`, `README.zh-CN.md`, `ROADMAP.md`, `CHANGELOG.md`, `sdk/typescript/README.md`, and workspace KB docs; added `LICENSE` and `files` whitelist to `@a2a-link/sdk@0.4.0` (`npm pack --dry-run` verified); aligned workspace and SDK versions to `0.4.0`.
+
+---
+
+## Remaining Scope (v0.5 & M3–M4)
+
+- **v0.5 (Zero-Friction Local Console, Pairing & Compute Surface)**:
+  - Embedded zero-dependency local web console (`a2a-node ui`, reusing loopback HTTP + Bearer token + `Origin` checks for status, one-click pairing, local agent/directory selection, and live audit/revocation).
+  - One-click cross-device pairing codes/bundles.
+  - Controllable local GPU/compute execution surface (Scenario B) and cross-node B/C human approval gate UI/flow.
 - **M3 (Shadow → Live Governance & Reputation)**: 70/30 bicameral voting, live `MainNetworkResolution`, formal fork execution (`V-15`), multi-dimensional decaying reputation sandbox, read-only `InspectionReport` patrol pipelines.
 - **M4 (Open Network Evolution)**: Pluggable P2P/NAT transport, permissionless onboarding, optional settlement/billing adapters.
