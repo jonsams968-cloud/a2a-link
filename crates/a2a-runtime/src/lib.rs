@@ -6,6 +6,7 @@ mod support;
 pub mod surfaces;
 
 pub use surfaces::agents;
+pub use surfaces::compute;
 pub use surfaces::files as surface;
 
 pub use kernel::{automatic_commit_supported, reject_stale_fence};
@@ -47,7 +48,8 @@ pub use storage::l0_net::{
     complete_remote_call, export_peer, find_with_peers, import_peer, load_peers,
     prepare_remote_call, prepare_remote_call_with_epochs, prepare_remote_call_with_proof,
     write_restricted_state_file, NodeClient, NodeServer, PeerAgentSurface, PeerBundle,
-    PersistentSessionClient, PreparedSessionCall, RemoteCallRequest, RemoteCallSummary,
+    PeerComputeJob, PeerComputeParam, PeerComputeSurface, PersistentSessionClient,
+    PreparedSessionCall, RemoteCallRequest, RemoteCallSummary,
 };
 pub use storage::oracle::{
     BoundReferenceOracle, OracleIssuer, ReferenceOracle, ReferenceOracleConfig,
@@ -76,6 +78,17 @@ pub use surfaces::agents::{
     LocalAgentAdapter, LocalAgentRegistry, ProbeContext, AGENT_SURFACE_CONFIG_FILE,
     AGENT_SURFACE_VERSION, BUILTIN_AGENT_IDS, DEFAULT_AGENT_MAX_OUTPUT_BYTES,
     DEFAULT_AGENT_TIMEOUT_MS, MAX_AGENT_OUTPUT_BYTES, MAX_AGENT_PROMPT_BYTES, MAX_AGENT_TIMEOUT_MS,
+};
+pub use surfaces::compute::{
+    compute_surface_config_path, inspect_compute_jobs, load_compute_surface_config,
+    save_compute_surface_config, summarize_compute_job, validate_compute_job_spec,
+    validate_compute_surface_config, ComputeApprovalGate, ComputeApprovalPolicy, ComputeDevice,
+    ComputeJobAdminView, ComputeJobSpec, ComputeJobSummary, ComputeParamSpec, ComputeParamSummary,
+    ComputeParamType, ComputeRunResponse, ComputeSurfaceConfig, ComputeSurfaceError,
+    ComputeSurfaceExecutor, ComputeSurfaceRuntime, COMPUTE_SURFACE_CONFIG_FILE,
+    COMPUTE_SURFACE_VERSION, DEFAULT_COMPUTE_MAX_OUTPUT_BYTES, DEFAULT_COMPUTE_TIMEOUT_MS,
+    MAX_COMPUTE_JOBS, MAX_COMPUTE_OUTPUT_BYTES, MAX_COMPUTE_PARAMS, MAX_COMPUTE_PARAM_VALUE_BYTES,
+    MAX_COMPUTE_TEXT_BYTES, MAX_COMPUTE_TIMEOUT_MS,
 };
 pub use surfaces::executor::{
     SurfaceDescriptorSpec, SurfaceExecutionRequest, SurfaceExecutor, SurfaceKind,

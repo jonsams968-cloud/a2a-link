@@ -5414,3 +5414,424 @@ fn serve_rejects_state_dir_surface_root_and_tampered_node_profile_fail_closed() 
         .expect("run serve with tampered node-profile");
     assert!(!bad_profile.status.success());
 }
+
+#[cfg(windows)]
+fn windows_compute_e2e_mock_exe() -> PathBuf {
+    static MOCK_BIN: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+    MOCK_BIN
+        .get_or_init(|| {
+            let dir =
+                std::env::temp_dir().join(format!("a2a-compute-win-mock-{}", std::process::id()));
+            let _ = fs::create_dir_all(&dir);
+            let src = dir.join("e2e_compute_mock.rs");
+            let exe = dir.join("e2e_compute_mock.exe");
+            fs::write(
+                &src,
+                r#"
+fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let exe = std::env::current_exe().unwrap();
+    let stem = exe.file_stem().and_then(|s| s.to_str()).unwrap_or("");
+    if stem == "compute-slow" {
+        std::thread::sleep(std::time::Duration::from_secs(5));
+        return;
+    }
+    if stem == "compute-noisy" {
+        println!("{}", "Z".repeat(4096));
+        return;
+    }
+    let cwd = std::env::current_dir().unwrap();
+    let file_content = std::fs::read_to_string(cwd.join("prompt.txt"))
+        .unwrap_or_default()
+        .trim()
+        .to_string();
+    let cuda = std::env::var("CUDA_VISIBLE_DEVICES").unwrap_or_else(|_| "NONE".into());
+    let pass = std::env::var("A2A_KEY_PASSPHRASE").unwrap_or_else(|_| "SCRUBBED".into());
+    let adm = std::env::var("A2A_ORACLE_ADMIN_TOKEN").unwrap_or_else(|_| "SCRUBBED".into());
+    let custom_pass = std::env::var("CUSTOM_NODE_PASS_VAR").unwrap_or_else(|_| "SCRUBBED".into());
+    println!(
+        "job=infer-ro|args={}|cwd={}|file={file_content}|cuda={cuda}|a2a_pass={pass}|a2a_adm={adm}|custom_pass={custom_pass}",
+        args.join(" "),
+        cwd.display(),
+    );
+}
+"#,
+            )
+            .unwrap();
+            let status = Command::new("rustc")
+                .args(["--edition", "2021", "-O", "-o"])
+                .arg(&exe)
+                .arg(&src)
+                .status()
+                .expect("compile windows compute e2e mock");
+            assert!(
+                status.success(),
+                "rustc failed compiling windows compute e2e mock"
+            );
+            exe
+        })
+        .clone()
+}
+
+#[test]
+fn compute_surface_e2e_executes_whitelisted_job_and_blocks_injection_approval_timeout_overflow() {
+    let (dir_a, dir_b) = setup_two_orgs("compute-surface");
+    let oracle = TestOracle::new(&[("org-a", &dir_a), ("org-b", &dir_b)]);
+
+    let bin_dir = temp_dir("compute-bin");
+    let workdir = temp_dir("compute-workdir");
+    let surface_root = temp_dir("compute-coexist-surface");
+    let outside_dir = temp_dir("compute-outside");
+    let marker = workdir.join("injection-marker");
+    fs::write(workdir.join("prompt.txt"), "Compute tensor input").unwrap();
+    fs::write(outside_dir.join("secret.txt"), "OUTSIDE_SECRET").unwrap();
+    fs::write(surface_root.join("readme.txt"), "compute coexistence ok\n").unwrap();
+
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(outside_dir.join("secret.txt"), workdir.join("escape.txt")).unwrap();
+
+    #[cfg(unix)]
+    let (infer_exe, slow_exe, noisy_exe) = {
+        let infer = bin_dir.join("compute-infer");
+        let slow = bin_dir.join("compute-slow");
+        let noisy = bin_dir.join("compute-noisy");
+        write_mock_script(
+            &infer,
+            "#!/bin/sh\n\
+            printf 'job=infer-ro|args=%s|cwd=%s|file=%s|cuda=%s|a2a_pass=%s|a2a_adm=%s|custom_pass=%s\\n' \\\n\
+              \"$*\" \"$(pwd)\" \"$(cat prompt.txt)\" \"${CUDA_VISIBLE_DEVICES:-NONE}\" \\\n\
+              \"${A2A_KEY_PASSPHRASE:-SCRUBBED}\" \"${A2A_ORACLE_ADMIN_TOKEN:-SCRUBBED}\" \\\n\
+              \"${CUSTOM_NODE_PASS_VAR:-SCRUBBED}\"\n",
+        );
+        write_mock_script(&slow, "#!/bin/sh\nsleep 5\n");
+        write_mock_script(&noisy, "#!/bin/sh\nhead -c 4096 /dev/zero | tr '\\0' 'Z'\n");
+        (infer, slow, noisy)
+    };
+    #[cfg(windows)]
+    let (infer_exe, slow_exe, noisy_exe) = {
+        let mock = windows_compute_e2e_mock_exe();
+        let infer = bin_dir.join("compute-infer.exe");
+        let slow = bin_dir.join("compute-slow.exe");
+        let noisy = bin_dir.join("compute-noisy.exe");
+        fs::copy(&mock, &infer).unwrap();
+        fs::copy(&mock, &slow).unwrap();
+        fs::copy(&mock, &noisy).unwrap();
+        (infer, slow, noisy)
+    };
+
+    // Register 4 compute jobs via `a2a-node compute register --from-json`.
+    let job_specs = [
+        json!({
+            "id": "infer-ro",
+            "executable": infer_exe,
+            "args_template": ["--model", "{model}", "--steps", "{steps}", "--input", "{input}"],
+            "params": [
+                {
+                    "name": "model",
+                    "schema": { "type": "enum", "values": ["llama3-8b", "qwen-7b"] },
+                    "required": true
+                },
+                {
+                    "name": "steps",
+                    "schema": { "type": "integer", "min": 1, "max": 64 },
+                    "required": false,
+                    "default": 8
+                },
+                {
+                    "name": "input",
+                    "schema": { "type": "relative_path", "must_exist": true },
+                    "required": true
+                }
+            ],
+            "workdir": workdir,
+            "device": "gpu",
+            "device_label": "cuda:0",
+            "approval_policy": "read_only_controlled",
+            "timeout_ms": 2000,
+            "max_output_bytes": 4096,
+            "description": "Read-only controlled GPU inference template",
+            "env": { "CUDA_VISIBLE_DEVICES": "0" }
+        }),
+        json!({
+            "id": "train-gated",
+            "executable": infer_exe,
+            "args_template": [],
+            "params": [],
+            "workdir": workdir,
+            "device": "gpu",
+            "approval_policy": "require_approval",
+            "timeout_ms": 2000,
+            "max_output_bytes": 4096,
+            "description": "Gated training job requiring Stage 3 approval"
+        }),
+        json!({
+            "id": "slow-job",
+            "executable": slow_exe,
+            "args_template": [],
+            "params": [],
+            "workdir": workdir,
+            "device": "cpu",
+            "approval_policy": "read_only_controlled",
+            "timeout_ms": 150,
+            "max_output_bytes": 4096
+        }),
+        json!({
+            "id": "noisy-job",
+            "executable": noisy_exe,
+            "args_template": [],
+            "params": [],
+            "workdir": workdir,
+            "device": "cpu",
+            "approval_policy": "read_only_controlled",
+            "timeout_ms": 2000,
+            "max_output_bytes": 256
+        }),
+    ];
+    for (idx, spec) in job_specs.iter().enumerate() {
+        let spec_file = bin_dir.join(format!("job-{idx}.json"));
+        fs::write(&spec_file, serde_json::to_vec_pretty(spec).unwrap()).unwrap();
+        let reg_out = Command::new(bin())
+            .arg("--state-dir")
+            .arg(&dir_b)
+            .args([
+                "compute",
+                "register",
+                "--from-json",
+                spec_file.to_str().unwrap(),
+            ])
+            .output()
+            .expect("register compute job");
+        assert!(
+            reg_out.status.success(),
+            "compute register failed: {}",
+            String::from_utf8_lossy(&reg_out.stderr)
+        );
+    }
+
+    let list_cli = run_ok(&dir_b, &["compute", "list", "--json"]);
+    assert_eq!(list_cli["jobs"].as_array().unwrap().len(), 4);
+    assert_eq!(list_cli["jobs"][0]["ready"], true);
+
+    // Re-export peer_b and re-import on org-a, then verify `x-a2a-link.compute` projection.
+    let peer_b_bundle = run_ok(&dir_b, &["peer", "export"]);
+    let peer_b_file = bin_dir.join("peer-b-compute.json");
+    fs::write(
+        &peer_b_file,
+        serde_json::to_vec_pretty(&peer_b_bundle).unwrap(),
+    )
+    .unwrap();
+    let _ = run_ok(
+        &dir_a,
+        &["peer", "import", "--file", peer_b_file.to_str().unwrap()],
+    );
+    let discovered_cards = run_ok(&dir_a, &["find", "--format", "a2a-agent-card", "--peers"]);
+    let peer_card = discovered_cards
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["x-a2a-link"]["provider"]["org_id"] == "org-b")
+        .unwrap();
+    assert_eq!(peer_card["x-a2a-link"]["compute"]["discoveryOnly"], true);
+    assert_eq!(
+        peer_card["x-a2a-link"]["compute"]["jobs"]
+            .as_array()
+            .unwrap()
+            .len(),
+        4
+    );
+
+    // Start blind relay and provider node with `--compute` and `--surface-root`.
+    let relay_state = temp_dir("compute-relay-state");
+    let mut relay_child = Command::new(bin())
+        .arg("--state-dir")
+        .arg(&relay_state)
+        .args(["relay", "--listen", "127.0.0.1:0"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn relay");
+    let relay_ready = read_ready_line(&mut relay_child, "relay");
+    let _relay_guard = ChildGuard(relay_child);
+    let ws_url = relay_ready["ws_url"].as_str().unwrap().to_string();
+
+    let mut serve_child = Command::new(bin())
+        .env("A2A_KEY_PASSPHRASE", TEST_PASSPHRASE)
+        .env("CUSTOM_NODE_PASS_VAR", TEST_PASSPHRASE)
+        .env("A2A_ORACLE_ADMIN_TOKEN", "oracle-secret-admin")
+        .arg("--state-dir")
+        .arg(&dir_b)
+        .args([
+            "serve",
+            "--passphrase-env",
+            "CUSTOM_NODE_PASS_VAR",
+            "--relay",
+            &ws_url,
+            "--revocation-oracle",
+            oracle.url(),
+            "--surface-root",
+            surface_root.to_str().unwrap(),
+            "--compute",
+            "--allow-insecure-loopback",
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn compute serve");
+    let serve_ready = read_ready_line(&mut serve_child, "serve");
+    let _serve_guard = ChildGuard(serve_child);
+    assert_eq!(serve_ready["status"], "connected");
+
+    let call = |params: &str| -> std::process::Output {
+        Command::new(bin())
+            .env("A2A_KEY_PASSPHRASE", TEST_PASSPHRASE)
+            .arg("--state-dir")
+            .arg(&dir_a)
+            .args([
+                "call",
+                "--session",
+                "--relay",
+                &ws_url,
+                "--allow-insecure-loopback",
+                "--capability",
+                "cap-org-b-harness-b",
+                "--operation",
+                "resource.read",
+                "--resource",
+                "a2a://org-b.local",
+                "--params",
+                params,
+            ])
+            .output()
+            .expect("run compute call")
+    };
+
+    // 1. Coexisting `--surface-root` still works.
+    let surface_out = call(r#"{"op":"read","path":"readme.txt"}"#);
+    assert!(surface_out.status.success());
+    let surface_json: Value = serde_json::from_slice(&surface_out.stdout).unwrap();
+    assert_eq!(
+        surface_json["result"]["data"]["content"],
+        "compute coexistence ok\n"
+    );
+
+    // 2. `list_jobs` returns sanitized metadata with signed receipt.
+    let list_out = call(r#"{"op":"list_jobs"}"#);
+    assert!(
+        list_out.status.success(),
+        "list_jobs failed: {}",
+        String::from_utf8_lossy(&list_out.stderr)
+    );
+    let list_json: Value = serde_json::from_slice(&list_out.stdout).unwrap();
+    assert_eq!(list_json["receipt"]["task_state"], "succeeded");
+    assert_eq!(list_json["result"]["data"]["operation"], "list_jobs");
+    assert_eq!(
+        list_json["result"]["data"]["jobs"]
+            .as_array()
+            .unwrap()
+            .len(),
+        4
+    );
+    assert!(list_json["result"]["data"]["jobs"][0]
+        .get("executable")
+        .is_none());
+
+    // 3. Whitelisted `run_job` succeeds with signed receipt and scrubbed `A2A_*` env.
+    let run_out = call(
+        r#"{"op":"run_job","job_id":"infer-ro","params":{"model":"llama3-8b","input":"prompt.txt"}}"#,
+    );
+    assert!(
+        run_out.status.success(),
+        "run_job failed: {}",
+        String::from_utf8_lossy(&run_out.stderr)
+    );
+    let run_text = String::from_utf8_lossy(&run_out.stdout);
+    assert!(!run_text.contains(TEST_PASSPHRASE));
+    assert!(!run_text.contains("oracle-secret-admin"));
+    let run_json: Value = serde_json::from_str(&run_text).unwrap();
+    assert_eq!(run_json["receipt"]["task_state"], "succeeded");
+    assert_eq!(run_json["result"]["data"]["operation"], "run_job");
+    assert_eq!(run_json["result"]["data"]["job_id"], "infer-ro");
+    assert_eq!(
+        run_json["result"]["data"]["sandbox"]["a2a_env_scrubbed"],
+        true
+    );
+    let stdout = run_json["result"]["data"]["stdout"].as_str().unwrap();
+    assert!(stdout.contains("--model llama3-8b --steps 8 --input prompt.txt"));
+    assert!(stdout.contains("file=Compute tensor input"));
+    assert!(stdout.contains("cuda=0"));
+    assert!(stdout.contains("a2a_pass=SCRUBBED"));
+    assert!(stdout.contains("a2a_adm=SCRUBBED"));
+    assert!(stdout.contains("custom_pass=SCRUBBED"));
+
+    // 4. `require_approval` job fails closed with `ApprovalRequired`.
+    let gated_out = call(r#"{"op":"run_job","job_id":"train-gated"}"#);
+    assert!(!gated_out.status.success());
+    assert!(
+        String::from_utf8_lossy(&gated_out.stderr).contains("ApprovalRequired"),
+        "expected ApprovalRequired: {}",
+        String::from_utf8_lossy(&gated_out.stderr)
+    );
+
+    // 5. Red-team rejections (`PolicyDenied`): unregistered ID, flag/binary override,
+    //    shell injection payloads, out-of-range integer, path traversal, symlink escape.
+    #[cfg_attr(not(unix), allow(unused_mut))]
+    let mut bad_payloads = vec![
+        json!({ "op": "run_job", "job_id": "nonexistent" }),
+        json!({ "op": "run_job", "job_id": "infer-ro", "executable": "/bin/sh" }),
+        json!({ "op": "run_job", "job_id": "infer-ro", "args": ["-c", "id"] }),
+        json!({
+            "op": "run_job",
+            "job_id": "infer-ro",
+            "params": {
+                "model": "llama3-8b",
+                "input": "prompt.txt",
+                "extra": format!("$(touch {})", marker.display())
+            }
+        }),
+        json!({
+            "op": "run_job",
+            "job_id": "infer-ro",
+            "params": { "model": "llama3-8b; id", "input": "prompt.txt" }
+        }),
+        json!({
+            "op": "run_job",
+            "job_id": "infer-ro",
+            "params": { "model": "llama3-8b", "steps": 999, "input": "prompt.txt" }
+        }),
+        json!({
+            "op": "run_job",
+            "job_id": "infer-ro",
+            "params": { "model": "llama3-8b", "input": "../secret.txt" }
+        }),
+    ];
+    #[cfg(unix)]
+    bad_payloads.push(json!({
+        "op": "run_job",
+        "job_id": "infer-ro",
+        "params": { "model": "llama3-8b", "input": "escape.txt" }
+    }));
+
+    for payload in bad_payloads {
+        let out = call(&payload.to_string());
+        assert!(!out.status.success(), "expected PolicyDenied for {payload}");
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains("PolicyDenied"),
+            "unexpected error for {payload}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+    assert!(!marker.exists(), "injection marker must not exist");
+
+    // 6. Timeout hard-kill and output overflow enforcement.
+    let timeout_out = call(r#"{"op":"run_job","job_id":"slow-job"}"#);
+    assert!(!timeout_out.status.success());
+    assert!(String::from_utf8_lossy(&timeout_out.stderr).contains("EnvDeadlineExceeded"));
+
+    let overflow_out = call(r#"{"op":"run_job","job_id":"noisy-job"}"#);
+    assert!(!overflow_out.status.success());
+    assert!(String::from_utf8_lossy(&overflow_out.stderr).contains("EnvPayloadTooLarge"));
+
+    // 7. Bidirectional audit verification on caller (`dir_a`) and provider (`dir_b`).
+    assert_eq!(run_ok(&dir_a, &["audit", "--verify"])["verified"], true);
+    assert_eq!(run_ok(&dir_b, &["audit", "--verify"])["verified"], true);
+}

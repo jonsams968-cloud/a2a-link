@@ -8,6 +8,7 @@ use crate::storage::l0::{
 use crate::storage::l0_net::{
     export_peer, import_peer, load_peers, peer_key_fingerprint, peer_path, peer_pin_path,
     peers_dir, verify_peer_bundle, write_restricted_state_file, PeerAgentSurface, PeerBundle,
+    PeerComputeSurface,
 };
 use crate::support::{restrict_dir, validate_identifier, L0Error, L0Result};
 use crate::surfaces::agents::validate_controlled_workdir;
@@ -217,6 +218,8 @@ pub struct PeerSummary {
     pub surface_descriptor: Option<a2a_protocol::SurfaceDescriptor>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent_surface: Option<PeerAgentSurface>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compute_surface: Option<PeerComputeSurface>,
     pub metadata: PeerMetadata,
 }
 
@@ -1078,6 +1081,7 @@ pub fn list_peers(dir: &Path) -> L0Result<Vec<PeerSummary>> {
             card_ids,
             surface_descriptor: bundle.surface_descriptor,
             agent_surface: bundle.agent_surface,
+            compute_surface: bundle.compute_surface,
             metadata,
         });
     }

@@ -993,8 +993,11 @@ fn lightweight_high_sensitivity_scope_checks_proof_against_caller_subject() {
     );
 }
 
+static LIGHTWEIGHT_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 #[test]
 fn peer_agent_surface_and_descriptor_signature_binding_reject_tamper_and_transplant() {
+    let _env_guard = LIGHTWEIGHT_ENV_LOCK.lock().unwrap();
     use a2a_identity_policy::sign_surface_descriptor;
     use a2a_runtime::{
         export_peer, find_with_peers, import_peer, init, load_stored_keys, new_surface_descriptor,
@@ -1122,6 +1125,191 @@ fn peer_agent_surface_and_descriptor_signature_binding_reject_tamper_and_transpl
         json!(["codex"])
     );
     assert_eq!(b_card["x-a2a-link"]["agents"]["discoveryOnly"], true);
+
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn peer_compute_surface_signature_binding_rejects_tamper_transplant_and_expiry() {
+    let _env_guard = LIGHTWEIGHT_ENV_LOCK.lock().unwrap();
+    use a2a_runtime::{
+        export_peer, find_with_peers, import_peer, init, list_peers, save_compute_surface_config,
+        ComputeApprovalPolicy, ComputeDevice, ComputeJobSpec, ComputeParamSpec, ComputeParamType,
+        ComputeSurfaceConfig, L0CardFormat, COMPUTE_SURFACE_VERSION,
+    };
+    use std::collections::BTreeMap;
+    use time::{format_description::well_known::Rfc3339, Duration, OffsetDateTime};
+
+    let unique = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let base = std::env::temp_dir().join(format!(
+        "a2a-runtime-compute-sig-{}-{unique}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&base);
+    let dir_a = base.join("org-a");
+    let dir_b = base.join("org-b");
+    let dir_c = base.join("org-c");
+    let work_b = base.join("work-b");
+    let work_c = base.join("work-c");
+    std::fs::create_dir_all(&work_b).unwrap();
+    std::fs::create_dir_all(&work_c).unwrap();
+    std::env::set_var("A2A_KEY_PASSPHRASE", "runtime-compute-test-pass");
+    let now_dt = OffsetDateTime::now_utc();
+    let now = now_dt.format(&Rfc3339).unwrap();
+
+    init(&dir_a, "org-a", "alice", "harness-a", &now).unwrap();
+    init(&dir_b, "org-b", "bob", "harness-b", &now).unwrap();
+    init(&dir_c, "org-c", "carol", "harness-c", &now).unwrap();
+
+    let exe_b = std::env::current_exe().unwrap();
+    save_compute_surface_config(
+        &dir_b,
+        &ComputeSurfaceConfig {
+            version: COMPUTE_SURFACE_VERSION.into(),
+            jobs: vec![ComputeJobSpec {
+                id: "gpu-infer".into(),
+                executable: exe_b.clone(),
+                args_template: vec!["--steps".into(), "{steps}".into()],
+                params: vec![ComputeParamSpec {
+                    name: "steps".into(),
+                    schema: ComputeParamType::Integer {
+                        min: Some(1),
+                        max: Some(64),
+                    },
+                    required: true,
+                    default: None,
+                    description: Some("Inference steps".into()),
+                }],
+                workdir: work_b,
+                device: ComputeDevice::Gpu,
+                device_label: Some("cuda:0".into()),
+                approval_policy: ComputeApprovalPolicy::RequireApproval,
+                timeout_ms: 5_000,
+                max_output_bytes: 65_536,
+                description: Some("GPU inference".into()),
+                env: BTreeMap::new(),
+            }],
+        },
+    )
+    .unwrap();
+    save_compute_surface_config(
+        &dir_c,
+        &ComputeSurfaceConfig {
+            version: COMPUTE_SURFACE_VERSION.into(),
+            jobs: vec![ComputeJobSpec {
+                id: "cpu-bench".into(),
+                executable: exe_b,
+                args_template: vec![],
+                params: vec![],
+                workdir: work_c,
+                device: ComputeDevice::Cpu,
+                device_label: None,
+                approval_policy: ComputeApprovalPolicy::ReadOnlyControlled,
+                timeout_ms: 2_000,
+                max_output_bytes: 4_096,
+                description: None,
+                env: BTreeMap::new(),
+            }],
+        },
+    )
+    .unwrap();
+
+    let peer_b = export_peer(&dir_b, &now).unwrap();
+    let peer_c = export_peer(&dir_c, &now).unwrap();
+    assert!(peer_b.compute_surface.is_some());
+
+    // 1. Tampering `jobs` without re-signing fails `import_peer`.
+    let mut tampered = peer_b.clone();
+    tampered.compute_surface.as_mut().unwrap().jobs[0].approval_policy =
+        ComputeApprovalPolicy::ReadOnlyControlled;
+    assert!(import_peer(&dir_a, &tampered).is_err());
+
+    // 2. Duplicate job IDs fail validation.
+    let mut dup = peer_b.clone();
+    let first_job = dup.compute_surface.as_ref().unwrap().jobs[0].clone();
+    dup.compute_surface.as_mut().unwrap().jobs.push(first_job);
+    assert!(import_peer(&dir_a, &dup).is_err());
+
+    // 3. Transplanting `org-c`'s signed `compute_surface` into `org-b` fails.
+    let mut transplanted = peer_b.clone();
+    transplanted.compute_surface = peer_c.compute_surface.clone();
+    assert!(import_peer(&dir_a, &transplanted).is_err());
+
+    // 4. Re-labeling `org_id` + `key_id` on `org-c`'s `compute_surface` fails signature check.
+    let mut relabeled = peer_b.clone();
+    let mut forged = peer_c.compute_surface.unwrap();
+    forged.org_id = "org-b".into();
+    forged.signature.key_id = peer_b.org_key_id.clone();
+    relabeled.compute_surface = Some(forged);
+    assert!(import_peer(&dir_a, &relabeled).is_err());
+
+    // 5. Expired `compute_surface` is rejected by `find_with_peers`.
+    let expired_now = (now_dt - Duration::hours(48)).format(&Rfc3339).unwrap();
+    let expired_peer_b = export_peer(&dir_b, &expired_now).unwrap();
+    import_peer(&dir_a, &expired_peer_b).unwrap();
+    assert!(find_with_peers(&dir_a, L0CardFormat::A2aAgentCard, true).is_err());
+
+    // 6. Valid `peer_b` succeeds and projects `x-a2a-link.compute` (`discoveryOnly: true`).
+    import_peer(&dir_a, &peer_b).unwrap();
+    let peers = list_peers(&dir_a).unwrap();
+    assert_eq!(
+        peers[0].compute_surface.as_ref().unwrap().jobs[0].id,
+        "gpu-infer"
+    );
+
+    let rendered = find_with_peers(&dir_a, L0CardFormat::A2aAgentCard, true).unwrap();
+    let cards: Vec<serde_json::Value> = serde_json::from_str(&rendered).unwrap();
+    let b_card = cards
+        .iter()
+        .find(|c| c["x-a2a-link"]["provider"]["org_id"] == "org-b")
+        .unwrap();
+    assert_eq!(b_card["x-a2a-link"]["compute"]["discoveryOnly"], true);
+    assert_eq!(
+        b_card["x-a2a-link"]["compute"]["jobs"][0]["id"],
+        "gpu-infer"
+    );
+    assert_eq!(
+        b_card["x-a2a-link"]["compute"]["jobs"][0]["approvalPolicy"],
+        "require_approval"
+    );
+
+    // 7. Reject malformed peer compute_surface bounds (unsupported param_type,
+    //    duplicate param names, control-char description, oversized params).
+    let mut bad_param_type = peer_b.clone();
+    bad_param_type.compute_surface.as_mut().unwrap().jobs[0].parameters[0].param_type =
+        "shell_cmd".into();
+    assert!(import_peer(&dir_a, &bad_param_type)
+        .unwrap_err()
+        .to_string()
+        .contains("unsupported param_type"));
+
+    let mut dup_param = peer_b.clone();
+    let p0 = dup_param.compute_surface.as_ref().unwrap().jobs[0].parameters[0].clone();
+    dup_param.compute_surface.as_mut().unwrap().jobs[0]
+        .parameters
+        .push(p0);
+    assert!(import_peer(&dir_a, &dup_param)
+        .unwrap_err()
+        .to_string()
+        .contains("duplicate parameter"));
+
+    let mut bad_desc = peer_b.clone();
+    bad_desc.compute_surface.as_mut().unwrap().jobs[0].description =
+        Some("bad\ndescription".into());
+    assert!(import_peer(&dir_a, &bad_desc)
+        .unwrap_err()
+        .to_string()
+        .contains("invalid description"));
+
+    let mut bad_label = peer_b;
+    bad_label.compute_surface.as_mut().unwrap().jobs[0].device_label = Some("cuda\x000".into());
+    assert!(import_peer(&dir_a, &bad_label)
+        .unwrap_err()
+        .to_string()
+        .contains("invalid device_label"));
 
     let _ = std::fs::remove_dir_all(&base);
 }

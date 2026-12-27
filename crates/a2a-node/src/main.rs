@@ -8,19 +8,22 @@ use a2a_protocol::{
 };
 use a2a_runtime::{
     accept_pairing_code, audit, call, complete_remote_call, create_pairing_offer,
-    default_state_dir, export_peer, find_with_peers, import_peer, init, list_pairings, list_peers,
-    load_agent_surface_config, load_local_node_summary, load_node_profile, load_stored_keys,
-    migrate_legacy_keys, parse_ttl_seconds, prepare_remote_call_with_proof,
-    record_local_audit_event, resolve_surface_worker_program, revoke_pairing, revoke_peer,
-    rotate_keystore_passphrase, save_agent_surface_config, save_node_profile,
+    default_state_dir, export_peer, find_with_peers, import_peer, init, inspect_compute_jobs,
+    list_pairings, list_peers, load_agent_surface_config, load_compute_surface_config,
+    load_local_node_summary, load_node_profile, load_stored_keys, migrate_legacy_keys,
+    parse_ttl_seconds, prepare_remote_call_with_proof, record_local_audit_event,
+    resolve_surface_worker_program, revoke_pairing, revoke_peer, rotate_keystore_passphrase,
+    save_agent_surface_config, save_compute_surface_config, save_node_profile,
     validate_controlled_workdir, validate_surface_root, write_restricted_state_file,
-    AgentProbeResult, AgentSurfaceConfig, AgentSurfaceRuntime, CustomAgentSpec, CustomPromptMode,
-    HttpRevocationOracle, L0CardFormat, L0Error, LocalAgentRegistry, NodeClient, NodeServer,
-    OracleClientConfig, OracleIssuer, PairingEndpoints, PeerBundle, PersistentSessionClient,
-    ProbeContext, ReferenceOracle, ReferenceOracleConfig, RevocationOracleRouter, SurfaceConfig,
-    AGENT_SURFACE_VERSION, BUILTIN_AGENT_IDS, DEFAULT_AGENT_MAX_OUTPUT_BYTES,
-    DEFAULT_AGENT_TIMEOUT_MS, DEFAULT_PAIRING_TTL_SECONDS, DEFAULT_SURFACE_WORKER_BIN_ENV,
-    PASSPHRASE_ENV_SELECTOR,
+    AgentProbeResult, AgentSurfaceConfig, AgentSurfaceRuntime, ComputeApprovalPolicy,
+    ComputeDevice, ComputeJobAdminView, ComputeJobSpec, ComputeParamSpec, ComputeParamType,
+    ComputeSurfaceExecutor, CustomAgentSpec, CustomPromptMode, HttpRevocationOracle, L0CardFormat,
+    L0Error, LocalAgentRegistry, NodeClient, NodeServer, OracleClientConfig, OracleIssuer,
+    PairingEndpoints, PeerBundle, PersistentSessionClient, ProbeContext, ReferenceOracle,
+    ReferenceOracleConfig, RevocationOracleRouter, SurfaceConfig, AGENT_SURFACE_VERSION,
+    BUILTIN_AGENT_IDS, COMPUTE_SURFACE_VERSION, DEFAULT_AGENT_MAX_OUTPUT_BYTES,
+    DEFAULT_AGENT_TIMEOUT_MS, DEFAULT_COMPUTE_MAX_OUTPUT_BYTES, DEFAULT_COMPUTE_TIMEOUT_MS,
+    DEFAULT_PAIRING_TTL_SECONDS, DEFAULT_SURFACE_WORKER_BIN_ENV, PASSPHRASE_ENV_SELECTOR,
 };
 use a2a_transport::{
     bind_blind_relay_with_pins, send_envelope_with_config, validate_gateway_url, ClientConfig,
@@ -77,9 +80,12 @@ USAGE:
   a2a-node [--state-dir <path>] agents select [<id> ...] [--default <id>] [--workdir <dir>] [--clear]
   a2a-node [--state-dir <path>] agents custom add --id <id> --command <exe> [--arg <arg> ...] [--prompt-mode arg|flag|stdin] [--prompt-flag <flag>] [--version-arg <arg> ...] [--description <text>]
   a2a-node [--state-dir <path>] agents custom remove --id <id>
+  a2a-node [--state-dir <path>] compute list [--json]
+  a2a-node [--state-dir <path>] compute register (--from-json <path> | --id <id> --executable <abs-path> --workdir <dir> [--device cpu|gpu|npu|auto] [--device-label <label>] [--approval-policy require_approval|read_only_controlled] [--arg <token> ...] [--param <name:type> ...] [--timeout-ms <ms>] [--max-output-bytes <n>] [--description <text>])
+  a2a-node [--state-dir <path>] compute remove --id <id>
   a2a-node relay [--listen <addr>] [--org-keys org=hex,...] [--pin-file <path>]
   a2a-node [--state-dir <path>] oracle [--listen <addr>] [--issuer org=state-dir,...] [--issuer-key org=file-or-env:VAR,...] [--network-id <id>] [--proof-ttl-seconds <n>] [--admin-token-env <VAR>] [--allow-non-loopback]
-  a2a-node [--state-dir <path>] serve --relay <url> [--revocation-oracle <url-or-org=url,...> ...] [--with-local-oracle] [--surface-root <dir>] [--surface-worker <path>] [--surface-max-output-bytes <n>] [--surface-timeout-ms <ms>] [--agent <id[,id...]|selected>] [--agent-workdir <dir>] [--agent-timeout-ms <ms>] [--agent-max-output-bytes <n>] [--data-scope <scope>] [--attestation-key <org>:<key-id>=<hex-or-file> ...] [--control-listen <loopback-addr>] [--allow-insecure-loopback] [--once]
+  a2a-node [--state-dir <path>] serve --relay <url> [--revocation-oracle <url-or-org=url,...> ...] [--with-local-oracle] [--surface-root <dir>] [--surface-worker <path>] [--surface-max-output-bytes <n>] [--surface-timeout-ms <ms>] [--agent <id[,id...]|selected>] [--agent-workdir <dir>] [--agent-timeout-ms <ms>] [--agent-max-output-bytes <n>] [--compute] [--compute-job <id[,id...]>] [--data-scope <scope>] [--attestation-key <org>:<key-id>=<hex-or-file> ...] [--control-listen <loopback-addr>] [--allow-insecure-loopback] [--once]
 
 All state-loading commands read the private-key passphrase from $A2A_KEY_PASSPHRASE by default.
 Use --passphrase-env <VAR> to select another environment variable; never pass a passphrase on the command line.
@@ -161,7 +167,7 @@ fn run() -> Result<(), (u8, String)> {
                 return Ok(());
             }
             "setup" | "init" | "find" | "call" | "client" | "control" | "audit" | "keys"
-            | "pair" | "peer" | "agents" | "relay" | "oracle" | "serve" => break,
+            | "pair" | "peer" | "agents" | "compute" | "relay" | "oracle" | "serve" => break,
             "surface-worker" => {
                 return Err((
                     2,
@@ -185,7 +191,9 @@ fn run() -> Result<(), (u8, String)> {
     let options = parsed.single;
     let multi_options = parsed.multi;
     let positionals = parsed.positionals;
-    if !matches!(subcommand, "peer" | "keys" | "agents" | "pair") && !positionals.is_empty() {
+    if !matches!(subcommand, "peer" | "keys" | "agents" | "pair" | "compute")
+        && !positionals.is_empty()
+    {
         return Err((2, format!("unexpected argument `{}`", positionals[0])));
     }
     if options.contains_key("passphrase") {
@@ -627,6 +635,9 @@ fn run() -> Result<(), (u8, String)> {
         "agents" => {
             handle_agents_subcommand(&state_dir, &positionals, &options, &multi_options)?;
         }
+        "compute" => {
+            handle_compute_subcommand(&state_dir, &positionals, &options, &multi_options)?;
+        }
         "relay" => {
             let listen = options
                 .get("listen")
@@ -933,6 +944,12 @@ fn run() -> Result<(), (u8, String)> {
                 &multi_options,
                 scrubbed_env_vars,
             )?;
+            let compute_surface = build_compute_surface_for_serve(
+                &state_dir,
+                &options,
+                &multi_options,
+                agent_scrubbed_env_vars.clone(),
+            )?;
             let control_listen = options.get("control-listen").cloned();
 
             let data_scope = match options.get("data-scope") {
@@ -1029,6 +1046,9 @@ fn run() -> Result<(), (u8, String)> {
                     server
                 };
 
+                if let Some(compute_surface) = compute_surface {
+                    server.set_compute_surface(compute_surface);
+                }
                 if let Some(scope) = data_scope {
                     server.set_remote_data_scope(scope);
                 }
@@ -1211,6 +1231,7 @@ fn parse_options(args: &[String]) -> Result<ParsedOptions, (u8, String)> {
                     | "stdio"
                     | "non-interactive"
                     | "yes"
+                    | "compute"
             ) {
                 single.insert(flag.into(), "true".into());
                 multi.entry(flag.into()).or_default().push("true".into());
@@ -1315,6 +1336,15 @@ fn is_value_option(flag: &str) -> bool {
             | "oracle"
             | "control-listen"
             | "code"
+            | "executable"
+            | "device"
+            | "device-label"
+            | "approval-policy"
+            | "param"
+            | "timeout-ms"
+            | "max-output-bytes"
+            | "from-json"
+            | "compute-job"
     )
 }
 
@@ -2274,6 +2304,305 @@ fn build_agent_surface_for_serve(
         &ctx,
     )
     .map_err(|error| (2, error.to_string()))?;
+    Ok(Some(runtime))
+}
+
+fn handle_compute_subcommand(
+    state_dir: &Path,
+    positionals: &[String],
+    options: &Options,
+    multi_options: &MultiOptions,
+) -> Result<(), (u8, String)> {
+    let Some(sub) = positionals.first().map(String::as_str) else {
+        return Err((
+            2,
+            "usage: a2a-node [--state-dir <path>] compute <list|register|remove> ...".into(),
+        ));
+    };
+    let ctx = ProbeContext::from_env();
+    let existing = load_compute_surface_config(state_dir)
+        .map_err(to_exit)?
+        .unwrap_or_default();
+    match sub {
+        "list" => {
+            if positionals.len() != 1 {
+                return Err((2, "usage: a2a-node compute list [--json]".into()));
+            }
+            let jobs = inspect_compute_jobs(&existing, Some(state_dir), &ctx);
+            if options.contains_key("json") {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&json!({
+                        "state_dir": state_dir,
+                        "jobs": jobs,
+                    }))
+                    .map_err(|error| (1, error.to_string()))?
+                );
+            } else {
+                print_compute_table(&jobs);
+            }
+            Ok(())
+        }
+        "register" => {
+            if positionals.len() != 1 {
+                return Err((
+                    2,
+                    "usage: a2a-node compute register (--from-json <path> | --id <id> --executable <abs-path> --workdir <dir> ...)"
+                        .into(),
+                ));
+            }
+            let job = if let Some(json_path) = options.get("from-json") {
+                let raw = fs::read_to_string(json_path).map_err(|error| {
+                    (
+                        1,
+                        format!("failed to read --from-json `{json_path}`: {error}"),
+                    )
+                })?;
+                serde_json::from_str::<ComputeJobSpec>(&raw).map_err(|error| {
+                    (
+                        2,
+                        format!("invalid ComputeJobSpec JSON `{json_path}`: {error}"),
+                    )
+                })?
+            } else {
+                let id = required(options, "id")?.to_string();
+                let executable = PathBuf::from(required(options, "executable")?);
+                let workdir = PathBuf::from(required(options, "workdir")?);
+                let device = match options.get("device").map(String::as_str).unwrap_or("cpu") {
+                    "cpu" => ComputeDevice::Cpu,
+                    "gpu" => ComputeDevice::Gpu,
+                    "npu" => ComputeDevice::Npu,
+                    "auto" => ComputeDevice::Auto,
+                    other => {
+                        return Err((
+                            2,
+                            format!("unknown --device `{other}`; expected cpu, gpu, npu, or auto"),
+                        ))
+                    }
+                };
+                let approval_policy = match options
+                    .get("approval-policy")
+                    .map(String::as_str)
+                    .unwrap_or("require_approval")
+                {
+                    "require_approval" => ComputeApprovalPolicy::RequireApproval,
+                    "read_only_controlled" => ComputeApprovalPolicy::ReadOnlyControlled,
+                    other => {
+                        return Err((
+                            2,
+                            format!(
+                                "unknown --approval-policy `{other}`; expected require_approval or read_only_controlled"
+                            ),
+                        ))
+                    }
+                };
+                let mut params = Vec::new();
+                if let Some(specs) = multi_options.get("param") {
+                    for spec in specs {
+                        params.push(parse_compute_param_cli(spec)?);
+                    }
+                }
+                let args_template = multi_options.get("arg").cloned().unwrap_or_default();
+                let timeout_ms = millis_option(options, "timeout-ms", DEFAULT_COMPUTE_TIMEOUT_MS)?
+                    .as_millis() as u64;
+                let max_output_bytes = positive_u64_option(
+                    options,
+                    "max-output-bytes",
+                    DEFAULT_COMPUTE_MAX_OUTPUT_BYTES,
+                )?;
+                ComputeJobSpec {
+                    id,
+                    executable,
+                    args_template,
+                    params,
+                    workdir,
+                    device,
+                    device_label: options.get("device-label").cloned(),
+                    approval_policy,
+                    timeout_ms,
+                    max_output_bytes,
+                    description: options.get("description").cloned(),
+                    env: BTreeMap::new(),
+                }
+            };
+
+            let mut config = existing;
+            let job_id = job.id.clone();
+            config.version = COMPUTE_SURFACE_VERSION.into();
+            config.jobs.retain(|existing_job| existing_job.id != job_id);
+            config.jobs.push(job);
+            // Validate full runtime preconditions before saving.
+            let _ = ComputeSurfaceExecutor::new(&config, Some(state_dir), Vec::new(), ctx)
+                .map_err(|error| (2, error.to_string()))?;
+            let saved_path = save_compute_surface_config(state_dir, &config).map_err(to_exit)?;
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&json!({
+                    "config_path": saved_path,
+                    "registered": job_id,
+                    "jobs": config.jobs.iter().map(|j| &j.id).collect::<Vec<_>>(),
+                }))
+                .map_err(|error| (1, error.to_string()))?
+            );
+            Ok(())
+        }
+        "remove" => {
+            let id = if let Some(arg) = positionals.get(1) {
+                if positionals.len() > 2 {
+                    return Err((2, "usage: a2a-node compute remove <id>".into()));
+                }
+                arg.as_str()
+            } else {
+                required(options, "id")?
+            };
+            let mut config = existing;
+            let before = config.jobs.len();
+            config.jobs.retain(|job| job.id != id);
+            if config.jobs.len() == before {
+                return Err((2, format!("compute job `{id}` is not registered")));
+            }
+            let saved_path = save_compute_surface_config(state_dir, &config).map_err(to_exit)?;
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&json!({
+                    "config_path": saved_path,
+                    "removed": id,
+                    "jobs": config.jobs.iter().map(|j| &j.id).collect::<Vec<_>>(),
+                }))
+                .map_err(|error| (1, error.to_string()))?
+            );
+            Ok(())
+        }
+        other => Err((
+            2,
+            format!("unknown compute subcommand `{other}`; expected list, register, or remove"),
+        )),
+    }
+}
+
+fn parse_compute_param_cli(spec: &str) -> Result<ComputeParamSpec, (u8, String)> {
+    let mut parts = spec.split(':');
+    let name = parts
+        .next()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or((
+            2,
+            "--param expects <name>:<identifier|integer|number|boolean|relative_path|text>"
+                .to_string(),
+        ))?;
+    let ty = parts
+        .next()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or((
+            2,
+            "--param expects <name>:<identifier|integer|number|boolean|relative_path|text>"
+                .to_string(),
+        ))?;
+    if parts.next().is_some() {
+        return Err((
+            2,
+            "--param expects <name>:<type>; use --from-json for advanced enum/bounds/default options"
+                .into(),
+        ));
+    }
+    let schema = match ty {
+        "identifier" => ComputeParamType::Identifier { max_len: None },
+        "integer" => ComputeParamType::Integer {
+            min: None,
+            max: None,
+        },
+        "number" => ComputeParamType::Number {
+            min: None,
+            max: None,
+        },
+        "boolean" => ComputeParamType::Boolean,
+        "relative_path" => ComputeParamType::RelativePath { must_exist: false },
+        "text" => ComputeParamType::Text { max_bytes: None },
+        other => {
+            return Err((
+                2,
+                format!("unknown --param type `{other}`; expected identifier, integer, number, boolean, relative_path, or text"),
+            ))
+        }
+    };
+    Ok(ComputeParamSpec {
+        name: name.to_string(),
+        schema,
+        required: true,
+        default: None,
+        description: None,
+    })
+}
+
+fn print_compute_table(jobs: &[ComputeJobAdminView]) {
+    println!(
+        "{:<18} {:<8} {:<22} {:<8} EXECUTABLE",
+        "ID", "DEVICE", "POLICY", "READY"
+    );
+    for job in jobs {
+        let device = match &job.device_label {
+            Some(label) => format!("{:?}({label})", job.device).to_lowercase(),
+            None => format!("{:?}", job.device).to_lowercase(),
+        };
+        let policy = job.approval_policy.as_str();
+        let ready = if job.ready { "yes" } else { "no" };
+        println!(
+            "{:<18} {:<8} {:<22} {:<8} {}",
+            job.id,
+            device,
+            policy,
+            ready,
+            job.executable.display()
+        );
+    }
+}
+
+fn build_compute_surface_for_serve(
+    state_dir: &Path,
+    options: &Options,
+    multi_options: &MultiOptions,
+    scrubbed_env_vars: Vec<String>,
+) -> Result<Option<ComputeSurfaceExecutor>, (u8, String)> {
+    let explicit_jobs = multi_options.get("compute-job");
+    if !options.contains_key("compute") && explicit_jobs.is_none() {
+        return Ok(None);
+    }
+    let mut config = load_compute_surface_config(state_dir)
+        .map_err(to_exit)?
+        .ok_or((
+            2,
+            "no compute-surface.json found; register jobs via `a2a-node compute register` first"
+                .to_string(),
+        ))?;
+    if config.jobs.is_empty() {
+        return Err((
+            2,
+            "compute-surface.json has no registered jobs; register at least one job first".into(),
+        ));
+    }
+    if let Some(specs) = explicit_jobs {
+        let mut selected = BTreeSet::new();
+        for spec in specs {
+            for part in spec.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                if !config.jobs.iter().any(|job| job.id == part) {
+                    return Err((
+                        2,
+                        format!("unknown --compute-job `{part}` in compute-surface.json"),
+                    ));
+                }
+                selected.insert(part.to_string());
+            }
+        }
+        if selected.is_empty() {
+            return Err((2, "--compute-job requires at least one job ID".into()));
+        }
+        config.jobs.retain(|job| selected.contains(&job.id));
+    }
+    let ctx = ProbeContext::from_env();
+    let runtime = ComputeSurfaceExecutor::new(&config, Some(state_dir), scrubbed_env_vars, ctx)
+        .map_err(|error| (2, error.to_string()))?;
     Ok(Some(runtime))
 }
 

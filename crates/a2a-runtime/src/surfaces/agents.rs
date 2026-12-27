@@ -867,7 +867,7 @@ pub fn validate_custom_agent_spec(spec: &CustomAgentSpec) -> L0Result<()> {
     Ok(())
 }
 
-fn is_disallowed_shell_wrapper(command: &str) -> bool {
+pub(crate) fn is_disallowed_shell_wrapper(command: &str) -> bool {
     let base = command
         .rsplit(['/', '\\'])
         .next()
@@ -909,7 +909,7 @@ fn is_disallowed_shell_wrapper(command: &str) -> bool {
     )
 }
 
-fn is_disallowed_shell_wrapper_path(path: &Path) -> bool {
+pub(crate) fn is_disallowed_shell_wrapper_path(path: &Path) -> bool {
     if is_disallowed_shell_wrapper(&path.to_string_lossy()) {
         return true;
     }
@@ -951,7 +951,7 @@ pub fn normalize_windows_verbatim_path_str(raw: &str) -> Result<String, AgentSur
     Ok(raw.to_string())
 }
 
-fn normalize_path_for_host(
+pub(crate) fn normalize_path_for_host(
     path: PathBuf,
     windows_layout: bool,
 ) -> Result<PathBuf, AgentSurfaceError> {
@@ -962,7 +962,9 @@ fn normalize_path_for_host(
     Ok(PathBuf::from(normalized))
 }
 
-fn canonicalize_with_nonexistent_tail(path: &Path) -> Result<PathBuf, AgentSurfaceError> {
+pub(crate) fn canonicalize_with_nonexistent_tail(
+    path: &Path,
+) -> Result<PathBuf, AgentSurfaceError> {
     let abs = if path.is_relative() {
         std::env::current_dir()
             .map_err(AgentSurfaceError::Io)?
@@ -1039,6 +1041,16 @@ fn paths_overlap(left: &Path, right: &Path, case_insensitive: bool) -> bool {
     let a = clean_lexical_components(left, case_insensitive);
     let b = clean_lexical_components(right, case_insensitive);
     a.starts_with(&b) || b.starts_with(&a)
+}
+
+pub(crate) fn path_starts_with_for_platform(
+    child: &Path,
+    parent: &Path,
+    windows_layout: bool,
+) -> bool {
+    let a = clean_lexical_components(child, windows_layout);
+    let b = clean_lexical_components(parent, windows_layout);
+    a.starts_with(&b)
 }
 
 /// Validate and normalize the controlled working directory for local agents.
@@ -1557,7 +1569,18 @@ async fn run_agent_async(
 
 enum StreamRead {
     Stdout(Result<Vec<u8>, ()>),
-    Stderr(Vec<u8>),
+    Stderr(Result<Vec<u8>, ()>),
+}
+
+#[derive(Debug, Clone, Copy)]
+enum OutputBudgetMode {
+    StdoutOnly {
+        max_stdout: usize,
+        max_stderr: usize,
+    },
+    Combined {
+        max_total: usize,
+    },
 }
 
 fn read_stdout_capped<R: Read>(mut reader: R, cap: usize, sender: mpsc::Sender<StreamRead>) {
@@ -1596,7 +1619,55 @@ fn read_stderr_drained<R: Read>(mut reader: R, cap: usize, sender: mpsc::Sender<
             }
         }
     }
-    let _ = sender.send(StreamRead::Stderr(bytes));
+    let _ = sender.send(StreamRead::Stderr(Ok(bytes)));
+}
+
+fn read_stream_shared_budget<R: Read>(
+    mut reader: R,
+    cap: usize,
+    shared_total: Arc<std::sync::atomic::AtomicUsize>,
+    is_stdout: bool,
+    sender: mpsc::Sender<StreamRead>,
+) {
+    use std::sync::atomic::Ordering;
+    let mut bytes = Vec::new();
+    let mut chunk = [0u8; 4096];
+    let mut overflow = false;
+    loop {
+        match reader.read(&mut chunk) {
+            Ok(0) | Err(_) => break,
+            Ok(read) => {
+                let (reserved, hit_cap) = loop {
+                    let cur = shared_total.load(Ordering::Acquire);
+                    let remaining = cap.saturating_sub(cur);
+                    let (next, reserved, hit_cap) = if read > remaining {
+                        (cap, remaining, true)
+                    } else {
+                        (cur + read, read, false)
+                    };
+                    if shared_total
+                        .compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Acquire)
+                        .is_ok()
+                    {
+                        break (reserved, hit_cap);
+                    }
+                };
+                if reserved > 0 {
+                    bytes.extend_from_slice(&chunk[..reserved]);
+                }
+                if hit_cap {
+                    overflow = true;
+                    break;
+                }
+            }
+        }
+    }
+    let result = if overflow { Err(()) } else { Ok(bytes) };
+    let _ = sender.send(if is_stdout {
+        StreamRead::Stdout(result)
+    } else {
+        StreamRead::Stderr(result)
+    });
 }
 
 fn collect_scrubbed_env_names(extra_scrubbed: &[String]) -> Vec<OsString> {
@@ -1632,11 +1703,67 @@ fn run_command_bounded(
     max_output_bytes: u64,
     extra_scrubbed_env_vars: &[String],
 ) -> Result<(Vec<u8>, Vec<u8>), AgentSurfaceError> {
+    let stdout_cap = usize::try_from(max_output_bytes).unwrap_or(usize::MAX);
+    run_command_bounded_inner(
+        executable,
+        args,
+        workdir,
+        stdin_bytes,
+        timeout,
+        OutputBudgetMode::StdoutOnly {
+            max_stdout: stdout_cap,
+            max_stderr: MAX_STDERR_BYTES,
+        },
+        extra_scrubbed_env_vars,
+        &BTreeMap::new(),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn run_command_bounded_combined(
+    executable: &Path,
+    args: &[String],
+    workdir: &Path,
+    stdin_bytes: Option<&[u8]>,
+    timeout: Duration,
+    max_output_bytes: u64,
+    extra_scrubbed_env_vars: &[String],
+    extra_env: &BTreeMap<String, String>,
+) -> Result<(Vec<u8>, Vec<u8>), AgentSurfaceError> {
+    let total_cap = usize::try_from(max_output_bytes).unwrap_or(usize::MAX);
+    run_command_bounded_inner(
+        executable,
+        args,
+        workdir,
+        stdin_bytes,
+        timeout,
+        OutputBudgetMode::Combined {
+            max_total: total_cap,
+        },
+        extra_scrubbed_env_vars,
+        extra_env,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_command_bounded_inner(
+    executable: &Path,
+    args: &[String],
+    workdir: &Path,
+    stdin_bytes: Option<&[u8]>,
+    timeout: Duration,
+    budget_mode: OutputBudgetMode,
+    extra_scrubbed_env_vars: &[String],
+    extra_env: &BTreeMap<String, String>,
+) -> Result<(Vec<u8>, Vec<u8>), AgentSurfaceError> {
     let mut command = Command::new(executable);
     command.args(args).current_dir(workdir);
+    for (key, value) in extra_env {
+        command.env(key, value);
+    }
 
     // Strip all A2A_* variables and any configured passphrase/admin env vars so
-    // the local agent subprocess can never read A2A key passphrases or tokens.
+    // the child subprocess can never read A2A key passphrases or tokens.
     for key in collect_scrubbed_env_names(extra_scrubbed_env_vars) {
         command.env_remove(key);
     }
@@ -1676,11 +1803,27 @@ fn run_command_bounded(
     // Windows / >16 KiB macOS pipe buffers) can never deadlock against child output.
     let (sender, receiver) = mpsc::channel();
     let stdout_sender = sender.clone();
-    let stdout_cap = usize::try_from(max_output_bytes).unwrap_or(usize::MAX);
-    let stdout_thread =
-        thread::spawn(move || read_stdout_capped(stdout, stdout_cap, stdout_sender));
-    let stderr_thread =
-        thread::spawn(move || read_stderr_drained(stderr, MAX_STDERR_BYTES, sender));
+    let (stdout_thread, stderr_thread) = match budget_mode {
+        OutputBudgetMode::StdoutOnly {
+            max_stdout,
+            max_stderr,
+        } => (
+            thread::spawn(move || read_stdout_capped(stdout, max_stdout, stdout_sender)),
+            thread::spawn(move || read_stderr_drained(stderr, max_stderr, sender)),
+        ),
+        OutputBudgetMode::Combined { max_total } => {
+            let shared_total = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let shared_err = Arc::clone(&shared_total);
+            (
+                thread::spawn(move || {
+                    read_stream_shared_budget(stdout, max_total, shared_total, true, stdout_sender)
+                }),
+                thread::spawn(move || {
+                    read_stream_shared_budget(stderr, max_total, shared_err, false, sender)
+                }),
+            )
+        }
+    };
 
     let stdin_thread = if let Some(input) = stdin_bytes {
         let mut stdin = child
@@ -1699,7 +1842,7 @@ fn run_command_bounded(
 
     let deadline = Instant::now() + timeout;
     let mut stdout_result: Option<Result<Vec<u8>, ()>> = None;
-    let mut stderr_result: Option<Vec<u8>> = None;
+    let mut stderr_result: Option<Result<Vec<u8>, ()>> = None;
     let mut status = None;
     let mut overflow = false;
     let mut timed_out = false;
@@ -1711,7 +1854,10 @@ fn run_command_bounded(
                     overflow |= result.is_err();
                     stdout_result = Some(result);
                 }
-                StreamRead::Stderr(bytes) => stderr_result = Some(bytes),
+                StreamRead::Stderr(result) => {
+                    overflow |= result.is_err();
+                    stderr_result = Some(result);
+                }
             }
         }
         if status.is_none() {
@@ -1744,7 +1890,10 @@ fn run_command_bounded(
                 overflow |= result.is_err();
                 stdout_result = Some(result);
             }
-            Ok(StreamRead::Stderr(bytes)) => stderr_result = Some(bytes),
+            Ok(StreamRead::Stderr(result)) => {
+                overflow |= result.is_err();
+                stderr_result = Some(result);
+            }
             Err(mpsc::RecvTimeoutError::Timeout) => continue,
             Err(mpsc::RecvTimeoutError::Disconnected) => break,
         }
@@ -1767,7 +1916,7 @@ fn run_command_bounded(
     if overflow {
         return Err(AgentSurfaceError::OutputTooLarge);
     }
-    let stderr_bytes = stderr_result.unwrap_or_default();
+    let stderr_bytes = stderr_result.and_then(Result::ok).unwrap_or_default();
     match status {
         Some(exit_status) if exit_status.success() => {
             let stdout_bytes = stdout_result.and_then(Result::ok).unwrap_or_default();
