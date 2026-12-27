@@ -14,23 +14,20 @@ use crate::storage::keystore::{
     key_passphrase, key_passphrase_from_env, keystore_path, legacy_key_paths, KeyStore,
     KeyStoreContext, LocalEncryptedKeyStore, StoredKeys,
 };
+pub(crate) use crate::support::{empty_signature, hex_encode, sign_excluding};
 use crate::support::{restrict_dir, validate_identifier, write_atomic_file};
 pub use crate::support::{L0Error, L0Result};
-use a2a_crypto::{
-    ed25519_generate_keypair, hpke_generate_keypair, operation_digest, sha256_jcs, sign_jcs,
-};
+use a2a_crypto::{ed25519_generate_keypair, hpke_generate_keypair, operation_digest, sha256_jcs};
 use a2a_identity_policy::RevocationChallenge;
-use a2a_identity_policy::{
-    public_key_bytes, signature_value, verify_record, verify_surface_descriptor, Keyring,
-};
+use a2a_identity_policy::{public_key_bytes, verify_record, verify_surface_descriptor, Keyring};
 use a2a_protocol::{
     A2aAgentCard, Action, AuditEvent, CapabilityCard, CapabilityGrant, CapabilityLease,
     DecimalString, DecisionRequest, EncryptedPayload, EndpointRef, Envelope, FenceMode,
     HarnessRecord, Hop, HpkeEncryption, IdentityChain, InstanceLease, NormalizedConstraints,
     OidcSubject, OperationDigestInput, OwnerAttestation, OwnerSignerType, PrincipalRecord,
     PublicKey, RateLimit, RevocationEpoch, RevocationEpochPair, RevocationProof,
-    RevocationSubjectType, RiskClass, SideEffect, Signature, SubjectStatus, TaskReceipt,
-    TraceBudget, DIGEST_DOMAIN, SPEC_PACKAGE_VERSION, SPEC_VERSION,
+    RevocationSubjectType, RiskClass, SideEffect, SubjectStatus, TaskReceipt, TraceBudget,
+    DIGEST_DOMAIN, SPEC_PACKAGE_VERSION, SPEC_VERSION,
 };
 use a2a_transport::{encode_envelope, seal_and_sign_envelope};
 use async_trait::async_trait;
@@ -138,40 +135,6 @@ pub(crate) fn receipts_path(dir: &Path) -> PathBuf {
 
 pub(crate) fn audit_path(dir: &Path) -> PathBuf {
     dir.join("audit.jsonl")
-}
-
-pub(crate) fn sign_excluding<T: Serialize>(
-    record: &T,
-    excluded: &[&str],
-    key: &SigningKey,
-    key_id: &str,
-) -> L0Result<Signature> {
-    let mut value = serde_json::to_value(record)?;
-    for field in excluded {
-        value
-            .as_object_mut()
-            .ok_or_else(|| L0Error::State("record is not an object".into()))?
-            .remove(*field);
-    }
-    let signature =
-        sign_jcs(key, &value).map_err(|_| a2a_protocol::ErrorCode::EnvInvalidSignature)?;
-    Ok(signature_value(key_id, signature))
-}
-
-pub(crate) fn empty_signature(key_id: &str) -> Signature {
-    Signature {
-        key_id: key_id.into(),
-        algorithm: "Ed25519".into(),
-        value: String::new(),
-    }
-}
-
-pub(crate) fn hex_encode(bytes: &[u8]) -> String {
-    let mut out = String::with_capacity(bytes.len() * 2);
-    for byte in bytes {
-        out.push_str(&format!("{byte:02x}"));
-    }
-    out
 }
 
 pub(crate) fn hex_decode(value: &str) -> L0Result<Vec<u8>> {
@@ -1434,6 +1397,7 @@ pub(crate) fn audit_resume(dir: &Path) -> L0Result<Option<(String, u64)>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use a2a_protocol::Signature;
 
     #[test]
     fn encryption_private_key_bytes_are_zeroize_on_drop() {

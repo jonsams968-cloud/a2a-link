@@ -5,6 +5,11 @@
 //! `storage`) so every layer can depend on `support` without introducing
 //! upward or circular dependencies.
 
+use a2a_crypto::sign_jcs;
+use a2a_identity_policy::signature_value;
+use a2a_protocol::Signature;
+use ed25519_dalek::SigningKey;
+use serde::Serialize;
 use std::fmt;
 use std::fs;
 use std::path::Path;
@@ -55,6 +60,51 @@ impl From<a2a_protocol::ErrorCode> for L0Error {
 }
 
 pub type L0Result<T> = Result<T, L0Error>;
+
+pub(crate) fn sign_excluding<T: Serialize>(
+    record: &T,
+    excluded: &[&str],
+    key: &SigningKey,
+    key_id: &str,
+) -> L0Result<Signature> {
+    let mut value = serde_json::to_value(record)?;
+    for field in excluded {
+        value
+            .as_object_mut()
+            .ok_or_else(|| L0Error::State("record is not an object".into()))?
+            .remove(*field);
+    }
+    let signature =
+        sign_jcs(key, &value).map_err(|_| a2a_protocol::ErrorCode::EnvInvalidSignature)?;
+    Ok(signature_value(key_id, signature))
+}
+
+pub(crate) fn empty_signature(key_id: &str) -> Signature {
+    Signature {
+        key_id: key_id.into(),
+        algorithm: "Ed25519".into(),
+        value: String::new(),
+    }
+}
+
+pub(crate) fn hex_encode(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        out.push_str(&format!("{byte:02x}"));
+    }
+    out
+}
+
+pub(crate) fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
 
 pub(crate) fn validate_identifier(label: &str, value: &str) -> L0Result<()> {
     let valid = !value.is_empty()

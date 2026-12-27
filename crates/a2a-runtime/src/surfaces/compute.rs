@@ -271,6 +271,7 @@ pub enum ComputeSurfaceError {
     InvalidRequest(String),
     UnknownJob(String),
     ApprovalRequired(String),
+    ApprovalRejected(ErrorCode, String),
     InvalidExecutable(String),
     InvalidWorkdir(String),
     OutputTooLarge,
@@ -286,6 +287,9 @@ impl std::fmt::Display for ComputeSurfaceError {
             Self::UnknownJob(id) => write!(f, "unregistered compute job `{id}`"),
             Self::ApprovalRequired(id) => {
                 write!(f, "compute job `{id}` requires human approval")
+            }
+            Self::ApprovalRejected(code, msg) => {
+                write!(f, "compute job approval rejected ({code:?}): {msg}")
             }
             Self::InvalidExecutable(msg) => write!(f, "invalid compute executable: {msg}"),
             Self::InvalidWorkdir(msg) => write!(f, "invalid compute workdir: {msg}"),
@@ -324,6 +328,7 @@ impl ComputeSurfaceError {
             Self::OutputTooLarge => ErrorCode::EnvPayloadTooLarge,
             Self::Timeout => ErrorCode::EnvDeadlineExceeded,
             Self::ApprovalRequired(_) => ErrorCode::ApprovalRequired,
+            Self::ApprovalRejected(code, _) => *code,
             Self::InvalidRequest(_)
             | Self::UnknownJob(_)
             | Self::InvalidExecutable(_)
@@ -1181,15 +1186,13 @@ impl ComputeSurfaceExecutor {
                     gate.authorize_job(surface_request, &registered.spec, &validated_params)
                         .await
                         .map_err(|code| match code {
-                            ErrorCode::ApprovalRequired
-                            | ErrorCode::ApprovalHumanRequired
-                            | ErrorCode::ApprovalDualControlRequired
-                            | ErrorCode::ApprovalMfaRequired => {
+                            ErrorCode::ApprovalRequired => {
                                 ComputeSurfaceError::ApprovalRequired(job_id.to_string())
                             }
-                            other => ComputeSurfaceError::ExecutionFailed(format!(
-                                "approval gate rejected job `{job_id}` with {other:?}"
-                            )),
+                            other => ComputeSurfaceError::ApprovalRejected(
+                                other,
+                                format!("approval gate rejected job `{job_id}`"),
+                            ),
                         })?;
                     // Re-validate workdir and RelativePath parameters AFTER approval
                     // wait to eliminate TOCTOU swaps during async human confirmation.
@@ -1750,6 +1753,7 @@ mod tests {
             resource: "a2a://org-b.local",
             operation: "resource.read",
             parameters: &json!({ "op": "list_jobs" }),
+            caller: None,
         };
         let list_val = exec.execute_surface(&list_req).await.unwrap();
         assert_eq!(list_val["operation"], "list_jobs");
@@ -1767,6 +1771,7 @@ mod tests {
                 "job_id": "infer-ro",
                 "params": { "model": "llama3-8b", "input": "input.json" }
             }),
+            caller: None,
         };
         let run_val = exec.execute_surface(&run_req).await.unwrap();
         let stdout = run_val["stdout"].as_str().unwrap();
@@ -1780,6 +1785,7 @@ mod tests {
             resource: "a2a://org-b.local",
             operation: "resource.read",
             parameters: &json!({ "op": "run_job", "job_id": "train-gated" }),
+            caller: None,
         };
         assert_eq!(
             exec.execute_surface(&gated_req).await,
@@ -1801,6 +1807,7 @@ mod tests {
                 resource: "a2a://org-b.local",
                 operation: "resource.read",
                 parameters: &bad_payload,
+                caller: None,
             };
             assert_eq!(
                 exec.execute_surface(&bad_req).await,
@@ -1815,6 +1822,7 @@ mod tests {
             resource: "a2a://org-b.local",
             operation: "resource.read",
             parameters: &json!({ "op": "run_job", "job_id": "slow-job" }),
+            caller: None,
         };
         assert_eq!(
             exec.execute_surface(&slow_req).await,
@@ -1826,6 +1834,7 @@ mod tests {
             resource: "a2a://org-b.local",
             operation: "resource.read",
             parameters: &json!({ "op": "run_job", "job_id": "noisy-job" }),
+            caller: None,
         };
         assert_eq!(
             exec.execute_surface(&noisy_req).await,
@@ -1912,6 +1921,7 @@ mod tests {
                 "job_id": "gated-infer",
                 "params": { "prompt": "hello" }
             }),
+            caller: None,
         };
         assert_eq!(
             exec.execute_surface(&denied_req).await,
@@ -1929,6 +1939,7 @@ mod tests {
                 "approval_ticket": "valid-once-ticket",
                 "params": { "prompt": "--evil-flag" }
             }),
+            caller: None,
         };
         assert_eq!(
             exec.execute_surface(&dash_req).await,
@@ -1946,6 +1957,7 @@ mod tests {
                 "approval_ticket": "valid-once-ticket",
                 "params": { "prompt": "run-matrix" }
             }),
+            caller: None,
         };
         let out = exec.execute_surface(&ok_req).await.unwrap();
         assert_eq!(out["stdout"], "prompt=run-matrix");
@@ -2131,6 +2143,7 @@ mod tests {
             resource: "a2a://org-b.local",
             operation: "resource.read",
             parameters: &json!({ "op": "run_job", "job_id": "stderr-flood" }),
+            caller: None,
         };
         assert_eq!(
             exec.execute_surface(&flood_req).await,
@@ -2146,6 +2159,7 @@ mod tests {
             resource: "a2a://org-b.local",
             operation: "resource.read",
             parameters: &json!({ "op": "run_job", "job_id": "split-overflow" }),
+            caller: None,
         };
         assert_eq!(
             exec.execute_surface(&split_req).await,
@@ -2292,6 +2306,7 @@ mod tests {
                 "job_id": "toctou-job",
                 "params": { "input": "input.txt" }
             }),
+            caller: None,
         };
         assert_eq!(
             exec.execute_surface(&toctou_req).await,
@@ -2312,6 +2327,7 @@ mod tests {
                 "job_id": "single-text",
                 "params": { "prompt": "  --evil-flag" }
             }),
+            caller: None,
         };
         assert_eq!(
             exec.execute_surface(&spaced_dash_req).await,
@@ -2328,6 +2344,7 @@ mod tests {
                 "job_id": "multi-text",
                 "params": { "first": "-a", "second": "-b" }
             }),
+            caller: None,
         };
         let ok_out = exec.execute_surface(&double_dash_req).await.unwrap();
         assert_eq!(ok_out["stdout"], "-- -a -b");

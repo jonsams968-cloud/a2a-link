@@ -4,7 +4,8 @@ mod control;
 mod selfcheck;
 
 use a2a_protocol::{
-    ProofGrade, DEFAULT_SURFACE_MAX_OUTPUT_BYTES, DEFAULT_SURFACE_TIMEOUT_MS, SPEC_PACKAGE_VERSION,
+    ErrorCode, ProofGrade, DEFAULT_SURFACE_MAX_OUTPUT_BYTES, DEFAULT_SURFACE_TIMEOUT_MS,
+    SPEC_PACKAGE_VERSION,
 };
 use a2a_runtime::{
     accept_pairing_code, audit, call, complete_remote_call, create_pairing_offer,
@@ -15,15 +16,18 @@ use a2a_runtime::{
     resolve_surface_worker_program, revoke_pairing, revoke_peer, rotate_keystore_passphrase,
     save_agent_surface_config, save_compute_surface_config, save_node_profile,
     validate_controlled_workdir, validate_surface_root, write_restricted_state_file,
-    AgentProbeResult, AgentSurfaceConfig, AgentSurfaceRuntime, ComputeApprovalPolicy,
+    AgentProbeResult, AgentSurfaceConfig, AgentSurfaceRuntime, ApprovalAuditSink,
+    ApprovalDecisionKind, ApprovalTicketStore, ComputeApprovalGate, ComputeApprovalPolicy,
     ComputeDevice, ComputeJobAdminView, ComputeJobSpec, ComputeParamSpec, ComputeParamType,
-    ComputeSurfaceExecutor, CustomAgentSpec, CustomPromptMode, HttpRevocationOracle, L0CardFormat,
-    L0Error, LocalAgentRegistry, NodeClient, NodeServer, OracleClientConfig, OracleIssuer,
-    PairingEndpoints, PeerBundle, PersistentSessionClient, ProbeContext, ReferenceOracle,
-    ReferenceOracleConfig, RevocationOracleRouter, SurfaceConfig, AGENT_SURFACE_VERSION,
-    BUILTIN_AGENT_IDS, COMPUTE_SURFACE_VERSION, DEFAULT_AGENT_MAX_OUTPUT_BYTES,
-    DEFAULT_AGENT_TIMEOUT_MS, DEFAULT_COMPUTE_MAX_OUTPUT_BYTES, DEFAULT_COMPUTE_TIMEOUT_MS,
-    DEFAULT_PAIRING_TTL_SECONDS, DEFAULT_SURFACE_WORKER_BIN_ENV, PASSPHRASE_ENV_SELECTOR,
+    ComputeSurfaceExecutor, CustomAgentSpec, CustomPromptMode, HttpRevocationOracle,
+    HumanApprovalGate, HumanApprovalGateConfig, L0CardFormat, L0Error, LocalAgentRegistry,
+    NodeClient, NodeServer, OracleClientConfig, OracleIssuer, PairingEndpoints, PeerBundle,
+    PersistentSessionClient, ProbeContext, ReferenceOracle, ReferenceOracleConfig,
+    RevocationOracleRouter, SurfaceConfig, AGENT_SURFACE_VERSION, BUILTIN_AGENT_IDS,
+    COMPUTE_SURFACE_VERSION, DEFAULT_AGENT_MAX_OUTPUT_BYTES, DEFAULT_AGENT_TIMEOUT_MS,
+    DEFAULT_APPROVAL_TTL_SECONDS, DEFAULT_COMPUTE_MAX_OUTPUT_BYTES, DEFAULT_COMPUTE_TIMEOUT_MS,
+    DEFAULT_MAX_PENDING_APPROVALS, DEFAULT_PAIRING_TTL_SECONDS, DEFAULT_SURFACE_WORKER_BIN_ENV,
+    MAX_APPROVAL_TTL_SECONDS, MAX_PENDING_APPROVALS_LIMIT, PASSPHRASE_ENV_SELECTOR,
 };
 use a2a_transport::{
     bind_blind_relay_with_pins, send_envelope_with_config, validate_gateway_url, ClientConfig,
@@ -86,7 +90,7 @@ USAGE:
   a2a-node [--state-dir <path>] compute remove --id <id>
   a2a-node relay [--listen <addr>] [--org-keys org=hex,...] [--pin-file <path>]
   a2a-node [--state-dir <path>] oracle [--listen <addr>] [--issuer org=state-dir,...] [--issuer-key org=file-or-env:VAR,...] [--network-id <id>] [--proof-ttl-seconds <n>] [--admin-token-env <VAR>] [--allow-non-loopback]
-  a2a-node [--state-dir <path>] serve --relay <url> [--revocation-oracle <url-or-org=url,...> ...] [--with-local-oracle] [--surface-root <dir>] [--surface-worker <path>] [--surface-max-output-bytes <n>] [--surface-timeout-ms <ms>] [--agent <id[,id...]|selected>] [--agent-workdir <dir>] [--agent-timeout-ms <ms>] [--agent-max-output-bytes <n>] [--compute] [--compute-job <id[,id...]>] [--data-scope <scope>] [--attestation-key <org>:<key-id>=<hex-or-file> ...] [--control-listen <loopback-addr>] [--ui [--ui-listen <loopback-addr>] [--no-open]] [--allow-insecure-loopback] [--once]
+  a2a-node [--state-dir <path>] serve --relay <url> [--revocation-oracle <url-or-org=url,...> ...] [--with-local-oracle] [--surface-root <dir>] [--surface-worker <path>] [--surface-max-output-bytes <n>] [--surface-timeout-ms <ms>] [--agent <id[,id...]|selected>] [--agent-workdir <dir>] [--agent-timeout-ms <ms>] [--agent-max-output-bytes <n>] [--compute] [--compute-job <id[,id...]>] [--data-scope <scope>] [--attestation-key <org>:<key-id>=<hex-or-file> ...] [--control-listen <loopback-addr>] [--ui [--ui-listen <loopback-addr>] [--no-open]] [--interactive-approval] [--approval-timeout-ms <ms>] [--approval-max-pending <n>] [--allow-insecure-loopback] [--once]
 
 All state-loading commands read the private-key passphrase from $A2A_KEY_PASSPHRASE by default.
 Use --passphrase-env <VAR> to select another environment variable; never pass a passphrase on the command line.
@@ -994,6 +998,33 @@ fn run() -> Result<(), (u8, String)> {
                 &multi_options,
                 agent_scrubbed_env_vars.clone(),
             )?;
+            let interactive_approval = options.contains_key("interactive-approval");
+            let approval_timeout = millis_option(
+                &options,
+                "approval-timeout-ms",
+                DEFAULT_APPROVAL_TTL_SECONDS * 1000,
+            )?;
+            if approval_timeout > Duration::from_secs(MAX_APPROVAL_TTL_SECONDS) {
+                return Err((
+                    2,
+                    format!(
+                        "--approval-timeout-ms must not exceed {}ms ({}s)",
+                        MAX_APPROVAL_TTL_SECONDS * 1000,
+                        MAX_APPROVAL_TTL_SECONDS
+                    ),
+                ));
+            }
+            let approval_max_pending = positive_u64_option(
+                &options,
+                "approval-max-pending",
+                DEFAULT_MAX_PENDING_APPROVALS as u64,
+            )?;
+            if approval_max_pending > MAX_PENDING_APPROVALS_LIMIT as u64 {
+                return Err((
+                    2,
+                    format!("--approval-max-pending must not exceed {MAX_PENDING_APPROVALS_LIMIT}"),
+                ));
+            }
             let ui_enabled = options.contains_key("ui");
             let ui_no_open = options.contains_key("no-open");
             let ui_listen = options.get("ui-listen").cloned();
@@ -1110,9 +1141,6 @@ fn run() -> Result<(), (u8, String)> {
                     server
                 };
 
-                if let Some(compute_surface) = compute_surface {
-                    server.set_compute_surface(compute_surface);
-                }
                 if let Some(scope) = data_scope {
                     server.set_remote_data_scope(scope);
                 }
@@ -1123,6 +1151,42 @@ fn run() -> Result<(), (u8, String)> {
                 let relay_key_id = server.relay_key_id().to_string();
                 let relay_signing_key = server.relay_signing_key();
                 let shared = Arc::new(server);
+
+                let audit_notify = Arc::new(tokio::sync::Notify::new());
+                let ticket_store = Arc::new(
+                    ApprovalTicketStore::new(
+                        &org_id,
+                        &relay_key_id,
+                        relay_signing_key.clone(),
+                        Some(&state_dir),
+                    )
+                    .map_err(to_exit)?,
+                );
+                let audit_sink: Arc<dyn ApprovalAuditSink> =
+                    Arc::new(NodeServerApprovalAuditSink {
+                        server: Arc::downgrade(&shared),
+                        audit_notify: Arc::clone(&audit_notify),
+                    });
+                let approval_gate = Arc::new(
+                    HumanApprovalGate::new(
+                        ticket_store,
+                        HumanApprovalGateConfig {
+                            ttl: approval_timeout,
+                            max_pending: approval_max_pending as usize,
+                            ui_or_control_enabled: control_listen.is_some(),
+                            interactive_cli_enabled: interactive_approval,
+                        },
+                        Some(audit_sink),
+                    )
+                    .map_err(to_exit)?,
+                );
+                if let Some(compute_surface) = compute_surface {
+                    let gated_compute = compute_surface
+                        .with_approval_gate(
+                            Arc::clone(&approval_gate) as Arc<dyn ComputeApprovalGate>
+                        );
+                    shared.update_compute_surface(Some(gated_compute));
+                }
 
                 let (kill_tx, kill_rx) = tokio::sync::watch::channel(false);
                 let mut control_handle: Option<Arc<control::ControlRuntimeHandle>> = None;
@@ -1164,7 +1228,8 @@ fn run() -> Result<(), (u8, String)> {
                         agent_scrubbed_env_vars,
                         agent_timeout_ms,
                         agent_max_output_bytes,
-                        audit_notify: Arc::new(tokio::sync::Notify::new()),
+                        audit_notify: Arc::clone(&audit_notify),
+                        approval_gate: Some(Arc::clone(&approval_gate)),
                     });
                     let mut bound_ctrl = control::BoundControlServer::bind_with_options(
                         &listen_addr,
@@ -1206,6 +1271,17 @@ fn run() -> Result<(), (u8, String)> {
                     }));
                 }
 
+                let mut interactive_shutdown_tx: Option<tokio::sync::watch::Sender<bool>> = None;
+                let mut interactive_task: Option<tokio::task::JoinHandle<()>> = None;
+                if interactive_approval {
+                    let (tx, rx) = tokio::sync::watch::channel(false);
+                    interactive_shutdown_tx = Some(tx);
+                    interactive_task = Some(spawn_interactive_approval_loop(
+                        Arc::clone(&approval_gate),
+                        rx,
+                    ));
+                }
+
                 let result = run_serve_with_reconnect(
                     &relay_url,
                     &org_id,
@@ -1221,6 +1297,14 @@ fn run() -> Result<(), (u8, String)> {
                     control_handle,
                 )
                 .await;
+                approval_gate
+                    .reject_all_pending(ErrorCode::ApprovalRequired, "serve shutting down");
+                if let Some(tx) = interactive_shutdown_tx {
+                    let _ = tx.send(true);
+                }
+                if let Some(task) = interactive_task {
+                    let _ = task.await;
+                }
                 if let Some(tx) = control_shutdown_tx {
                     let _ = tx.send(true);
                 }
@@ -1316,6 +1400,7 @@ fn parse_options(args: &[String]) -> Result<ParsedOptions, (u8, String)> {
                     | "compute"
                     | "ui"
                     | "no-open"
+                    | "interactive-approval"
             ) {
                 single.insert(flag.into(), "true".into());
                 multi.entry(flag.into()).or_default().push("true".into());
@@ -1430,6 +1515,8 @@ fn is_value_option(flag: &str) -> bool {
             | "max-output-bytes"
             | "from-json"
             | "compute-job"
+            | "approval-timeout-ms"
+            | "approval-max-pending"
     )
 }
 
@@ -1446,6 +1533,142 @@ fn is_fatal_relay_error(error: &std::io::Error) -> bool {
         }
         _ => false,
     }
+}
+
+struct NodeServerApprovalAuditSink {
+    server: std::sync::Weak<NodeServer>,
+    audit_notify: Arc<tokio::sync::Notify>,
+}
+
+impl ApprovalAuditSink for NodeServerApprovalAuditSink {
+    fn record_event(&self, event_name: &str, payload: &serde_json::Value, now: &str) {
+        if let Some(server) = self.server.upgrade() {
+            let _ = server.record_control_audit_event(event_name, payload, now);
+            self.audit_notify.notify_waiters();
+        }
+    }
+}
+
+fn spawn_interactive_approval_loop(
+    gate: Arc<HumanApprovalGate>,
+    mut shutdown_rx: tokio::sync::watch::Receiver<bool>,
+) -> tokio::task::JoinHandle<()> {
+    let (line_tx, mut line_rx) = tokio::sync::mpsc::unbounded_channel::<Option<String>>();
+    std::thread::spawn(move || {
+        use std::io::BufRead;
+        let stdin = std::io::stdin();
+        let mut reader = std::io::BufReader::new(stdin.lock());
+        loop {
+            let mut buf = String::new();
+            match reader.read_line(&mut buf) {
+                Ok(0) => {
+                    let _ = line_tx.send(None);
+                    break;
+                }
+                Ok(_) => {
+                    if line_tx.send(Some(buf)).is_err() {
+                        break;
+                    }
+                }
+                Err(_) => {
+                    let _ = line_tx.send(None);
+                    break;
+                }
+            }
+        }
+    });
+
+    tokio::spawn(async move {
+        let mut prompted: BTreeSet<String> = BTreeSet::new();
+        let notify = Arc::clone(gate.notify());
+        loop {
+            let pending = gate.pending_approvals();
+            let active_ids: BTreeSet<String> =
+                pending.iter().map(|p| p.approval_id.clone()).collect();
+            prompted.retain(|id| active_ids.contains(id));
+            for item in &pending {
+                if prompted.insert(item.approval_id.clone()) {
+                    let secs = (item.remaining_ms / 1000).max(1);
+                    let params_json =
+                        serde_json::to_string(&item.params_summary).unwrap_or_else(|_| "{}".into());
+                    eprintln!(
+                        "[APPROVAL REQUIRED] id={} caller={}/{}/{} op={} job={} params={} expires_in={}s\nAllow once? [y/N] (or \"{} y\" / \"{} n\"):",
+                        item.approval_id,
+                        item.caller_org_id,
+                        item.caller_principal_id,
+                        item.caller_harness_id,
+                        item.operation,
+                        item.job_id,
+                        params_json,
+                        secs,
+                        item.approval_id,
+                        item.approval_id
+                    );
+                    let _ = std::io::stderr().flush();
+                }
+            }
+
+            tokio::select! {
+                _ = shutdown_rx.changed() => {
+                    if *shutdown_rx.borrow() {
+                        break;
+                    }
+                }
+                _ = notify.notified() => {}
+                msg = line_rx.recv() => {
+                    match msg {
+                        Some(Some(raw)) => {
+                            let trimmed = raw.trim();
+                            let tokens: Vec<&str> = trimmed.split_whitespace().collect();
+                            let (explicit_id, decision_token) = match tokens.as_slice() {
+                                [] => (None, "n"),
+                                [cmd] => (None, *cmd),
+                                [id, cmd, ..] => (Some(*id), *cmd),
+                            };
+                            let decision = if matches!(
+                                decision_token.to_ascii_lowercase().as_str(),
+                                "y" | "yes" | "allow" | "allow_once"
+                            ) {
+                                ApprovalDecisionKind::AllowOnce
+                            } else {
+                                ApprovalDecisionKind::Deny
+                            };
+                            let res = match explicit_id {
+                                Some(id) => gate
+                                    .decide_pending(id, decision, Some("rejected via interactive CLI"))
+                                    .map(|ticket| (id.to_string(), ticket)),
+                                None => gate.decide_oldest_pending(
+                                    decision,
+                                    Some("rejected via interactive CLI"),
+                                ),
+                            };
+                            match res {
+                                Ok((id, Some(ticket))) => {
+                                    eprintln!("[APPROVAL GRANTED] id={id} ticket={}", ticket.ticket_id);
+                                }
+                                Ok((id, None)) => {
+                                    eprintln!("[APPROVAL DENIED] id={id}");
+                                }
+                                Err(err) => {
+                                    eprintln!("[APPROVAL IGNORED] {err}");
+                                }
+                            }
+                        }
+                        Some(None) | None => {
+                            gate.set_interactive_cli_enabled(false);
+                            if !gate.has_interactive_responder() {
+                                gate.reject_all_pending(
+                                    ErrorCode::ApprovalRequired,
+                                    "interactive CLI stdin disconnected",
+                                );
+                            }
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    })
 }
 
 #[allow(clippy::too_many_arguments)]

@@ -24,7 +24,9 @@ use crate::surfaces::compute::{
     load_compute_surface_config, summarize_compute_job, ComputeApprovalPolicy, ComputeDevice,
     ComputeSurfaceExecutor, MAX_COMPUTE_OUTPUT_BYTES, MAX_COMPUTE_PARAMS, MAX_COMPUTE_TIMEOUT_MS,
 };
-use crate::surfaces::executor::{SurfaceExecutionRequest, SurfaceExecutor, SurfaceKind};
+use crate::surfaces::executor::{
+    SurfaceCallerContext, SurfaceExecutionRequest, SurfaceExecutor, SurfaceKind,
+};
 use crate::surfaces::files::{
     load_surface_descriptor, new_surface_descriptor, persist_surface_descriptor, SurfaceConfig,
     SurfaceRuntime,
@@ -2521,6 +2523,10 @@ impl NodeServer {
         self.state.org_key.clone()
     }
 
+    pub fn dir(&self) -> &Path {
+        &self.dir
+    }
+
     /// Refresh a cached peer from disk when its file changed, otherwise reuse
     /// the already-verified public key material. The peer map is a read/write
     /// lock so concurrent requests read verified peers without serializing.
@@ -3305,6 +3311,14 @@ where
         resource: &response_resource,
         operation: "resource.read",
         parameters: &request.parameters,
+        caller: Some(SurfaceCallerContext {
+            org_id: &peer.org_id,
+            principal_id: &peer.principal_id,
+            harness_id: &peer.harness_id,
+            instance_id: &peer.instance_id,
+            task_id: &request.task_id,
+            trace_id: &request.trace_id,
+        }),
     };
     let executor_snapshot = surface_executors
         .read()
@@ -3508,6 +3522,7 @@ mod tests {
             resource: "a2a://gpu.local",
             operation: "resource.read",
             parameters: &json!({"op": "compute", "task": "matmul"}),
+            caller: None,
         };
         let out = exec.execute_surface(&req).await.unwrap();
         assert_eq!(out["operation"], "compute");

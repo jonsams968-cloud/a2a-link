@@ -14,12 +14,23 @@ pub enum SurfaceKind {
     Custom(&'static str),
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SurfaceCallerContext<'a> {
+    pub org_id: &'a str,
+    pub principal_id: &'a str,
+    pub harness_id: &'a str,
+    pub instance_id: &'a str,
+    pub task_id: &'a str,
+    pub trace_id: &'a str,
+}
+
 #[derive(Debug, Clone)]
 pub struct SurfaceExecutionRequest<'a> {
     pub capability_id: &'a str,
     pub resource: &'a str,
     pub operation: &'a str,
     pub parameters: &'a Value,
+    pub caller: Option<SurfaceCallerContext<'a>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

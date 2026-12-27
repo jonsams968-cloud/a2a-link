@@ -3,6 +3,7 @@ use a2a_protocol::ErrorCode;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
 use ed25519_dalek::{Signer, SigningKey};
+use futures_util::stream::FuturesUnordered;
 use futures_util::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
 use std::future::Future;
@@ -352,7 +353,7 @@ pub async fn serve_outbound_relay<R, F, Fut>(
 where
     R: FnOnce(),
     F: FnMut(Vec<u8>) -> Fut,
-    Fut: Future<Output = Vec<u8>>,
+    Fut: Future<Output = Vec<u8>> + Send,
 {
     serve_outbound_relay_with_heartbeat(
         url,
@@ -382,7 +383,7 @@ pub async fn serve_outbound_relay_with_heartbeat<R, F, Fut>(
 where
     R: FnOnce(),
     F: FnMut(Vec<u8>) -> Fut,
-    Fut: Future<Output = Vec<u8>>,
+    Fut: Future<Output = Vec<u8>> + Send,
 {
     serve_outbound_relay_with_shutdown(
         url,
@@ -430,7 +431,7 @@ pub async fn serve_outbound_relay_with_shutdown<R, F, Fut>(
 where
     R: FnOnce(),
     F: FnMut(Vec<u8>) -> Fut,
-    Fut: Future<Output = Vec<u8>>,
+    Fut: Future<Output = Vec<u8>> + Send,
 {
     if shutdown.as_ref().is_some_and(|rx| *rx.borrow()) {
         return Ok(());
@@ -558,6 +559,12 @@ where
     on_ready();
 
     let mut handled = 0usize;
+    let mut dispatched = 0usize;
+    let mut socket_closed = false;
+    const MAX_INFLIGHT_RELAY_REQUESTS: usize = 128;
+    type InflightRelayFuture<'a> =
+        std::pin::Pin<Box<dyn Future<Output = (Vec<u8>, Vec<u8>)> + Send + 'a>>;
+    let mut inflight: FuturesUnordered<InflightRelayFuture<'_>> = FuturesUnordered::new();
     let heartbeat_period = heartbeat_interval.filter(|period| !period.is_zero());
     let mut heartbeat = heartbeat_period.map(|period| {
         let mut interval = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
@@ -568,16 +575,52 @@ where
 
     loop {
         if shutdown.as_ref().is_some_and(|rx| *rx.borrow()) {
+            inflight.clear();
             break;
         }
         tokio::select! {
             biased;
             _ = wait_for_shutdown(&mut shutdown) => {
-                break;
+                inflight.clear();
+                let _ = socket.close(None).await;
+                return Ok(());
             }
-            incoming = socket.next() => {
-                let Some(frame) = incoming else {
+            Some((request_id, response)) = inflight.next(), if !inflight.is_empty() => {
+                if shutdown.as_ref().is_some_and(|rx| *rx.borrow()) {
+                    inflight.clear();
                     break;
+                }
+                let mut reply = Vec::with_capacity(8 + response.len());
+                reply.extend_from_slice(&request_id);
+                reply.extend_from_slice(&response);
+                let send_res = tokio::select! {
+                    biased;
+                    _ = wait_for_shutdown(&mut shutdown) => {
+                        inflight.clear();
+                        let _ = socket.close(None).await;
+                        return Ok(());
+                    }
+                    sent = socket.send(Message::Binary(reply.into())) => sent,
+                };
+                send_res.map_err(ws_error_to_io)?;
+                handled += 1;
+                if max_requests.is_some_and(|limit| handled >= limit) {
+                    break;
+                }
+                if socket_closed && inflight.is_empty() {
+                    break;
+                }
+            }
+            incoming = socket.next(), if !socket_closed
+                && inflight.len() < MAX_INFLIGHT_RELAY_REQUESTS
+                && max_requests.is_none_or(|limit| dispatched < limit) =>
+            {
+                let Some(frame) = incoming else {
+                    socket_closed = true;
+                    if inflight.is_empty() {
+                        break;
+                    }
+                    continue;
                 };
                 let message = frame.map_err(ws_error_to_io)?;
                 awaiting_pong = false;
@@ -591,33 +634,12 @@ where
                         }
                         let request_id = bytes[..8].to_vec();
                         let wire = bytes[8..].to_vec();
-                        let response = tokio::select! {
-                            biased;
-                            _ = wait_for_shutdown(&mut shutdown) => {
-                                let _ = socket.close(None).await;
-                                return Ok(());
-                            }
-                            resp = handler(wire) => resp,
-                        };
-                        if shutdown.as_ref().is_some_and(|rx| *rx.borrow()) {
-                            break;
-                        }
-                        let mut reply = Vec::with_capacity(8 + response.len());
-                        reply.extend_from_slice(&request_id);
-                        reply.extend_from_slice(&response);
-                        let send_res = tokio::select! {
-                            biased;
-                            _ = wait_for_shutdown(&mut shutdown) => {
-                                let _ = socket.close(None).await;
-                                return Ok(());
-                            }
-                            sent = socket.send(Message::Binary(reply.into())) => sent,
-                        };
-                        send_res.map_err(ws_error_to_io)?;
-                        handled += 1;
-                        if max_requests.is_some_and(|limit| handled >= limit) {
-                            break;
-                        }
+                        dispatched += 1;
+                        let fut = handler(wire);
+                        inflight.push(Box::pin(async move {
+                            let response = fut.await;
+                            (request_id, response)
+                        }));
                     }
                     Message::Ping(payload) => {
                         socket
@@ -625,7 +647,12 @@ where
                             .await
                             .map_err(ws_error_to_io)?;
                     }
-                    Message::Close(_) => break,
+                    Message::Close(_) => {
+                        socket_closed = true;
+                        if inflight.is_empty() {
+                            break;
+                        }
+                    }
                     Message::Pong(_) | Message::Text(_) | Message::Frame(_) => {}
                 }
             }
@@ -637,6 +664,7 @@ where
                 }
             } => {
                 if awaiting_pong {
+                    inflight.clear();
                     let _ = socket.close(None).await;
                     return Err(io::Error::new(
                         io::ErrorKind::TimedOut,
@@ -651,6 +679,7 @@ where
             }
         }
     }
+    inflight.clear();
     let _ = socket.close(None).await;
     Ok(())
 }
