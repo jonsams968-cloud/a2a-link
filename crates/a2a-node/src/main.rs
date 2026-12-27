@@ -65,6 +65,7 @@ USAGE:
   a2a-node [--state-dir <path>] call --capability <id> --operation <op> --resource <uri> [--params <json>] [--relay <url>] [--session] [--proxy [<url>]] [--proxy-token-env <VAR>] [--peer <org>] [--data-scope <scope>] [--attestation-file <path>] [--allow-insecure-loopback]
   a2a-node [--state-dir <path>] client --relay <url> [--listen <addr>] [--pool-size <n>] [--allow-insecure-loopback] [--stdio]
   a2a-node [--state-dir <path>] control [--listen <addr>]
+  a2a-node [--state-dir <path>] ui [--listen <addr>] [--no-open]
   a2a-node [--state-dir <path>] audit [--verify]
   a2a-node [--state-dir <path>] keys migrate
   a2a-node [--state-dir <path>] keys rotate --new-passphrase-env <VAR>
@@ -85,7 +86,7 @@ USAGE:
   a2a-node [--state-dir <path>] compute remove --id <id>
   a2a-node relay [--listen <addr>] [--org-keys org=hex,...] [--pin-file <path>]
   a2a-node [--state-dir <path>] oracle [--listen <addr>] [--issuer org=state-dir,...] [--issuer-key org=file-or-env:VAR,...] [--network-id <id>] [--proof-ttl-seconds <n>] [--admin-token-env <VAR>] [--allow-non-loopback]
-  a2a-node [--state-dir <path>] serve --relay <url> [--revocation-oracle <url-or-org=url,...> ...] [--with-local-oracle] [--surface-root <dir>] [--surface-worker <path>] [--surface-max-output-bytes <n>] [--surface-timeout-ms <ms>] [--agent <id[,id...]|selected>] [--agent-workdir <dir>] [--agent-timeout-ms <ms>] [--agent-max-output-bytes <n>] [--compute] [--compute-job <id[,id...]>] [--data-scope <scope>] [--attestation-key <org>:<key-id>=<hex-or-file> ...] [--control-listen <loopback-addr>] [--allow-insecure-loopback] [--once]
+  a2a-node [--state-dir <path>] serve --relay <url> [--revocation-oracle <url-or-org=url,...> ...] [--with-local-oracle] [--surface-root <dir>] [--surface-worker <path>] [--surface-max-output-bytes <n>] [--surface-timeout-ms <ms>] [--agent <id[,id...]|selected>] [--agent-workdir <dir>] [--agent-timeout-ms <ms>] [--agent-max-output-bytes <n>] [--compute] [--compute-job <id[,id...]>] [--data-scope <scope>] [--attestation-key <org>:<key-id>=<hex-or-file> ...] [--control-listen <loopback-addr>] [--ui [--ui-listen <loopback-addr>] [--no-open]] [--allow-insecure-loopback] [--once]
 
 All state-loading commands read the private-key passphrase from $A2A_KEY_PASSPHRASE by default.
 Use --passphrase-env <VAR> to select another environment variable; never pass a passphrase on the command line.
@@ -166,7 +167,7 @@ fn run() -> Result<(), (u8, String)> {
                 print!("{HELP}");
                 return Ok(());
             }
-            "setup" | "init" | "find" | "call" | "client" | "control" | "audit" | "keys"
+            "setup" | "init" | "find" | "call" | "client" | "control" | "ui" | "audit" | "keys"
             | "pair" | "peer" | "agents" | "compute" | "relay" | "oracle" | "serve" => break,
             "surface-worker" => {
                 return Err((
@@ -480,6 +481,44 @@ fn run() -> Result<(), (u8, String)> {
                         "listen": bound.local_addr().to_string(),
                         "url": bound.url(),
                         "info_file": bound.info_path(),
+                    })
+                );
+                let _ = std::io::stdout().flush();
+                bound.run_until_shutdown(None).await
+            })?;
+        }
+        "ui" => {
+            let listen = options
+                .get("listen")
+                .map(String::as_str)
+                .unwrap_or("127.0.0.1:0");
+            let no_open = options.contains_key("no-open");
+            let handle = Arc::new(control::ControlRuntimeHandle::standalone(
+                state_dir.clone(),
+            )?);
+            futures_block_multi(async move {
+                let bound = control::BoundControlServer::bind_with_options(
+                    listen,
+                    handle,
+                    control::ControlServerOptions {
+                        ui_enabled: true,
+                        bootstrap_enabled: !no_open,
+                    },
+                )
+                .await?;
+                let browser_opened = if no_open {
+                    false
+                } else {
+                    open_browser_url(&bound.browser_launch_url())
+                };
+                println!(
+                    "{}",
+                    json!({
+                        "status": "ui_listening",
+                        "listen": bound.local_addr().to_string(),
+                        "url": bound.url(),
+                        "info_file": bound.info_path(),
+                        "browser_opened": browser_opened,
                     })
                 );
                 let _ = std::io::stdout().flush();
@@ -950,7 +989,27 @@ fn run() -> Result<(), (u8, String)> {
                 &multi_options,
                 agent_scrubbed_env_vars.clone(),
             )?;
-            let control_listen = options.get("control-listen").cloned();
+            let ui_enabled = options.contains_key("ui");
+            let ui_no_open = options.contains_key("no-open");
+            let ui_listen = options.get("ui-listen").cloned();
+            if ui_no_open && !ui_enabled {
+                return Err((2, "--no-open requires --ui".into()));
+            }
+            if ui_listen.is_some() && !ui_enabled {
+                return Err((2, "--ui-listen requires --ui".into()));
+            }
+            let control_listen = match (options.get("control-listen").cloned(), ui_listen) {
+                (Some(a), Some(b)) if a != b => {
+                    return Err((
+                        2,
+                        "--control-listen and --ui-listen specify different addresses".into(),
+                    ));
+                }
+                (Some(a), _) => Some(a),
+                (None, Some(b)) => Some(b),
+                (None, None) if ui_enabled => Some("127.0.0.1:0".into()),
+                (None, None) => None,
+            };
 
             let data_scope = match options.get("data-scope") {
                 Some(scope) if scope.trim().is_empty() => {
@@ -1102,19 +1161,32 @@ fn run() -> Result<(), (u8, String)> {
                         agent_max_output_bytes,
                         audit_notify: Arc::new(tokio::sync::Notify::new()),
                     });
-                    let bound_ctrl =
-                        control::BoundControlServer::bind(&listen_addr, Arc::clone(&handle))
-                            .await?;
-                    println!(
-                        "{}",
-                        json!({
-                            "status": "control_listening",
-                            "listen": bound_ctrl.local_addr().to_string(),
-                            "url": bound_ctrl.url(),
-                            "info_file": bound_ctrl.info_path(),
-                            "org_id": org_id,
-                        })
-                    );
+                    let bound_ctrl = control::BoundControlServer::bind_with_options(
+                        &listen_addr,
+                        Arc::clone(&handle),
+                        control::ControlServerOptions {
+                            ui_enabled,
+                            bootstrap_enabled: ui_enabled && !ui_no_open,
+                        },
+                    )
+                    .await?;
+                    let mut ready_payload = json!({
+                        "status": "control_listening",
+                        "listen": bound_ctrl.local_addr().to_string(),
+                        "url": bound_ctrl.url(),
+                        "info_file": bound_ctrl.info_path(),
+                        "org_id": org_id,
+                    });
+                    if ui_enabled {
+                        let browser_opened = if ui_no_open {
+                            false
+                        } else {
+                            open_browser_url(&bound_ctrl.browser_launch_url())
+                        };
+                        ready_payload["ui_enabled"] = json!(true);
+                        ready_payload["browser_opened"] = json!(browser_opened);
+                    }
+                    println!("{ready_payload}");
                     let _ = std::io::stdout().flush();
                     let (ctrl_tx, ctrl_rx) = tokio::sync::watch::channel(false);
                     control_shutdown_tx = Some(ctrl_tx);
@@ -1232,6 +1304,8 @@ fn parse_options(args: &[String]) -> Result<ParsedOptions, (u8, String)> {
                     | "non-interactive"
                     | "yes"
                     | "compute"
+                    | "ui"
+                    | "no-open"
             ) {
                 single.insert(flag.into(), "true".into());
                 multi.entry(flag.into()).or_default().push("true".into());
@@ -1335,6 +1409,7 @@ fn is_value_option(flag: &str) -> bool {
             | "ttl"
             | "oracle"
             | "control-listen"
+            | "ui-listen"
             | "code"
             | "executable"
             | "device"
@@ -3550,6 +3625,33 @@ fn futures_block_multi<F: std::future::Future>(future: F) -> F::Output {
         .build()
         .expect("runtime")
         .block_on(future)
+}
+
+fn open_browser_url(url: &str) -> bool {
+    if !url.starts_with("http://127.0.0.1:") && !url.starts_with("http://[::1]:") {
+        return false;
+    }
+    #[cfg(target_os = "linux")]
+    let launch: (&str, Vec<&str>) = ("xdg-open", vec![url]);
+    #[cfg(target_os = "macos")]
+    let launch: (&str, Vec<&str>) = ("open", vec![url]);
+    #[cfg(target_os = "windows")]
+    let launch: (&str, Vec<&str>) = ("rundll32", vec!["url.dll,FileProtocolHandler", url]);
+
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+    {
+        std::process::Command::new(launch.0)
+            .args(&launch.1)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .is_ok()
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+    {
+        false
+    }
 }
 
 #[cfg(test)]

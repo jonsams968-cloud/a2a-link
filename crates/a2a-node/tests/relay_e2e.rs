@@ -5835,3 +5835,293 @@ fn compute_surface_e2e_executes_whitelisted_job_and_blocks_injection_approval_ti
     assert_eq!(run_ok(&dir_a, &["audit", "--verify"])["verified"], true);
     assert_eq!(run_ok(&dir_b, &["audit", "--verify"])["verified"], true);
 }
+
+fn http_raw_text(
+    address: &str,
+    method: &str,
+    path: &str,
+    host_header: &str,
+    sec_fetch_site: Option<&str>,
+) -> (u16, String, String) {
+    let mut stream = std::net::TcpStream::connect(address).expect("connect UI server");
+    stream
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    let mut request =
+        format!("{method} {path} HTTP/1.1\r\nHost: {host_header}\r\nConnection: close\r\n");
+    if let Some(fetch_site) = sec_fetch_site {
+        request.push_str(&format!("Sec-Fetch-Site: {fetch_site}\r\n"));
+    }
+    request.push_str("\r\n");
+    stream.write_all(request.as_bytes()).unwrap();
+    let mut response = Vec::new();
+    stream.read_to_end(&mut response).unwrap();
+    let text = String::from_utf8(response).unwrap();
+    let (head, body) = text.split_once("\r\n\r\n").expect("http response");
+    let status = head
+        .split_whitespace()
+        .nth(1)
+        .and_then(|value| value.parse::<u16>().ok())
+        .expect("status code");
+    (status, head.to_string(), body.to_string())
+}
+
+#[test]
+fn embedded_ui_cli_and_serve_ui_e2e_enforce_security_and_all_four_panels() {
+    let dir = temp_dir("ui-e2e");
+    run_ok(
+        &dir,
+        &[
+            "init",
+            "--org",
+            "org-ui",
+            "--principal",
+            "alice",
+            "--harness",
+            "harness-ui",
+        ],
+    );
+
+    // 1. CLI guardrails: refuse non-loopback `ui --listen` and `serve --no-open` without `--ui`.
+    let bad_ui_listen = run(&dir, &["ui", "--listen", "0.0.0.0:0", "--no-open"]);
+    assert!(!bad_ui_listen.status.success());
+
+    let bad_no_open = run(
+        &dir,
+        &[
+            "serve",
+            "--relay",
+            "ws://127.0.0.1:9999",
+            "--with-local-oracle",
+            "--allow-insecure-loopback",
+            "--no-open",
+        ],
+    );
+    assert!(!bad_no_open.status.success());
+
+    // Register a compute template with sensitive fields that must never leak to UI APIs.
+    let compute_workdir = temp_dir("ui-e2e-compute-wd");
+    let compute_spec_file = dir.join("register-ui-job.json");
+    let compute_exe = PathBuf::from(bin());
+    let spec_json = json!({
+        "id": "ui-infer",
+        "executable": compute_exe,
+        "args_template": ["--version", "--secret-arg=hidden"],
+        "params": [],
+        "workdir": compute_workdir,
+        "device": "cpu",
+        "device_label": "local-cpu",
+        "approval_policy": "read_only_controlled",
+        "timeout_ms": 10000,
+        "max_output_bytes": 16384,
+        "description": "UI E2E compute template",
+        "env": { "HIDDEN_API_KEY": "top-secret-token" }
+    });
+    fs::write(
+        &compute_spec_file,
+        serde_json::to_vec_pretty(&spec_json).unwrap(),
+    )
+    .unwrap();
+    run_ok(
+        &dir,
+        &[
+            "compute",
+            "register",
+            "--from-json",
+            compute_spec_file.to_str().unwrap(),
+        ],
+    );
+
+    // 2. Standalone `a2a-node ui --no-open` serves strict-CSP assets and disables bootstrap.
+    let mut ui_guard = ChildGuard(
+        Command::new(bin())
+            .env("A2A_KEY_PASSPHRASE", TEST_PASSPHRASE)
+            .arg("--state-dir")
+            .arg(&dir)
+            .args(["ui", "--listen", "127.0.0.1:0", "--no-open"])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn a2a-node ui"),
+    );
+    let ui_ready = read_ready_line(&mut ui_guard.0, "ui listening");
+    assert_eq!(ui_ready["status"], "ui_listening");
+    assert_eq!(ui_ready["browser_opened"], false);
+    let ui_url = ui_ready["url"].as_str().unwrap().to_string();
+    let ui_addr = ui_url.strip_prefix("http://").unwrap().to_string();
+    let ui_info: Value =
+        serde_json::from_str(&fs::read_to_string(dir.join("control-api.json")).unwrap()).unwrap();
+    let ui_token = ui_info["token"].as_str().unwrap().to_string();
+    assert!(!ui_ready.to_string().contains(&ui_token));
+
+    for (path, expected_ct) in [
+        ("/", "text/html"),
+        ("/app.css", "text/css"),
+        ("/app.js", "application/javascript"),
+        ("/favicon.svg", "image/svg+xml"),
+    ] {
+        let (st, hdrs, body) = http_raw_text(&ui_addr, "GET", path, &ui_addr, Some("same-origin"));
+        assert_eq!(st, 200, "path {path}");
+        let low = hdrs.to_ascii_lowercase();
+        assert!(low.contains(&format!("content-type: {expected_ct}")));
+        assert!(low.contains("content-security-policy: default-src 'self'"));
+        assert!(low.contains("x-frame-options: deny"));
+        assert!(!body.contains(&ui_token));
+    }
+
+    assert_eq!(
+        http_raw_text(&ui_addr, "GET", "/", "evil.example.com:8080", None).0,
+        403
+    );
+    assert_eq!(
+        http_raw_text(&ui_addr, "GET", "/app.js", &ui_addr, Some("cross-site")).0,
+        403
+    );
+    assert_eq!(
+        http_control_raw(
+            &ui_addr,
+            "POST",
+            "/api/v1/auth/bootstrap",
+            &ui_addr,
+            Some(&ui_url),
+            Some("same-origin"),
+            None,
+            Some(r#"{"code":"anything"}"#),
+        )
+        .0,
+        401
+    );
+
+    let (comp_st, comp_body) = http_control_raw(
+        &ui_addr,
+        "GET",
+        "/api/v1/compute",
+        &ui_addr,
+        None,
+        None,
+        Some(&ui_token),
+        None,
+    );
+    assert_eq!(comp_st, 200);
+    assert_eq!(comp_body["configured"], true);
+    assert_eq!(comp_body["active_on_node"], false);
+    assert_eq!(comp_body["jobs"][0]["id"], "ui-infer");
+    assert_eq!(comp_body["jobs"][0]["ready"], true);
+    let comp_str = serde_json::to_string(&comp_body).unwrap();
+    assert!(!comp_str.contains("HIDDEN_API_KEY"));
+    assert!(!comp_str.contains("top-secret-token"));
+    assert!(!comp_str.contains("--secret-arg=hidden"));
+    assert!(!comp_str.contains(&compute_workdir.to_string_lossy().to_string()));
+
+    drop(ui_guard);
+
+    // 3. `a2a-node serve --ui --no-open --compute` integrates live node + Web UI.
+    let relay_state = temp_dir("ui-e2e-relay");
+    let mut relay_guard = ChildGuard(
+        Command::new(bin())
+            .arg("--state-dir")
+            .arg(&relay_state)
+            .args(["relay", "--listen", "127.0.0.1:0"])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn relay"),
+    );
+    let relay_ready = read_ready_line(&mut relay_guard.0, "relay");
+    let ws_url = relay_ready["ws_url"].as_str().unwrap().to_string();
+
+    let mut serve_guard = ChildGuard(
+        Command::new(bin())
+            .env("A2A_KEY_PASSPHRASE", TEST_PASSPHRASE)
+            .arg("--state-dir")
+            .arg(&dir)
+            .args([
+                "serve",
+                "--relay",
+                &ws_url,
+                "--with-local-oracle",
+                "--allow-insecure-loopback",
+                "--compute",
+                "--ui",
+                "--no-open",
+            ])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn serve --ui"),
+    );
+    let ctrl_ready = read_ready_line(&mut serve_guard.0, "serve ui control");
+    assert_eq!(ctrl_ready["status"], "control_listening");
+    assert_eq!(ctrl_ready["ui_enabled"], true);
+    assert_eq!(ctrl_ready["browser_opened"], false);
+    let serve_url = ctrl_ready["url"].as_str().unwrap().to_string();
+    let serve_addr = serve_url.strip_prefix("http://").unwrap().to_string();
+    let connected_ready = read_ready_line(&mut serve_guard.0, "serve connected");
+    assert_eq!(connected_ready["status"], "connected");
+
+    let serve_info: Value =
+        serde_json::from_str(&fs::read_to_string(dir.join("control-api.json")).unwrap()).unwrap();
+    let serve_token = serve_info["token"].as_str().unwrap().to_string();
+
+    assert_eq!(
+        http_raw_text(&serve_addr, "GET", "/", &serve_addr, None).0,
+        200
+    );
+    let (live_comp_st, live_comp_body) = http_control_raw(
+        &serve_addr,
+        "GET",
+        "/api/v1/compute",
+        &serve_addr,
+        None,
+        None,
+        Some(&serve_token),
+        None,
+    );
+    assert_eq!(live_comp_st, 200);
+    assert_eq!(live_comp_body["active_on_node"], true);
+
+    let (pair_st, pair_body) = http_control_raw(
+        &serve_addr,
+        "POST",
+        "/api/v1/pairings/create",
+        &serve_addr,
+        Some(&serve_url),
+        Some("same-origin"),
+        Some(&serve_token),
+        Some(r#"{"ttl":"5m","allow_insecure_loopback":true}"#),
+    );
+    assert_eq!(pair_st, 200);
+    assert!(pair_body["code"]
+        .as_str()
+        .unwrap()
+        .starts_with("a2a-pair-v1."));
+
+    let (kill_st, _) = http_control_raw(
+        &serve_addr,
+        "POST",
+        "/api/v1/control/kill",
+        &serve_addr,
+        Some(&serve_url),
+        Some("same-origin"),
+        Some(&serve_token),
+        Some(r#"{"reason":"ui e2e test"}"#),
+    );
+    assert_eq!(kill_st, 200);
+
+    let (audit_st, audit_body) = http_control_raw(
+        &serve_addr,
+        "GET",
+        "/api/v1/audit?verify=true&order=desc",
+        &serve_addr,
+        None,
+        None,
+        Some(&serve_token),
+        None,
+    );
+    assert_eq!(audit_st, 200);
+    assert_eq!(audit_body["verified"], true);
+    assert_eq!(
+        audit_body["events"][0]["event"]["event_name"],
+        "control.kill_switch_engaged"
+    );
+}

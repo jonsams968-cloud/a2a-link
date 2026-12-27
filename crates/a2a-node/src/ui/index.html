@@ -1,0 +1,335 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>A2A-Link 本地控制台</title>
+  <link rel="icon" type="image/svg+xml" href="/favicon.svg">
+  <link rel="stylesheet" href="/app.css">
+</head>
+<body>
+  <div class="shell">
+    <header class="topbar">
+      <div class="brand">
+        <span class="brand-mark" aria-hidden="true">A2A</span>
+        <div>
+          <div class="brand-title">A2A-Link 本地控制台</div>
+          <div class="brand-sub" id="topbar-org">未认证 · Loopback Control Plane</div>
+        </div>
+      </div>
+      <div class="topbar-actions" id="topbar-status" hidden>
+        <span class="pill" id="pill-relay">Relay: --</span>
+        <span class="pill" id="pill-kill">状态: --</span>
+        <span class="pill" id="pill-sse">SSE: 离线</span>
+        <button type="button" class="btn btn-ghost btn-sm" id="btn-refresh-all">刷新</button>
+        <button type="button" class="btn btn-ghost btn-sm" id="btn-sign-out">锁定会话</button>
+      </div>
+    </header>
+
+    <section id="approval-gate-slot" class="card banner-slot" hidden aria-live="polite"></section>
+
+    <div id="toast-bar" class="toast" hidden role="status" aria-live="polite"></div>
+
+    <main id="auth-gate" class="auth-gate">
+      <section class="card auth-card">
+        <h1>连接本地节点控制面</h1>
+        <p class="muted">
+          控制台仅监听本机回环地址（<code>127.0.0.1</code>），所有 API 请求强制校验 Host / Origin 与 Bearer 令牌。
+          如使用 <code>--no-open</code> 启动或刷新了页面，请从本机状态目录的 <code>control-api.json</code>（权限 <code>0600</code>）复制 <code>token</code> 粘贴登录。
+        </p>
+        <form id="auth-form" class="stack">
+          <label class="field">
+            <span>Control Bearer Token</span>
+            <div class="input-row">
+              <input id="token-input" type="password" autocomplete="off" spellcheck="false" placeholder="粘贴 64 位十六进制 control token" required>
+              <button type="button" class="btn btn-ghost btn-sm" id="btn-toggle-token">显示</button>
+            </div>
+          </label>
+          <div class="row-actions">
+            <button type="submit" class="btn btn-primary" id="btn-sign-in">验证并进入控制台</button>
+          </div>
+          <p class="error-text" id="auth-error" hidden></p>
+        </form>
+      </section>
+    </main>
+
+    <main id="app-main" hidden>
+      <nav class="tabs" role="tablist" aria-label="控制台面板">
+        <button type="button" class="tab is-active" role="tab" aria-selected="true" data-tab="overview">① 节点状态与急停</button>
+        <button type="button" class="tab" role="tab" aria-selected="false" data-tab="peers">② 设备配对与信任</button>
+        <button type="button" class="tab" role="tab" aria-selected="false" data-tab="surfaces">③ 本机能力暴露</button>
+        <button type="button" class="tab" role="tab" aria-selected="false" data-tab="audit">④ 实时审计时间线</button>
+      </nav>
+
+      <section id="panel-overview" class="panel is-active" role="tabpanel">
+        <div class="card kill-card" id="kill-switch-card">
+          <div class="card-head">
+            <div>
+              <h2>紧急急停开关（Kill Switch）</h2>
+              <p class="muted">立即断开 Relay 连接、清空活跃会话并拒绝所有远端请求；可随时恢复。</p>
+            </div>
+            <span class="badge" id="kill-badge">--</span>
+          </div>
+          <div class="kill-controls">
+            <input id="kill-reason" type="text" maxlength="120" placeholder="可选：急停原因说明（将写入签名审计链）">
+            <button type="button" class="btn btn-danger" id="btn-kill">一键暂停 / 紧急断开</button>
+            <button type="button" class="btn btn-success" id="btn-resume">恢复节点连接</button>
+          </div>
+          <div class="meta-line muted" id="kill-meta"></div>
+        </div>
+
+        <div class="grid-3">
+          <article class="card">
+            <h3>本机节点身份</h3>
+            <dl class="kv" id="kv-identity"></dl>
+          </article>
+          <article class="card">
+            <h3>Relay 与 Oracle 健康度</h3>
+            <dl class="kv" id="kv-health"></dl>
+          </article>
+          <article class="card">
+            <h3>实时会话与暴露统计</h3>
+            <dl class="kv" id="kv-counts"></dl>
+          </article>
+        </div>
+      </section>
+
+      <section id="panel-peers" class="panel" role="tabpanel" hidden>
+        <div class="grid-2">
+          <article class="card stack">
+            <div class="card-head">
+              <h2>生成一次性配对码</h2>
+              <span class="muted">Offer Code</span>
+            </div>
+            <div class="form-grid">
+              <label class="field">
+                <span>有效期（TTL）</span>
+                <select id="pair-ttl">
+                  <option value="5m">5 分钟（默认）</option>
+                  <option value="15m">15 分钟</option>
+                  <option value="1h">1 小时</option>
+                  <option value="24h">24 小时</option>
+                </select>
+              </label>
+              <label class="checkbox-field">
+                <input type="checkbox" id="pair-create-loopback">
+                <span>允许本地回环测试地址（allow_insecure_loopback）</span>
+              </label>
+            </div>
+            <div class="row-actions">
+              <button type="button" class="btn btn-primary" id="btn-pair-create">生成一次性配对码</button>
+            </div>
+            <div id="pair-offer-result" class="pairing-output" hidden>
+              <div class="output-head">
+                <span class="muted" id="pair-offer-meta"></span>
+                <button type="button" class="btn btn-ghost btn-sm" id="btn-copy-offer">复制配对码</button>
+              </div>
+              <textarea id="pair-offer-code" class="code-box" readonly rows="4"></textarea>
+              <div class="qr-wrap" id="pair-offer-qr"></div>
+            </div>
+          </article>
+
+          <article class="card stack">
+            <div class="card-head">
+              <h2>导入对端配对码</h2>
+              <span class="muted">Accept Offer / Ack</span>
+            </div>
+            <label class="field">
+              <span>粘贴对端的 <code>a2a-pair1:...</code> 或 <code>a2a-ack1:...</code></span>
+              <textarea id="pair-accept-input" class="code-box" rows="4" spellcheck="false" placeholder="粘贴一次性配对码"></textarea>
+            </label>
+            <label class="checkbox-field">
+              <input type="checkbox" id="pair-accept-loopback">
+              <span>允许本地回环测试地址（allow_insecure_loopback）</span>
+            </label>
+            <div class="row-actions">
+              <button type="button" class="btn btn-primary" id="btn-pair-accept">导入并建立信任</button>
+            </div>
+            <div id="pair-accept-result" class="pairing-output" hidden>
+              <div class="output-head">
+                <span class="muted" id="pair-accept-meta"></span>
+                <button type="button" class="btn btn-ghost btn-sm" id="btn-copy-ack" hidden>复制回执码</button>
+              </div>
+              <textarea id="pair-ack-code" class="code-box" readonly rows="3" hidden></textarea>
+              <div class="qr-wrap" id="pair-ack-qr"></div>
+            </div>
+          </article>
+        </div>
+
+        <article class="card stack">
+          <div class="card-head">
+            <h2>已信任设备（Trusted Peers）</h2>
+            <button type="button" class="btn btn-ghost btn-sm" id="btn-reload-peers">刷新列表</button>
+          </div>
+          <div class="table-wrap">
+            <table class="table">
+              <thead>
+                <tr>
+                  <th>组织 / Org ID</th>
+                  <th>主体 / Harness</th>
+                  <th>公钥指纹</th>
+                  <th>能力 / 执行面</th>
+                  <th>操作</th>
+                </tr>
+              </thead>
+              <tbody id="peers-tbody"></tbody>
+            </table>
+          </div>
+        </article>
+
+        <article class="card stack">
+          <div class="card-head">
+            <h2>待确认配对记录（Pairings）</h2>
+          </div>
+          <div class="table-wrap">
+            <table class="table">
+              <thead>
+                <tr>
+                  <th>Pairing ID</th>
+                  <th>类型</th>
+                  <th>状态</th>
+                  <th>过期时间</th>
+                  <th>对端 Org</th>
+                  <th>操作</th>
+                </tr>
+              </thead>
+              <tbody id="pairings-tbody"></tbody>
+            </table>
+          </div>
+        </article>
+      </section>
+
+      <section id="panel-surfaces" class="panel" role="tabpanel" hidden>
+        <div class="grid-2">
+          <article class="card stack">
+            <div class="card-head">
+              <div>
+                <h2>本机 CLI Agent 暴露（agents select）</h2>
+                <p class="muted">勾选允许对端调用的本机 Agent 并绑定受控工作目录。</p>
+              </div>
+              <button type="button" class="btn btn-ghost btn-sm" id="btn-reload-agents">重新探测</button>
+            </div>
+            <label class="field">
+              <span>受控工作目录（allowed_workdir）</span>
+              <input id="agent-workdir" type="text" spellcheck="false" placeholder="/path/to/controlled-workdir">
+            </label>
+            <div class="table-wrap">
+              <table class="table">
+                <thead>
+                  <tr>
+                    <th>启用</th>
+                    <th>默认</th>
+                    <th>Agent</th>
+                    <th>就绪状态</th>
+                    <th>版本</th>
+                  </tr>
+                </thead>
+                <tbody id="agents-tbody"></tbody>
+              </table>
+            </div>
+            <div class="row-actions">
+              <button type="button" class="btn btn-primary" id="btn-save-agents">保存 Agent 选择</button>
+              <button type="button" class="btn btn-ghost" id="btn-clear-agents">清空暴露</button>
+            </div>
+          </article>
+
+          <article class="card stack">
+            <div class="card-head">
+              <div>
+                <h2>只读目录白名单（--surface-root）</h2>
+                <p class="muted">仅允许远端通过隔离 worker 只读访问列出的目录，严禁与状态目录重叠。</p>
+              </div>
+              <span class="badge" id="worker-badge">--</span>
+            </div>
+            <div class="input-row">
+              <input id="surface-root-input" type="text" spellcheck="false" placeholder="输入只读目录绝对路径">
+              <button type="button" class="btn btn-ghost" id="btn-add-surface-root">添加目录</button>
+            </div>
+            <ul id="surface-roots-list" class="chip-list"></ul>
+            <div class="form-grid">
+              <label class="field">
+                <span>最大输出字节（max_output_bytes）</span>
+                <input id="surface-max-bytes" type="number" min="1" step="1">
+              </label>
+              <label class="field">
+                <span>超时毫秒（timeout_ms）</span>
+                <input id="surface-timeout-ms" type="number" min="1" step="1">
+              </label>
+            </div>
+            <div class="meta-line muted" id="surface-descriptor-meta"></div>
+            <div class="row-actions">
+              <button type="button" class="btn btn-primary" id="btn-save-surfaces">保存目录白名单</button>
+            </div>
+          </article>
+        </div>
+
+        <article class="card stack">
+          <div class="card-head">
+            <div>
+              <h2>已注册算力模板（Compute Templates · 只读）</h2>
+              <p class="muted">来自 <code>compute-surface.json</code> 的已脱敏声明视图（不回显本机路径、参数模板或环境变量）。</p>
+            </div>
+            <span class="badge" id="compute-badge">--</span>
+          </div>
+          <div class="table-wrap">
+            <table class="table">
+              <thead>
+                <tr>
+                  <th>模板 ID</th>
+                  <th>设备</th>
+                  <th>审批策略</th>
+                  <th>就绪</th>
+                  <th>配额（超时 / 输出上限）</th>
+                  <th>参数白名单</th>
+                  <th>说明</th>
+                </tr>
+              </thead>
+              <tbody id="compute-tbody"></tbody>
+            </table>
+          </div>
+        </article>
+      </section>
+
+      <section id="panel-audit" class="panel" role="tabpanel" hidden>
+        <article class="card stack">
+          <div class="card-head">
+            <div>
+              <h2>实时审计时间线（已验签倒序）</h2>
+              <p class="muted" id="audit-summary-text">正在校验签名链...</p>
+            </div>
+            <div class="row-actions">
+              <span class="badge" id="audit-chain-badge">--</span>
+              <button type="button" class="btn btn-ghost btn-sm" id="btn-reload-audit">重新验签刷新</button>
+            </div>
+          </div>
+          <div class="filter-bar">
+            <select id="audit-filter-kind">
+              <option value="all">全部事件</option>
+              <option value="policy">调用与策略决策</option>
+              <option value="control">控制面与急停</option>
+              <option value="pairing">配对与吊销</option>
+            </select>
+            <input id="audit-filter-text" type="search" placeholder="按 Org / 事件名 / Task ID 过滤">
+          </div>
+          <div class="table-wrap">
+            <table class="table">
+              <thead>
+                <tr>
+                  <th>#</th>
+                  <th>时间（UTC）</th>
+                  <th>事件类型</th>
+                  <th>执行主体（Who）</th>
+                  <th>结果 / 拒因</th>
+                  <th>Task / Trace</th>
+                </tr>
+              </thead>
+              <tbody id="audit-tbody"></tbody>
+            </table>
+          </div>
+        </article>
+      </section>
+    </main>
+  </div>
+  <script type="module" src="/app.js"></script>
+</body>
+</html>
