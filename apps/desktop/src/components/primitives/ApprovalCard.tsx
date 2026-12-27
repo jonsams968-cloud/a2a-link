@@ -12,6 +12,7 @@ interface ApprovalCardProps {
   item: PendingApproval;
   syncedAtMs: number;
   isPrimary?: boolean;
+  shortcutsDisabled?: boolean;
   onDecide: (approvalId: string, decision: "allow_once" | "deny") => Promise<void>;
 }
 
@@ -19,6 +20,7 @@ export function ApprovalCard({
   item,
   syncedAtMs,
   isPrimary = false,
+  shortcutsDisabled = false,
   onDecide,
 }: ApprovalCardProps) {
   const [resolution, setResolution] = useState<ApprovalResolution>("waiting");
@@ -67,6 +69,7 @@ export function ApprovalCard({
   const isUrgent = remainingSec <= 10 && resolution === "waiting";
   const summary = useMemo(() => formatApprovalSummary(item), [item]);
 
+  const submitRef = useRef<(decision: "allow_once" | "deny") => Promise<void>>(async () => {});
   const submit = async (decision: "allow_once" | "deny") => {
     if (resolution !== "waiting") return;
     setErrorMsg(null);
@@ -79,10 +82,11 @@ export function ApprovalCard({
       setResolution("waiting");
     }
   };
+  submitRef.current = submit;
 
-  // Keyboard Y / N shortcut on the primary card when no text input is focused
+  // Keyboard Y / N shortcut on the primary card when no text input or modal/palette is active
   useEffect(() => {
-    if (!isPrimary || resolution !== "waiting") return;
+    if (!isPrimary || resolution !== "waiting" || shortcutsDisabled) return;
     const onKeyDown = (e: KeyboardEvent) => {
       const target = e.target as HTMLElement | null;
       if (
@@ -97,15 +101,15 @@ export function ApprovalCard({
       if (e.metaKey || e.ctrlKey || e.altKey) return;
       if (e.key === "y" || e.key === "Y") {
         e.preventDefault();
-        void submit("allow_once");
+        void submitRef.current("allow_once");
       } else if (e.key === "n" || e.key === "N") {
         e.preventDefault();
-        void submit("deny");
+        void submitRef.current("deny");
       }
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  });
+  }, [isPrimary, resolution, shortcutsDisabled]);
 
   if (resolution === "approved" || resolution === "denied") {
     const allowed = resolution === "approved";

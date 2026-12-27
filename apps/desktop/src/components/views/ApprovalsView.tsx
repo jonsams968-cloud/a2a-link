@@ -12,6 +12,7 @@ interface ApprovalsViewProps {
   approvalSyncedAtMs: number;
   recentAudit: AuditEventRow[];
   busyKill: boolean;
+  shortcutsDisabled?: boolean;
   onDecideApproval: (approvalId: string, decision: "allow_once" | "deny") => Promise<void>;
   onEngageKill: () => Promise<void>;
   onResumeNode: () => Promise<void>;
@@ -24,6 +25,7 @@ export function ApprovalsView({
   approvalSyncedAtMs,
   recentAudit,
   busyKill,
+  shortcutsDisabled = false,
   onDecideApproval,
   onEngageKill,
   onResumeNode,
@@ -135,6 +137,7 @@ export function ApprovalsView({
                   item={item}
                   syncedAtMs={approvalSyncedAtMs}
                   isPrimary={idx === 0}
+                  shortcutsDisabled={shortcutsDisabled}
                   onDecide={onDecideApproval}
                 />
               ))}

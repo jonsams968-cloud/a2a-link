@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { Bot, ChevronDown, Cpu, FolderLock, Plus, Trash2 } from "lucide-react";
 import type {
   AgentsResponse,
@@ -69,6 +69,31 @@ export function CapabilitiesView({
   const [expandedComputeId, setExpandedComputeId] = useState<string | null>(null);
   const [savingSection, setSavingSection] = useState<string | null>(null);
 
+  // Keep local drafts synchronized whenever mode switches or backend refreshes props
+  useEffect(() => {
+    setSelectedIds(agents.agents.filter((a) => a.selected).map((a) => a.id));
+    setDefaultAgent(agents.default_agent || "");
+    setWorkdir(agents.allowed_workdir || "");
+  }, [agents]);
+
+  useEffect(() => {
+    setRoots(surfaces.surface_roots || []);
+    setMaxBytes(String(surfaces.max_output_bytes ?? 262144));
+    setTimeoutMs(String(surfaces.timeout_ms ?? 15000));
+  }, [surfaces]);
+
+  const revertAgentsDraft = () => {
+    setSelectedIds(agents.agents.filter((a) => a.selected).map((a) => a.id));
+    setDefaultAgent(agents.default_agent || "");
+    setWorkdir(agents.allowed_workdir || "");
+  };
+
+  const revertSurfacesDraft = () => {
+    setRoots(surfaces.surface_roots || []);
+    setMaxBytes(String(surfaces.max_output_bytes ?? 262144));
+    setTimeoutMs(String(surfaces.timeout_ms ?? 15000));
+  };
+
   const toggleAgent = async (agentId: string, nextOn: boolean) => {
     const nextIds = nextOn
       ? Array.from(new Set([...selectedIds, agentId]))
@@ -79,6 +104,19 @@ export function CapabilitiesView({
     setSavingSection("agents");
     try {
       await onSaveAgents(nextIds, nextDefault, workdir);
+    } catch {
+      revertAgentsDraft();
+    } finally {
+      setSavingSection(null);
+    }
+  };
+
+  const handleSaveWorkdir = async () => {
+    setSavingSection("agents");
+    try {
+      await onSaveAgents(selectedIds, defaultAgent, workdir);
+    } catch {
+      revertAgentsDraft();
     } finally {
       setSavingSection(null);
     }
@@ -93,6 +131,9 @@ export function CapabilitiesView({
     setSavingSection("surfaces");
     try {
       await onSaveSurfaces(next, Number(maxBytes) || undefined, Number(timeoutMs) || undefined);
+    } catch {
+      revertSurfacesDraft();
+      setNewRoot(trimmed);
     } finally {
       setSavingSection(null);
     }
@@ -104,6 +145,19 @@ export function CapabilitiesView({
     setSavingSection("surfaces");
     try {
       await onSaveSurfaces(next, Number(maxBytes) || undefined, Number(timeoutMs) || undefined);
+    } catch {
+      revertSurfacesDraft();
+    } finally {
+      setSavingSection(null);
+    }
+  };
+
+  const handleSaveQuota = async () => {
+    setSavingSection("surfaces");
+    try {
+      await onSaveSurfaces(roots, Number(maxBytes) || undefined, Number(timeoutMs) || undefined);
+    } catch {
+      revertSurfacesDraft();
     } finally {
       setSavingSection(null);
     }
@@ -210,7 +264,7 @@ export function CapabilitiesView({
                 <Button
                   variant="secondary"
                   size="xs"
-                  onClick={() => void onSaveAgents(selectedIds, defaultAgent, workdir)}
+                  onClick={() => void handleSaveWorkdir()}
                 >
                   应用目录
                 </Button>
@@ -340,13 +394,7 @@ export function CapabilitiesView({
                 <Button
                   variant="secondary"
                   size="xs"
-                  onClick={() =>
-                    void onSaveSurfaces(
-                      roots,
-                      Number(maxBytes) || undefined,
-                      Number(timeoutMs) || undefined,
-                    )
-                  }
+                  onClick={() => void handleSaveQuota()}
                 >
                   保存配额
                 </Button>

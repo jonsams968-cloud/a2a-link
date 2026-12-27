@@ -13,7 +13,7 @@ import {
 } from "lucide-react";
 import type { PairingRecord, TrustedPeer } from "../../types/a2a";
 import { encodeQrSvgData } from "../../lib/qr";
-import { formatRelativeTime } from "../../lib/humanize";
+import { formatFutureExpiry } from "../../lib/humanize";
 import { Button } from "../primitives/Button";
 import { LivePulseDot } from "../primitives/ThinkingLoader";
 
@@ -185,13 +185,25 @@ export function DevicesView({
                     </div>
                     <div className="min-w-0">
                       <div className="flex items-center gap-2">
-                        <LivePulseDot tone={peer.online === false ? "muted" : "ok"} />
+                        {peer.online === undefined ? (
+                          <span
+                            title="已签名信任设备"
+                            className="size-2 shrink-0 rounded-full bg-accent"
+                          />
+                        ) : (
+                          <LivePulseDot tone={peer.online ? "ok" : "muted"} />
+                        )}
                         <h3 className="truncate text-[14px] font-semibold text-ink">
                           {peer.principal_id || peer.org_id}
                         </h3>
                         <span className="rounded-chip bg-inset px-1.5 py-0.5 text-[11px] text-ink-3">
                           {peer.harness_id || "a2a-node"}
                         </span>
+                        {peer.online === undefined && (
+                          <span className="rounded-chip bg-green-tint px-1.5 py-0.5 text-[10.5px] font-medium text-green">
+                            已信任
+                          </span>
+                        )}
                       </div>
                       <div className="mt-1 flex flex-wrap items-center gap-1.5">
                         {capabilityBadges.map((tag) => (
@@ -245,8 +257,10 @@ export function DevicesView({
                       <span data-selectable="true">{peer.org_id}</span>
                     </div>
                     <div className="truncate">
-                      <span className="text-ink-3">network_id: </span>
-                      <span data-selectable="true">{peer.network_id || "-"}</span>
+                      <span className="text-ink-3">instance / key: </span>
+                      <span data-selectable="true">
+                        {peer.instance_id || peer.network_id || "-"} / {peer.org_key_id || "-"}
+                      </span>
                     </div>
                     <div className="truncate sm:col-span-2">
                       <span className="text-ink-3">key_fingerprint: </span>
@@ -279,7 +293,7 @@ export function DevicesView({
                     {item.kind}
                   </span>
                   <span className="text-ink-3 tabular-nums">
-                    到期 {formatRelativeTime(item.expires_at)}
+                    {formatFutureExpiry(item.expires_at)}
                   </span>
                 </div>
                 <button

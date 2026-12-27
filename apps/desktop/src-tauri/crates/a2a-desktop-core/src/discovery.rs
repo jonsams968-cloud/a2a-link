@@ -5,10 +5,12 @@ use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Path, PathBuf};
 use thiserror::Error;
+use zeroize::{Zeroize, Zeroizing};
 
 pub const CONTROL_API_FILE: &str = "control-api.json";
+const MAX_CONTROL_API_FILE_BYTES: u64 = 64 * 1024;
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Deserialize)]
 struct RawControlApiFile {
     url: String,
     token: String,
@@ -18,6 +20,12 @@ struct RawControlApiFile {
     org_id: Option<String>,
     #[serde(default)]
     started_at: Option<String>,
+}
+
+impl Drop for RawControlApiFile {
+    fn drop(&mut self) {
+        self.token.zeroize();
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -48,6 +56,8 @@ pub struct DiscoveredConnection {
 pub enum DiscoveryError {
     #[error("control-api.json not found at {0}")]
     NotFound(PathBuf),
+    #[error("control-api.json exceeds maximum allowed size ({0} bytes)")]
+    FileTooLarge(u64),
     #[error("failed to read control-api.json: {0}")]
     Io(#[from] std::io::Error),
     #[error("invalid control-api.json: {0}")]
@@ -90,8 +100,13 @@ pub fn discover_local_control_api(
         return Err(DiscoveryError::NotFound(info_path));
     }
 
-    let raw = fs::read_to_string(&info_path)?;
-    let parsed: RawControlApiFile = serde_json::from_str(&raw)?;
+    let meta_len = fs::metadata(&info_path)?.len();
+    if meta_len > MAX_CONTROL_API_FILE_BYTES {
+        return Err(DiscoveryError::FileTooLarge(meta_len));
+    }
+
+    let raw = Zeroizing::new(fs::read_to_string(&info_path)?);
+    let mut parsed: RawControlApiFile = serde_json::from_str(&raw)?;
     let url = validate_loopback_control_url(&parsed.url)?;
     let token = ControlToken::parse(&parsed.token)?;
 
@@ -101,8 +116,8 @@ pub fn discover_local_control_api(
         info_path: info_path.display().to_string(),
         url: Some(url.as_str().to_owned()),
         pid: parsed.pid,
-        org_id: parsed.org_id,
-        started_at: parsed.started_at,
+        org_id: parsed.org_id.take(),
+        started_at: parsed.started_at.take(),
         error: None,
     };
 

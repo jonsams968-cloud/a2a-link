@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import {
   CheckCircle2,
   ChevronDown,
@@ -68,6 +68,10 @@ export function AuditSettingsView({
   const [manualToken, setManualToken] = useState("");
   const [connectError, setConnectError] = useState<string | null>(null);
   const [connecting, setConnecting] = useState(false);
+
+  useEffect(() => {
+    if (nodeUrl) setManualUrl(nodeUrl);
+  }, [nodeUrl]);
 
   const filteredRows = useMemo(() => {
     const q = searchText.trim().toLowerCase();

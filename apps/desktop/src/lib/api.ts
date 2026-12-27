@@ -140,11 +140,6 @@ export async function notifyNativeApproval(
   await invoke("notify_approval", { approvalId, title, body }).catch(() => {});
 }
 
-export async function focusMainWindow(): Promise<void> {
-  if (!isTauriRuntime()) return;
-  await invoke("focus_main_window").catch(() => {});
-}
-
 export async function getMinimizeToTray(): Promise<boolean> {
   if (!isTauriRuntime()) return true;
   return invoke<boolean>("get_minimize_to_tray");
@@ -169,6 +164,9 @@ export async function subscribeDesktopEvents(handlers: {
   onSseStatus?: (state: string) => void;
   onSseAudit?: (row: AuditEventRow) => void;
   onSseApproval?: (pending: PendingApproval[]) => void;
+  onSseError?: (payload: { error?: string }) => void;
+  onTrayToggleKill?: (targetActive: boolean) => void;
+  onWindowFocused?: () => void;
   onRefreshRequested?: () => void;
 }): Promise<() => void> {
   if (!isTauriRuntime()) return () => {};
@@ -194,6 +192,27 @@ export async function subscribeDesktopEvents(handlers: {
         if (Array.isArray(e.payload?.pending)) {
           handlers.onSseApproval?.(e.payload.pending);
         }
+      }),
+    );
+  }
+  if (handlers.onSseError) {
+    unlisteners.push(
+      await listen<{ error?: string }>("a2a://sse-error", (e) => {
+        handlers.onSseError?.(e.payload || {});
+      }),
+    );
+  }
+  if (handlers.onTrayToggleKill) {
+    unlisteners.push(
+      await listen<{ target_active?: boolean }>("a2a://tray-toggle-kill", (e) => {
+        handlers.onTrayToggleKill?.(Boolean(e.payload?.target_active));
+      }),
+    );
+  }
+  if (handlers.onWindowFocused) {
+    unlisteners.push(
+      await listen("a2a://window-focused", () => {
+        handlers.onWindowFocused?.();
       }),
     );
   }

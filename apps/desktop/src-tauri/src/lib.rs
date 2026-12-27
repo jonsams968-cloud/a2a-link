@@ -7,7 +7,7 @@ use a2a_desktop_core::{
 use serde::Serialize;
 use serde_json::{json, Value};
 use std::collections::HashSet;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use tauri::image::Image;
 use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
@@ -40,6 +40,7 @@ struct DesktopState {
     tray_kill_item: Mutex<Option<MenuItem<Wry>>>,
     minimize_to_tray: AtomicBool,
     kill_active: AtomicBool,
+    max_audit_seq: AtomicUsize,
     notified_approvals: Mutex<HashSet<String>>,
 }
 
@@ -53,6 +54,7 @@ impl Default for DesktopState {
             tray_kill_item: Mutex::new(None),
             minimize_to_tray: AtomicBool::new(true),
             kill_active: AtomicBool::new(false),
+            max_audit_seq: AtomicUsize::new(0),
             notified_approvals: Mutex::new(HashSet::new()),
         }
     }
@@ -89,6 +91,7 @@ fn show_main_window<R: Runtime>(app: &AppHandle<R>) {
         let _ = window.show();
         let _ = window.unminimize();
         let _ = window.set_focus();
+        let _ = app.emit("a2a://window-focused", json!({}));
     }
 }
 
@@ -202,6 +205,20 @@ fn stop_sse_stream(state: &DesktopState) {
     }
 }
 
+fn update_max_seq_from_audit(state: &DesktopState, audit_payload: &Value) {
+    let max_seq = audit_payload
+        .get("events")
+        .and_then(|v| v.as_array())
+        .into_iter()
+        .flatten()
+        .filter_map(|row| row.get("sequence").and_then(|s| s.as_u64()))
+        .max()
+        .unwrap_or(0) as usize;
+    if max_seq > 0 {
+        state.max_audit_seq.fetch_max(max_seq, Ordering::SeqCst);
+    }
+}
+
 fn start_sse_stream(app: AppHandle<Wry>, state: Arc<DesktopState>, client: ControlClient) {
     stop_sse_stream(&state);
     let (cancel_tx, cancel_rx) = watch::channel(false);
@@ -210,41 +227,53 @@ fn start_sse_stream(app: AppHandle<Wry>, state: Arc<DesktopState>, client: Contr
     }
 
     tauri::async_runtime::spawn(async move {
-        let mut after_seq: usize = 0;
+        let mut after_seq: usize = state.max_audit_seq.load(Ordering::SeqCst);
         loop {
             if *cancel_rx.borrow() {
                 break;
             }
-            let _ = app.emit("a2a://sse-status", json!({ "state": "connected" }));
+            let app_conn = app.clone();
             let app_ref = app.clone();
             let state_ref = Arc::clone(&state);
 
             let res = client
-                .stream_events(after_seq, cancel_rx.clone(), |ev| match ev {
-                    SseEvent::Audit(payload) => {
-                        if let Some(seq) = payload.get("sequence").and_then(|v| v.as_u64()) {
-                            after_seq = after_seq.max(seq as usize);
+                .stream_events(
+                    after_seq,
+                    cancel_rx.clone(),
+                    move || {
+                        let _ = app_conn.emit("a2a://sse-status", json!({ "state": "connected" }));
+                    },
+                    |ev| match ev {
+                        SseEvent::Audit(payload) => {
+                            if let Some(seq) = payload.get("sequence").and_then(|v| v.as_u64()) {
+                                let seq_usize = seq as usize;
+                                after_seq = after_seq.max(seq_usize);
+                                state_ref
+                                    .max_audit_seq
+                                    .fetch_max(seq_usize, Ordering::SeqCst);
+                            }
+                            let _ = app_ref.emit("a2a://sse-audit", payload);
                         }
-                        let _ = app_ref.emit("a2a://sse-audit", payload);
-                    }
-                    SseEvent::Approval(payload) => {
-                        if let Some(pending) = payload.get("pending").and_then(|v| v.as_array()) {
-                            notify_new_approvals(&app_ref, &state_ref, pending);
-                            let visual = if state_ref.kill_active.load(Ordering::SeqCst) {
-                                TrayVisualStatus::Paused
-                            } else if !pending.is_empty() {
-                                TrayVisualStatus::Pending(pending.len())
-                            } else {
-                                TrayVisualStatus::Normal
-                            };
-                            apply_tray_visual(&state_ref, visual, "本机节点");
+                        SseEvent::Approval(payload) => {
+                            if let Some(pending) = payload.get("pending").and_then(|v| v.as_array())
+                            {
+                                notify_new_approvals(&app_ref, &state_ref, pending);
+                                let visual = if state_ref.kill_active.load(Ordering::SeqCst) {
+                                    TrayVisualStatus::Paused
+                                } else if !pending.is_empty() {
+                                    TrayVisualStatus::Pending(pending.len())
+                                } else {
+                                    TrayVisualStatus::Normal
+                                };
+                                apply_tray_visual(&state_ref, visual, "本机节点");
+                            }
+                            let _ = app_ref.emit("a2a://sse-approval", payload);
                         }
-                        let _ = app_ref.emit("a2a://sse-approval", payload);
-                    }
-                    SseEvent::Error(payload) => {
-                        let _ = app_ref.emit("a2a://sse-error", payload);
-                    }
-                })
+                        SseEvent::Error(payload) => {
+                            let _ = app_ref.emit("a2a://sse-error", payload);
+                        }
+                    },
+                )
                 .await;
 
             if *cancel_rx.borrow() {
@@ -293,6 +322,9 @@ async fn probe_local_node(
         .map_err(map_control_err)?;
     match client.get_status().await {
         Ok(status) => {
+            if let Ok(latest_audit) = client.get_audit(1).await {
+                update_max_seq_from_audit(&state, &latest_audit);
+            }
             sync_tray_from_status_payload(&state, &status);
             *state.client.write().await = Some(client.clone());
             *state.discovery.write().await = Some(discovered.meta.clone());
@@ -335,6 +367,9 @@ async fn connect_manual(
         ControlClient::new(validated_url.clone(), parsed_token).map_err(map_control_err)?;
     let status = client.get_status().await.map_err(map_control_err)?;
 
+    if let Ok(latest_audit) = client.get_audit(1).await {
+        update_max_seq_from_audit(&state, &latest_audit);
+    }
     sync_tray_from_status_payload(&state, &status);
     *state.client.write().await = Some(client.clone());
     *state.discovery.write().await = None;
@@ -353,6 +388,7 @@ async fn connect_manual(
 #[tauri::command]
 async fn disconnect_node(state: State<'_, Arc<DesktopState>>) -> Result<(), String> {
     stop_sse_stream(&state);
+    state.max_audit_seq.store(0, Ordering::SeqCst);
     *state.client.write().await = None;
     apply_tray_visual(&state, TrayVisualStatus::Normal, "离线演示");
     Ok(())
@@ -509,10 +545,12 @@ async fn control_audit(
     state: State<'_, Arc<DesktopState>>,
 ) -> Result<Value, String> {
     let client = current_client(&state).await?;
-    client
+    let payload = client
         .get_audit(limit.unwrap_or(200))
         .await
-        .map_err(map_control_err)
+        .map_err(map_control_err)?;
+    update_max_seq_from_audit(&state, &payload);
+    Ok(payload)
 }
 
 #[tauri::command]
@@ -561,12 +599,6 @@ async fn notify_approval(
             .show()
             .map_err(|e| e.to_string())?;
     }
-    Ok(())
-}
-
-#[tauri::command]
-async fn focus_main_window(app: AppHandle<Wry>) -> Result<(), String> {
-    show_main_window(&app);
     Ok(())
 }
 
@@ -730,7 +762,6 @@ pub fn run() {
             control_audit,
             set_tray_state,
             notify_approval,
-            focus_main_window,
             get_minimize_to_tray,
             set_minimize_to_tray,
             get_autostart,

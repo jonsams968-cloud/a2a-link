@@ -87,11 +87,13 @@ export function App() {
 
   const demoSeqRef = useRef(2);
   const toastTimerRef = useRef<number | null>(null);
+  const modeRef = useRef<AppMode>(mode);
+  modeRef.current = mode;
 
   const showToast = useCallback((text: string, isError = false) => {
     setToast({ text, isError });
     if (toastTimerRef.current) window.clearTimeout(toastTimerRef.current);
-    toastTimerRef.current = window.setTimeout(() => setToast(null), 3400);
+    toastTimerRef.current = window.setTimeout(() => setToast(null), 3600);
   }, []);
 
   // Sync initial theme class on mount
@@ -138,93 +140,41 @@ export function App() {
     setLiveAudit(auditResp);
   }, []);
 
-  const runProbe = useCallback(async () => {
-    try {
-      const res = await probeLocalNode();
-      setDiscovery(res.discovery);
-      setNodeUrl(res.url);
-      if (res.connected && res.status) {
-        setMode("live");
-        setLiveStatus(res.status);
-        await refreshLive();
-        showToast("已连接本机 a2a-node 控制面");
-      } else {
+  const runProbe = useCallback(
+    async (explicitUserAction = false) => {
+      try {
+        const res = await probeLocalNode();
+        setDiscovery(res.discovery);
+        setNodeUrl(res.url);
+        if (res.connected && res.status) {
+          setMode("live");
+          setLiveStatus(res.status);
+          await refreshLive();
+          showToast("已连接本机 a2a-node 控制面");
+          return true;
+        }
         setMode("demo");
         setSseState("offline");
-      }
-    } catch {
-      setMode("demo");
-      setSseState("offline");
-    }
-  }, [refreshLive, showToast]);
-
-  // Initial startup probe + desktop preferences + SSE subscriptions
-  useEffect(() => {
-    void runProbe();
-    void getAutostartEnabled().then(setAutostart);
-    void getMinimizeToTray().then(setMinimizeTray);
-
-    let unlisten: (() => void) | undefined;
-    void subscribeDesktopEvents({
-      onSseStatus: (s) => {
-        if (s === "connected" || s === "reconnecting" || s === "unauthorized") {
-          setSseState(s);
+        if (explicitUserAction) {
+          showToast(
+            res.error
+              ? `未检测到运行中的本机 a2a-node（${res.error}），保持离线演示模式`
+              : "未检测到运行中的本机 a2a-node，保持离线演示模式",
+            true,
+          );
         }
-      },
-      onSseAudit: (row: AuditEventRow) => {
-        setLiveAudit((prev) => {
-          if (!prev) return prev;
-          if (prev.events.some((e) => e.sequence === row.sequence)) return prev;
-          const nextRow = { ...row, isNew: true };
-          return {
-            ...prev,
-            verified: true,
-            total_events: prev.total_events + 1,
-            events: [nextRow, ...prev.events].slice(0, 200),
-          };
-        });
-      },
-      onSseApproval: (pending) => {
-        setLiveApprovals(pending);
-        setApprovalSyncedAtMs(Date.now());
-      },
-      onRefreshRequested: () => {
-        void refreshLive();
-      },
-    }).then((fn) => {
-      unlisten = fn;
-    });
-
-    return () => {
-      unlisten?.();
-    };
-  }, [refreshLive, runProbe]);
-
-  // Global Cmd/Ctrl + K command palette shortcut
-  useEffect(() => {
-    const onKey = (e: KeyboardEvent) => {
-      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") {
-        e.preventDefault();
-        setCommandOpen((v) => !v);
+        return false;
+      } catch (err) {
+        setMode("demo");
+        setSseState("offline");
+        if (explicitUserAction) {
+          showToast(err instanceof Error ? err.message : "探测本机节点失败", true);
+        }
+        return false;
       }
-    };
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
-  }, []);
-
-  const activeStatus = mode === "live" && liveStatus ? liveStatus : demoStore.status;
-  const activeApprovals = mode === "live" ? liveApprovals : demoStore.approvals;
-  const activePeers = mode === "live" ? livePeers : demoStore.peers;
-  const activePairings = mode === "live" ? livePairings : demoStore.pairings;
-  const activeAgents = mode === "live" && liveAgents ? liveAgents : demoStore.agents;
-  const activeSurfaces = mode === "live" && liveSurfaces ? liveSurfaces : demoStore.surfaces;
-  const activeCompute = mode === "live" && liveCompute ? liveCompute : demoStore.compute;
-  const activeAudit = mode === "live" && liveAudit ? liveAudit : demoStore.audit;
-
-  // Keep OS system tray synced with current state
-  useEffect(() => {
-    void syncTrayState(mode, activeApprovals.length, activeStatus.kill_switch.active);
-  }, [activeApprovals.length, activeStatus.kill_switch.active, mode]);
+    },
+    [refreshLive, showToast],
+  );
 
   const appendDemoAudit = useCallback(
     (
@@ -259,6 +209,147 @@ export function App() {
     [],
   );
 
+  const engageDemoKill = useCallback(() => {
+    setDemoStore((prev) => ({
+      ...prev,
+      status: {
+        ...prev.status,
+        relay: { ...prev.status.relay, state: "paused" },
+        kill_switch: {
+          active: true,
+          reason: "操作员手动触发紧急急停",
+          updated_at: new Date().toISOString(),
+        },
+        sessions: { active_server_sessions: 0 },
+      },
+      audit: appendDemoAudit(prev, "control.kill_switch_engaged", prev.status.node.org_id),
+    }));
+  }, [appendDemoAudit]);
+
+  const resumeDemoNode = useCallback(() => {
+    setDemoStore((prev) => ({
+      ...prev,
+      status: {
+        ...prev.status,
+        relay: { ...prev.status.relay, state: "connected" },
+        kill_switch: { active: false, updated_at: new Date().toISOString() },
+        sessions: { active_server_sessions: 1 },
+      },
+      audit: appendDemoAudit(prev, "control.kill_switch_resumed", prev.status.node.org_id),
+    }));
+  }, [appendDemoAudit]);
+
+  const activeStatus = mode === "live" && liveStatus ? liveStatus : demoStore.status;
+  const activeApprovals = mode === "live" ? liveApprovals : demoStore.approvals;
+  const activePeers = mode === "live" ? livePeers : demoStore.peers;
+  const activePairings = mode === "live" ? livePairings : demoStore.pairings;
+  const activeAgents = mode === "live" && liveAgents ? liveAgents : demoStore.agents;
+  const activeSurfaces = mode === "live" && liveSurfaces ? liveSurfaces : demoStore.surfaces;
+  const activeCompute = mode === "live" && liveCompute ? liveCompute : demoStore.compute;
+  const activeAudit = mode === "live" && liveAudit ? liveAudit : demoStore.audit;
+
+  const activeApprovalsLenRef = useRef(activeApprovals.length);
+  activeApprovalsLenRef.current = activeApprovals.length;
+
+  // Initial startup probe + desktop preferences + SSE/Tray subscriptions
+  useEffect(() => {
+    void runProbe(false);
+    void getAutostartEnabled().then(setAutostart);
+    void getMinimizeToTray().then(setMinimizeTray);
+
+    let unlisten: (() => void) | undefined;
+    void subscribeDesktopEvents({
+      onSseStatus: (s) => {
+        if (s === "connected" || s === "reconnecting" || s === "unauthorized") {
+          setSseState(s);
+          if (s === "unauthorized") {
+            showToast("本机节点控制令牌已失效，请重新探测或手动输入新 Token", true);
+          }
+        }
+      },
+      onSseAudit: (row: AuditEventRow) => {
+        setLiveAudit((prev) => {
+          if (!prev) return prev;
+          if (prev.events.some((e) => e.sequence === row.sequence)) return prev;
+          const oldestSeq =
+            prev.events.length >= 200
+              ? prev.events[prev.events.length - 1]?.sequence ?? 0
+              : 0;
+          if (prev.events.length >= 200 && row.sequence <= oldestSeq) {
+            return prev;
+          }
+          const nextRow = { ...row, isNew: true };
+          const merged = [nextRow, ...prev.events]
+            .sort((a, b) => b.sequence - a.sequence)
+            .slice(0, 200);
+          return {
+            ...prev,
+            verified: true,
+            total_events: Math.max(prev.total_events + 1, merged[0]?.sequence ?? prev.total_events),
+            events: merged,
+          };
+        });
+      },
+      onSseApproval: (pending) => {
+        setLiveApprovals(pending);
+        setApprovalSyncedAtMs(Date.now());
+      },
+      onSseError: (payload) => {
+        setLiveAudit((prev) => (prev ? { ...prev, verified: false } : prev));
+        showToast(
+          payload.error ? `审计签名链异常：${payload.error}` : "审计签名链校验失败",
+          true,
+        );
+      },
+      onTrayToggleKill: (targetActive) => {
+        if (modeRef.current === "demo") {
+          if (targetActive) {
+            engageDemoKill();
+            showToast("已通过系统托盘触发紧急急停");
+          } else {
+            resumeDemoNode();
+            showToast("已通过系统托盘恢复节点连接");
+          }
+        }
+      },
+      onWindowFocused: () => {
+        if (activeApprovalsLenRef.current > 0) {
+          setSection("approvals");
+        }
+      },
+      onRefreshRequested: () => {
+        if (modeRef.current === "live") {
+          void refreshLive().catch((err) => {
+            showToast(err instanceof Error ? err.message : "刷新失败", true);
+          });
+        }
+      },
+    }).then((fn) => {
+      unlisten = fn;
+    });
+
+    return () => {
+      unlisten?.();
+    };
+  }, [engageDemoKill, refreshLive, resumeDemoNode, runProbe, showToast]);
+
+  // Global Cmd/Ctrl + K command palette shortcut
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") {
+        e.preventDefault();
+        setCommandOpen((v) => !v);
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, []);
+
+  // Keep OS system tray synced with current state
+  useEffect(() => {
+    void syncTrayState(mode, activeApprovals.length, activeStatus.kill_switch.active);
+  }, [activeApprovals.length, activeStatus.kill_switch.active, mode]);
+
   const handleDecideApproval = async (approvalId: string, decision: "allow_once" | "deny") => {
     if (mode === "live") {
       await decideApproval(
@@ -267,33 +358,38 @@ export function App() {
         decision === "deny" ? "rejected in desktop console" : undefined,
       );
       showToast(decision === "allow_once" ? "已签发单次执行票据" : "已拒绝该请求");
+      // Brief receipt window so user sees the confirmed receipt state before card collapses
+      await new Promise((r) => setTimeout(r, 380));
       await refreshLive();
       return;
     }
 
-    await new Promise((r) => setTimeout(r, 280));
-    setDemoStore((prev) => {
-      const target = prev.approvals.find((a) => a.approval_id === approvalId);
-      const remaining = prev.approvals.filter((a) => a.approval_id !== approvalId);
-      const evName = decision === "allow_once" ? "approval.granted" : "approval.denied";
-      const nextAudit = appendDemoAudit(
-        prev,
-        evName,
-        target?.caller_org_id || "org:macbook-studio",
-        decision === "allow_once" ? "succeeded" : "failed",
-        decision === "deny" ? "USER_DENIED" : undefined,
-      );
-      return {
-        ...prev,
-        approvals: remaining,
-        audit: nextAudit,
-        status: {
-          ...prev.status,
-          counts: { ...prev.status.counts, pending_approvals: remaining.length },
-        },
-      };
-    });
+    await new Promise((r) => setTimeout(r, 120));
     showToast(decision === "allow_once" ? "演示模式：已签名放行一次" : "演示模式：已拒绝请求");
+    window.setTimeout(() => {
+      setDemoStore((prev) => {
+        const target = prev.approvals.find((a) => a.approval_id === approvalId);
+        const remaining = prev.approvals.filter((a) => a.approval_id !== approvalId);
+        const evName =
+          decision === "allow_once" ? "approval.ticket_issued" : "approval.denied";
+        const nextAudit = appendDemoAudit(
+          prev,
+          evName,
+          target?.caller_org_id || "org:macbook-studio",
+          decision === "allow_once" ? "succeeded" : "failed",
+          decision === "deny" ? "USER_DENIED" : undefined,
+        );
+        return {
+          ...prev,
+          approvals: remaining,
+          audit: nextAudit,
+          status: {
+            ...prev.status,
+            counts: { ...prev.status.counts, pending_approvals: remaining.length },
+          },
+        };
+      });
+    }, 360);
   };
 
   const handleEngageKill = async () => {
@@ -303,20 +399,7 @@ export function App() {
         await engageKillSwitch("triggered in desktop console");
         await refreshLive();
       } else {
-        setDemoStore((prev) => ({
-          ...prev,
-          status: {
-            ...prev.status,
-            relay: { ...prev.status.relay, state: "paused" },
-            kill_switch: {
-              active: true,
-              reason: "操作员手动触发紧急急停",
-              updated_at: new Date().toISOString(),
-            },
-            sessions: { active_server_sessions: 0 },
-          },
-          audit: appendDemoAudit(prev, "control.kill_switch.engaged", prev.status.node.org_id),
-        }));
+        engageDemoKill();
       }
       showToast("已触发紧急急停，断开所有远端会话");
     } catch (err) {
@@ -333,16 +416,7 @@ export function App() {
         await resumeNode();
         await refreshLive();
       } else {
-        setDemoStore((prev) => ({
-          ...prev,
-          status: {
-            ...prev.status,
-            relay: { ...prev.status.relay, state: "connected" },
-            kill_switch: { active: false, updated_at: new Date().toISOString() },
-            sessions: { active_server_sessions: 1 },
-          },
-          audit: appendDemoAudit(prev, "control.kill_switch.resumed", prev.status.node.org_id),
-        }));
+        resumeDemoNode();
       }
       showToast("节点已恢复连接");
     } catch (err) {
@@ -374,21 +448,25 @@ export function App() {
   }, [appendDemoAudit, showToast]);
 
   const handleRevokePeer = async (orgId: string) => {
-    if (mode === "live") {
-      await revokePeer(orgId);
-      await refreshLive();
-    } else {
-      setDemoStore((prev) => {
-        const nextPeers = prev.peers.filter((p) => p.org_id !== orgId);
-        return {
-          ...prev,
-          peers: nextPeers,
-          audit: appendDemoAudit(prev, "peer.revoked", orgId),
-          status: { ...prev.status, counts: { ...prev.status.counts, peers: nextPeers.length } },
-        };
-      });
+    try {
+      if (mode === "live") {
+        await revokePeer(orgId);
+        await refreshLive();
+      } else {
+        setDemoStore((prev) => {
+          const nextPeers = prev.peers.filter((p) => p.org_id !== orgId);
+          return {
+            ...prev,
+            peers: nextPeers,
+            audit: appendDemoAudit(prev, "peer.revoked", orgId),
+            status: { ...prev.status, counts: { ...prev.status.counts, peers: nextPeers.length } },
+          };
+        });
+      }
+      showToast(`已撤销设备 ${orgId} 的信任`);
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : "撤销设备信任失败", true);
     }
-    showToast(`已撤销设备 ${orgId} 的信任`);
   };
 
   const handleCreatePairing = async (ttl: string, allowLoopback: boolean) => {
@@ -424,7 +502,8 @@ export function App() {
           org_id: newOrg,
           principal_id: "colleague",
           harness_id: "cursor",
-          network_id: "net:a2a-mainnet-v05",
+          instance_id: "inst-demo-new",
+          org_key_id: "ed25519:demo12",
           key_fingerprint: "SHA256:demoNewPeerKey99123",
           online: true,
           surface_descriptor: { mode: "read_only" },
@@ -434,7 +513,7 @@ export function App() {
       return {
         ...prev,
         peers: nextPeers,
-        audit: appendDemoAudit(prev, "peer.pairing.accepted", newOrg),
+        audit: appendDemoAudit(prev, "peer.paired", newOrg),
         status: { ...prev.status, counts: { ...prev.status.counts, peers: nextPeers.length } },
       };
     });
@@ -446,16 +525,20 @@ export function App() {
   };
 
   const handleRevokePairing = async (pairingId: string) => {
-    if (mode === "live") {
-      await revokePairing(pairingId);
-      await refreshLive();
-    } else {
-      setDemoStore((prev) => ({
-        ...prev,
-        pairings: prev.pairings.filter((p) => p.pairing_id !== pairingId),
-      }));
+    try {
+      if (mode === "live") {
+        await revokePairing(pairingId);
+        await refreshLive();
+      } else {
+        setDemoStore((prev) => ({
+          ...prev,
+          pairings: prev.pairings.filter((p) => p.pairing_id !== pairingId),
+        }));
+      }
+      showToast(`已作废配对码 ${pairingId}`);
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : "作废配对码失败", true);
     }
-    showToast(`已作废配对码 ${pairingId}`);
   };
 
   const handleSaveAgents = async (
@@ -463,29 +546,35 @@ export function App() {
     defaultAgent: string,
     workdir: string,
   ) => {
-    if (mode === "live") {
-      await selectAgents({
-        selected_agents: selectedIds,
-        default_agent: defaultAgent || undefined,
-        allowed_workdir: workdir || undefined,
-      });
-      await refreshLive();
-    } else {
-      setDemoStore((prev) => ({
-        ...prev,
-        agents: {
-          ...prev.agents,
-          allowed_workdir: workdir,
-          default_agent: defaultAgent,
-          agents: prev.agents.agents.map((a) => ({
-            ...a,
-            selected: selectedIds.includes(a.id),
-            default: a.id === defaultAgent,
-          })),
-        },
-      }));
+    try {
+      if (mode === "live") {
+        await selectAgents({
+          selected_agents: selectedIds,
+          default_agent: defaultAgent || undefined,
+          allowed_workdir: workdir || undefined,
+        });
+        await refreshLive();
+      } else {
+        setDemoStore((prev) => ({
+          ...prev,
+          agents: {
+            ...prev.agents,
+            allowed_workdir: workdir,
+            default_agent: defaultAgent,
+            agents: prev.agents.agents.map((a) => ({
+              ...a,
+              selected: selectedIds.includes(a.id),
+              default: a.id === defaultAgent,
+            })),
+          },
+          audit: appendDemoAudit(prev, "control.agents_updated", prev.status.node.org_id),
+        }));
+      }
+      showToast("已更新本机 AI Agent 暴露策略");
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : "保存 Agent 策略失败", true);
+      throw err;
     }
-    showToast("已更新本机 AI Agent 暴露策略");
   };
 
   const handleSaveSurfaces = async (
@@ -493,36 +582,46 @@ export function App() {
     maxOutputBytes?: number,
     timeoutMs?: number,
   ) => {
-    if (mode === "live") {
-      await updateSurfaces({
-        surface_roots: roots,
-        max_output_bytes: maxOutputBytes,
-        timeout_ms: timeoutMs,
-      });
-      await refreshLive();
-    } else {
-      setDemoStore((prev) => ({
-        ...prev,
-        surfaces: {
-          ...prev.surfaces,
+    try {
+      if (mode === "live") {
+        await updateSurfaces({
           surface_roots: roots,
-          max_output_bytes: maxOutputBytes ?? prev.surfaces.max_output_bytes,
-          timeout_ms: timeoutMs ?? prev.surfaces.timeout_ms,
-        },
-      }));
+          max_output_bytes: maxOutputBytes,
+          timeout_ms: timeoutMs,
+        });
+        await refreshLive();
+      } else {
+        setDemoStore((prev) => ({
+          ...prev,
+          surfaces: {
+            ...prev.surfaces,
+            surface_roots: roots,
+            max_output_bytes: maxOutputBytes ?? prev.surfaces.max_output_bytes,
+            timeout_ms: timeoutMs ?? prev.surfaces.timeout_ms,
+          },
+          audit: appendDemoAudit(prev, "control.surfaces_updated", prev.status.node.org_id),
+        }));
+      }
+      showToast("已更新只读共享目录白名单");
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : "保存共享目录失败", true);
+      throw err;
     }
-    showToast("已更新只读共享目录白名单");
   };
 
   const handleSwitchMode = async (nextMode: AppMode) => {
     if (nextMode === "demo") {
-      await disconnectNode();
-      setMode("demo");
-      setSseState("offline");
-      setDemoBannerVisible(true);
-      showToast("已切换至离线演示模式");
+      try {
+        await disconnectNode();
+        setMode("demo");
+        setSseState("offline");
+        setDemoBannerVisible(true);
+        showToast("已切换至离线演示模式");
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : "断开节点失败", true);
+      }
     } else {
-      await runProbe();
+      await runProbe(true);
     }
   };
 
@@ -540,9 +639,16 @@ export function App() {
   const healthLabel = useMemo(() => {
     if (activeStatus.kill_switch.active) return "已急停";
     if (mode === "demo") return "演示运行中";
+    if (sseState === "unauthorized") return "认证已失效";
     if (sseState === "connected") return "实时监听";
     if (sseState === "reconnecting") return "重连中";
     return "已连接";
+  }, [activeStatus.kill_switch.active, mode, sseState]);
+
+  const healthTone = useMemo(() => {
+    if (activeStatus.kill_switch.active || sseState === "unauthorized") return "danger" as const;
+    if (mode === "demo" || sseState === "reconnecting") return "warn" as const;
+    return "ok" as const;
   }, [activeStatus.kill_switch.active, mode, sseState]);
 
   return (
@@ -574,21 +680,21 @@ export function App() {
 
             <div className="flex items-center gap-2.5">
               <div className="flex items-center gap-2 rounded-full bg-surface px-3 py-1 text-[12px] shadow-hairline">
-                <LivePulseDot
-                  tone={
-                    activeStatus.kill_switch.active
-                      ? "danger"
-                      : mode === "live"
-                        ? "ok"
-                        : "warn"
-                  }
-                />
+                <LivePulseDot tone={healthTone} />
                 <span className="font-medium text-ink-2">{healthLabel}</span>
               </div>
 
               <button
                 type="button"
-                onClick={() => void (mode === "live" ? refreshLive() : runProbe())}
+                onClick={() => {
+                  if (mode === "live") {
+                    void refreshLive().catch((err) => {
+                      showToast(err instanceof Error ? err.message : "刷新失败", true);
+                    });
+                  } else {
+                    void runProbe(true);
+                  }
+                }}
                 title="刷新或重新探测本机节点"
                 aria-label="刷新状态"
                 className="flex size-7.5 items-center justify-center rounded-control text-ink-3 hover:bg-hover hover:text-ink"
@@ -618,7 +724,7 @@ export function App() {
                 </button>
                 <button
                   type="button"
-                  onClick={() => void runProbe()}
+                  onClick={() => void runProbe(true)}
                   className="rounded-full bg-accent px-2.5 py-1 text-[11.5px] font-medium text-white hover:bg-accent-ink"
                 >
                   探测本机节点
@@ -644,6 +750,7 @@ export function App() {
                 approvalSyncedAtMs={approvalSyncedAtMs}
                 recentAudit={activeAudit.events}
                 busyKill={busyKill}
+                shortcutsDisabled={commandOpen || pairModalOpen}
                 onDecideApproval={handleDecideApproval}
                 onEngageKill={handleEngageKill}
                 onResumeNode={handleResumeNode}
@@ -692,18 +799,30 @@ export function App() {
                 minimizeToTray={minimizeTray}
                 onToggleTheme={toggleTheme}
                 onToggleAutostart={async (next) => {
-                  await setAutostartEnabled(next);
-                  setAutostart(next);
-                  showToast(next ? "已开启开机自启" : "已关闭开机自启");
+                  try {
+                    await setAutostartEnabled(next);
+                    setAutostart(next);
+                    showToast(next ? "已开启开机自启" : "已关闭开机自启");
+                  } catch (err) {
+                    showToast(err instanceof Error ? err.message : "设置开机自启失败", true);
+                  }
                 }}
                 onToggleMinimizeToTray={async (next) => {
-                  await setMinimizeToTray(next);
-                  setMinimizeTray(next);
-                  showToast(next ? "关闭窗口时将最小化至托盘" : "关闭窗口时将直接退出");
+                  try {
+                    await setMinimizeToTray(next);
+                    setMinimizeTray(next);
+                    showToast(next ? "关闭窗口时将最小化至托盘" : "关闭窗口时将直接退出");
+                  } catch (err) {
+                    showToast(err instanceof Error ? err.message : "更新托盘设置失败", true);
+                  }
                 }}
                 onReloadAudit={async () => {
-                  if (mode === "live") await refreshLive();
-                  showToast("审计签名链已重新校验");
+                  try {
+                    if (mode === "live") await refreshLive();
+                    showToast("审计签名链已重新校验");
+                  } catch (err) {
+                    showToast(err instanceof Error ? err.message : "审计重验失败", true);
+                  }
                 }}
                 onSwitchMode={handleSwitchMode}
                 onConnectManual={handleConnectManual}
@@ -728,7 +847,7 @@ export function App() {
             void (activeStatus.kill_switch.active ? handleResumeNode() : handleEngageKill());
           }}
           onToggleTheme={toggleTheme}
-          onProbeLocal={() => void runProbe()}
+          onProbeLocal={() => void runProbe(true)}
           onSimulateApproval={mode === "demo" ? handleSimulateApproval : undefined}
         />
 
@@ -738,9 +857,7 @@ export function App() {
             role="status"
             aria-live="polite"
             className={`fixed bottom-4 right-5 z-50 rounded-card px-3.5 py-2 text-[12.5px] font-medium shadow-overlay ${
-              toast.isError
-                ? "bg-red text-white"
-                : "bg-surface text-ink"
+              toast.isError ? "bg-red text-white" : "bg-surface text-ink"
             }`}
           >
             {toast.text}

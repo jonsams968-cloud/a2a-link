@@ -1,6 +1,9 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+const MAX_SSE_BUFFER_BYTES: usize = 2 * 1024 * 1024;
+const MAX_SSE_DATA_BYTES: usize = 2 * 1024 * 1024;
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", content = "payload", rename_all = "snake_case")]
 pub enum SseEvent {
@@ -11,30 +14,47 @@ pub enum SseEvent {
 
 #[derive(Debug, Default)]
 pub struct SseParser {
-    buffer: String,
+    buffer: Vec<u8>,
     event_name: String,
     data_lines: Vec<String>,
+    data_bytes: usize,
 }
 
 impl SseParser {
     pub fn new() -> Self {
         Self {
-            buffer: String::new(),
+            buffer: Vec::new(),
             event_name: "message".to_owned(),
             data_lines: Vec::new(),
+            data_bytes: 0,
         }
     }
 
     pub fn push_chunk(&mut self, chunk: &str) -> Vec<SseEvent> {
-        self.buffer.push_str(chunk);
-        let mut events = Vec::new();
+        self.push_bytes(chunk.as_bytes())
+    }
 
-        while let Some(pos) = self.buffer.find('\n') {
-            let mut line = self.buffer[..pos].to_owned();
+    /// Buffers raw network bytes until complete `\n` line boundaries before decoding UTF-8,
+    /// preventing multi-byte characters (such as Chinese labels) from being corrupted across
+    /// TCP/HTTP chunk boundaries.
+    pub fn push_bytes(&mut self, chunk: &[u8]) -> Vec<SseEvent> {
+        if self.buffer.len().saturating_add(chunk.len()) > MAX_SSE_BUFFER_BYTES {
+            self.buffer.clear();
+            self.data_lines.clear();
+            self.data_bytes = 0;
+            self.event_name = "message".to_owned();
+            return Vec::new();
+        }
+        self.buffer.extend_from_slice(chunk);
+
+        let mut events = Vec::new();
+        while let Some(pos) = self.buffer.iter().position(|&b| b == b'\n') {
+            let mut line_bytes = self.buffer[..pos].to_vec();
             self.buffer.drain(..=pos);
-            if line.ends_with('\r') {
-                line.pop();
+            if line_bytes.last() == Some(&b'\r') {
+                line_bytes.pop();
             }
+            let line = String::from_utf8_lossy(&line_bytes);
             if let Some(ev) = self.process_line(&line) {
                 events.push(ev);
             }
@@ -45,6 +65,7 @@ impl SseParser {
     fn process_line(&mut self, line: &str) -> Option<SseEvent> {
         if line.is_empty() {
             let event_name = std::mem::replace(&mut self.event_name, "message".to_owned());
+            self.data_bytes = 0;
             if self.data_lines.is_empty() {
                 return None;
             }
@@ -67,7 +88,14 @@ impl SseParser {
             return None;
         }
         if let Some(rest) = line.strip_prefix("data:") {
-            self.data_lines.push(rest.trim_start().to_owned());
+            let slice = rest.trim_start();
+            if self.data_bytes.saturating_add(slice.len()) <= MAX_SSE_DATA_BYTES {
+                self.data_bytes += slice.len();
+                self.data_lines.push(slice.to_owned());
+            } else {
+                self.data_lines.clear();
+                self.data_bytes = 0;
+            }
             return None;
         }
         None
@@ -101,5 +129,23 @@ mod tests {
         let events2 = parser.push_chunk(audit_crlf);
         assert_eq!(events2.len(), 1);
         assert!(matches!(events2[0], SseEvent::Audit(_)));
+    }
+
+    #[test]
+    fn preserves_multibyte_utf8_characters_split_across_chunks() {
+        let mut parser = SseParser::new();
+        let frame = "event: approval\ndata: {\"device_label\":\"本机算力显卡 · 中文测试\"}\n\n";
+        let raw = frame.as_bytes();
+        // Split right in the middle of the 3-byte UTF-8 character '中'
+        let idx = frame.find("中文").unwrap() + 1;
+        assert!(parser.push_bytes(&raw[..idx]).is_empty());
+        let events = parser.push_bytes(&raw[idx..]);
+        assert_eq!(events.len(), 1);
+        match &events[0] {
+            SseEvent::Approval(v) => {
+                assert_eq!(v["device_label"], "本机算力显卡 · 中文测试");
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
     }
 }

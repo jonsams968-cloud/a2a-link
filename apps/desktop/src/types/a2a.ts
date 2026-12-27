@@ -74,6 +74,8 @@ export interface TrustedPeer {
   org_id: string;
   principal_id?: string;
   harness_id?: string;
+  instance_id?: string;
+  org_key_id?: string;
   network_id?: string;
   key_fingerprint?: string;
   cards_count?: number;

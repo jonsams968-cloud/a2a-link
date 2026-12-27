@@ -7,6 +7,8 @@ use std::time::Duration;
 use thiserror::Error;
 use tokio::sync::watch;
 
+const MAX_JSON_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
+
 #[derive(Debug, Clone, Error)]
 #[error("HTTP {status}: {message}")]
 pub struct HttpApiError {
@@ -24,6 +26,8 @@ pub enum ControlError {
     Transport(#[from] reqwest::Error),
     #[error(transparent)]
     Api(#[from] HttpApiError),
+    #[error("response body exceeds maximum allowed size")]
+    ResponseTooLarge,
     #[error("invalid JSON response: {0}")]
     Json(#[from] serde_json::Error),
 }
@@ -92,8 +96,21 @@ impl ControlClient {
 
         let resp = req.send().await?;
         let status = resp.status();
-        let bytes = resp.bytes().await?;
-        let parsed: Value = serde_json::from_slice(&bytes).unwrap_or_else(|_| {
+        if let Some(len) = resp.content_length() {
+            if len as usize > MAX_JSON_RESPONSE_BYTES {
+                return Err(ControlError::ResponseTooLarge);
+            }
+        }
+        let mut body_bytes = Vec::new();
+        let mut stream = resp.bytes_stream();
+        while let Some(chunk) = stream.next().await {
+            let chunk = chunk?;
+            if body_bytes.len().saturating_add(chunk.len()) > MAX_JSON_RESPONSE_BYTES {
+                return Err(ControlError::ResponseTooLarge);
+            }
+            body_bytes.extend_from_slice(&chunk);
+        }
+        let parsed: Value = serde_json::from_slice(&body_bytes).unwrap_or_else(|_| {
             json!({
                 "error": format!("HTTP {}", status.as_u16())
             })
@@ -248,14 +265,16 @@ impl ControlClient {
     }
 
     /// Streams live `audit` and `approval` SSE events until cancelled via `cancel_rx`
-    /// or the server closes the connection.
-    pub async fn stream_events<F>(
+    /// or the server closes the connection. Invokes `on_connected` only after HTTP 2xx.
+    pub async fn stream_events<FConn, F>(
         &self,
         after_seq: usize,
         mut cancel_rx: watch::Receiver<bool>,
+        on_connected: FConn,
         mut on_event: F,
     ) -> Result<(), ControlError>
     where
+        FConn: FnOnce(),
         F: FnMut(SseEvent),
     {
         let endpoint = self
@@ -286,6 +305,8 @@ impl ControlClient {
             }));
         }
 
+        on_connected();
+
         let mut parser = SseParser::new();
         let mut stream = resp.bytes_stream();
 
@@ -299,8 +320,7 @@ impl ControlClient {
                 maybe_chunk = stream.next() => {
                     match maybe_chunk {
                         Some(Ok(bytes)) => {
-                            let text = String::from_utf8_lossy(&bytes);
-                            for ev in parser.push_chunk(&text) {
+                            for ev in parser.push_bytes(&bytes) {
                                 on_event(ev);
                             }
                         }
@@ -369,6 +389,49 @@ mod tests {
         match err {
             ControlError::Api(api_err) => assert_eq!(api_err.status, 302),
             other => panic!("expected 302 Api error, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn sse_stream_reports_connected_after_200_and_handles_split_utf8() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = vec![0u8; 2048];
+            let _ = sock.read(&mut buf).await.unwrap();
+            sock.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\n")
+                .await
+                .unwrap();
+            let frame =
+                "event: audit\ndata: {\"sequence\":42,\"note\":\"跨分片中文\"}\n\n".as_bytes();
+            let split_at = frame.len() - 6;
+            sock.write_all(&frame[..split_at]).await.unwrap();
+            sock.flush().await.unwrap();
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            sock.write_all(&frame[split_at..]).await.unwrap();
+            sock.flush().await.unwrap();
+        });
+
+        let url = validate_loopback_control_url(&format!("http://{addr}")).unwrap();
+        let tok = ControlToken::parse("stream-token-123").unwrap();
+        let client = ControlClient::new(url, tok).unwrap();
+        let (_tx, rx) = watch::channel(false);
+        let mut connected_fired = false;
+        let mut received = Vec::new();
+        client
+            .stream_events(10, rx, || connected_fired = true, |ev| received.push(ev))
+            .await
+            .unwrap();
+        assert!(connected_fired);
+        assert_eq!(received.len(), 1);
+        match &received[0] {
+            SseEvent::Audit(v) => {
+                assert_eq!(v["sequence"], 42);
+                assert_eq!(v["note"], "跨分片中文");
+            }
+            other => panic!("unexpected event: {other:?}"),
         }
     }
 }

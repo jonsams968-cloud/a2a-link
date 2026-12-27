@@ -70,16 +70,19 @@ jobs:
         include:
           - platform: ubuntu-22.04
             label: linux-x64
+            bundles: appimage,deb
             bundle_paths: |
               apps/desktop/src-tauri/target/release/bundle/appimage/*.AppImage
               apps/desktop/src-tauri/target/release/bundle/deb/*.deb
           - platform: windows-latest
             label: windows-x64
+            bundles: msi,nsis
             bundle_paths: |
               apps/desktop/src-tauri/target/release/bundle/msi/*.msi
               apps/desktop/src-tauri/target/release/bundle/nsis/*.exe
           - platform: macos-latest
             label: macos-arm64
+            bundles: dmg
             bundle_paths: |
               apps/desktop/src-tauri/target/release/bundle/dmg/*.dmg
     steps:
@@ -133,7 +136,7 @@ jobs:
         env:
           # AppImage linuxdeploy needs NO_STRIP on newer distributions if strip tool mismatches
           NO_STRIP: "true"
-        run: npx tauri build --locked
+        run: npx tauri build --bundles "${{ matrix.bundles }}" -- --locked
 
       - name: Report bundle sizes
         shell: bash

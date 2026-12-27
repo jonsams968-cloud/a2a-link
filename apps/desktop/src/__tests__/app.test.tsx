@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import App from "../App";
 import { encodeQrSvgData } from "../lib/qr";
-import { humanizeAuditRow } from "../lib/humanize";
+import { formatFutureExpiry, humanizeAuditRow } from "../lib/humanize";
 
 describe("QR encoder", () => {
   it("encodes pairing strings into valid SVG path geometry", () => {
@@ -18,7 +18,7 @@ describe("Audit humanizer", () => {
     const res = humanizeAuditRow({
       sequence: 1,
       event: {
-        event_name: "approval.granted",
+        event_name: "approval.ticket_issued",
         occurred_at: new Date().toISOString(),
         actor: { org_id: "org:macbook", principal_id: "alice" },
       },
@@ -26,6 +26,22 @@ describe("Audit humanizer", () => {
     });
     expect(res.tone).toBe("ok");
     expect(res.title).toContain("允许一次");
+
+    const kill = humanizeAuditRow({
+      sequence: 2,
+      event: {
+        event_name: "control.kill_switch_engaged",
+        occurred_at: new Date().toISOString(),
+        actor: { org_id: "org:local" },
+      },
+    });
+    expect(kill.tone).toBe("danger");
+    expect(kill.outcomeLabel).toBe("已急停");
+  });
+
+  it("formats future expiry timestamps as countdown instead of 刚刚", () => {
+    const fiveMinLater = new Date(Date.now() + 5 * 60_000).toISOString();
+    expect(formatFutureExpiry(fiveMinLater)).toContain("分钟后过期");
   });
 });
 
@@ -95,8 +111,10 @@ describe("A2A-Link Desktop IA & Interactive Flows", () => {
       expect(screen.queryByText(/节点处于紧急急停状态/)).not.toBeInTheDocument();
     });
 
-    // Open Command Palette via Ctrl+K
+    // Open Command Palette via Ctrl+K and confirm Y shortcut does NOT fire behind overlay
     fireEvent.keyDown(window, { key: "k", ctrlKey: true });
     expect(await screen.findByPlaceholderText(/输入指令、页面或操作/)).toBeInTheDocument();
+    fireEvent.keyDown(window, { key: "y" });
+    expect(screen.getByText(/待审批操作/)).toBeInTheDocument();
   });
 });

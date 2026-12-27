@@ -99,6 +99,9 @@ pub fn validate_loopback_control_url(
     }
 
     let port = parsed.port().ok_or(SecurityValidationError::PortRequired)?;
+    if port == 0 {
+        return Err(SecurityValidationError::PortRequired);
+    }
 
     let (canonical_host, ip): (String, IpAddr) = match parsed.host() {
         Some(Host::Ipv4(v4)) if v4 == Ipv4Addr::LOCALHOST => (v4.to_string(), IpAddr::V4(v4)),
@@ -131,10 +134,7 @@ impl ControlToken {
         if trimmed.is_empty() {
             return Err(SecurityValidationError::EmptyToken);
         }
-        if trimmed
-            .bytes()
-            .any(|b| b.is_ascii_control() || b.is_ascii_whitespace())
-        {
+        if !trimmed.bytes().all(|b| b.is_ascii_graphic()) {
             return Err(SecurityValidationError::InvalidTokenChars);
         }
         Ok(Self {
@@ -204,6 +204,10 @@ mod tests {
             validate_loopback_control_url("http://127.0.0.1"),
             Err(SecurityValidationError::PortRequired)
         );
+        assert_eq!(
+            validate_loopback_control_url("http://127.0.0.1:0"),
+            Err(SecurityValidationError::PortRequired)
+        );
     }
 
     #[test]
@@ -212,6 +216,14 @@ mod tests {
         assert_eq!(format!("{tok:?}"), "ControlToken([REDACTED])");
         assert_eq!(
             ControlToken::parse("bad\r\ntoken").unwrap_err(),
+            SecurityValidationError::InvalidTokenChars
+        );
+        assert_eq!(
+            ControlToken::parse("bad token").unwrap_err(),
+            SecurityValidationError::InvalidTokenChars
+        );
+        assert_eq!(
+            ControlToken::parse("tok\u{00e9}n").unwrap_err(),
             SecurityValidationError::InvalidTokenChars
         );
         assert_eq!(
