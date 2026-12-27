@@ -22,7 +22,7 @@ use crate::support::{
 use crate::surfaces::agents::{load_agent_surface_config, AgentSurfaceRuntime};
 use crate::surfaces::compute::{
     load_compute_surface_config, summarize_compute_job, ComputeApprovalPolicy, ComputeDevice,
-    ComputeSurfaceExecutor, MAX_COMPUTE_OUTPUT_BYTES, MAX_COMPUTE_TIMEOUT_MS,
+    ComputeSurfaceExecutor, MAX_COMPUTE_OUTPUT_BYTES, MAX_COMPUTE_PARAMS, MAX_COMPUTE_TIMEOUT_MS,
 };
 use crate::surfaces::executor::{SurfaceExecutionRequest, SurfaceExecutor, SurfaceKind};
 use crate::surfaces::files::{
@@ -544,8 +544,54 @@ fn validate_peer_compute_surface(
                 job.id
             )));
         }
+        if let Some(ref label) = job.device_label {
+            if label.trim().is_empty() || label.len() > 64 || label.chars().any(char::is_control) {
+                return Err(L0Error::State(format!(
+                    "invalid device_label in peer compute_surface job `{}`",
+                    job.id
+                )));
+            }
+        }
+        if let Some(ref desc) = job.description {
+            if desc.len() > 512 || desc.chars().any(char::is_control) {
+                return Err(L0Error::State(format!(
+                    "invalid description in peer compute_surface job `{}`",
+                    job.id
+                )));
+            }
+        }
+        if job.parameters.len() > MAX_COMPUTE_PARAMS {
+            return Err(L0Error::State(format!(
+                "peer compute_surface job `{}` exceeds maximum of {MAX_COMPUTE_PARAMS} parameters",
+                job.id
+            )));
+        }
+        let mut seen_params = BTreeSet::new();
         for param in &job.parameters {
             validate_identifier("compute parameter", &param.name)?;
+            if !seen_params.insert(param.name.as_str()) {
+                return Err(L0Error::State(format!(
+                    "duplicate parameter `{}` in peer compute_surface job `{}`",
+                    param.name, job.id
+                )));
+            }
+            if !matches!(
+                param.param_type.as_str(),
+                "identifier" | "integer" | "number" | "boolean" | "enum" | "relative_path" | "text"
+            ) {
+                return Err(L0Error::State(format!(
+                    "unsupported param_type `{}` in peer compute_surface job `{}`",
+                    param.param_type, job.id
+                )));
+            }
+            if let Some(ref desc) = param.description {
+                if desc.len() > 256 || desc.chars().any(char::is_control) {
+                    return Err(L0Error::State(format!(
+                        "invalid parameter description in peer compute_surface job `{}`",
+                        job.id
+                    )));
+                }
+            }
         }
     }
     let issued = OffsetDateTime::parse(&compute_surface.issued_at, &Rfc3339)

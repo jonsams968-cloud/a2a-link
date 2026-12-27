@@ -5774,6 +5774,7 @@ fn compute_surface_e2e_executes_whitelisted_job_and_blocks_injection_approval_ti
 
     // 5. Red-team rejections (`PolicyDenied`): unregistered ID, flag/binary override,
     //    shell injection payloads, out-of-range integer, path traversal, symlink escape.
+    #[cfg_attr(not(unix), allow(unused_mut))]
     let mut bad_payloads = vec![
         json!({ "op": "run_job", "job_id": "nonexistent" }),
         json!({ "op": "run_job", "job_id": "infer-ro", "executable": "/bin/sh" }),

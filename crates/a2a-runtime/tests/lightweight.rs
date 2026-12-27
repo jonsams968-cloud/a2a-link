@@ -1276,5 +1276,40 @@ fn peer_compute_surface_signature_binding_rejects_tamper_transplant_and_expiry()
         "require_approval"
     );
 
+    // 7. Reject malformed peer compute_surface bounds (unsupported param_type,
+    //    duplicate param names, control-char description, oversized params).
+    let mut bad_param_type = peer_b.clone();
+    bad_param_type.compute_surface.as_mut().unwrap().jobs[0].parameters[0].param_type =
+        "shell_cmd".into();
+    assert!(import_peer(&dir_a, &bad_param_type)
+        .unwrap_err()
+        .to_string()
+        .contains("unsupported param_type"));
+
+    let mut dup_param = peer_b.clone();
+    let p0 = dup_param.compute_surface.as_ref().unwrap().jobs[0].parameters[0].clone();
+    dup_param.compute_surface.as_mut().unwrap().jobs[0]
+        .parameters
+        .push(p0);
+    assert!(import_peer(&dir_a, &dup_param)
+        .unwrap_err()
+        .to_string()
+        .contains("duplicate parameter"));
+
+    let mut bad_desc = peer_b.clone();
+    bad_desc.compute_surface.as_mut().unwrap().jobs[0].description =
+        Some("bad\ndescription".into());
+    assert!(import_peer(&dir_a, &bad_desc)
+        .unwrap_err()
+        .to_string()
+        .contains("invalid description"));
+
+    let mut bad_label = peer_b;
+    bad_label.compute_surface.as_mut().unwrap().jobs[0].device_label = Some("cuda\x000".into());
+    assert!(import_peer(&dir_a, &bad_label)
+        .unwrap_err()
+        .to_string()
+        .contains("invalid device_label"));
+
     let _ = std::fs::remove_dir_all(&base);
 }

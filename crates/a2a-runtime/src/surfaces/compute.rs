@@ -17,9 +17,9 @@ use crate::support::{
 };
 use crate::surfaces::agents::{
     canonicalize_with_nonexistent_tail, is_disallowed_shell_wrapper,
-    is_disallowed_shell_wrapper_path, normalize_windows_verbatim_path_str,
-    resolve_direct_execution_target, run_command_bounded_with_env, validate_controlled_workdir,
-    AgentSurfaceError, DirectExecutionTarget, ProbeContext,
+    is_disallowed_shell_wrapper_path, normalize_path_for_host, normalize_windows_verbatim_path_str,
+    path_starts_with_for_platform, resolve_direct_execution_target, run_command_bounded_combined,
+    validate_controlled_workdir, AgentSurfaceError, DirectExecutionTarget, ProbeContext,
 };
 use crate::surfaces::executor::{SurfaceExecutionRequest, SurfaceExecutor, SurfaceKind};
 use a2a_protocol::ErrorCode;
@@ -538,6 +538,9 @@ pub fn validate_compute_job_spec(job: &ComputeJobSpec) -> L0Result<()> {
             job.executable.display()
         )));
     }
+    if let Err(err) = validate_no_unc_or_unsupported_verbatim(&exe_str, "executable") {
+        return Err(L0Error::State(err.to_string()));
+    }
     let workdir_str = job.workdir.to_string_lossy();
     if workdir_str.trim().is_empty()
         || workdir_str.contains('\0')
@@ -556,13 +559,8 @@ pub fn validate_compute_job_spec(job: &ComputeJobSpec) -> L0Result<()> {
             job.workdir.display()
         )));
     }
-    if cfg!(windows) {
-        normalize_windows_verbatim_path_str(&workdir_str)
-            .map_err(|e| L0Error::State(e.to_string()))?;
-    } else if workdir_str.starts_with(r"\\") {
-        return Err(L0Error::State(
-            "UNC paths are not permitted as compute workdir".into(),
-        ));
+    if let Err(err) = validate_no_unc_or_unsupported_verbatim(&workdir_str, "workdir") {
+        return Err(L0Error::State(err.to_string()));
     }
 
     if let Some(ref label) = job.device_label {
@@ -592,7 +590,11 @@ pub fn validate_compute_job_spec(job: &ComputeJobSpec) -> L0Result<()> {
         )));
     }
     for (key, value) in &job.env {
-        if key.trim().is_empty() || key.contains('=') || key.contains('\0') || value.contains('\0')
+        if key.is_empty()
+            || key.trim() != key
+            || key.chars().any(char::is_control)
+            || key.contains('=')
+            || value.contains('\0')
         {
             return Err(L0Error::State(format!(
                 "compute job `{}` contains invalid env entry `{key}`",
@@ -882,10 +884,74 @@ fn validate_param_value(
     }
 }
 
+fn validate_no_unc_or_unsupported_verbatim(
+    raw: &str,
+    label: &str,
+) -> Result<String, ComputeSurfaceError> {
+    if raw.starts_with(r"\\") {
+        return normalize_windows_verbatim_path_str(raw).map_err(|_| {
+            ComputeSurfaceError::InvalidExecutable(format!(
+                "UNC or unsupported Windows verbatim paths are not permitted as compute {label}"
+            ))
+        });
+    }
+    Ok(raw.to_string())
+}
+
+fn windows_path_components_normalized(raw: &str) -> Result<Vec<String>, ComputeSurfaceError> {
+    let stripped = if raw.starts_with(r"\\") {
+        normalize_windows_verbatim_path_str(raw).map_err(|err| {
+            ComputeSurfaceError::InvalidRequest(format!("invalid Windows path `{raw}`: {err}"))
+        })?
+    } else {
+        raw.to_string()
+    };
+    let mut parts = Vec::new();
+    for seg in stripped.split(['\\', '/']) {
+        if seg.is_empty() || seg == "." {
+            continue;
+        }
+        if seg == ".." {
+            return Err(ComputeSurfaceError::InvalidRequest(
+                "unexpected `..` in canonicalized path".into(),
+            ));
+        }
+        parts.push(seg.to_ascii_lowercase());
+    }
+    Ok(parts)
+}
+
+fn is_subpath_within_workdir_for_platform(
+    candidate: &Path,
+    workdir: &Path,
+    windows_layout: bool,
+) -> Result<bool, ComputeSurfaceError> {
+    if windows_layout {
+        let cand_parts = windows_path_components_normalized(&candidate.to_string_lossy())?;
+        let work_parts = windows_path_components_normalized(&workdir.to_string_lossy())?;
+        return Ok(!work_parts.is_empty() && cand_parts.starts_with(&work_parts));
+    }
+    Ok(path_starts_with_for_platform(candidate, workdir, false))
+}
+
 fn validate_relative_path_within_workdir(
     raw: &str,
     canonical_workdir: Option<&Path>,
     must_exist: bool,
+) -> Result<(), ComputeSurfaceError> {
+    validate_relative_path_within_workdir_for_platform(
+        raw,
+        canonical_workdir,
+        must_exist,
+        cfg!(windows),
+    )
+}
+
+fn validate_relative_path_within_workdir_for_platform(
+    raw: &str,
+    canonical_workdir: Option<&Path>,
+    must_exist: bool,
+    windows_layout: bool,
 ) -> Result<(), ComputeSurfaceError> {
     if raw.is_empty()
         || raw.len() > 1024
@@ -925,7 +991,11 @@ fn validate_relative_path_within_workdir(
                                 "dangling symlink in relative path parameter".into(),
                             )
                         })?;
-                        if !resolved.starts_with(workdir) {
+                        if !is_subpath_within_workdir_for_platform(
+                            &resolved,
+                            workdir,
+                            windows_layout,
+                        )? {
                             return Err(ComputeSurfaceError::InvalidRequest(
                                 "symlink escapes compute job workdir".into(),
                             ));
@@ -941,14 +1011,16 @@ fn validate_relative_path_within_workdir(
                     "relative path `{raw}` does not exist in workdir"
                 ))
             })?;
-            if !canonical_target.starts_with(workdir) {
+            if !is_subpath_within_workdir_for_platform(&canonical_target, workdir, windows_layout)?
+            {
                 return Err(ComputeSurfaceError::InvalidRequest(
                     "relative path escapes compute job workdir".into(),
                 ));
             }
         } else {
             let canonical_target = canonicalize_with_nonexistent_tail(&target)?;
-            if !canonical_target.starts_with(workdir) {
+            if !is_subpath_within_workdir_for_platform(&canonical_target, workdir, windows_layout)?
+            {
                 return Err(ComputeSurfaceError::InvalidRequest(
                     "relative path escapes compute job workdir".into(),
                 ));
@@ -963,19 +1035,22 @@ fn resolve_compute_executable(
     executable: &Path,
     probe_ctx: &ProbeContext,
 ) -> Result<DirectExecutionTarget, ComputeSurfaceError> {
-    if !executable.is_absolute() {
+    let raw_str = executable.to_string_lossy();
+    let normalized_str = validate_no_unc_or_unsupported_verbatim(&raw_str, "executable")?;
+    let normalized_exe = PathBuf::from(normalized_str);
+    if !normalized_exe.is_absolute() {
         return Err(ComputeSurfaceError::InvalidExecutable(format!(
             "executable `{}` must be an absolute path",
             executable.display()
         )));
     }
-    if is_disallowed_shell_wrapper_path(executable) {
+    if is_disallowed_shell_wrapper_path(&normalized_exe) {
         return Err(ComputeSurfaceError::InvalidExecutable(format!(
             "executable `{}` resolves to a disallowed shell wrapper",
             executable.display()
         )));
     }
-    let meta = fs::metadata(executable).map_err(|_| {
+    let meta = fs::metadata(&normalized_exe).map_err(|_| {
         ComputeSurfaceError::InvalidExecutable(format!(
             "executable `{}` does not exist",
             executable.display()
@@ -987,6 +1062,16 @@ fn resolve_compute_executable(
             executable.display()
         )));
     }
+    if let Ok(canonical) = fs::canonicalize(&normalized_exe) {
+        let canonical_str = canonical.to_string_lossy();
+        let _ = validate_no_unc_or_unsupported_verbatim(&canonical_str, "executable")?;
+        if is_disallowed_shell_wrapper(&canonical_str) {
+            return Err(ComputeSurfaceError::InvalidExecutable(format!(
+                "executable `{}` resolves to a disallowed shell wrapper",
+                executable.display()
+            )));
+        }
+    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -997,13 +1082,13 @@ fn resolve_compute_executable(
             )));
         }
     }
-    resolve_direct_execution_target(executable, probe_ctx).map_err(ComputeSurfaceError::from)
+    let host_exe = normalize_path_for_host(normalized_exe, cfg!(windows))?;
+    resolve_direct_execution_target(&host_exe, probe_ctx).map_err(ComputeSurfaceError::from)
 }
 
 #[derive(Clone)]
 struct RegisteredJob {
     spec: ComputeJobSpec,
-    canonical_workdir: PathBuf,
 }
 
 /// Pluggable local compute/GPU execution surface implementing [`SurfaceExecutor`].
@@ -1029,15 +1114,9 @@ impl ComputeSurfaceExecutor {
             .map_err(|e| ComputeSurfaceError::InvalidRequest(e.to_string()))?;
         let mut jobs = BTreeMap::new();
         for job in &config.jobs {
-            let canonical_workdir = validate_controlled_workdir(&job.workdir, state_dir)?;
+            let _ = validate_controlled_workdir(&job.workdir, state_dir)?;
             let _ = resolve_compute_executable(&job.executable, &probe_ctx)?;
-            jobs.insert(
-                job.id.clone(),
-                RegisteredJob {
-                    spec: job.clone(),
-                    canonical_workdir,
-                },
-            );
+            jobs.insert(job.id.clone(), RegisteredJob { spec: job.clone() });
         }
         Ok(Self {
             jobs,
@@ -1091,13 +1170,12 @@ impl ComputeSurfaceExecutor {
             .get(job_id)
             .ok_or_else(|| ComputeSurfaceError::UnknownJob(job_id.to_string()))?;
 
-        let (validated_params, rendered_args) = validate_and_render_job_args(
-            &registered.spec,
-            &registered.canonical_workdir,
-            raw_params,
-        )?;
+        let initial_workdir =
+            validate_controlled_workdir(&registered.spec.workdir, self.state_dir.as_deref())?;
+        let (validated_params, initial_args) =
+            validate_and_render_job_args(&registered.spec, &initial_workdir, raw_params)?;
 
-        match registered.spec.approval_policy {
+        let (workdir, rendered_args) = match registered.spec.approval_policy {
             ComputeApprovalPolicy::RequireApproval => {
                 if let Some(ref gate) = self.approval_gate {
                     gate.authorize_job(surface_request, &registered.spec, &validated_params)
@@ -1113,16 +1191,28 @@ impl ComputeSurfaceExecutor {
                                 "approval gate rejected job `{job_id}` with {other:?}"
                             )),
                         })?;
+                    // Re-validate workdir and RelativePath parameters AFTER approval
+                    // wait to eliminate TOCTOU swaps during async human confirmation.
+                    let post_workdir = validate_controlled_workdir(
+                        &registered.spec.workdir,
+                        self.state_dir.as_deref(),
+                    )?;
+                    let (post_params, post_args) =
+                        validate_and_render_job_args(&registered.spec, &post_workdir, raw_params)?;
+                    if post_params != validated_params {
+                        return Err(ComputeSurfaceError::InvalidRequest(
+                            "compute parameters changed across approval wait".into(),
+                        ));
+                    }
+                    (post_workdir, post_args)
                 } else {
                     return Err(ComputeSurfaceError::ApprovalRequired(job_id.to_string()));
                 }
             }
-            ComputeApprovalPolicy::ReadOnlyControlled => {}
-        }
+            ComputeApprovalPolicy::ReadOnlyControlled => (initial_workdir, initial_args),
+        };
 
-        // Re-validate workdir and executable immediately prior to spawn.
-        let workdir =
-            validate_controlled_workdir(&registered.spec.workdir, self.state_dir.as_deref())?;
+        // Re-validate executable immediately prior to spawn.
         let target = resolve_compute_executable(&registered.spec.executable, &self.probe_ctx)?;
         let mut full_args = target.prefix_args;
         full_args.extend(rendered_args);
@@ -1135,7 +1225,7 @@ impl ComputeSurfaceExecutor {
         let started = Instant::now();
 
         let (stdout, stderr) = tokio::task::spawn_blocking(move || {
-            run_command_bounded_with_env(
+            run_command_bounded_combined(
                 &program,
                 &full_args,
                 &workdir,
@@ -1213,6 +1303,7 @@ fn validate_and_render_job_args(
     }
 
     let mut rendered_args = Vec::with_capacity(job.args_template.len());
+    let mut after_double_dash = false;
     for token in &job.args_template {
         let segments = parse_arg_template_token(token)
             .map_err(|e| ComputeSurfaceError::InvalidRequest(e.to_string()))?;
@@ -1227,8 +1318,7 @@ fn validate_and_render_job_args(
                         ))
                     })?;
                     let starts_arg = seg_idx == 0;
-                    let after_double_dash = rendered_args.last().is_some_and(|prev| prev == "--");
-                    if starts_arg && !after_double_dash && val.starts_with('-') {
+                    if starts_arg && !after_double_dash && val.trim_start().starts_with('-') {
                         if let Some(spec) = spec_map.get(name.as_str()) {
                             if matches!(spec.schema, ComputeParamType::Text { .. }) {
                                 return Err(ComputeSurfaceError::InvalidRequest(format!(
@@ -1240,6 +1330,9 @@ fn validate_and_render_job_args(
                     out.push_str(val);
                 }
             }
+        }
+        if out == "--" {
+            after_double_dash = true;
         }
         rendered_args.push(out);
     }
@@ -1856,6 +1949,388 @@ mod tests {
         };
         let out = exec.execute_surface(&ok_req).await.unwrap();
         assert_eq!(out["stdout"], "prompt=run-matrix");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn windows_verbatim_path_normalization_handles_case_and_blocks_escape_and_unc() {
+        let workdir = Path::new(r"C:\Work\Compute");
+        // Simulated Windows `fs::canonicalize` output (`\\?\C:\...` verbatim disk).
+        assert!(is_subpath_within_workdir_for_platform(
+            Path::new(r"\\?\c:\work\compute\inputs\tensor.json"),
+            workdir,
+            true,
+        )
+        .unwrap());
+        // Sibling directory sharing a string prefix must NOT match.
+        assert!(!is_subpath_within_workdir_for_platform(
+            Path::new(r"\\?\C:\Work\Compute2\tensor.json"),
+            workdir,
+            true,
+        )
+        .unwrap());
+        // Different drive letter must NOT match.
+        assert!(!is_subpath_within_workdir_for_platform(
+            Path::new(r"\\?\D:\Work\Compute\tensor.json"),
+            workdir,
+            true,
+        )
+        .unwrap());
+        // UNC paths must fail closed.
+        assert!(is_subpath_within_workdir_for_platform(
+            Path::new(r"\\?\UNC\server\share\tensor.json"),
+            workdir,
+            true,
+        )
+        .is_err());
+
+        // RelativePath `must_exist: false` and `must_exist: true` checks on host OS.
+        let dir = temp_dir("relpath-modes");
+        let host_work = dir.join("work");
+        fs::create_dir_all(host_work.join("nested")).unwrap();
+        fs::write(host_work.join("nested").join("existing.txt"), "ok").unwrap();
+        let canonical_work = validate_controlled_workdir(&host_work, None).unwrap();
+        assert!(validate_relative_path_within_workdir(
+            "nested/existing.txt",
+            Some(&canonical_work),
+            true,
+        )
+        .is_ok());
+        assert!(validate_relative_path_within_workdir(
+            "nested/new_output.txt",
+            Some(&canonical_work),
+            false,
+        )
+        .is_ok());
+        assert!(validate_relative_path_within_workdir(
+            "nested/missing.txt",
+            Some(&canonical_work),
+            true,
+        )
+        .is_err());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn unc_executable_and_whitespace_env_keys_are_rejected() {
+        let dir = temp_dir("unc-exec");
+        let workdir = dir.join("work");
+        fs::create_dir_all(&workdir).unwrap();
+
+        for bad_exe in [
+            r"\\evil-server\share\tool.exe",
+            r"\\?\UNC\evil-server\share\tool.exe",
+        ] {
+            let job = ComputeJobSpec {
+                id: "unc-job".into(),
+                executable: PathBuf::from(bad_exe),
+                args_template: vec![],
+                params: vec![],
+                workdir: workdir.clone(),
+                device: ComputeDevice::Cpu,
+                device_label: None,
+                approval_policy: ComputeApprovalPolicy::ReadOnlyControlled,
+                timeout_ms: 1000,
+                max_output_bytes: 1024,
+                description: None,
+                env: BTreeMap::new(),
+            };
+            assert!(
+                validate_compute_job_spec(&job).is_err(),
+                "UNC executable `{bad_exe}` must be rejected"
+            );
+            assert!(matches!(
+                resolve_compute_executable(Path::new(bad_exe), &ProbeContext::from_env()),
+                Err(ComputeSurfaceError::InvalidExecutable(_))
+            ));
+        }
+
+        let mut bad_env = BTreeMap::new();
+        bad_env.insert(" BAD_KEY ".into(), "val".into());
+        let env_job = ComputeJobSpec {
+            id: "env-ws".into(),
+            executable: dir.join("runner"),
+            args_template: vec![],
+            params: vec![],
+            workdir,
+            device: ComputeDevice::Cpu,
+            device_label: None,
+            approval_policy: ComputeApprovalPolicy::ReadOnlyControlled,
+            timeout_ms: 1000,
+            max_output_bytes: 1024,
+            description: None,
+            env: bad_env,
+        };
+        assert!(validate_compute_job_spec(&env_job).is_err());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn stderr_flood_and_combined_output_enforce_max_output_bytes_immediately() {
+        let dir = temp_dir("stderr-budget");
+        let state_dir = dir.join("state");
+        let workdir = dir.join("work");
+        fs::create_dir_all(&state_dir).unwrap();
+        fs::create_dir_all(&workdir).unwrap();
+
+        let stderr_flood = dir.join("stderr-flood");
+        write_executable(
+            &stderr_flood,
+            "#!/bin/sh\nhead -c 8192 /dev/zero | tr '\\0' 'E' >&2\nsleep 5\n",
+        );
+        let split_overflow = dir.join("split-overflow");
+        write_executable(
+            &split_overflow,
+            "#!/bin/sh\nhead -c 160 /dev/zero | tr '\\0' 'O'\nhead -c 160 /dev/zero | tr '\\0' 'E' >&2\n",
+        );
+
+        let cfg = ComputeSurfaceConfig {
+            version: COMPUTE_SURFACE_VERSION.into(),
+            jobs: vec![
+                ComputeJobSpec {
+                    id: "stderr-flood".into(),
+                    executable: stderr_flood,
+                    args_template: vec![],
+                    params: vec![],
+                    workdir: workdir.clone(),
+                    device: ComputeDevice::Cpu,
+                    device_label: None,
+                    approval_policy: ComputeApprovalPolicy::ReadOnlyControlled,
+                    timeout_ms: 5_000,
+                    max_output_bytes: 256,
+                    description: None,
+                    env: BTreeMap::new(),
+                },
+                ComputeJobSpec {
+                    id: "split-overflow".into(),
+                    executable: split_overflow,
+                    args_template: vec![],
+                    params: vec![],
+                    workdir,
+                    device: ComputeDevice::Cpu,
+                    device_label: None,
+                    approval_policy: ComputeApprovalPolicy::ReadOnlyControlled,
+                    timeout_ms: 5_000,
+                    max_output_bytes: 256,
+                    description: None,
+                    env: BTreeMap::new(),
+                },
+            ],
+        };
+
+        let exec =
+            ComputeSurfaceExecutor::new(&cfg, Some(&state_dir), vec![], ProbeContext::from_env())
+                .unwrap();
+
+        let started = Instant::now();
+        let flood_req = SurfaceExecutionRequest {
+            capability_id: "cap-1",
+            resource: "a2a://org-b.local",
+            operation: "resource.read",
+            parameters: &json!({ "op": "run_job", "job_id": "stderr-flood" }),
+        };
+        assert_eq!(
+            exec.execute_surface(&flood_req).await,
+            Err(ErrorCode::EnvPayloadTooLarge)
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "stderr flood must trigger immediate kill without waiting for 5s timeout"
+        );
+
+        let split_req = SurfaceExecutionRequest {
+            capability_id: "cap-1",
+            resource: "a2a://org-b.local",
+            operation: "resource.read",
+            parameters: &json!({ "op": "run_job", "job_id": "split-overflow" }),
+        };
+        assert_eq!(
+            exec.execute_surface(&split_req).await,
+            Err(ErrorCode::EnvPayloadTooLarge)
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn approval_gate_revalidates_relative_path_and_blocks_toctou_and_spaced_dash_flags() {
+        struct ToctouMutatingGate {
+            swap_target: PathBuf,
+            outside_file: PathBuf,
+        }
+
+        #[async_trait]
+        impl ComputeApprovalGate for ToctouMutatingGate {
+            async fn authorize_job(
+                &self,
+                _request: Option<&SurfaceExecutionRequest<'_>>,
+                _job: &ComputeJobSpec,
+                _validated_params: &BTreeMap<String, Value>,
+            ) -> Result<(), ErrorCode> {
+                // Simulate an attacker swapping a safe file inside workdir for an
+                // escaping symlink while the approval gate is awaiting confirmation.
+                let _ = fs::remove_file(&self.swap_target);
+                std::os::unix::fs::symlink(&self.outside_file, &self.swap_target).unwrap();
+                Ok(())
+            }
+        }
+
+        let dir = temp_dir("toctou-approval");
+        let state_dir = dir.join("state");
+        let workdir = dir.join("work");
+        let outside_file = dir.join("secret.txt");
+        let executed_marker = dir.join("executed.marker");
+        fs::create_dir_all(&state_dir).unwrap();
+        fs::create_dir_all(&workdir).unwrap();
+        fs::write(&outside_file, "SECRET\n").unwrap();
+        let target_file = workdir.join("input.txt");
+        fs::write(&target_file, "safe\n").unwrap();
+
+        let runner = dir.join("runner");
+        write_executable(
+            &runner,
+            &format!(
+                "#!/bin/sh\ntouch '{}'\necho \"$*\"\n",
+                executed_marker.display()
+            ),
+        );
+
+        let cfg = ComputeSurfaceConfig {
+            version: COMPUTE_SURFACE_VERSION.into(),
+            jobs: vec![
+                ComputeJobSpec {
+                    id: "toctou-job".into(),
+                    executable: runner.clone(),
+                    args_template: vec!["--input".into(), "{input}".into()],
+                    params: vec![ComputeParamSpec {
+                        name: "input".into(),
+                        schema: ComputeParamType::RelativePath { must_exist: true },
+                        required: true,
+                        default: None,
+                        description: None,
+                    }],
+                    workdir: workdir.clone(),
+                    device: ComputeDevice::Cpu,
+                    device_label: None,
+                    approval_policy: ComputeApprovalPolicy::RequireApproval,
+                    timeout_ms: 2_000,
+                    max_output_bytes: 2048,
+                    description: None,
+                    env: BTreeMap::new(),
+                },
+                ComputeJobSpec {
+                    id: "multi-text".into(),
+                    executable: runner,
+                    args_template: vec!["--".into(), "{first}".into(), "{second}".into()],
+                    params: vec![
+                        ComputeParamSpec {
+                            name: "first".into(),
+                            schema: ComputeParamType::Text { max_bytes: None },
+                            required: true,
+                            default: None,
+                            description: None,
+                        },
+                        ComputeParamSpec {
+                            name: "second".into(),
+                            schema: ComputeParamType::Text { max_bytes: None },
+                            required: true,
+                            default: None,
+                            description: None,
+                        },
+                    ],
+                    workdir: workdir.clone(),
+                    device: ComputeDevice::Cpu,
+                    device_label: None,
+                    approval_policy: ComputeApprovalPolicy::ReadOnlyControlled,
+                    timeout_ms: 2_000,
+                    max_output_bytes: 2048,
+                    description: None,
+                    env: BTreeMap::new(),
+                },
+                ComputeJobSpec {
+                    id: "single-text".into(),
+                    executable: dir.join("runner"),
+                    args_template: vec!["{prompt}".into()],
+                    params: vec![ComputeParamSpec {
+                        name: "prompt".into(),
+                        schema: ComputeParamType::Text { max_bytes: None },
+                        required: true,
+                        default: None,
+                        description: None,
+                    }],
+                    workdir,
+                    device: ComputeDevice::Cpu,
+                    device_label: None,
+                    approval_policy: ComputeApprovalPolicy::ReadOnlyControlled,
+                    timeout_ms: 2_000,
+                    max_output_bytes: 2048,
+                    description: None,
+                    env: BTreeMap::new(),
+                },
+            ],
+        };
+
+        let exec =
+            ComputeSurfaceExecutor::new(&cfg, Some(&state_dir), vec![], ProbeContext::from_env())
+                .unwrap()
+                .with_approval_gate(Arc::new(ToctouMutatingGate {
+                    swap_target: target_file,
+                    outside_file,
+                }));
+
+        // 1. TOCTOU symlink swap during approval wait is caught before spawn.
+        let toctou_req = SurfaceExecutionRequest {
+            capability_id: "cap-1",
+            resource: "a2a://org-b.local",
+            operation: "resource.read",
+            parameters: &json!({
+                "op": "run_job",
+                "job_id": "toctou-job",
+                "params": { "input": "input.txt" }
+            }),
+        };
+        assert_eq!(
+            exec.execute_surface(&toctou_req).await,
+            Err(ErrorCode::PolicyDenied)
+        );
+        assert!(
+            !executed_marker.exists(),
+            "binary must not run after TOCTOU symlink swap"
+        );
+
+        // 2. Leading whitespace before `-` is blocked for standalone Text args.
+        let spaced_dash_req = SurfaceExecutionRequest {
+            capability_id: "cap-1",
+            resource: "a2a://org-b.local",
+            operation: "resource.read",
+            parameters: &json!({
+                "op": "run_job",
+                "job_id": "single-text",
+                "params": { "prompt": "  --evil-flag" }
+            }),
+        };
+        assert_eq!(
+            exec.execute_surface(&spaced_dash_req).await,
+            Err(ErrorCode::PolicyDenied)
+        );
+
+        // 3. Multiple positional Text args after `--` are all allowed.
+        let double_dash_req = SurfaceExecutionRequest {
+            capability_id: "cap-1",
+            resource: "a2a://org-b.local",
+            operation: "resource.read",
+            parameters: &json!({
+                "op": "run_job",
+                "job_id": "multi-text",
+                "params": { "first": "-a", "second": "-b" }
+            }),
+        };
+        let ok_out = exec.execute_surface(&double_dash_req).await.unwrap();
+        assert_eq!(ok_out["stdout"], "-- -a -b");
 
         let _ = fs::remove_dir_all(&dir);
     }
