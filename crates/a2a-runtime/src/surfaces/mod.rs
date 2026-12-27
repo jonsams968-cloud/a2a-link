@@ -3,6 +3,7 @@
 //! `a2a-surface-worker`, and sandboxed local CLI agent surface).
 
 pub mod agents;
+pub mod compute;
 pub mod executor;
 pub mod files;
 

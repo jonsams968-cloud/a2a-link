@@ -70,6 +70,8 @@ pub struct A2aLinkExtension {
     pub surface: Option<A2aSurfaceExtension>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub agents: Option<A2aAgentSurfaceExtension>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub compute: Option<A2aComputeSurfaceExtension>,
 }
 
 /// Discovery-only projection of a verified [`SurfaceDescriptor`].
@@ -94,6 +96,44 @@ pub struct A2aAgentSurfaceExtension {
     pub selected_agents: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub default_agent: Option<String>,
+    pub discovery_only: bool,
+    pub notice: String,
+}
+
+/// Discovery-only typed parameter schema for a whitelisted compute job.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct A2aComputeParamDiscovery {
+    pub name: String,
+    pub param_type: String,
+    #[serde(default)]
+    pub required: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+}
+
+/// Discovery-only metadata for a locally registered compute/GPU job template.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct A2aComputeJobDiscovery {
+    pub id: String,
+    pub device: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device_label: Option<String>,
+    pub approval_policy: String,
+    pub timeout_ms: u64,
+    pub max_output_bytes: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub parameters: Vec<A2aComputeParamDiscovery>,
+}
+
+/// Discovery-only projection of allowlisted local compute/GPU job templates.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct A2aComputeSurfaceExtension {
+    pub jobs: Vec<A2aComputeJobDiscovery>,
     pub discovery_only: bool,
     pub notice: String,
 }
@@ -164,6 +204,7 @@ impl A2aAgentCard {
                 notice: DISCOVERY_ONLY_NOTICE.into(),
                 surface: None,
                 agents: None,
+                compute: None,
             },
         }
     }
@@ -180,6 +221,18 @@ impl A2aAgentCard {
                 default_agent,
                 discovery_only: true,
                 notice: "Agent surface metadata is discovery-only; execution still requires a freshly signed CapabilityGrant.".into(),
+            });
+        }
+        self
+    }
+
+    /// Attach discovery-only local compute/GPU job template metadata.
+    pub fn with_compute_surface(mut self, jobs: Vec<A2aComputeJobDiscovery>) -> Self {
+        if !jobs.is_empty() {
+            self.x_a2a_link.compute = Some(A2aComputeSurfaceExtension {
+                jobs,
+                discovery_only: true,
+                notice: "Compute surface metadata is discovery-only; execution still requires a freshly signed CapabilityGrant and any configured approval gate.".into(),
             });
         }
         self
@@ -302,5 +355,33 @@ mod tests {
             ]
         );
         assert_eq!(view.x_a2a_link.actions, card.actions);
+    }
+
+    #[test]
+    fn agent_card_projects_compute_surface_as_discovery_only() {
+        let view = A2aAgentCard::from_capability_card(&card()).with_compute_surface(vec![
+            A2aComputeJobDiscovery {
+                id: "infer-mock".into(),
+                device: "gpu".into(),
+                device_label: Some("cuda:0".into()),
+                approval_policy: "require_approval".into(),
+                timeout_ms: 5_000,
+                max_output_bytes: 65_536,
+                description: Some("Mock inference job".into()),
+                parameters: vec![A2aComputeParamDiscovery {
+                    name: "steps".into(),
+                    param_type: "integer".into(),
+                    required: true,
+                    description: None,
+                }],
+            },
+        ]);
+        let json = serde_json::to_value(&view).unwrap();
+        assert_eq!(json["x-a2a-link"]["compute"]["discoveryOnly"], true);
+        assert_eq!(json["x-a2a-link"]["compute"]["jobs"][0]["id"], "infer-mock");
+        assert_eq!(
+            json["x-a2a-link"]["compute"]["jobs"][0]["approvalPolicy"],
+            "require_approval"
+        );
     }
 }

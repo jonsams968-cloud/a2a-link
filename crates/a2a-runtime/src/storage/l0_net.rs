@@ -20,6 +20,10 @@ use crate::support::{
     restrict_dir, validate_identifier, write_atomic_file_restricted, L0Error, L0Result,
 };
 use crate::surfaces::agents::{load_agent_surface_config, AgentSurfaceRuntime};
+use crate::surfaces::compute::{
+    load_compute_surface_config, summarize_compute_job, ComputeApprovalPolicy, ComputeDevice,
+    ComputeSurfaceExecutor, MAX_COMPUTE_OUTPUT_BYTES, MAX_COMPUTE_TIMEOUT_MS,
+};
 use crate::surfaces::executor::{SurfaceExecutionRequest, SurfaceExecutor, SurfaceKind};
 use crate::surfaces::files::{
     load_surface_descriptor, new_surface_descriptor, persist_surface_descriptor, SurfaceConfig,
@@ -32,12 +36,12 @@ use a2a_identity_policy::{
     RevocationChallenge,
 };
 use a2a_protocol::{
-    A2aAgentCard, Action, AuditEvent, CapabilityCard, CapabilityGrant, DecisionRequest,
-    EncryptedPayload, EndpointRef, Envelope, ErrorCode, HarnessRecord, Hop, HpkeEncryption,
-    InstanceLease, KeyRotation, OperationDigestInput, PrincipalRecord, ProofAttestation,
-    ProofGrade, ProofProvenance, RevocationEpoch, RevocationEpochPair, RiskClass, SideEffect,
-    Signature, TaskReceipt, TaskState, TraceBudget, DIGEST_DOMAIN, PROOF_SPEC_VERSION,
-    SPEC_PACKAGE_VERSION, SPEC_VERSION,
+    A2aAgentCard, A2aComputeJobDiscovery, A2aComputeParamDiscovery, Action, AuditEvent,
+    CapabilityCard, CapabilityGrant, DecisionRequest, EncryptedPayload, EndpointRef, Envelope,
+    ErrorCode, HarnessRecord, Hop, HpkeEncryption, InstanceLease, KeyRotation,
+    OperationDigestInput, PrincipalRecord, ProofAttestation, ProofGrade, ProofProvenance,
+    RevocationEpoch, RevocationEpochPair, RiskClass, SideEffect, Signature, TaskReceipt, TaskState,
+    TraceBudget, DIGEST_DOMAIN, PROOF_SPEC_VERSION, SPEC_PACKAGE_VERSION, SPEC_VERSION,
 };
 use a2a_transport::{
     decode_envelope, decode_session_handshake_request, decode_session_record, encode_envelope,
@@ -60,6 +64,49 @@ use std::time::Duration;
 use time::{format_description::well_known::Rfc3339, OffsetDateTime};
 
 pub const MAX_PEER_AGENT_SURFACE_AGENTS: usize = 64;
+pub const MAX_PEER_COMPUTE_SURFACE_JOBS: usize = 64;
+
+/// Discovery-only parameter schema for a compute job advertised by a peer node.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PeerComputeParam {
+    pub name: String,
+    pub param_type: String,
+    #[serde(default)]
+    pub required: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+}
+
+/// Discovery-only compute job template metadata advertised by a peer node.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PeerComputeJob {
+    pub id: String,
+    pub device: ComputeDevice,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device_label: Option<String>,
+    pub approval_policy: ComputeApprovalPolicy,
+    pub timeout_ms: u64,
+    pub max_output_bytes: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub parameters: Vec<PeerComputeParam>,
+}
+
+/// Discovery-only allowlisted compute/GPU job catalog advertised by a peer node,
+/// signed by the peer organization key. Never grants execution authority.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PeerComputeSurface {
+    pub network_id: String,
+    pub org_id: String,
+    pub jobs: Vec<PeerComputeJob>,
+    pub issued_at: String,
+    pub expires_at: String,
+    pub signature: Signature,
+}
 
 /// Discovery-only allowlisted CLI agents advertised by a peer node, signed by
 /// the peer organization key. Never grants execution authority.
@@ -105,6 +152,8 @@ pub struct PeerBundle {
     pub surface_descriptor: Option<a2a_protocol::SurfaceDescriptor>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent_surface: Option<PeerAgentSurface>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compute_surface: Option<PeerComputeSurface>,
 }
 
 pub const CALLER_GRANT_EXTENSION: &str = "a2a-l0-caller-grant/v1";
@@ -380,6 +429,16 @@ pub(crate) fn verify_peer_bundle(
         )?;
     }
 
+    if let Some(ref compute_surface) = bundle.compute_surface {
+        validate_peer_compute_surface(
+            compute_surface,
+            &bundle.network_id,
+            &bundle.org_id,
+            &bundle.org_key_id,
+            &org_key,
+        )?;
+    }
+
     Ok((org_key, human_key, instance_key, encryption_public))
 }
 
@@ -439,6 +498,126 @@ fn validate_peer_agent_surface(
     Ok(())
 }
 
+fn validate_peer_compute_surface(
+    compute_surface: &PeerComputeSurface,
+    expected_network_id: &str,
+    expected_org_id: &str,
+    expected_key_id: &str,
+    org_key: &VerifyingKey,
+) -> L0Result<()> {
+    if compute_surface.network_id != expected_network_id
+        || compute_surface.org_id != expected_org_id
+    {
+        return Err(L0Error::State(
+            "peer compute_surface org/network mismatch".into(),
+        ));
+    }
+    if compute_surface.signature.key_id != expected_key_id {
+        return Err(L0Error::State(
+            "peer compute_surface signature key_id mismatch".into(),
+        ));
+    }
+    if compute_surface.jobs.is_empty() || compute_surface.jobs.len() > MAX_PEER_COMPUTE_SURFACE_JOBS
+    {
+        return Err(L0Error::State(format!(
+            "peer compute_surface jobs must contain 1..={MAX_PEER_COMPUTE_SURFACE_JOBS} entries"
+        )));
+    }
+    let mut seen = BTreeSet::new();
+    for job in &compute_surface.jobs {
+        validate_identifier("compute job", &job.id)?;
+        if !seen.insert(job.id.as_str()) {
+            return Err(L0Error::State(format!(
+                "duplicate compute job `{}` in peer compute_surface",
+                job.id
+            )));
+        }
+        if job.timeout_ms == 0 || job.timeout_ms > MAX_COMPUTE_TIMEOUT_MS {
+            return Err(L0Error::State(format!(
+                "invalid timeout_ms in peer compute_surface job `{}`",
+                job.id
+            )));
+        }
+        if job.max_output_bytes == 0 || job.max_output_bytes > MAX_COMPUTE_OUTPUT_BYTES {
+            return Err(L0Error::State(format!(
+                "invalid max_output_bytes in peer compute_surface job `{}`",
+                job.id
+            )));
+        }
+        for param in &job.parameters {
+            validate_identifier("compute parameter", &param.name)?;
+        }
+    }
+    let issued = OffsetDateTime::parse(&compute_surface.issued_at, &Rfc3339)
+        .map_err(|_| L0Error::Protocol(ErrorCode::EnvPayloadInvalid))?;
+    let expires = OffsetDateTime::parse(&compute_surface.expires_at, &Rfc3339)
+        .map_err(|_| L0Error::Protocol(ErrorCode::EnvPayloadInvalid))?;
+    if expires <= issued {
+        return Err(L0Error::Protocol(ErrorCode::EnvPayloadInvalid));
+    }
+    verify_record(
+        compute_surface,
+        &compute_surface.signature,
+        &["signature"],
+        org_key,
+    )?;
+    Ok(())
+}
+
+pub(crate) fn compute_jobs_to_discovery(jobs: &[PeerComputeJob]) -> Vec<A2aComputeJobDiscovery> {
+    jobs.iter()
+        .map(|job| A2aComputeJobDiscovery {
+            id: job.id.clone(),
+            device: job.device.as_str().to_string(),
+            device_label: job.device_label.clone(),
+            approval_policy: job.approval_policy.as_str().to_string(),
+            timeout_ms: job.timeout_ms,
+            max_output_bytes: job.max_output_bytes,
+            description: job.description.clone(),
+            parameters: job
+                .parameters
+                .iter()
+                .map(|p| A2aComputeParamDiscovery {
+                    name: p.name.clone(),
+                    param_type: p.param_type.clone(),
+                    required: p.required,
+                    description: p.description.clone(),
+                })
+                .collect(),
+        })
+        .collect()
+}
+
+pub(crate) fn peer_compute_jobs_from_config(
+    cfg: &crate::surfaces::compute::ComputeSurfaceConfig,
+) -> Vec<PeerComputeJob> {
+    cfg.jobs
+        .iter()
+        .map(|job| {
+            let summary = summarize_compute_job(job);
+            PeerComputeJob {
+                id: summary.id,
+                device: summary.device,
+                device_label: summary.device_label,
+                approval_policy: summary.approval_policy,
+                timeout_ms: summary.timeout_ms,
+                max_output_bytes: summary.max_output_bytes,
+                description: summary.description,
+                parameters: summary
+                    .params
+                    .into_iter()
+                    .map(|p| PeerComputeParam {
+                        name: p.name,
+                        param_type: p.param_type,
+                        required: p.required,
+                        description: p.description,
+                    })
+                    .collect(),
+            }
+        })
+        .collect()
+}
+
 fn require_live_window(now: &str, issued_at: &str, expires_at: &str) -> L0Result<()> {
     let now_ts = OffsetDateTime::parse(now, &Rfc3339)
         .map_err(|_| L0Error::Protocol(ErrorCode::EnvPayloadInvalid))?;
@@ -493,6 +672,27 @@ pub fn export_peer(dir: &Path, now: &str) -> L0Result<PeerBundle> {
             }
             None => None,
         };
+    let compute_surface = match load_compute_surface_config(dir)?.filter(|cfg| !cfg.jobs.is_empty())
+    {
+        Some(cfg) => {
+            let mut surface = PeerComputeSurface {
+                network_id: state.config.network_id.clone(),
+                org_id: state.config.org_id.clone(),
+                jobs: peer_compute_jobs_from_config(&cfg),
+                issued_at: issued_at.clone(),
+                expires_at: expires_at.clone(),
+                signature: empty_signature(&state.config.org_key_id),
+            };
+            surface.signature = sign_excluding(
+                &surface,
+                &["signature"],
+                &state.org_key,
+                &state.config.org_key_id,
+            )?;
+            Some(surface)
+        }
+        None => None,
+    };
 
     Ok(PeerBundle {
         version: SPEC_PACKAGE_VERSION.into(),
@@ -516,6 +716,7 @@ pub fn export_peer(dir: &Path, now: &str) -> L0Result<PeerBundle> {
         key_rotations: Vec::new(),
         surface_descriptor,
         agent_surface,
+        compute_surface,
     })
 }
 
@@ -645,11 +846,15 @@ pub fn find_with_peers(dir: &Path, format: L0CardFormat, include_peers: bool) ->
     let local_agents = load_agent_surface_config(dir)?
         .filter(|cfg| !cfg.selected_agents.is_empty())
         .map(|cfg| (cfg.selected_agents, cfg.default_agent));
+    let local_compute = load_compute_surface_config(dir)?
+        .filter(|cfg| !cfg.jobs.is_empty())
+        .map(|cfg| compute_jobs_to_discovery(&peer_compute_jobs_from_config(&cfg)));
 
     struct DiscoveryCardEntry {
         card: CapabilityCard,
         surface: Option<a2a_protocol::SurfaceDescriptor>,
         agents: Option<(Vec<String>, Option<String>)>,
+        compute: Option<Vec<A2aComputeJobDiscovery>>,
     }
 
     let mut entries: Vec<DiscoveryCardEntry> = Vec::new();
@@ -664,6 +869,7 @@ pub fn find_with_peers(dir: &Path, format: L0CardFormat, include_peers: bool) ->
             card: card.clone(),
             surface: local_surface.clone(),
             agents: local_agents.clone(),
+            compute: local_compute.clone(),
         });
     }
     if include_peers {
@@ -692,11 +898,30 @@ pub fn find_with_peers(dir: &Path, format: L0CardFormat, include_peers: bool) ->
                 }
                 None => None,
             };
+            let peer_compute = match peer.compute_surface {
+                Some(compute_surface) => {
+                    validate_peer_compute_surface(
+                        &compute_surface,
+                        &peer.network_id,
+                        &peer.org_id,
+                        &peer.org_key_id,
+                        &peer_org_key,
+                    )?;
+                    require_live_window(
+                        &now,
+                        &compute_surface.issued_at,
+                        &compute_surface.expires_at,
+                    )?;
+                    Some(compute_jobs_to_discovery(&compute_surface.jobs))
+                }
+                None => None,
+            };
             for card in peer.cards {
                 entries.push(DiscoveryCardEntry {
                     card,
                     surface: peer_surface.clone(),
                     agents: peer_agents.clone(),
+                    compute: peer_compute.clone(),
                 });
             }
         }
@@ -715,10 +940,14 @@ pub fn find_with_peers(dir: &Path, format: L0CardFormat, include_peers: bool) ->
                         &entry.card,
                         entry.surface.as_ref(),
                     );
-                    match &entry.agents {
+                    let view = match &entry.agents {
                         Some((selected_agents, default_agent)) => {
                             view.with_agent_surface(selected_agents.clone(), default_agent.clone())
                         }
+                        None => view,
+                    };
+                    match &entry.compute {
+                        Some(jobs) => view.with_compute_surface(jobs.clone()),
                         None => view,
                     }
                 })
@@ -2087,6 +2316,22 @@ impl NodeServer {
             .expect("surface executors lock");
         guard.retain(|executor| executor.kind() != SurfaceKind::LocalAgent);
         if let Some(surface) = agent_surface {
+            guard.push(Arc::new(surface));
+        }
+    }
+
+    pub fn set_compute_surface(&mut self, compute_surface: ComputeSurfaceExecutor) {
+        self.update_compute_surface(Some(compute_surface));
+    }
+
+    /// Live-reload or clear the allowlisted local compute/GPU execution surface.
+    pub fn update_compute_surface(&self, compute_surface: Option<ComputeSurfaceExecutor>) {
+        let mut guard = self
+            .surface_executors
+            .write()
+            .expect("surface executors lock");
+        guard.retain(|executor| executor.kind() != SurfaceKind::Compute);
+        if let Some(surface) = compute_surface {
             guard.push(Arc::new(surface));
         }
     }

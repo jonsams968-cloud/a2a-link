@@ -867,7 +867,7 @@ pub fn validate_custom_agent_spec(spec: &CustomAgentSpec) -> L0Result<()> {
     Ok(())
 }
 
-fn is_disallowed_shell_wrapper(command: &str) -> bool {
+pub(crate) fn is_disallowed_shell_wrapper(command: &str) -> bool {
     let base = command
         .rsplit(['/', '\\'])
         .next()
@@ -909,7 +909,7 @@ fn is_disallowed_shell_wrapper(command: &str) -> bool {
     )
 }
 
-fn is_disallowed_shell_wrapper_path(path: &Path) -> bool {
+pub(crate) fn is_disallowed_shell_wrapper_path(path: &Path) -> bool {
     if is_disallowed_shell_wrapper(&path.to_string_lossy()) {
         return true;
     }
@@ -962,7 +962,9 @@ fn normalize_path_for_host(
     Ok(PathBuf::from(normalized))
 }
 
-fn canonicalize_with_nonexistent_tail(path: &Path) -> Result<PathBuf, AgentSurfaceError> {
+pub(crate) fn canonicalize_with_nonexistent_tail(
+    path: &Path,
+) -> Result<PathBuf, AgentSurfaceError> {
     let abs = if path.is_relative() {
         std::env::current_dir()
             .map_err(AgentSurfaceError::Io)?
@@ -1632,11 +1634,37 @@ fn run_command_bounded(
     max_output_bytes: u64,
     extra_scrubbed_env_vars: &[String],
 ) -> Result<(Vec<u8>, Vec<u8>), AgentSurfaceError> {
+    run_command_bounded_with_env(
+        executable,
+        args,
+        workdir,
+        stdin_bytes,
+        timeout,
+        max_output_bytes,
+        extra_scrubbed_env_vars,
+        &BTreeMap::new(),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn run_command_bounded_with_env(
+    executable: &Path,
+    args: &[String],
+    workdir: &Path,
+    stdin_bytes: Option<&[u8]>,
+    timeout: Duration,
+    max_output_bytes: u64,
+    extra_scrubbed_env_vars: &[String],
+    extra_env: &BTreeMap<String, String>,
+) -> Result<(Vec<u8>, Vec<u8>), AgentSurfaceError> {
     let mut command = Command::new(executable);
     command.args(args).current_dir(workdir);
+    for (key, value) in extra_env {
+        command.env(key, value);
+    }
 
     // Strip all A2A_* variables and any configured passphrase/admin env vars so
-    // the local agent subprocess can never read A2A key passphrases or tokens.
+    // the child subprocess can never read A2A key passphrases or tokens.
     for key in collect_scrubbed_env_names(extra_scrubbed_env_vars) {
         command.env_remove(key);
     }

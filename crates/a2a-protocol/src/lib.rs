@@ -10,7 +10,8 @@ mod surface;
 mod types;
 
 pub use agent_card::{
-    A2aAgentCapabilities, A2aAgentCard, A2aAgentSkill, A2aAgentSurfaceExtension, A2aLinkExtension,
+    A2aAgentCapabilities, A2aAgentCard, A2aAgentSkill, A2aAgentSurfaceExtension,
+    A2aComputeJobDiscovery, A2aComputeParamDiscovery, A2aComputeSurfaceExtension, A2aLinkExtension,
     A2aSurfaceExtension, DISCOVERY_ONLY_NOTICE,
 };
 pub use attestation::{

@@ -737,6 +737,13 @@ pub fn find(dir: &Path, format: L0CardFormat) -> L0Result<String> {
     };
     let agent_surface = crate::surfaces::agents::load_agent_surface_config(dir)?
         .filter(|cfg| !cfg.selected_agents.is_empty());
+    let compute_surface = crate::surfaces::compute::load_compute_surface_config(dir)?
+        .filter(|cfg| !cfg.jobs.is_empty())
+        .map(|cfg| {
+            crate::storage::l0_net::compute_jobs_to_discovery(
+                &crate::storage::l0_net::peer_compute_jobs_from_config(&cfg),
+            )
+        });
     let value = match format {
         L0CardFormat::Json => serde_json::to_value(&state.cards)?,
         L0CardFormat::A2aAgentCard => {
@@ -746,11 +753,15 @@ pub fn find(dir: &Path, format: L0CardFormat) -> L0Result<String> {
                 .map(|card| {
                     let view =
                         A2aAgentCard::from_capability_card_with_surface(card, surface.as_ref());
-                    match &agent_surface {
+                    let view = match &agent_surface {
                         Some(cfg) => view.with_agent_surface(
                             cfg.selected_agents.clone(),
                             cfg.default_agent.clone(),
                         ),
+                        None => view,
+                    };
+                    match &compute_surface {
+                        Some(jobs) => view.with_compute_surface(jobs.clone()),
                         None => view,
                     }
                 })
