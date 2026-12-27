@@ -344,11 +344,15 @@ impl BoundControlServer {
         format!("http://{}", self.addr)
     }
 
-    pub fn browser_launch_url(&self) -> String {
-        match &self.bootstrap_code_plain {
-            Some(code) => format!("{}/#code={}", self.url(), code.as_str()),
-            None => self.url(),
+    pub fn take_browser_launch_url(&mut self) -> Zeroizing<String> {
+        match self.bootstrap_code_plain.take() {
+            Some(code) => Zeroizing::new(format!("{}/#code={}", self.url(), code.as_str())),
+            None => Zeroizing::new(self.url()),
         }
+    }
+
+    pub fn clear_bootstrap_ticket(&self) {
+        *self.bootstrap_ticket.lock().expect("bootstrap ticket lock") = None;
     }
 
     pub fn info_path(&self) -> &Path {
@@ -867,6 +871,15 @@ async fn handle_control_connection(
                     405,
                     "Method Not Allowed",
                     &json!({ "error": "method not allowed" }),
+                )
+                .await;
+            }
+            if parsed.origin.as_deref() != Some(expected_origin) {
+                return write_json_response(
+                    &mut stream,
+                    403,
+                    "Forbidden",
+                    &json!({ "error": "Origin header is required for bootstrap" }),
                 )
                 .await;
             }
@@ -1763,7 +1776,20 @@ fn handle_surfaces_put(handle: &ControlRuntimeHandle, body: &[u8]) -> (u16, Valu
 fn handle_compute_get(handle: &ControlRuntimeHandle) -> (u16, Value) {
     let config = match load_compute_surface_config(&handle.state_dir) {
         Ok(cfg) => cfg,
-        Err(err) => return map_l0_error(err),
+        Err(L0Error::Io(_)) => {
+            return (
+                500,
+                json!({ "error": "failed to read compute surface configuration" }),
+            );
+        }
+        Err(_) => {
+            return (
+                400,
+                json!({
+                    "error": "invalid compute surface configuration; inspect with `a2a-node compute list`"
+                }),
+            );
+        }
     };
     let active_on_node = handle.node_server.as_ref().is_some_and(|server| {
         server
@@ -1923,7 +1949,7 @@ async fn handle_audit_sse_stream(
         .and_then(|v| v.parse::<usize>().ok())
         .unwrap_or(0);
 
-    let headers = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\nReferrer-Policy: no-referrer\r\nConnection: close\r\n\r\n";
+    let headers = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Security-Policy: default-src 'none'; frame-ancestors 'none'\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\nReferrer-Policy: no-referrer\r\nConnection: close\r\n\r\n";
     stream.write_all(headers.as_bytes()).await?;
     stream.flush().await?;
 
@@ -2317,6 +2343,16 @@ mod tests {
             !UI_INDEX_HTML.contains("http://") && !UI_APP_CSS.contains("http://"),
             "HTML/CSS must not contain external http:// links"
         );
+        // Regression assertions for P1 QR format bit order and P2 UI fixes.
+        assert!(UI_APP_JS.contains("if (i < 6) mod[i][8] = bit;"));
+        assert!(UI_APP_JS.contains("else if (i < 8) mod[i + 1][8] = bit;"));
+        assert!(UI_APP_JS.contains("else mod[size - 15 + i][8] = bit;"));
+        assert!(UI_APP_JS.contains("desc.descriptor_id"));
+        assert!(!UI_APP_JS.contains("desc.surface_id"));
+        assert!(UI_APP_JS.contains("if (resp.status === 401)"));
+        assert!(UI_APP_JS.contains("SSE stream closed by server"));
+        assert!(UI_INDEX_HTML.contains("a2a-pair-v1."));
+        assert!(UI_INDEX_HTML.contains("a2a-pair-ack-v1."));
     }
 
     #[tokio::test]
@@ -2357,7 +2393,7 @@ mod tests {
         a2a_runtime::save_compute_surface_config(&dir, &cfg).unwrap();
 
         let handle = Arc::new(ControlRuntimeHandle::standalone(dir.clone()).unwrap());
-        let server = BoundControlServer::bind_with_options(
+        let mut server = BoundControlServer::bind_with_options(
             "127.0.0.1:0",
             Arc::clone(&handle),
             ControlServerOptions {
@@ -2370,7 +2406,9 @@ mod tests {
         let addr = server.local_addr();
         let token = server.token_for_test().to_string();
         let boot_code = server.bootstrap_code_for_test().unwrap().to_string();
-        assert!(server.browser_launch_url().contains("#code="));
+        let launch_url = server.take_browser_launch_url();
+        assert!(launch_url.contains("#code="));
+        assert!(server.bootstrap_code_for_test().is_none());
 
         let (tx, rx) = watch::channel(false);
         let task = tokio::spawn(async move {
@@ -2432,6 +2470,17 @@ mod tests {
         assert_eq!(wrong_boot, 401);
 
         let boot_payload = serde_json::to_string(&json!({ "code": boot_code })).unwrap();
+        let (no_origin_boot, _, _) = raw_http(
+            addr,
+            &format!(
+                "POST /api/v1/auth/bootstrap HTTP/1.1\r\nHost: {addr}\r\nSec-Fetch-Site: none\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                boot_payload.len(),
+                boot_payload
+            ),
+        )
+        .await;
+        assert_eq!(no_origin_boot, 403);
+
         let (csrf_boot, _, _) = raw_http(
             addr,
             &format!(
@@ -2521,9 +2570,99 @@ mod tests {
         assert_eq!(audit_desc["events"][0]["sequence"], 2);
         assert_eq!(audit_desc["events"][1]["sequence"], 1);
 
+        // 6. Malformed compute-surface.json does not leak sensitive paths, args, or env keys in GET /api/v1/compute.
+        let bad_compute = json!({
+            "version": a2a_runtime::COMPUTE_SURFACE_VERSION,
+            "jobs": [{
+                "id": "bad-job",
+                "executable": "relative/path/secret-bin-name",
+                "args_template": ["--secret-flag"],
+                "workdir": "/secret/host/workdir/path",
+                "device": "cpu",
+                "env": { "SECRET_API_KEY_NAME": "secret-val" }
+            }]
+        });
+        fs::write(
+            dir.join(a2a_runtime::COMPUTE_SURFACE_CONFIG_FILE),
+            serde_json::to_vec(&bad_compute).unwrap(),
+        )
+        .unwrap();
+        let (bad_comp_st, _, bad_comp_body) = raw_http(
+            addr,
+            &format!(
+                "GET /api/v1/compute HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {token}\r\n\r\n"
+            ),
+        )
+        .await;
+        assert_eq!(bad_comp_st, 400);
+        let bad_comp_text = serde_json::to_string(&bad_comp_body).unwrap();
+        assert!(!bad_comp_text.contains("secret-bin-name"));
+        assert!(!bad_comp_text.contains("/secret/host/workdir/path"));
+        assert!(!bad_comp_text.contains("SECRET_API_KEY_NAME"));
+        assert!(!bad_comp_text.contains("--secret-flag"));
+
+        // 7. SSE audit stream sets strict CSP header.
+        let mut sse_stream = TcpStream::connect(addr).await.unwrap();
+        sse_stream
+            .write_all(
+                format!(
+                    "GET /api/v1/audit/stream HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {token}\r\n\r\n"
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+        let mut sse_buf = [0u8; 1024];
+        let n = sse_stream.read(&mut sse_buf).await.unwrap();
+        let sse_head = String::from_utf8_lossy(&sse_buf[..n]).to_ascii_lowercase();
+        assert!(sse_head
+            .contains("content-security-policy: default-src 'none'; frame-ancestors 'none'"));
+        drop(sse_stream);
+
         let _ = tx.send(true);
         let _ = task.await;
         let _ = fs::remove_dir_all(&secret_workdir);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn clear_bootstrap_ticket_invalidates_ticket_when_browser_open_fails() {
+        let dir = test_state_dir("boot-clear");
+        let handle = Arc::new(ControlRuntimeHandle::standalone(dir.clone()).unwrap());
+        let mut server = BoundControlServer::bind_with_options(
+            "127.0.0.1:0",
+            Arc::clone(&handle),
+            ControlServerOptions {
+                ui_enabled: true,
+                bootstrap_enabled: true,
+            },
+        )
+        .await
+        .unwrap();
+        let addr = server.local_addr();
+        let code = server.bootstrap_code_for_test().unwrap().to_string();
+        let _launch = server.take_browser_launch_url();
+        assert!(server.bootstrap_code_for_test().is_none());
+        server.clear_bootstrap_ticket();
+
+        let (tx, rx) = watch::channel(false);
+        let task = tokio::spawn(async move {
+            let _ = server.run_until_shutdown(Some(rx)).await;
+        });
+        let payload = serde_json::to_string(&json!({ "code": code })).unwrap();
+        let (st, _, _) = raw_http(
+            addr,
+            &format!(
+                "POST /api/v1/auth/bootstrap HTTP/1.1\r\nHost: {addr}\r\nOrigin: http://{addr}\r\nSec-Fetch-Site: same-origin\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                payload.len(),
+                payload
+            ),
+        )
+        .await;
+        assert_eq!(st, 401);
+
+        let _ = tx.send(true);
+        let _ = task.await;
         let _ = fs::remove_dir_all(&dir);
     }
 }

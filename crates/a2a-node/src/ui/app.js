@@ -411,11 +411,13 @@ async function loadAgents() {
   }
   for (const agent of currentAgents) {
     const tr = el("tr");
+    const isCustomPlaceholder = agent.id === "custom" && !agent.installed && !agent.selected;
 
     const selTd = el("td");
     const cb = document.createElement("input");
     cb.type = "checkbox";
     cb.checked = Boolean(agent.selected);
+    cb.disabled = isCustomPlaceholder;
     cb.dataset.agentSelect = agent.id;
     selTd.appendChild(cb);
     tr.appendChild(selTd);
@@ -425,6 +427,7 @@ async function loadAgents() {
     radio.type = "radio";
     radio.name = "default-agent";
     radio.value = agent.id;
+    radio.disabled = isCustomPlaceholder;
     radio.checked = agent.id === defaultId || Boolean(agent.default);
     defTd.appendChild(radio);
     tr.appendChild(defTd);
@@ -432,6 +435,11 @@ async function loadAgents() {
     const nameTd = el("td");
     nameTd.appendChild(el("div", "", agent.display_name || agent.id));
     nameTd.appendChild(el("div", "mono muted", agent.id));
+    if (isCustomPlaceholder) {
+      nameTd.appendChild(
+        el("div", "muted", "占位引导项：请先通过 CLI `a2a-node agents custom add` 注册后选择")
+      );
+    }
     tr.appendChild(nameTd);
 
     const readyTd = el("td");
@@ -479,7 +487,7 @@ async function loadSurfaces() {
   );
   const desc = data.surface_descriptor;
   $("surface-descriptor-meta").textContent = desc
-    ? `已签发 SurfaceDescriptor: ${desc.surface_id || "-"} · mode=${desc.mode || "-"} · expires=${desc.expires_at || "-"}`
+    ? `已签发 SurfaceDescriptor: ${desc.descriptor_id || "-"} · mode=${desc.mode || "-"} · expires=${desc.expires_at || "-"}`
     : "当前未启用只读目录描述符";
   renderSurfaceRootsList();
 }
@@ -698,6 +706,10 @@ async function startAuditSse() {
       credentials: "omit",
       signal,
     });
+    if (resp.status === 401) {
+      signOut("会话令牌无效或已变更，请重新输入。");
+      return;
+    }
     if (!resp.ok || !resp.body) {
       throw new Error(`SSE HTTP ${resp.status}`);
     }
@@ -742,8 +754,11 @@ async function startAuditSse() {
         }
       }
     }
+    if (!signal.aborted) {
+      throw new Error("SSE stream closed by server");
+    }
   } catch (err) {
-    if (signal.aborted) return;
+    if (signal.aborted || !authToken) return;
     setBadge($("pill-sse"), "SSE: 重连中", "is-warn");
     sseReconnectTimer = setTimeout(() => {
       if (authToken) startAuditSse();
@@ -1066,10 +1081,10 @@ function encodeQrMatrix(text) {
   const fmt = qrFormatBits(bestMask);
   for (let i = 0; i < 15; i++) {
     const bit = (fmt >>> i) & 1;
-    // Vertical copy (LSB at bottom-left, MSB at top-left).
-    if (i < 7) mod[size - 1 - i][8] = bit;
-    else if (i < 9) mod[15 - i][8] = bit;
-    else mod[14 - i][8] = bit;
+    // Vertical copy per ISO/IEC 18004 Table C.1 (LSB at top-left, MSB at bottom-left).
+    if (i < 6) mod[i][8] = bit;
+    else if (i < 8) mod[i + 1][8] = bit;
+    else mod[size - 15 + i][8] = bit;
 
     // Horizontal copy (LSB at top-right, MSB at top-left).
     if (i < 8) mod[8][size - 1 - i] = bit;

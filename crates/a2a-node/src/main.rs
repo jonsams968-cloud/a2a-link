@@ -497,7 +497,7 @@ fn run() -> Result<(), (u8, String)> {
                 state_dir.clone(),
             )?);
             futures_block_multi(async move {
-                let bound = control::BoundControlServer::bind_with_options(
+                let mut bound = control::BoundControlServer::bind_with_options(
                     listen,
                     handle,
                     control::ControlServerOptions {
@@ -509,7 +509,12 @@ fn run() -> Result<(), (u8, String)> {
                 let browser_opened = if no_open {
                     false
                 } else {
-                    open_browser_url(&bound.browser_launch_url())
+                    let launch_url = bound.take_browser_launch_url();
+                    let opened = open_browser_url(&launch_url);
+                    if !opened {
+                        bound.clear_bootstrap_ticket();
+                    }
+                    opened
                 };
                 println!(
                     "{}",
@@ -1161,7 +1166,7 @@ fn run() -> Result<(), (u8, String)> {
                         agent_max_output_bytes,
                         audit_notify: Arc::new(tokio::sync::Notify::new()),
                     });
-                    let bound_ctrl = control::BoundControlServer::bind_with_options(
+                    let mut bound_ctrl = control::BoundControlServer::bind_with_options(
                         &listen_addr,
                         Arc::clone(&handle),
                         control::ControlServerOptions {
@@ -1181,7 +1186,12 @@ fn run() -> Result<(), (u8, String)> {
                         let browser_opened = if ui_no_open {
                             false
                         } else {
-                            open_browser_url(&bound_ctrl.browser_launch_url())
+                            let launch_url = bound_ctrl.take_browser_launch_url();
+                            let opened = open_browser_url(&launch_url);
+                            if !opened {
+                                bound_ctrl.clear_bootstrap_ticket();
+                            }
+                            opened
                         };
                         ready_payload["ui_enabled"] = json!(true);
                         ready_payload["browser_opened"] = json!(browser_opened);
@@ -3627,8 +3637,18 @@ fn futures_block_multi<F: std::future::Future>(future: F) -> F::Output {
         .block_on(future)
 }
 
+fn is_allowed_loopback_launch_url(url: &str) -> bool {
+    let Some(rest) = url.strip_prefix("http://") else {
+        return false;
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    authority
+        .parse::<std::net::SocketAddr>()
+        .is_ok_and(|addr| addr.ip().is_loopback())
+}
+
 fn open_browser_url(url: &str) -> bool {
-    if !url.starts_with("http://127.0.0.1:") && !url.starts_with("http://[::1]:") {
+    if !is_allowed_loopback_launch_url(url) {
         return false;
     }
     #[cfg(target_os = "linux")]
@@ -3839,5 +3859,25 @@ mod tests {
             "relay rejected registration: UNTRUSTED_ORG_KEY: mismatch",
         );
         assert!(is_fatal_relay_error(&untrusted));
+    }
+
+    #[test]
+    fn loopback_launch_url_accepts_any_loopback_literal_and_rejects_others() {
+        assert!(is_allowed_loopback_launch_url(
+            "http://127.0.0.1:8080/#code=abc"
+        ));
+        assert!(is_allowed_loopback_launch_url(
+            "http://127.0.0.2:8080/#code=abc"
+        ));
+        assert!(is_allowed_loopback_launch_url(
+            "http://[::1]:8080/#code=abc"
+        ));
+        assert!(!is_allowed_loopback_launch_url("http://localhost:8080/"));
+        assert!(!is_allowed_loopback_launch_url(
+            "https://127.0.0.1:8080/#code=abc"
+        ));
+        assert!(!is_allowed_loopback_launch_url(
+            "http://evil.example.com:8080/"
+        ));
     }
 }
