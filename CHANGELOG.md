@@ -1,0 +1,25 @@
+# Changelog
+
+All notable changes to **A2A-Link** are documented in this file.
+The frozen protocol core `spec/v0.2.1/` remains strictly untouched across releases.
+
+## [0.4.0] - 2026-12-27
+
+### Added
+- **Native Cross-Platform Builds & 5-Platform Releases**: Removed default `aarch64-unknown-linux-musl` target from `.cargo/config.toml` (moved to `.cargo/config.musl.toml`), added Windows compatibility & CI job (`windows-latest`), and expanded `.github/workflows/release.yml` to build `linux-x86_64`, `linux-aarch64`, `windows-x86_64`, `macos-arm64`, and `macos-x86_64` archives (each bundling `a2a-node`, `a2a-mcp`, `a2a-surface-worker`, `README.md`, and `LICENSE`) plus `spec-v0.2.1` and `SHA256SUMS.txt`.
+- **Reference Revocation Oracle & One-Command Compose Demo**: Added `a2a-node oracle` HTTP revocation server (`--issuer`, `--issuer-key`, `--admin-token-env`, `--allow-non-loopback`), `a2a-node serve --with-local-oracle`, and `docker compose up --build demo-relay demo-oracle demo-serve`.
+- **Native `wss://` TLS, Per-Org Oracle Routing & Keepalive**: Enabled `tokio-tungstenite` `rustls-tls-webpki-roots`, added repeated/comma-separated `--revocation-oracle org=url` routing in `a2a-node serve`, added 25s WebSocket Ping keepalive and bounded exponential backoff (`1s..30s`) auto-reconnect, and added bounded transient timeout retry in `HttpRevocationOracle`.
+- **Standalone `a2a-surface-worker` & 3-Layer `a2a-runtime` Decoupling**: Extracted `a2a-surface-worker` into a standalone minimal binary (`std` + `serde`/`serde_json` + Linux `libc` only, zero network/DB/keystore deps) with Linux `RLIMIT_AS`/`RLIMIT_CPU`/`RLIMIT_NOFILE` hard limits and a reserved Landlock hook; decoupled `a2a-runtime` into `kernel/`, `storage/`, and `surfaces/` (`SurfaceExecutor` trait).
+- **Orca-Style Local Agent Discovery & Executor (BYOS)**: Added `a2a-node agents discover|select|custom`, `serve --agent`, and built-in/custom local CLI agent adapters (`codex`, `agy`, `gemini`, `opencode`, `claude`, `custom`) with direct `Command::new` execution, `A2A_*` secret scrubbing, timeout enforcement, and output byte caps.
+- **Hot-Path Session AEAD, ConnectionPool & Client Proxy**: Wired `ConnectionPool`, `a2a-session-aead-v1`, `EncryptedOutbox`, `NodeClient`, `PersistentSessionClient`, `a2a-node client` loopback HTTP/stdio proxy, and `call --session` / `call --proxy` into `call`/`serve` (`hotpath_bench`: `370.3 req/s`, `76.3×` speedup vs cold CLI calls).
+- **Cross-Device `a2a-mcp` Relay & CLI Attestation**: Added warm pooled `PersistentSessionClient` support, `--passphrase-env`, `--relay`, `--allow-relay-override`, `--allow-insecure-loopback`, `--pool-size`, `a2a_find(include_peers)`, and remote `a2a_call` (`list`/`read`/`ask`) in `a2a-mcp`; added `a2a-node call --data-scope / --attestation-file` and `serve --attestation-key`.
+- **`@a2a-link/sdk@0.4.0` Packaging**: Added `sdk/typescript/LICENSE` (`MITNC-1.0`) and `files` / `prepack` configuration so `npm pack` emits compiled JS, `.d.ts` declarations, `README.md`, and `LICENSE` with zero runtime dependencies.
+
+### Changed / Migration Notes
+- `a2a-node surface-worker` subcommand was removed in favor of the standalone `a2a-surface-worker` binary (auto-located beside `a2a-node`, or overridden via `--surface-worker` / `$A2A_SURFACE_WORKER_BIN`).
+
+## [0.3.0] - 2026-12-21
+
+### Added
+- **Wave 1–3**: Caller-signed `CapabilityGrant`, peer key pinning (`.pin`) + `KeyRotation` continuity, Relay 32-byte nonce challenges, O(1) WAL delivery cache, `ConnectionPool` + `a2a-session-aead-v1` + `A2RH` headers, 4-way concurrent HTTP(S) `HttpRevocationOracle`, scrypt + ChaCha20-Poly1305 encrypted `keys/keystore.json`, `SurfaceDescriptor v0.1`, `claimed` vs `attested` provenance, and sandboxed read-only data surface (`serve --surface-root`).
+- **M0–M2 Baseline**: Frozen `a2a-protocol/v0.2.1` core (`82/82` conformance matrix), PostgreSQL conditional-write fencing (`a2a-adapter-postgres`), `BoundedPreAuthorization` (`V-06a`), L0 CLI (`a2a-node`), stdio `a2a-mcp`, and zero-runtime-dep TypeScript SDK (`@a2a-link/sdk`).
