@@ -38,9 +38,10 @@ pub use storage::keystore::{
     KEYSTORE_FILE, PASSPHRASE_ENV_SELECTOR,
 };
 pub use storage::l0::{
-    audit, call, default_state_dir, find, init, load_stored_keys, migrate_legacy_keys,
-    rotate_keystore_passphrase, L0AuditSummary, L0CallSummary, L0CardFormat, L0Config, L0Error,
-    L0InitSummary, L0KeyMigrationSummary, L0KeyRotationSummary, L0Result, DEFAULT_NETWORK_ID,
+    audit, audit_verify_incremental, audit_with_verifying_key, call, default_state_dir, find, init,
+    load_stored_keys, migrate_legacy_keys, rotate_keystore_passphrase, AuditIncrementalResult,
+    L0AuditSummary, L0CallSummary, L0CardFormat, L0Config, L0Error, L0InitSummary,
+    L0KeyMigrationSummary, L0KeyRotationSummary, L0Result, DEFAULT_NETWORK_ID,
 };
 pub use storage::l0_net::{
     complete_remote_call, export_peer, find_with_peers, import_peer, load_peers,
@@ -52,10 +53,11 @@ pub use storage::oracle::{
     BoundReferenceOracle, OracleIssuer, ReferenceOracle, ReferenceOracleConfig,
 };
 pub use storage::pairing::{
-    accept_pairing_code, create_pairing_offer, list_pairings, list_peers, load_local_node_summary,
-    load_node_profile, node_profile_path, parse_ttl_seconds, record_local_audit_event,
-    revoke_pairing, revoke_peer, save_node_profile, update_surface_roots, validate_node_profile,
-    validate_surface_root, LocalNodeSummary, NodeProfile, PairingAcceptSummary,
+    accept_pairing_code, accept_pairing_code_deferred_audit, create_pairing_offer, list_pairings,
+    list_peers, load_local_node_summary, load_local_node_summary_with_key, load_node_profile,
+    node_profile_path, parse_ttl_seconds, record_local_audit_event, revoke_pairing, revoke_peer,
+    revoke_peer_deferred_audit, save_node_profile, update_surface_roots, validate_node_profile,
+    validate_surface_root, LocalAuditSigner, LocalNodeSummary, NodeProfile, PairingAcceptSummary,
     PairingCreateSummary, PairingEndpoints, PairingKind, PairingPublicView, PairingStatus,
     PeerMetadata, PeerRevokeSummary, PeerSummary, DEFAULT_PAIRING_TTL_SECONDS,
     MAX_PAIRING_CODE_BYTES, MAX_PAIRING_TTL_SECONDS, MIN_PAIRING_TTL_SECONDS, PAIRING_ACK_PREFIX,

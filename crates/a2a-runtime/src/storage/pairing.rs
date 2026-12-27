@@ -12,9 +12,10 @@ use crate::storage::l0_net::{
 use crate::support::{restrict_dir, validate_identifier, L0Error, L0Result};
 use crate::surfaces::agents::validate_controlled_workdir;
 use a2a_crypto::sha256_jcs;
-use a2a_protocol::{AuditEvent, ErrorCode, Signature};
+use a2a_protocol::{AuditEvent, ErrorCode, IdentityChain, Signature};
 use a2a_transport::{validate_gateway_url, ClientConfig};
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
+use ed25519_dalek::{SigningKey, VerifyingKey};
 use rand08::{rngs::OsRng, RngCore};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -277,6 +278,9 @@ pub fn load_node_profile(dir: &Path) -> L0Result<Option<NodeProfile>> {
             profile.version
         )));
     }
+    for root in &profile.surface_roots {
+        validate_surface_root(root, dir)?;
+    }
     Ok(Some(profile))
 }
 
@@ -375,31 +379,41 @@ pub fn validate_node_profile(dir: &Path, profile: &NodeProfile) -> L0Result<()> 
 }
 
 pub fn load_local_node_summary(dir: &Path) -> L0Result<LocalNodeSummary> {
+    load_local_node_summary_with_key(dir, None)
+}
+
+/// Load sanitized local node summary using a pre-loaded `VerifyingKey` when
+/// available so read-only status APIs do not decrypt `keystore.json` via `scrypt`.
+pub fn load_local_node_summary_with_key(
+    dir: &Path,
+    org_verifying: Option<&VerifyingKey>,
+) -> L0Result<LocalNodeSummary> {
     let config: L0Config = load_config(dir)?;
-    let principal: a2a_protocol::PrincipalRecord =
+    let _principal: a2a_protocol::PrincipalRecord =
         load_json(&crate::storage::l0::principal_path(dir))?;
-    let harness: a2a_protocol::HarnessRecord = load_json(&crate::storage::l0::harness_path(dir))?;
+    let _harness: a2a_protocol::HarnessRecord = load_json(&crate::storage::l0::harness_path(dir))?;
     let cards: Vec<a2a_protocol::CapabilityCard> = load_json(&crate::storage::l0::cards_path(dir))?;
     let encryption_public_key = fs::read_to_string(encryption_public_path(dir))?
         .trim()
         .to_string();
-    let org_public_bytes = harness
-        .signing_keys
-        .first()
-        .map(|k| k.public_key.clone())
-        .unwrap_or_default();
-    let state_org_public = match load_state(dir) {
-        Ok(state) => {
+    let state_org_public = match org_verifying {
+        Some(vk) => {
             let mut buf = String::with_capacity(64);
-            for byte in state.org_key.verifying_key().to_bytes() {
+            for byte in vk.to_bytes() {
                 buf.push_str(&format!("{byte:02x}"));
             }
             buf
         }
-        Err(_) => {
-            let _ = (&principal, org_public_bytes);
-            String::new()
-        }
+        None => match load_state(dir) {
+            Ok(state) => {
+                let mut buf = String::with_capacity(64);
+                for byte in state.org_key.verifying_key().to_bytes() {
+                    buf.push_str(&format!("{byte:02x}"));
+                }
+                buf
+            }
+            Err(_) => String::new(),
+        },
     };
     let org_key_fingerprint = if state_org_public.is_empty() {
         String::new()
@@ -543,8 +557,17 @@ fn load_pairing_store(dir: &Path) -> L0Result<PairingStore> {
     Ok(store)
 }
 
-fn save_pairing_store(dir: &Path, store: &mut PairingStore) -> L0Result<()> {
+fn save_pairing_store(dir: &Path, store: &mut PairingStore, now: &str) -> L0Result<()> {
     store.version = PAIRINGS_VERSION;
+    if store.records.len() > MAX_STORED_PAIRINGS {
+        if let Ok(now_ts) = OffsetDateTime::parse(now, &Rfc3339) {
+            store.records.retain(|rec| {
+                OffsetDateTime::parse(&rec.expires_at, &Rfc3339)
+                    .map(|exp| exp > now_ts)
+                    .unwrap_or(false)
+            });
+        }
+    }
     if store.records.len() > MAX_STORED_PAIRINGS {
         let excess = store.records.len() - MAX_STORED_PAIRINGS;
         store.records.drain(0..excess);
@@ -571,8 +594,15 @@ fn load_consumed_store(dir: &Path) -> L0Result<ConsumedPairingStore> {
     Ok(store)
 }
 
-fn save_consumed_store(dir: &Path, store: &mut ConsumedPairingStore) -> L0Result<()> {
+fn save_consumed_store(dir: &Path, store: &mut ConsumedPairingStore, now: &str) -> L0Result<()> {
     store.version = CONSUMED_VERSION;
+    if let Ok(now_ts) = OffsetDateTime::parse(now, &Rfc3339) {
+        store.entries.retain(|entry| {
+            OffsetDateTime::parse(&entry.expires_at, &Rfc3339)
+                .map(|exp| exp > now_ts)
+                .unwrap_or(false)
+        });
+    }
     if store.entries.len() > MAX_CONSUMED_PAIRINGS {
         let excess = store.entries.len() - MAX_CONSUMED_PAIRINGS;
         store.entries.drain(0..excess);
@@ -683,7 +713,7 @@ pub fn create_pairing_offer(
         peer_org_id: None,
         endpoints: resolved_endpoints.clone(),
     });
-    save_pairing_store(dir, &mut store)?;
+    save_pairing_store(dir, &mut store, now)?;
 
     Ok(PairingCreateSummary {
         pairing_id,
@@ -703,6 +733,28 @@ pub fn accept_pairing_code(
     code: &str,
     allow_insecure_loopback: bool,
     now: &str,
+) -> L0Result<PairingAcceptSummary> {
+    accept_pairing_code_with_options(dir, code, allow_insecure_loopback, now, true)
+}
+
+/// Accept a signed pairing offer or ack without directly appending to
+/// `audit.jsonl`, allowing callers (e.g. `ControlServer`) to serialize the
+/// audit record through `NodeServer::record_control_audit_event`.
+pub fn accept_pairing_code_deferred_audit(
+    dir: &Path,
+    code: &str,
+    allow_insecure_loopback: bool,
+    now: &str,
+) -> L0Result<PairingAcceptSummary> {
+    accept_pairing_code_with_options(dir, code, allow_insecure_loopback, now, false)
+}
+
+fn accept_pairing_code_with_options(
+    dir: &Path,
+    code: &str,
+    allow_insecure_loopback: bool,
+    now: &str,
+    emit_audit: bool,
 ) -> L0Result<PairingAcceptSummary> {
     let trimmed = code.trim();
     if trimmed.is_empty() || trimmed.len() > MAX_PAIRING_CODE_BYTES {
@@ -782,6 +834,12 @@ pub fn accept_pairing_code(
     if expires_ts <= issued_ts {
         return Err(L0Error::Protocol(ErrorCode::EnvPayloadInvalid));
     }
+    let max_ttl = Duration::seconds(MAX_PAIRING_TTL_SECONDS as i64);
+    if (expires_ts - issued_ts) > max_ttl {
+        return Err(L0Error::State(format!(
+            "pairing code lifetime exceeds maximum {MAX_PAIRING_TTL_SECONDS}s"
+        )));
+    }
     if issued_ts > now_ts + Duration::seconds(30) {
         return Err(L0Error::State(
             "pairing code issued_at is too far in the future".into(),
@@ -789,6 +847,11 @@ pub fn accept_pairing_code(
     }
     if now_ts >= expires_ts {
         return Err(L0Error::State("pairing code has expired".into()));
+    }
+    if (expires_ts - now_ts) > max_ttl {
+        return Err(L0Error::State(format!(
+            "pairing code remaining lifetime exceeds maximum {MAX_PAIRING_TTL_SECONDS}s"
+        )));
     }
 
     let profile = load_node_profile(dir)?;
@@ -825,7 +888,7 @@ pub fn accept_pairing_code(
                 consumed_at: now.to_string(),
                 expires_at: envelope.body.expires_at.clone(),
             });
-            save_consumed_store(dir, &mut consumed)?;
+            save_consumed_store(dir, &mut consumed, now)?;
 
             let local_endpoints = PairingEndpoints {
                 relay_url: profile
@@ -849,17 +912,19 @@ pub fn accept_pairing_code(
                 peer: local_peer,
             };
             let ack_code = encode_pairing_envelope(PAIRING_ACK_PREFIX, ack_body, &state)?;
-            let _ = record_local_audit_event_with_state(
-                dir,
-                &state,
-                "peer.paired",
-                &json!({
-                    "pairing_id": envelope.body.pairing_id,
-                    "peer_org_id": envelope.body.peer.org_id,
-                    "kind": "offer",
-                }),
-                now,
-            );
+            if emit_audit {
+                record_local_audit_event_with_state(
+                    dir,
+                    &state,
+                    "peer.paired",
+                    &json!({
+                        "pairing_id": envelope.body.pairing_id,
+                        "peer_org_id": envelope.body.peer.org_id,
+                        "kind": "offer",
+                    }),
+                    now,
+                )?;
+            }
             Ok(PairingAcceptSummary {
                 kind: PairingKind::Offer,
                 pairing_id: envelope.body.pairing_id,
@@ -909,18 +974,20 @@ pub fn accept_pairing_code(
             record.status = PairingStatus::Consumed;
             record.consumed_at = Some(now.to_string());
             record.peer_org_id = Some(envelope.body.peer.org_id.clone());
-            save_pairing_store(dir, &mut store)?;
-            let _ = record_local_audit_event_with_state(
-                dir,
-                &state,
-                "peer.paired",
-                &json!({
-                    "pairing_id": envelope.body.pairing_id,
-                    "peer_org_id": envelope.body.peer.org_id,
-                    "kind": "ack",
-                }),
-                now,
-            );
+            save_pairing_store(dir, &mut store, now)?;
+            if emit_audit {
+                record_local_audit_event_with_state(
+                    dir,
+                    &state,
+                    "peer.paired",
+                    &json!({
+                        "pairing_id": envelope.body.pairing_id,
+                        "peer_org_id": envelope.body.peer.org_id,
+                        "kind": "ack",
+                    }),
+                    now,
+                )?;
+            }
             Ok(PairingAcceptSummary {
                 kind: PairingKind::Ack,
                 pairing_id: envelope.body.pairing_id,
@@ -982,8 +1049,14 @@ pub fn revoke_pairing(dir: &Path, pairing_id: &str) -> L0Result<PairingPublicVie
         endpoints: record.endpoints.clone(),
         expired: false,
     };
-    save_pairing_store(dir, &mut store)?;
+    save_pairing_store(dir, &mut store, &now_rfc3339_internal())?;
     Ok(snapshot)
+}
+
+fn now_rfc3339_internal() -> String {
+    OffsetDateTime::now_utc()
+        .format(&Rfc3339)
+        .unwrap_or_else(|_| "1970-01-01T00:00:00Z".into())
 }
 
 pub fn list_peers(dir: &Path) -> L0Result<Vec<PeerSummary>> {
@@ -1014,8 +1087,23 @@ pub fn list_peers(dir: &Path) -> L0Result<Vec<PeerSummary>> {
 /// Immediately revoke local trust for `org_id` by deleting its peer bundle,
 /// TOFU pin, and endpoint metadata, and recording a signed audit event.
 pub fn revoke_peer(dir: &Path, org_id: &str, now: &str) -> L0Result<PeerRevokeSummary> {
-    validate_identifier("org", org_id)?;
     let state = load_state(dir)?;
+    let summary = revoke_peer_deferred_audit(dir, org_id)?;
+    record_local_audit_event_with_state(
+        dir,
+        &state,
+        "peer.revoked",
+        &json!({ "revoked_org_id": org_id }),
+        now,
+    )?;
+    Ok(summary)
+}
+
+/// Remove `org_id`'s local trust files without decrypting `keystore.json` or
+/// appending to `audit.jsonl` (so `ControlServer` can record the audit event
+/// through `NodeServer::record_control_audit_event` under lock).
+pub fn revoke_peer_deferred_audit(dir: &Path, org_id: &str) -> L0Result<PeerRevokeSummary> {
+    validate_identifier("org", org_id)?;
     let candidates = [
         peer_path(dir, org_id),
         peer_pin_path(dir, org_id),
@@ -1033,17 +1121,66 @@ pub fn revoke_peer(dir: &Path, org_id: &str, now: &str) -> L0Result<PeerRevokeSu
             "unknown peer `{org_id}`; nothing to revoke"
         )));
     }
-    record_local_audit_event_with_state(
-        dir,
-        &state,
-        "peer.revoked",
-        &json!({ "revoked_org_id": org_id }),
-        now,
-    )?;
     Ok(PeerRevokeSummary {
         org_id: org_id.to_string(),
         removed_files,
     })
+}
+
+/// Pre-loaded signing context for standalone `ControlServer` audit writes
+/// (avoids re-running `scrypt` on `keystore.json` per control event).
+#[derive(Clone)]
+pub struct LocalAuditSigner {
+    network_id: String,
+    org_key_id: String,
+    org_key: SigningKey,
+    identity: IdentityChain,
+}
+
+impl LocalAuditSigner {
+    pub fn load(dir: &Path) -> L0Result<Self> {
+        let state = load_state(dir)?;
+        Ok(Self {
+            network_id: state.config.network_id.clone(),
+            org_key_id: state.config.org_key_id.clone(),
+            identity: state.identity(),
+            org_key: state.org_key,
+        })
+    }
+
+    pub fn verifying_key(&self) -> VerifyingKey {
+        self.org_key.verifying_key()
+    }
+
+    pub fn record_event(
+        &self,
+        dir: &Path,
+        event_name: &str,
+        payload: &Value,
+        now: &str,
+    ) -> L0Result<AuditEvent> {
+        let previous = audit_resume(dir)?;
+        let payload_hash =
+            sha256_jcs(payload).map_err(|_| L0Error::Protocol(ErrorCode::AuditWriteFailed))?;
+        let mut event = AuditEvent {
+            record_type: "AuditEvent".into(),
+            catalog_version: "a2a-audit/v0.2.1".into(),
+            event_id: format!("event-{}", unique_suffix(now)),
+            network_id: self.network_id.clone(),
+            trace_id: format!("control-{}", unique_suffix(now)),
+            task_id: None,
+            event_name: event_name.to_string(),
+            actor: self.identity.clone(),
+            occurred_at: now.to_string(),
+            event_payload_hash: payload_hash,
+            previous_event_hash: previous.map(|(hash, _)| hash),
+            retention_class: "standard".into(),
+            signature: empty_signature(&self.org_key_id),
+        };
+        event.signature = sign_excluding(&event, &["signature"], &self.org_key, &self.org_key_id)?;
+        append_audit_event(dir, &event)?;
+        Ok(event)
+    }
 }
 
 pub fn record_local_audit_event(
@@ -1230,6 +1367,82 @@ mod tests {
         assert!(!server.has_cached_peer_or_load("org-b"));
         assert!(list_peers(&dir_a).unwrap().is_empty());
         assert!(audit(&dir_a, true).unwrap().0.verified);
+
+        let _ = fs::remove_dir_all(&dir_a);
+        let _ = fs::remove_dir_all(&dir_b);
+    }
+
+    #[test]
+    fn oversized_ttl_pairing_tampered_profile_and_incremental_audit_behave_safely() {
+        let _lock = TEST_ENV_LOCK.lock().unwrap();
+        std::env::set_var("A2A_KEY_PASSPHRASE", "test-passphrase-for-pairing");
+        let dir_a = temp_dir("inc-a");
+        let dir_b = temp_dir("inc-b");
+        let now = "2026-12-27T12:00:00Z";
+        init(&dir_a, "org-a", "alice", "harness-a", now).unwrap();
+        init(&dir_b, "org-b", "bob", "harness-b", now).unwrap();
+
+        // 1. Craft a signed pairing offer with TTL > MAX_PAIRING_TTL_SECONDS (e.g. +365 days).
+        let state_b = load_state(&dir_b).unwrap();
+        let peer_b = export_peer(&dir_b, now).unwrap();
+        let body = PairingBody {
+            version: PAIRING_PROTOCOL_VERSION.into(),
+            kind: PairingKind::Offer,
+            pairing_id: "pair-oversized-ttl".into(),
+            nonce: "0123456789abcdef0123456789abcdef".into(),
+            issued_at: now.into(),
+            expires_at: "2028-12-27T12:00:00Z".into(),
+            endpoints: PairingEndpoints::default(),
+            peer: peer_b,
+        };
+        let oversized_code = encode_pairing_envelope(PAIRING_OFFER_PREFIX, body, &state_b).unwrap();
+        assert!(accept_pairing_code(&dir_a, &oversized_code, false, now).is_err());
+
+        // 2. Tampered `node-profile.json` containing `state_dir` in `surface_roots` fails closed.
+        let tampered_profile = NodeProfile {
+            surface_roots: vec![dir_a.clone()],
+            ..NodeProfile::default()
+        };
+        fs::write(
+            node_profile_path(&dir_a),
+            serde_json::to_vec_pretty(&tampered_profile).unwrap(),
+        )
+        .unwrap();
+        assert!(load_node_profile(&dir_a).is_err());
+        let _ = fs::remove_file(node_profile_path(&dir_a));
+
+        // 3. Incremental audit verification with cached VerifyingKey (zero scrypt).
+        let vk = load_state(&dir_a).unwrap().org_key.verifying_key();
+        record_local_audit_event(&dir_a, "test.one", &json!({"n": 1}), now).unwrap();
+        let inc1 = crate::storage::l0::audit_verify_incremental(&dir_a, &vk, 0, None, 0).unwrap();
+        assert_eq!(inc1.total_events, 1);
+        assert_eq!(inc1.new_events.len(), 1);
+
+        // No file changes -> zero new events.
+        let inc2 = crate::storage::l0::audit_verify_incremental(
+            &dir_a,
+            &vk,
+            inc1.file_len,
+            inc1.last_event_hash.as_deref(),
+            inc1.total_events,
+        )
+        .unwrap();
+        assert_eq!(inc2.new_events.len(), 0);
+        assert_eq!(inc2.file_len, inc1.file_len);
+
+        // Append second event -> verifies only the newly appended event.
+        record_local_audit_event(&dir_a, "test.two", &json!({"n": 2}), now).unwrap();
+        let inc3 = crate::storage::l0::audit_verify_incremental(
+            &dir_a,
+            &vk,
+            inc2.file_len,
+            inc2.last_event_hash.as_deref(),
+            inc2.total_events,
+        )
+        .unwrap();
+        assert_eq!(inc3.total_events, 2);
+        assert_eq!(inc3.new_events.len(), 1);
+        assert_eq!(inc3.new_events[0].1.event_name, "test.two");
 
         let _ = fs::remove_dir_all(&dir_a);
         let _ = fs::remove_dir_all(&dir_b);

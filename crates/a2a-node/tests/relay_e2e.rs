@@ -5338,6 +5338,79 @@ fn control_api_e2e_enforces_security_kill_switch_live_surfaces_and_sse_audit_str
     assert_eq!(audit_body["verified"], true);
     assert!(audit_body["total_events"].as_u64().unwrap() >= 4);
 
+    // 9. Atomic hot-reload rollback: setting `allowed_workdir` missing/invalid
+    //    rejects `POST /api/v1/agents/select` without corrupting disk state.
+    let (bad_agent_status, _) = http_control_raw(
+        &ctrl_addr,
+        "POST",
+        "/api/v1/agents/select",
+        &ctrl_addr,
+        None,
+        None,
+        Some(&token),
+        Some(
+            &serde_json::to_string(&json!({
+                "selected_agents": ["mockagent"],
+                "allowed_workdir": dir_b,
+            }))
+            .unwrap(),
+        ),
+    );
+    assert_eq!(bad_agent_status, 400);
+
     assert_eq!(run_ok(&dir_a, &["audit", "--verify"])["verified"], true);
     assert_eq!(run_ok(&dir_b, &["audit", "--verify"])["verified"], true);
+}
+
+#[test]
+fn serve_rejects_state_dir_surface_root_and_tampered_node_profile_fail_closed() {
+    let (_dir_a, dir_b) = setup_two_orgs("serve-surface-guard");
+
+    // 1. Passing `state_dir` directly to `serve --surface-root` must fail closed.
+    let bad_cli = Command::new(bin())
+        .env("A2A_KEY_PASSPHRASE", TEST_PASSPHRASE)
+        .arg("--state-dir")
+        .arg(&dir_b)
+        .args([
+            "serve",
+            "--relay",
+            "ws://127.0.0.1:9999",
+            "--with-local-oracle",
+            "--allow-insecure-loopback",
+            "--surface-root",
+            dir_b.to_str().unwrap(),
+        ])
+        .output()
+        .expect("run serve with overlapping surface-root");
+    assert!(!bad_cli.status.success());
+    let stderr = String::from_utf8_lossy(&bad_cli.stderr);
+    assert!(
+        stderr.contains("overlap") || stderr.contains("state_dir"),
+        "unexpected stderr: {stderr}"
+    );
+
+    // 2. Tampering `node-profile.json` on disk to expose `state_dir` must also fail closed.
+    fs::write(
+        dir_b.join("node-profile.json"),
+        serde_json::to_vec_pretty(&json!({
+            "version": 1,
+            "surface_roots": [dir_b],
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let bad_profile = Command::new(bin())
+        .env("A2A_KEY_PASSPHRASE", TEST_PASSPHRASE)
+        .arg("--state-dir")
+        .arg(&dir_b)
+        .args([
+            "serve",
+            "--relay",
+            "ws://127.0.0.1:9999",
+            "--with-local-oracle",
+            "--allow-insecure-loopback",
+        ])
+        .output()
+        .expect("run serve with tampered node-profile");
+    assert!(!bad_profile.status.success());
 }

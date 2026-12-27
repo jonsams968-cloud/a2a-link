@@ -11,16 +11,18 @@
 
 use a2a_protocol::{AuditEvent, SurfaceDescriptor};
 use a2a_runtime::{
-    accept_pairing_code, audit, create_pairing_offer, list_pairings, list_peers,
-    load_agent_surface_config, load_local_node_summary, load_node_profile, parse_ttl_seconds,
-    record_local_audit_event, resolve_surface_worker_program, revoke_pairing, revoke_peer,
+    accept_pairing_code_deferred_audit, audit_verify_incremental, audit_with_verifying_key,
+    create_pairing_offer, list_pairings, list_peers, load_agent_surface_config,
+    load_local_node_summary_with_key, load_node_profile, parse_ttl_seconds,
+    resolve_surface_worker_program, revoke_pairing, revoke_peer_deferred_audit,
     save_agent_surface_config, update_surface_roots, validate_controlled_workdir,
-    write_restricted_state_file, AgentSurfaceRuntime, L0Error, LocalAgentRegistry, NodeServer,
-    PairingEndpoints, ProbeContext, SurfaceConfig, AGENT_SURFACE_VERSION,
-    DEFAULT_AGENT_MAX_OUTPUT_BYTES, DEFAULT_AGENT_TIMEOUT_MS, DEFAULT_PAIRING_TTL_SECONDS,
-    DEFAULT_SURFACE_WORKER_BIN_ENV,
+    validate_surface_root, write_restricted_state_file, AgentSurfaceRuntime, L0Error,
+    LocalAgentRegistry, LocalAuditSigner, NodeServer, PairingEndpoints, ProbeContext,
+    SurfaceConfig, SurfaceRuntime, AGENT_SURFACE_VERSION, DEFAULT_AGENT_MAX_OUTPUT_BYTES,
+    DEFAULT_AGENT_TIMEOUT_MS, DEFAULT_PAIRING_TTL_SECONDS, DEFAULT_SURFACE_WORKER_BIN_ENV,
 };
 use a2a_transport::SessionRelayClient;
+use ed25519_dalek::VerifyingKey;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
@@ -84,14 +86,21 @@ pub struct KillSwitchState {
     pub updated_at: Option<String>,
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct ControlPlaneState {
+    pub relay_status: RelayStatusSnapshot,
+    pub kill_switch: KillSwitchState,
+}
+
 pub struct ControlRuntimeHandle {
     pub state_dir: PathBuf,
     pub node_server: Option<Arc<NodeServer>>,
     pub session_client: Option<Arc<SessionRelayClient>>,
-    pub relay_status: Mutex<RelayStatusSnapshot>,
+    pub audit_signer: Option<LocalAuditSigner>,
+    pub plane_state: Mutex<ControlPlaneState>,
     pub oracle_status: Mutex<OracleStatusSnapshot>,
     pub kill_switch_tx: Option<watch::Sender<bool>>,
-    pub kill_switch_state: Mutex<KillSwitchState>,
+    pub mutation_lock: Mutex<()>,
     pub surface_worker_override: Option<PathBuf>,
     pub surface_max_output_bytes: u64,
     pub surface_timeout_ms: u64,
@@ -102,8 +111,9 @@ pub struct ControlRuntimeHandle {
 }
 
 impl ControlRuntimeHandle {
-    pub fn standalone(state_dir: PathBuf) -> Self {
-        let profile = load_node_profile(&state_dir).ok().flatten();
+    pub fn standalone(state_dir: PathBuf) -> Result<Self, (u8, String)> {
+        let audit_signer = LocalAuditSigner::load(&state_dir).map_err(|e| (1, e.to_string()))?;
+        let profile = load_node_profile(&state_dir).map_err(|e| (1, e.to_string()))?;
         let relay_url = profile.as_ref().and_then(|p| p.default_relay_url.clone());
         let endpoints = profile
             .as_ref()
@@ -118,21 +128,25 @@ impl ControlRuntimeHandle {
             .as_ref()
             .and_then(|p| p.surface_timeout_ms)
             .unwrap_or(a2a_protocol::DEFAULT_SURFACE_TIMEOUT_MS);
-        Self {
+        Ok(Self {
             state_dir,
             node_server: None,
             session_client: None,
-            relay_status: Mutex::new(RelayStatusSnapshot {
-                configured: relay_url.is_some(),
-                state: if relay_url.is_some() {
-                    "disconnected".into()
-                } else {
-                    "unconfigured".into()
+            audit_signer: Some(audit_signer),
+            plane_state: Mutex::new(ControlPlaneState {
+                relay_status: RelayStatusSnapshot {
+                    configured: relay_url.is_some(),
+                    state: if relay_url.is_some() {
+                        "disconnected".into()
+                    } else {
+                        "unconfigured".into()
+                    },
+                    relay_url,
+                    reconnect_attempts: 0,
+                    last_error: None,
+                    updated_at: Some(now_rfc3339()),
                 },
-                relay_url,
-                reconnect_attempts: 0,
-                last_error: None,
-                updated_at: Some(now_rfc3339()),
+                kill_switch: KillSwitchState::default(),
             }),
             oracle_status: Mutex::new(OracleStatusSnapshot {
                 configured: with_local_oracle || !endpoints.is_empty(),
@@ -141,7 +155,7 @@ impl ControlRuntimeHandle {
                 endpoints,
             }),
             kill_switch_tx: None,
-            kill_switch_state: Mutex::new(KillSwitchState::default()),
+            mutation_lock: Mutex::new(()),
             surface_worker_override: None,
             surface_max_output_bytes: max_bytes,
             surface_timeout_ms: timeout_ms,
@@ -149,7 +163,14 @@ impl ControlRuntimeHandle {
             agent_timeout_ms: DEFAULT_AGENT_TIMEOUT_MS,
             agent_max_output_bytes: DEFAULT_AGENT_MAX_OUTPUT_BYTES,
             audit_notify: Arc::new(Notify::new()),
-        }
+        })
+    }
+
+    pub fn org_verifying_key(&self) -> Option<VerifyingKey> {
+        self.node_server
+            .as_ref()
+            .map(|s| s.org_verifying_key())
+            .or_else(|| self.audit_signer.as_ref().map(|s| s.verifying_key()))
     }
 
     pub fn set_relay_state(
@@ -158,13 +179,20 @@ impl ControlRuntimeHandle {
         reconnect_attempts: u32,
         last_error: Option<String>,
     ) {
-        let mut guard = self.relay_status.lock().expect("relay status lock");
-        guard.state = state.to_string();
-        guard.reconnect_attempts = reconnect_attempts;
-        guard.last_error = last_error;
-        guard.updated_at = Some(now_rfc3339());
+        let mut guard = self.plane_state.lock().expect("control plane state lock");
+        if guard.kill_switch.active && matches!(state, "connected" | "reconnecting" | "connecting")
+        {
+            return;
+        }
+        guard.relay_status.state = state.to_string();
+        guard.relay_status.reconnect_attempts = reconnect_attempts;
+        guard.relay_status.last_error = last_error;
+        guard.relay_status.updated_at = Some(now_rfc3339());
     }
 
+    /// Record a control-plane audit event strictly serialized under either
+    /// `NodeServer.gateway` or standalone `mutation_lock` (callers in
+    /// `ControlRuntimeHandle` hold `mutation_lock`).
     fn record_audit(
         &self,
         event_name: &str,
@@ -173,8 +201,12 @@ impl ControlRuntimeHandle {
     ) -> Result<AuditEvent, L0Error> {
         let event = if let Some(ref server) = self.node_server {
             server.record_control_audit_event(event_name, payload, now)?
+        } else if let Some(ref signer) = self.audit_signer {
+            signer.record_event(&self.state_dir, event_name, payload, now)?
         } else {
-            record_local_audit_event(&self.state_dir, event_name, payload, now)?
+            return Err(L0Error::State(
+                "control server has no audit signing context".into(),
+            ));
         };
         self.audit_notify.notify_waiters();
         Ok(event)
@@ -213,9 +245,10 @@ impl BoundControlServer {
                 format!("control API refuses non-loopback listener `{addr}`"),
             ));
         }
-        // Validate local node state can at least be read cleanly before binding.
-        let summary =
-            load_local_node_summary(&handle.state_dir).map_err(|error| (1, error.to_string()))?;
+        // Validate local node state using cached verifying key (no repeated scrypt).
+        let vk = handle.org_verifying_key();
+        let summary = load_local_node_summary_with_key(&handle.state_dir, vk.as_ref())
+            .map_err(|error| (1, error.to_string()))?;
 
         let listener = TcpListener::bind(addr)
             .await
@@ -428,7 +461,11 @@ async fn read_control_http_request(
     let method = parts.next().unwrap_or("").to_string();
     let target = parts.next().unwrap_or("");
     let version = parts.next().unwrap_or("");
-    if method.is_empty() || target.is_empty() || !version.starts_with("HTTP/1.") {
+    if method.is_empty()
+        || target.is_empty()
+        || !matches!(version, "HTTP/1.1" | "HTTP/1.0")
+        || parts.next().is_some()
+    {
         return Err(ReadControlError::Response(
             400,
             "Bad Request",
@@ -674,14 +711,16 @@ async fn handle_control_connection(
         .await;
     }
 
-    // 2. Strict Sec-Fetch-Site and Origin validation (anti-CSRF).
+    // 2. Strict Sec-Fetch-Site allowlist (`same-origin` | `none`) and Origin validation (anti-CSRF).
     if let Some(ref fetch_site) = parsed.sec_fetch_site {
-        if fetch_site.eq_ignore_ascii_case("cross-site") {
+        if !fetch_site.eq_ignore_ascii_case("same-origin")
+            && !fetch_site.eq_ignore_ascii_case("none")
+        {
             return write_json_response(
                 &mut stream,
                 403,
                 "Forbidden",
-                &json!({ "error": "cross-site requests are forbidden" }),
+                &json!({ "error": "cross-site or same-site foreign requests are forbidden" }),
             )
             .await;
         }
@@ -722,7 +761,17 @@ async fn handle_control_connection(
             .await;
     }
 
-    let (status, body) = route_control_request(&handle, &parsed);
+    let handle_clone = Arc::clone(&handle);
+    let (status, body) =
+        match tokio::task::spawn_blocking(move || route_control_request(&handle_clone, &parsed))
+            .await
+        {
+            Ok(res) => res,
+            Err(err) => (
+                500,
+                json!({ "error": format!("control worker failed: {err}") }),
+            ),
+        };
     write_json_response(&mut stream, status, reason_phrase(status), &body).await
 }
 
@@ -852,24 +901,19 @@ fn map_l0_error(error: L0Error) -> (u16, Value) {
 }
 
 fn handle_status(handle: &ControlRuntimeHandle) -> (u16, Value) {
-    let node = match load_local_node_summary(&handle.state_dir) {
+    let vk = handle.org_verifying_key();
+    let node = match load_local_node_summary_with_key(&handle.state_dir, vk.as_ref()) {
         Ok(summary) => summary,
         Err(err) => return map_l0_error(err),
     };
-    let relay = handle
-        .relay_status
-        .lock()
-        .expect("relay status lock")
-        .clone();
+    let (relay, kill_switch) = {
+        let guard = handle.plane_state.lock().expect("control plane state lock");
+        (guard.relay_status.clone(), guard.kill_switch.clone())
+    };
     let oracle = handle
         .oracle_status
         .lock()
         .expect("oracle status lock")
-        .clone();
-    let kill_switch = handle
-        .kill_switch_state
-        .lock()
-        .expect("kill switch state lock")
         .clone();
     let active_server_sessions = handle.node_server.as_ref().map_or(0, |s| s.session_count());
     let peers_count = list_peers(&handle.state_dir).map(|p| p.len()).unwrap_or(0);
@@ -919,43 +963,41 @@ fn handle_kill_switch(handle: &ControlRuntimeHandle, body: &[u8]) -> (u16, Value
             Err(err) => return (400, json!({ "error": format!("invalid JSON: {err}") })),
         }
     };
+    let _mutation = handle.mutation_lock.lock().expect("control mutation lock");
     let now = now_rfc3339();
-    if let Some(ref tx) = handle.kill_switch_tx {
-        let _ = tx.send(true);
-    }
-    let invalidated_sessions = handle
-        .node_server
-        .as_ref()
-        .map_or(0, |s| s.clear_all_sessions());
-    if let Some(ref client) = handle.session_client {
-        client.clear_sessions();
-    }
-    let state = {
-        let mut ks = handle
-            .kill_switch_state
-            .lock()
-            .expect("kill switch state lock");
-        ks.active = true;
-        ks.reason = req.reason.clone();
-        ks.updated_at = Some(now.clone());
-        ks.clone()
-    };
-    {
-        let mut relay = handle.relay_status.lock().expect("relay status lock");
-        if relay.configured {
-            relay.state = "paused".into();
-            relay.last_error = Some("paused by kill switch".into());
-            relay.updated_at = Some(now.clone());
+    let (state, invalidated_sessions) = {
+        let mut guard = handle.plane_state.lock().expect("control plane state lock");
+        guard.kill_switch.active = true;
+        guard.kill_switch.reason = req.reason.clone();
+        guard.kill_switch.updated_at = Some(now.clone());
+        if guard.relay_status.configured {
+            guard.relay_status.state = "paused".into();
+            guard.relay_status.last_error = Some("paused by kill switch".into());
+            guard.relay_status.updated_at = Some(now.clone());
         }
-    }
-    let _ = handle.record_audit(
+        let invalidated = handle.node_server.as_ref().map_or(0, |s| {
+            let count = s.session_count();
+            s.set_kill_switch(true);
+            count
+        });
+        if let Some(ref client) = handle.session_client {
+            client.clear_sessions();
+        }
+        if let Some(ref tx) = handle.kill_switch_tx {
+            let _ = tx.send(true);
+        }
+        (guard.kill_switch.clone(), invalidated)
+    };
+    if let Err(err) = handle.record_audit(
         "control.kill_switch_engaged",
         &json!({
             "reason": req.reason,
             "invalidated_sessions": invalidated_sessions,
         }),
         &now,
-    );
+    ) {
+        return map_l0_error(err);
+    }
     (
         200,
         json!({
@@ -967,29 +1009,29 @@ fn handle_kill_switch(handle: &ControlRuntimeHandle, body: &[u8]) -> (u16, Value
 }
 
 fn handle_resume(handle: &ControlRuntimeHandle) -> (u16, Value) {
+    let _mutation = handle.mutation_lock.lock().expect("control mutation lock");
     let now = now_rfc3339();
     let state = {
-        let mut ks = handle
-            .kill_switch_state
-            .lock()
-            .expect("kill switch state lock");
-        ks.active = false;
-        ks.reason = None;
-        ks.updated_at = Some(now.clone());
-        ks.clone()
-    };
-    {
-        let mut relay = handle.relay_status.lock().expect("relay status lock");
-        if relay.configured && relay.state == "paused" {
-            relay.state = "reconnecting".into();
-            relay.last_error = None;
-            relay.updated_at = Some(now.clone());
+        let mut guard = handle.plane_state.lock().expect("control plane state lock");
+        guard.kill_switch.active = false;
+        guard.kill_switch.reason = None;
+        guard.kill_switch.updated_at = Some(now.clone());
+        if guard.relay_status.configured && guard.relay_status.state == "paused" {
+            guard.relay_status.state = "reconnecting".into();
+            guard.relay_status.last_error = None;
+            guard.relay_status.updated_at = Some(now.clone());
         }
+        if let Some(ref server) = handle.node_server {
+            server.set_kill_switch(false);
+        }
+        if let Some(ref tx) = handle.kill_switch_tx {
+            let _ = tx.send(false);
+        }
+        guard.kill_switch.clone()
+    };
+    if let Err(err) = handle.record_audit("control.kill_switch_resumed", &json!({}), &now) {
+        return map_l0_error(err);
     }
-    if let Some(ref tx) = handle.kill_switch_tx {
-        let _ = tx.send(false);
-    }
-    let _ = handle.record_audit("control.kill_switch_resumed", &json!({}), &now);
     (
         200,
         json!({
@@ -1017,11 +1059,13 @@ fn handle_peer_revoke(handle: &ControlRuntimeHandle, body: &[u8]) -> (u16, Value
         Ok(v) => v,
         Err(err) => return (400, json!({ "error": format!("invalid JSON: {err}") })),
     };
+    let _mutation = handle.mutation_lock.lock().expect("control mutation lock");
     let now = now_rfc3339();
-    let summary = match revoke_peer(&handle.state_dir, &req.org_id, &now) {
+    let summary = match revoke_peer_deferred_audit(&handle.state_dir, &req.org_id) {
         Ok(summary) => summary,
         Err(err) => return map_l0_error(err),
     };
+    // Always invalidate live server/client caches and sessions immediately after disk removal.
     let invalidated_server_sessions = handle
         .node_server
         .as_ref()
@@ -1030,7 +1074,13 @@ fn handle_peer_revoke(handle: &ControlRuntimeHandle, body: &[u8]) -> (u16, Value
         .session_client
         .as_ref()
         .map_or(0, |c| c.clear_peer_sessions(&req.org_id));
-    handle.audit_notify.notify_waiters();
+    if let Err(err) = handle.record_audit(
+        "peer.revoked",
+        &json!({ "revoked_org_id": req.org_id }),
+        &now,
+    ) {
+        return map_l0_error(err);
+    }
     (
         200,
         json!({
@@ -1083,11 +1133,13 @@ fn handle_pairing_create(handle: &ControlRuntimeHandle, body: &[u8]) -> (u16, Va
     } else {
         req.ttl_seconds.unwrap_or(DEFAULT_PAIRING_TTL_SECONDS)
     };
+    let _mutation = handle.mutation_lock.lock().expect("control mutation lock");
     let relay_url = req.relay_url.or_else(|| {
         handle
-            .relay_status
+            .plane_state
             .lock()
-            .expect("relay status lock")
+            .expect("control plane state lock")
+            .relay_status
             .relay_url
             .clone()
     });
@@ -1139,30 +1191,44 @@ fn handle_pairing_accept(handle: &ControlRuntimeHandle, body: &[u8]) -> (u16, Va
         Ok(v) => v,
         Err(err) => return (400, json!({ "error": format!("invalid JSON: {err}") })),
     };
+    let _mutation = handle.mutation_lock.lock().expect("control mutation lock");
     let now = now_rfc3339();
-    match accept_pairing_code(
+    let accepted = match accept_pairing_code_deferred_audit(
         &handle.state_dir,
         &req.code,
         req.allow_insecure_loopback,
         &now,
     ) {
-        Ok(accepted) => {
-            handle.audit_notify.notify_waiters();
-            (
-                200,
-                json!({
-                    "ok": true,
-                    "kind": accepted.kind,
-                    "pairing_id": accepted.pairing_id,
-                    "peer_org_id": accepted.peer_org_id,
-                    "imported_cards": accepted.imported_cards,
-                    "endpoints": accepted.endpoints,
-                    "ack_code": accepted.ack_code,
-                }),
-            )
-        }
-        Err(err) => map_l0_error(err),
+        Ok(accepted) => accepted,
+        Err(err) => return map_l0_error(err),
+    };
+    let kind_str = match accepted.kind {
+        a2a_runtime::PairingKind::Offer => "offer",
+        a2a_runtime::PairingKind::Ack => "ack",
+    };
+    if let Err(err) = handle.record_audit(
+        "peer.paired",
+        &json!({
+            "pairing_id": accepted.pairing_id,
+            "peer_org_id": accepted.peer_org_id,
+            "kind": kind_str,
+        }),
+        &now,
+    ) {
+        return map_l0_error(err);
     }
+    (
+        200,
+        json!({
+            "ok": true,
+            "kind": accepted.kind,
+            "pairing_id": accepted.pairing_id,
+            "peer_org_id": accepted.peer_org_id,
+            "imported_cards": accepted.imported_cards,
+            "endpoints": accepted.endpoints,
+            "ack_code": accepted.ack_code,
+        }),
+    )
 }
 
 #[derive(Deserialize)]
@@ -1176,6 +1242,7 @@ fn handle_pairing_revoke(handle: &ControlRuntimeHandle, body: &[u8]) -> (u16, Va
         Ok(v) => v,
         Err(err) => return (400, json!({ "error": format!("invalid JSON: {err}") })),
     };
+    let _mutation = handle.mutation_lock.lock().expect("control mutation lock");
     match revoke_pairing(&handle.state_dir, &req.pairing_id) {
         Ok(view) => (200, json!({ "ok": true, "pairing": view })),
         Err(err) => map_l0_error(err),
@@ -1226,6 +1293,7 @@ fn handle_agents_select(handle: &ControlRuntimeHandle, body: &[u8]) -> (u16, Val
         Ok(v) => v,
         Err(err) => return (400, json!({ "error": format!("invalid JSON: {err}") })),
     };
+    let _mutation = handle.mutation_lock.lock().expect("control mutation lock");
     let ctx = ProbeContext::from_env();
     let mut config = match load_agent_surface_config(&handle.state_dir) {
         Ok(cfg) => cfg.unwrap_or_default(),
@@ -1283,16 +1351,21 @@ fn handle_agents_select(handle: &ControlRuntimeHandle, body: &[u8]) -> (u16, Val
     }
 
     config.version = AGENT_SURFACE_VERSION.into();
-    if let Err(err) = save_agent_surface_config(&handle.state_dir, &config) {
-        return map_l0_error(err);
-    }
 
-    let mut live_reloaded = false;
-    if let Some(ref server) = handle.node_server {
+    // Construct live runtime BEFORE persisting to disk so a validation error
+    // never leaves disk config and memory runtime out of sync.
+    let prepared_runtime = if handle.node_server.is_some() {
         if config.selected_agents.is_empty() {
-            server.update_agent_surface(None);
-            live_reloaded = true;
-        } else if let Some(ref workdir) = config.allowed_workdir {
+            Some(None)
+        } else {
+            let Some(ref workdir) = config.allowed_workdir else {
+                return (
+                    400,
+                    json!({
+                        "error": "allowed_workdir is required when selecting agents on a live node"
+                    }),
+                );
+            };
             match AgentSurfaceRuntime::new(
                 &registry,
                 &config.selected_agents,
@@ -1304,17 +1377,26 @@ fn handle_agents_select(handle: &ControlRuntimeHandle, body: &[u8]) -> (u16, Val
                 handle.agent_scrubbed_env_vars.clone(),
                 &ctx,
             ) {
-                Ok(runtime) => {
-                    server.update_agent_surface(Some(runtime));
-                    live_reloaded = true;
-                }
+                Ok(runtime) => Some(Some(runtime)),
                 Err(err) => return (400, json!({ "error": err.to_string() })),
             }
         }
+    } else {
+        None
+    };
+
+    if let Err(err) = save_agent_surface_config(&handle.state_dir, &config) {
+        return map_l0_error(err);
+    }
+
+    let mut live_reloaded = false;
+    if let (Some(ref server), Some(runtime_opt)) = (&handle.node_server, prepared_runtime) {
+        server.update_agent_surface(runtime_opt);
+        live_reloaded = true;
     }
 
     let now = now_rfc3339();
-    let _ = handle.record_audit(
+    if let Err(err) = handle.record_audit(
         "control.agents_updated",
         &json!({
             "selected_agents": config.selected_agents,
@@ -1322,7 +1404,9 @@ fn handle_agents_select(handle: &ControlRuntimeHandle, body: &[u8]) -> (u16, Val
             "live_reloaded": live_reloaded,
         }),
         &now,
-    );
+    ) {
+        return map_l0_error(err);
+    }
 
     (
         200,
@@ -1390,17 +1474,57 @@ fn handle_surfaces_put(handle: &ControlRuntimeHandle, body: &[u8]) -> (u16, Valu
         Err(err) => return (400, json!({ "error": format!("invalid JSON: {err}") })),
     };
 
-    let worker_program = if handle.node_server.is_some() && !req.surface_roots.is_empty() {
-        match resolve_worker_program_opt(handle.surface_worker_override.as_deref()) {
-            Some(prog) => Some(prog),
-            None => {
+    let _mutation = handle.mutation_lock.lock().expect("control mutation lock");
+
+    let mut validated_roots = Vec::new();
+    let mut seen = BTreeSet::new();
+    for root in &req.surface_roots {
+        let canonical = match validate_surface_root(root, &handle.state_dir) {
+            Ok(p) => p,
+            Err(err) => return map_l0_error(err),
+        };
+        if seen.insert(canonical.clone()) {
+            validated_roots.push(canonical);
+        }
+    }
+
+    let existing_profile = match load_node_profile(&handle.state_dir) {
+        Ok(p) => p.unwrap_or_default(),
+        Err(err) => return map_l0_error(err),
+    };
+    let effective_max_bytes = req
+        .max_output_bytes
+        .or(existing_profile.surface_max_output_bytes)
+        .unwrap_or(handle.surface_max_output_bytes);
+    let effective_timeout_ms = req
+        .timeout_ms
+        .or(existing_profile.surface_timeout_ms)
+        .unwrap_or(handle.surface_timeout_ms);
+
+    let live_cfg = if handle.node_server.is_some() {
+        if let Some(primary) = validated_roots.first() {
+            let Some(prog) = resolve_worker_program_opt(handle.surface_worker_override.as_deref())
+            else {
                 return (
                     400,
                     json!({
                         "error": "cannot activate surface-root: a2a-surface-worker executable not found"
                     }),
-                )
+                );
+            };
+            let cfg = SurfaceConfig::new(
+                primary.clone(),
+                effective_max_bytes,
+                Duration::from_millis(effective_timeout_ms),
+                prog,
+            );
+            // Pre-validate SurfaceRuntime construction BEFORE writing node-profile.json.
+            if let Err(err) = SurfaceRuntime::new(&cfg) {
+                return (400, json!({ "error": err.to_string() }));
             }
+            Some(Some(cfg))
+        } else {
+            Some(None)
         }
     } else {
         None
@@ -1408,7 +1532,7 @@ fn handle_surfaces_put(handle: &ControlRuntimeHandle, body: &[u8]) -> (u16, Valu
 
     let profile = match update_surface_roots(
         &handle.state_dir,
-        &req.surface_roots,
+        &validated_roots,
         req.max_output_bytes,
         req.timeout_ms,
     ) {
@@ -1418,21 +1542,7 @@ fn handle_surfaces_put(handle: &ControlRuntimeHandle, body: &[u8]) -> (u16, Valu
 
     let mut live_reloaded = false;
     let mut updated_descriptor = None;
-    if let Some(ref server) = handle.node_server {
-        let cfg = profile.surface_roots.first().map(|root| {
-            SurfaceConfig::new(
-                root.clone(),
-                profile
-                    .surface_max_output_bytes
-                    .unwrap_or(handle.surface_max_output_bytes),
-                Duration::from_millis(
-                    profile
-                        .surface_timeout_ms
-                        .unwrap_or(handle.surface_timeout_ms),
-                ),
-                worker_program.expect("worker resolved for non-empty surface_roots"),
-            )
-        });
+    if let (Some(ref server), Some(cfg)) = (&handle.node_server, live_cfg) {
         match server.update_file_surface(cfg) {
             Ok(desc) => {
                 updated_descriptor = desc;
@@ -1443,14 +1553,16 @@ fn handle_surfaces_put(handle: &ControlRuntimeHandle, body: &[u8]) -> (u16, Valu
     }
 
     let now = now_rfc3339();
-    let _ = handle.record_audit(
+    if let Err(err) = handle.record_audit(
         "control.surfaces_updated",
         &json!({
             "surface_roots": profile.surface_roots,
             "live_reloaded": live_reloaded,
         }),
         &now,
-    );
+    ) {
+        return map_l0_error(err);
+    }
 
     (
         200,
@@ -1482,7 +1594,8 @@ fn handle_audit_get(handle: &ControlRuntimeHandle, query: Option<&str>) -> (u16,
         .and_then(|v| v.parse::<usize>().ok())
         .unwrap_or(0);
 
-    let (summary, events) = match audit(&handle.state_dir, verify) {
+    let vk = handle.org_verifying_key();
+    let (summary, events) = match audit_with_verifying_key(&handle.state_dir, verify, vk.as_ref()) {
         Ok(res) => res,
         Err(err) => return map_l0_error(err),
     };
@@ -1521,8 +1634,17 @@ async fn handle_audit_sse_stream(
         )
         .await;
     };
+    let Some(verifying_key) = handle.org_verifying_key() else {
+        return write_json_response(
+            &mut stream,
+            500,
+            "Internal Server Error",
+            &json!({ "error": "audit verifying key unavailable" }),
+        )
+        .await;
+    };
     let params = parse_query_params(query);
-    let mut cursor = params
+    let after_seq = params
         .get("after_seq")
         .and_then(|v| v.parse::<usize>().ok())
         .unwrap_or(0);
@@ -1533,39 +1655,68 @@ async fn handle_audit_sse_stream(
 
     let mut heartbeat = tokio::time::interval(SSE_HEARTBEAT_INTERVAL);
     heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut byte_offset: u64 = 0;
+    let mut prev_hash: Option<String> = None;
+    let mut prev_seq: usize = 0;
 
     loop {
-        match audit(&handle.state_dir, true) {
-            Ok((summary, events)) => {
-                if events.len() > cursor {
-                    for (idx, event) in events.into_iter().enumerate().skip(cursor) {
-                        let seq = idx + 1;
-                        let frame_data = json!({
-                            "sequence": seq,
-                            "verified": summary.verified,
-                            "event": event,
-                        });
-                        let payload = format!("id: {seq}\nevent: audit\ndata: {frame_data}\n\n");
-                        if tokio::time::timeout(
-                            Duration::from_secs(5),
-                            stream.write_all(payload.as_bytes()),
-                        )
-                        .await
-                        .is_err()
-                        {
-                            return Ok(());
-                        }
-                        cursor = seq;
+        let dir = handle.state_dir.clone();
+        let hash_clone = prev_hash.clone();
+        let inc_res = tokio::task::spawn_blocking(move || {
+            audit_verify_incremental(
+                &dir,
+                &verifying_key,
+                byte_offset,
+                hash_clone.as_deref(),
+                prev_seq,
+            )
+        })
+        .await;
+
+        match inc_res {
+            Ok(Ok(inc)) => {
+                byte_offset = inc.file_len;
+                prev_hash = inc.last_event_hash;
+                prev_seq = inc.total_events;
+                let mut wrote_any = false;
+                for (seq, event) in inc.new_events {
+                    if seq <= after_seq {
+                        continue;
                     }
-                    if stream.flush().await.is_err() {
+                    let frame_data = json!({
+                        "sequence": seq,
+                        "verified": true,
+                        "event": event,
+                    });
+                    let payload = format!("id: {seq}\nevent: audit\ndata: {frame_data}\n\n");
+                    if tokio::time::timeout(
+                        Duration::from_secs(5),
+                        stream.write_all(payload.as_bytes()),
+                    )
+                    .await
+                    .is_err()
+                    {
                         return Ok(());
                     }
+                    wrote_any = true;
+                }
+                if wrote_any && stream.flush().await.is_err() {
+                    return Ok(());
                 }
             }
-            Err(err) => {
+            Ok(Err(err)) => {
                 let payload = format!(
                     "event: error\ndata: {}\n\n",
                     json!({ "verified": false, "error": err.to_string() })
+                );
+                let _ = stream.write_all(payload.as_bytes()).await;
+                let _ = stream.flush().await;
+                return Ok(());
+            }
+            Err(join_err) => {
+                let payload = format!(
+                    "event: error\ndata: {}\n\n",
+                    json!({ "verified": false, "error": join_err.to_string() })
                 );
                 let _ = stream.write_all(payload.as_bytes()).await;
                 let _ = stream.flush().await;
@@ -1639,7 +1790,7 @@ mod tests {
     #[tokio::test]
     async fn control_server_refuses_non_loopback_and_enforces_host_origin_and_bearer() {
         let dir = test_state_dir("security");
-        let handle = Arc::new(ControlRuntimeHandle::standalone(dir.clone()));
+        let handle = Arc::new(ControlRuntimeHandle::standalone(dir.clone()).unwrap());
 
         // Non-loopback listener is unconditionally refused.
         assert!(BoundControlServer::bind("0.0.0.0:0", Arc::clone(&handle))
@@ -1697,10 +1848,26 @@ mod tests {
         .await;
         assert_eq!(status, 403);
 
-        // 5. Same-origin + valid Bearer token -> 200 and no secrets leaked
+        // 5. Same-site foreign port (Sec-Fetch-Site: same-site) -> 403
+        let (status, _, _) = raw_http(
+            addr,
+            &format!("GET /api/v1/status HTTP/1.1\r\nHost: {addr}\r\nSec-Fetch-Site: same-site\r\nAuthorization: Bearer {token}\r\n\r\n"),
+        )
+        .await;
+        assert_eq!(status, 403);
+
+        // 6. Malformed HTTP request line with trailing tokens -> 400
+        let (status, _, _) = raw_http(
+            addr,
+            &format!("GET /api/v1/status HTTP/1.1 EXTRA\r\nHost: {addr}\r\nAuthorization: Bearer {token}\r\n\r\n"),
+        )
+        .await;
+        assert_eq!(status, 400);
+
+        // 7. Same-origin + valid Bearer token -> 200 and no secrets leaked
         let (status, _, body) = raw_http(
             addr,
-            &format!("GET /api/v1/status HTTP/1.1\r\nHost: {addr}\r\nOrigin: http://{addr}\r\nAuthorization: Bearer {token}\r\n\r\n"),
+            &format!("GET /api/v1/status HTTP/1.1\r\nHost: {addr}\r\nOrigin: http://{addr}\r\nSec-Fetch-Site: same-origin\r\nAuthorization: Bearer {token}\r\n\r\n"),
         )
         .await;
         assert_eq!(status, 200);
@@ -1710,7 +1877,7 @@ mod tests {
         assert!(!serialized.contains("test-passphrase-for-control"));
         assert!(!serialized.contains("private"));
 
-        // 6. Transfer-Encoding smuggling -> 501
+        // 8. Transfer-Encoding smuggling -> 501
         let (status, _, _) = raw_http(
             addr,
             &format!("POST /api/v1/control/kill HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {token}\r\nTransfer-Encoding: chunked\r\n\r\n"),
@@ -1722,5 +1889,102 @@ mod tests {
         let _ = task.await;
         assert!(!info_path.exists());
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn concurrent_pairing_accept_and_kill_resume_do_not_race_or_corrupt_audit() {
+        let dir_a = test_state_dir("race-a");
+        let dir_b = test_state_dir("race-b");
+        let mut dir_b_cfg_path = dir_b.join("config.json");
+        let _ = &mut dir_b_cfg_path;
+        // Re-init dir_b with distinct org_id `org-peer`.
+        let _ = fs::remove_dir_all(&dir_b);
+        fs::create_dir_all(&dir_b).unwrap();
+        init(
+            &dir_b,
+            "org-peer",
+            "bob",
+            "harness-peer",
+            "2026-12-27T12:00:00Z",
+        )
+        .unwrap();
+
+        let created = create_pairing_offer(
+            &dir_b,
+            300,
+            PairingEndpoints::default(),
+            false,
+            &now_rfc3339(),
+        )
+        .unwrap();
+
+        let handle = Arc::new(ControlRuntimeHandle::standalone(dir_a.clone()).unwrap());
+        let server = BoundControlServer::bind("127.0.0.1:0", Arc::clone(&handle))
+            .await
+            .unwrap();
+        let addr = server.local_addr();
+        let token = server.token_for_test().to_string();
+        let (tx, rx) = watch::channel(false);
+        let task = tokio::spawn(async move {
+            let _ = server.run_until_shutdown(Some(rx)).await;
+        });
+
+        // 1. Concurrent `POST /api/v1/pairings/accept` with the same offer:
+        //    strictly 1 succeeds (200) and all others fail closed (400).
+        let payload = serde_json::to_string(&json!({ "code": created.code })).unwrap();
+        let mut set = tokio::task::JoinSet::new();
+        for _ in 0..8 {
+            let req = format!(
+                "POST /api/v1/pairings/accept HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                payload.len(),
+                payload
+            );
+            set.spawn(async move { raw_http(addr, &req).await });
+        }
+        let mut results = Vec::new();
+        while let Some(res) = set.join_next().await {
+            results.push(res.unwrap());
+        }
+        let ok_count = results.iter().filter(|(s, _, _)| *s == 200).count();
+        let err_count = results.iter().filter(|(s, _, _)| *s == 400).count();
+        assert_eq!(
+            ok_count, 1,
+            "expected exactly 1 accept success: {results:?}"
+        );
+        assert_eq!(err_count, 7);
+
+        // 2. Concurrent kill/resume storm: audit chain must remain valid.
+        let mut kr_set = tokio::task::JoinSet::new();
+        for i in 0..16 {
+            let path = if i % 2 == 0 {
+                "/api/v1/control/kill"
+            } else {
+                "/api/v1/control/resume"
+            };
+            let req = format!(
+                "POST {path} HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{{}}"
+            );
+            kr_set.spawn(async move { raw_http(addr, &req).await });
+        }
+        let mut kr_results = Vec::new();
+        while let Some(res) = kr_set.join_next().await {
+            kr_results.push(res.unwrap());
+        }
+        assert!(kr_results.iter().all(|(s, _, _)| *s == 200));
+
+        // 3. `audit?verify=true` must verify the entire concurrent chain cleanly.
+        let (audit_status, _, audit_body) = raw_http(
+            addr,
+            &format!("GET /api/v1/audit?verify=true HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {token}\r\n\r\n"),
+        )
+        .await;
+        assert_eq!(audit_status, 200);
+        assert_eq!(audit_body["verified"], true);
+        assert_eq!(audit_body["total_events"], 17);
+
+        let _ = tx.send(true);
+        let _ = task.await;
+        let _ = fs::remove_dir_all(&dir_a);
+        let _ = fs::remove_dir_all(&dir_b);
     }
 }

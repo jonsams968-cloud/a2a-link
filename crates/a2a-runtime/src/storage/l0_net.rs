@@ -54,6 +54,7 @@ use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 use time::{format_description::well_known::Rfc3339, OffsetDateTime};
@@ -1822,6 +1823,7 @@ pub struct NodeServer {
     surface_descriptor: RwLock<Option<a2a_protocol::SurfaceDescriptor>>,
     attestation_keys: BTreeMap<String, BTreeMap<String, VerifyingKey>>,
     remote_data_scope: Option<String>,
+    kill_switch: AtomicBool,
 }
 
 #[derive(Clone)]
@@ -2001,7 +2003,23 @@ impl NodeServer {
             surface_descriptor: RwLock::new(surface_descriptor),
             attestation_keys: BTreeMap::new(),
             remote_data_scope: None,
+            kill_switch: AtomicBool::new(false),
         })
+    }
+
+    pub fn org_verifying_key(&self) -> VerifyingKey {
+        self.state.org_key.verifying_key()
+    }
+
+    pub fn set_kill_switch(&self, active: bool) {
+        self.kill_switch.store(active, Ordering::SeqCst);
+        if active {
+            let _ = self.clear_all_sessions();
+        }
+    }
+
+    pub fn is_kill_switch_active(&self) -> bool {
+        self.kill_switch.load(Ordering::SeqCst)
     }
 
     pub fn session_count(&self) -> usize {
@@ -2080,6 +2098,7 @@ impl NodeServer {
     ) -> L0Result<Option<a2a_protocol::SurfaceDescriptor>> {
         let new_runtime = match surface_config {
             Some(config) => {
+                crate::storage::pairing::validate_surface_root(&config.root, &self.dir)?;
                 let runtime = SurfaceRuntime::new(&config)
                     .map_err(|error| L0Error::State(error.to_string()))?;
                 Some(Arc::new(runtime))
@@ -2223,6 +2242,16 @@ impl NodeServer {
     /// - `A2SR`: authenticated session AEAD request record
     /// - otherwise: legacy single-packet HPKE-encrypted & Ed25519-signed envelope
     pub async fn handle_wire(&self, wire: &[u8], now: &str) -> Vec<u8> {
+        if self.is_kill_switch_active() {
+            if wire.starts_with(SESSION_HANDSHAKE_MAGIC) || wire.starts_with(SESSION_RECORD_MAGIC) {
+                return encode_session_error("SERVICE_UNAVAILABLE", "node kill switch is active");
+            }
+            return serde_json::to_vec(&json!({
+                "error": "PolicyDenied",
+                "message": "node kill switch is active",
+            }))
+            .unwrap_or_else(|_| br#"{"error":"PolicyDenied"}"#.to_vec());
+        }
         if wire.starts_with(SESSION_HANDSHAKE_MAGIC) {
             return self.handle_session_handshake(wire);
         }
@@ -2501,6 +2530,7 @@ impl NodeServer {
             &self.surface_executors,
             &self.attestation_keys,
             self.remote_data_scope.as_deref(),
+            &self.kill_switch,
         )
         .await;
 
@@ -2631,6 +2661,7 @@ impl NodeServer {
             &self.surface_executors,
             &self.attestation_keys,
             self.remote_data_scope.as_deref(),
+            &self.kill_switch,
         )
         .await;
         match executed {
@@ -2734,6 +2765,7 @@ async fn execute_remote_request<O>(
     surface_executors: &RwLock<Vec<Arc<dyn SurfaceExecutor>>>,
     attestation_keys: &BTreeMap<String, BTreeMap<String, VerifyingKey>>,
     remote_data_scope: Option<&str>,
+    kill_switch: &AtomicBool,
 ) -> Result<String, ErrorCode>
 where
     O: OnlineRevocationOracle,
@@ -2768,6 +2800,7 @@ where
         surface_executors,
         attestation_keys,
         remote_data_scope,
+        kill_switch,
     )
     .await?;
     let payload_bytes = serde_json::to_vec(&json!({
@@ -2807,6 +2840,7 @@ async fn execute_remote_payload_core<O>(
     surface_executors: &RwLock<Vec<Arc<dyn SurfaceExecutor>>>,
     attestation_keys: &BTreeMap<String, BTreeMap<String, VerifyingKey>>,
     remote_data_scope: Option<&str>,
+    kill_switch: &AtomicBool,
 ) -> Result<(TaskReceipt, Value), ErrorCode>
 where
     O: OnlineRevocationOracle,
@@ -3003,6 +3037,9 @@ where
         None
     };
     let outcome = {
+        if kill_switch.load(Ordering::SeqCst) {
+            return Err(ErrorCode::PolicyDenied);
+        }
         let mut guard = gateway.lock().map_err(|_| ErrorCode::PolicyDenied)?;
         if let Ok(Some((disk_hash, disk_seq))) = audit_resume(dir) {
             guard.resume_audit_chain(Some(disk_hash), disk_seq);
@@ -3235,5 +3272,63 @@ mod tests {
         }
         assert_eq!(single_peer.len(), MAX_SESSIONS_PER_PEER);
         assert_eq!(single_peer.order.len(), MAX_SESSIONS_PER_PEER);
+    }
+
+    #[tokio::test]
+    async fn node_server_kill_switch_blocks_handle_wire_and_clears_sessions() {
+        let dir = std::env::temp_dir().join(format!(
+            "a2a-l0net-kill-test-{}-{}",
+            std::process::id(),
+            unique_suffix("2026-12-27T12:00:00Z")
+        ));
+        let server = {
+            let _lock = crate::support::TEST_ENV_LOCK.lock().unwrap();
+            std::env::set_var("A2A_KEY_PASSPHRASE", "test-passphrase-for-kill");
+            let _ = fs::remove_dir_all(&dir);
+            fs::create_dir_all(&dir).unwrap();
+            crate::storage::l0::init(&dir, "org-k", "alice", "harness-k", "2026-12-27T12:00:00Z")
+                .unwrap();
+
+            NodeServer::load_with_revocation(
+                &dir,
+                "https://oracle.example.test:8443/revocation/query",
+                OracleClientConfig::default(),
+            )
+            .unwrap()
+        };
+
+        assert!(!server.is_kill_switch_active());
+        server.set_kill_switch(true);
+        assert!(server.is_kill_switch_active());
+
+        // Session handshake (`A2SH`) and record (`A2SR`) and plain envelopes fail closed.
+        let hs_reply = server
+            .handle_wire(SESSION_HANDSHAKE_MAGIC, "2026-12-27T12:00:01Z")
+            .await;
+        assert!(a2a_transport::decode_session_error(&hs_reply)
+            .is_some_and(|(code, _)| code == "SERVICE_UNAVAILABLE"));
+
+        let rec_reply = server
+            .handle_wire(SESSION_RECORD_MAGIC, "2026-12-27T12:00:01Z")
+            .await;
+        assert!(a2a_transport::decode_session_error(&rec_reply)
+            .is_some_and(|(code, _)| code == "SERVICE_UNAVAILABLE"));
+
+        let plain_reply: Value =
+            serde_json::from_slice(&server.handle_wire(b"{}", "2026-12-27T12:00:01Z").await)
+                .unwrap();
+        assert_eq!(plain_reply["error"], "PolicyDenied");
+
+        // update_file_surface also rejects `state_dir` overlap.
+        assert!(server
+            .update_file_surface(Some(SurfaceConfig::new(
+                dir.clone(),
+                1024,
+                Duration::from_millis(500),
+                dir.join("nonexistent-worker"),
+            )))
+            .is_err());
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

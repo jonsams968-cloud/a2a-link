@@ -460,7 +460,9 @@ fn run() -> Result<(), (u8, String)> {
                 .get("listen")
                 .map(String::as_str)
                 .unwrap_or("127.0.0.1:0");
-            let handle = Arc::new(control::ControlRuntimeHandle::standalone(state_dir.clone()));
+            let handle = Arc::new(control::ControlRuntimeHandle::standalone(
+                state_dir.clone(),
+            )?);
             futures_block_multi(async move {
                 let bound = control::BoundControlServer::bind(listen, handle).await?;
                 println!(
@@ -884,6 +886,8 @@ fn run() -> Result<(), (u8, String)> {
             let surface_worker_override = options.get("surface-worker").map(PathBuf::from);
             let surface_config = match effective_surface_root {
                 Some(root) => {
+                    let validated_root = validate_surface_root(&root, &state_dir)
+                        .map_err(|error| (2, error.to_string()))?;
                     let current_exe = std::env::current_exe().map_err(|error| {
                         (1, format!("cannot resolve a2a-node executable: {error}"))
                     })?;
@@ -897,7 +901,7 @@ fn run() -> Result<(), (u8, String)> {
                     )
                     .map_err(|error| (2, error.to_string()))?;
                     Some(SurfaceConfig::new(
-                        root,
+                        validated_root,
                         surface_max_output_bytes,
                         surface_timeout,
                         worker_program,
@@ -1046,17 +1050,21 @@ fn run() -> Result<(), (u8, String)> {
                         state_dir: state_dir.clone(),
                         node_server: Some(Arc::clone(&shared)),
                         session_client: None,
-                        relay_status: std::sync::Mutex::new(control::RelayStatusSnapshot {
-                            configured: true,
-                            state: "connecting".into(),
-                            relay_url: Some(relay_url.clone()),
-                            reconnect_attempts: 0,
-                            last_error: None,
-                            updated_at: Some(
-                                OffsetDateTime::now_utc()
-                                    .format(&Rfc3339)
-                                    .unwrap_or_default(),
-                            ),
+                        audit_signer: None,
+                        plane_state: std::sync::Mutex::new(control::ControlPlaneState {
+                            relay_status: control::RelayStatusSnapshot {
+                                configured: true,
+                                state: "connecting".into(),
+                                relay_url: Some(relay_url.clone()),
+                                reconnect_attempts: 0,
+                                last_error: None,
+                                updated_at: Some(
+                                    OffsetDateTime::now_utc()
+                                        .format(&Rfc3339)
+                                        .unwrap_or_default(),
+                                ),
+                            },
+                            kill_switch: control::KillSwitchState::default(),
                         }),
                         oracle_status: std::sync::Mutex::new(control::OracleStatusSnapshot {
                             configured: true,
@@ -1065,9 +1073,7 @@ fn run() -> Result<(), (u8, String)> {
                             endpoints: oracle_endpoints.clone(),
                         }),
                         kill_switch_tx: Some(kill_tx.clone()),
-                        kill_switch_state: std::sync::Mutex::new(
-                            control::KillSwitchState::default(),
-                        ),
+                        mutation_lock: std::sync::Mutex::new(()),
                         surface_worker_override,
                         surface_max_output_bytes,
                         surface_timeout_ms: surface_timeout.as_millis() as u64,

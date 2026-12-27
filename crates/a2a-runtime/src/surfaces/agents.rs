@@ -1074,6 +1074,11 @@ pub fn validate_controlled_workdir_for_platform(
         )));
     }
     let normalized_workdir = normalize_path_for_host(canonical_workdir, windows_layout)?;
+    if normalized_workdir.parent().is_none() {
+        return Err(AgentSurfaceError::InvalidWorkdir(
+            "workdir must not be a filesystem root".into(),
+        ));
+    }
     if let Some(state_dir) = state_dir {
         let canonical_state = canonicalize_with_nonexistent_tail(state_dir)?;
         let normalized_state = normalize_path_for_host(canonical_state, windows_layout)?;

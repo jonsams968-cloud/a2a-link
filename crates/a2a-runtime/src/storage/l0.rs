@@ -34,7 +34,7 @@ use a2a_protocol::{
 };
 use a2a_transport::{encode_envelope, seal_and_sign_envelope};
 use async_trait::async_trait;
-use ed25519_dalek::SigningKey;
+use ed25519_dalek::{SigningKey, VerifyingKey};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::fs;
@@ -1199,11 +1199,33 @@ fn read_events(dir: &Path) -> L0Result<Vec<AuditEvent>> {
     Ok(events)
 }
 
+#[derive(Debug, Clone, PartialEq)]
+pub struct AuditIncrementalResult {
+    pub total_events: usize,
+    pub last_event_hash: Option<String>,
+    pub file_len: u64,
+    pub new_events: Vec<(usize, AuditEvent)>,
+}
+
 /// Show the local audit log and, with `verify`, validate every Ed25519
 /// signature plus the `previous_event_hash` chain (tamper is detectable).
 pub fn audit(dir: &Path, verify: bool) -> L0Result<(L0AuditSummary, Vec<AuditEvent>)> {
-    let state = load_state(dir)?;
-    let org_verifying = state.org_key.verifying_key();
+    audit_with_verifying_key(dir, verify, None)
+}
+
+/// Show and optionally verify the local audit log using a caller-supplied
+/// `VerifyingKey` (avoiding repeated `scrypt` decryption of `keystore.json`
+/// in read-heavy control-plane APIs).
+pub fn audit_with_verifying_key(
+    dir: &Path,
+    verify: bool,
+    org_verifying: Option<&VerifyingKey>,
+) -> L0Result<(L0AuditSummary, Vec<AuditEvent>)> {
+    let owned_verifying = match (verify, org_verifying) {
+        (true, None) => Some(load_state(dir)?.org_key.verifying_key()),
+        _ => None,
+    };
+    let key_ref = org_verifying.or(owned_verifying.as_ref());
     let events = read_events(dir)?;
     let mut previous: Option<String> = None;
     for (index, event) in events.iter().enumerate() {
@@ -1213,7 +1235,10 @@ pub fn audit(dir: &Path, verify: bool) -> L0Result<(L0AuditSummary, Vec<AuditEve
             )));
         }
         if verify {
-            verify_record(event, &event.signature, &["signature"], &org_verifying)?;
+            let vk = key_ref.ok_or_else(|| {
+                L0Error::State("missing verifying key for audit verification".into())
+            })?;
+            verify_record(event, &event.signature, &["signature"], vk)?;
         }
         previous = Some(sha256_jcs(event).map_err(|_| a2a_protocol::ErrorCode::AuditWriteFailed)?);
     }
@@ -1225,6 +1250,89 @@ pub fn audit(dir: &Path, verify: bool) -> L0Result<(L0AuditSummary, Vec<AuditEve
         },
         events,
     ))
+}
+
+/// Incrementally read and cryptographically verify newly appended lines from
+/// `audit.jsonl` starting at byte `offset`. Returns immediately with zero
+/// parsing/crypto work when the file length is unchanged.
+pub fn audit_verify_incremental(
+    dir: &Path,
+    org_verifying: &VerifyingKey,
+    offset: u64,
+    expected_prev_hash: Option<&str>,
+    prev_seq: usize,
+) -> L0Result<AuditIncrementalResult> {
+    use std::io::{BufRead, BufReader, Seek, SeekFrom};
+
+    let path = audit_path(dir);
+    let file_len = match fs::metadata(&path) {
+        Ok(meta) => meta.len(),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(AuditIncrementalResult {
+                total_events: 0,
+                last_event_hash: None,
+                file_len: 0,
+                new_events: Vec::new(),
+            });
+        }
+        Err(error) => return Err(error.into()),
+    };
+
+    if file_len == offset {
+        return Ok(AuditIncrementalResult {
+            total_events: prev_seq,
+            last_event_hash: expected_prev_hash.map(str::to_string),
+            file_len,
+            new_events: Vec::new(),
+        });
+    }
+
+    if file_len < offset {
+        return Err(L0Error::State(
+            "audit log truncated or replaced during stream".into(),
+        ));
+    }
+
+    let mut file = fs::File::open(&path)?;
+    file.seek(SeekFrom::Start(offset))?;
+    let mut reader = BufReader::new(file);
+    let mut current_offset = offset;
+    let mut seq = prev_seq;
+    let mut previous = expected_prev_hash.map(str::to_string);
+    let mut new_events = Vec::new();
+    let mut line = String::new();
+    loop {
+        line.clear();
+        let bytes_read = reader.read_line(&mut line)?;
+        if bytes_read == 0 {
+            break;
+        }
+        if !line.ends_with('\n') {
+            // Do not parse a partial line mid-write; wait for trailing newline.
+            break;
+        }
+        current_offset += bytes_read as u64;
+        if line.trim().is_empty() {
+            continue;
+        }
+        let event: AuditEvent = serde_json::from_str(&line)?;
+        if event.previous_event_hash != previous {
+            return Err(L0Error::State(format!(
+                "audit chain broken at event {seq}: previous_event_hash does not match"
+            )));
+        }
+        verify_record(&event, &event.signature, &["signature"], org_verifying)?;
+        previous = Some(sha256_jcs(&event).map_err(|_| a2a_protocol::ErrorCode::AuditWriteFailed)?);
+        seq += 1;
+        new_events.push((seq, event));
+    }
+
+    Ok(AuditIncrementalResult {
+        total_events: seq,
+        last_event_hash: previous,
+        file_len: current_offset,
+        new_events,
+    })
 }
 
 pub(crate) fn default_a_constraints(resource: &str) -> L0Result<NormalizedConstraints> {
