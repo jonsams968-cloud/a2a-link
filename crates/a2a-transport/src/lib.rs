@@ -12,9 +12,9 @@ pub use a2a_crypto::HPKE_INFO;
 pub use client::{
     decode_routed_frame, encode_routed_frame, flush_outbox, flush_outbox_with_config,
     relay_register_message, send_envelope, send_envelope_with_config, serve_outbound_relay,
-    serve_outbound_relay_with_heartbeat, validate_gateway_url, ClientConfig, ConnectionPool,
-    RelayRegistration, DEFAULT_RELAY_HEARTBEAT_INTERVAL, MAX_ROUTE_ORG_ID_BYTES,
-    RELAY_REGISTER_DOMAIN, ROUTE_HEADER_MAGIC,
+    serve_outbound_relay_with_heartbeat, serve_outbound_relay_with_shutdown, validate_gateway_url,
+    ClientConfig, ConnectionPool, RelayRegistration, DEFAULT_RELAY_HEARTBEAT_INTERVAL,
+    MAX_ROUTE_ORG_ID_BYTES, RELAY_REGISTER_DOMAIN, ROUTE_HEADER_MAGIC,
 };
 pub use codec::{
     decode_envelope, encode_envelope, open_envelope, parse_envelope, seal_and_sign_envelope,

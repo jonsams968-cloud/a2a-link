@@ -377,6 +377,54 @@ pub async fn serve_outbound_relay_with_heartbeat<R, F, Fut>(
     max_requests: Option<usize>,
     heartbeat_interval: Option<Duration>,
     on_ready: R,
+    handler: F,
+) -> io::Result<()>
+where
+    R: FnOnce(),
+    F: FnMut(Vec<u8>) -> Fut,
+    Fut: Future<Output = Vec<u8>>,
+{
+    serve_outbound_relay_with_shutdown(
+        url,
+        registration,
+        config,
+        max_requests,
+        heartbeat_interval,
+        None,
+        on_ready,
+        handler,
+    )
+    .await
+}
+
+async fn wait_for_shutdown(shutdown: &mut Option<tokio::sync::watch::Receiver<bool>>) {
+    if let Some(rx) = shutdown.as_mut() {
+        loop {
+            if *rx.borrow() {
+                return;
+            }
+            if rx.changed().await.is_err() {
+                std::future::pending::<()>().await;
+            }
+        }
+    } else {
+        std::future::pending::<()>().await;
+    }
+}
+
+/// Connect outbound to a blind relay, register `org_id`, send periodic
+/// WebSocket Ping frames at `heartbeat_interval`, and serve forwarded frames
+/// until `max_requests` are processed, the socket closes, or `shutdown` flips
+/// to `true` (e.g. local Kill Switch).
+#[allow(clippy::too_many_arguments)]
+pub async fn serve_outbound_relay_with_shutdown<R, F, Fut>(
+    url: &str,
+    registration: RelayRegistration<'_>,
+    config: ClientConfig,
+    max_requests: Option<usize>,
+    heartbeat_interval: Option<Duration>,
+    mut shutdown: Option<tokio::sync::watch::Receiver<bool>>,
+    on_ready: R,
     mut handler: F,
 ) -> io::Result<()>
 where
@@ -384,6 +432,9 @@ where
     F: FnMut(Vec<u8>) -> Fut,
     Fut: Future<Output = Vec<u8>>,
 {
+    if shutdown.as_ref().is_some_and(|rx| *rx.borrow()) {
+        return Ok(());
+    }
     validate_gateway_url(url, config)?;
     let org_id = registration.org_id;
     if org_id.trim().is_empty() || registration.key_id.trim().is_empty() {
@@ -392,100 +443,117 @@ where
             "org_id and key_id must not be empty",
         ));
     }
-    let mut socket = connect_ws(url).await?;
-    let register = serde_json::to_string(&RegisterMessage {
-        kind: "register".into(),
-        org_id: org_id.to_string(),
-    })
-    .map_err(io::Error::other)?;
-    socket
-        .send(Message::Text(register.into()))
-        .await
-        .map_err(ws_error_to_io)?;
-    let challenge_frame = socket
-        .next()
-        .await
-        .ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::UnexpectedEof,
-                "relay closed before challenge",
-            )
-        })?
-        .map_err(ws_error_to_io)?;
-    let Message::Text(challenge_text) = challenge_frame else {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "relay returned non-text registration challenge",
-        ));
-    };
-    let challenge: RelayChallengeMessage =
-        serde_json::from_str(&challenge_text).map_err(io::Error::other)?;
-    if challenge.kind != "challenge" || challenge.org_id != org_id || challenge.nonce.is_empty() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "unexpected relay registration challenge",
-        ));
-    }
-    let message = relay_register_message(org_id, &challenge.nonce);
-    let signature = registration.signing_key.sign(message.as_bytes());
-    let proof = RegisterProofMessage {
-        kind: "register-proof".into(),
-        org_id: org_id.to_string(),
-        nonce: challenge.nonce,
-        key_id: registration.key_id.to_string(),
-        org_public_key: registration
-            .signing_key
-            .verifying_key()
-            .to_bytes()
-            .iter()
-            .map(|byte| format!("{byte:02x}"))
-            .collect(),
-        signature: URL_SAFE_NO_PAD.encode(signature.to_bytes()),
-    };
-    socket
-        .send(Message::Text(
-            serde_json::to_string(&proof)
-                .map_err(io::Error::other)?
-                .into(),
-        ))
-        .await
-        .map_err(ws_error_to_io)?;
-    let ack = socket
-        .next()
-        .await
-        .ok_or_else(|| io::Error::new(io::ErrorKind::UnexpectedEof, "relay closed before ack"))?
-        .map_err(ws_error_to_io)?;
-    match ack {
-        Message::Text(text) => {
-            if let Ok(error) = serde_json::from_str::<serde_json::Value>(&text) {
-                if let Some(code) = error.get("error").and_then(serde_json::Value::as_str) {
+
+    let connect_and_register = async {
+        let mut socket = connect_ws(url).await?;
+        let register = serde_json::to_string(&RegisterMessage {
+            kind: "register".into(),
+            org_id: org_id.to_string(),
+        })
+        .map_err(io::Error::other)?;
+        socket
+            .send(Message::Text(register.into()))
+            .await
+            .map_err(ws_error_to_io)?;
+        let challenge_frame = socket
+            .next()
+            .await
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "relay closed before challenge",
+                )
+            })?
+            .map_err(ws_error_to_io)?;
+        let Message::Text(challenge_text) = challenge_frame else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "relay returned non-text registration challenge",
+            ));
+        };
+        let challenge: RelayChallengeMessage =
+            serde_json::from_str(&challenge_text).map_err(io::Error::other)?;
+        if challenge.kind != "challenge" || challenge.org_id != org_id || challenge.nonce.is_empty()
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "unexpected relay registration challenge",
+            ));
+        }
+        let message = relay_register_message(org_id, &challenge.nonce);
+        let signature = registration.signing_key.sign(message.as_bytes());
+        let proof = RegisterProofMessage {
+            kind: "register-proof".into(),
+            org_id: org_id.to_string(),
+            nonce: challenge.nonce,
+            key_id: registration.key_id.to_string(),
+            org_public_key: registration
+                .signing_key
+                .verifying_key()
+                .to_bytes()
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect(),
+            signature: URL_SAFE_NO_PAD.encode(signature.to_bytes()),
+        };
+        socket
+            .send(Message::Text(
+                serde_json::to_string(&proof)
+                    .map_err(io::Error::other)?
+                    .into(),
+            ))
+            .await
+            .map_err(ws_error_to_io)?;
+        let ack = socket
+            .next()
+            .await
+            .ok_or_else(|| io::Error::new(io::ErrorKind::UnexpectedEof, "relay closed before ack"))?
+            .map_err(ws_error_to_io)?;
+        match ack {
+            Message::Text(text) => {
+                if let Ok(error) = serde_json::from_str::<serde_json::Value>(&text) {
+                    if let Some(code) = error.get("error").and_then(serde_json::Value::as_str) {
+                        return Err(io::Error::new(
+                            io::ErrorKind::PermissionDenied,
+                            format!(
+                                "relay rejected registration: {code}: {}",
+                                error
+                                    .get("message")
+                                    .and_then(serde_json::Value::as_str)
+                                    .unwrap_or("")
+                            ),
+                        ));
+                    }
+                }
+                let parsed: RegisteredMessage =
+                    serde_json::from_str(&text).map_err(io::Error::other)?;
+                if parsed.kind != "registered" || parsed.org_id != org_id {
                     return Err(io::Error::new(
-                        io::ErrorKind::PermissionDenied,
-                        format!(
-                            "relay rejected registration: {code}: {}",
-                            error
-                                .get("message")
-                                .and_then(serde_json::Value::as_str)
-                                .unwrap_or("")
-                        ),
+                        io::ErrorKind::InvalidData,
+                        "unexpected relay registration ack",
                     ));
                 }
             }
-            let parsed: RegisteredMessage =
-                serde_json::from_str(&text).map_err(io::Error::other)?;
-            if parsed.kind != "registered" || parsed.org_id != org_id {
+            _ => {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
-                    "unexpected relay registration ack",
+                    "relay returned non-text registration ack",
                 ));
             }
         }
-        _ => {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "relay returned non-text registration ack",
-            ));
+        Ok(socket)
+    };
+
+    let mut socket = tokio::select! {
+        biased;
+        _ = wait_for_shutdown(&mut shutdown) => {
+            return Ok(());
         }
+        res = connect_and_register => res?,
+    };
+    if shutdown.as_ref().is_some_and(|rx| *rx.borrow()) {
+        let _ = socket.close(None).await;
+        return Ok(());
     }
     on_ready();
 
@@ -499,7 +567,14 @@ where
     let mut awaiting_pong = false;
 
     loop {
+        if shutdown.as_ref().is_some_and(|rx| *rx.borrow()) {
+            break;
+        }
         tokio::select! {
+            biased;
+            _ = wait_for_shutdown(&mut shutdown) => {
+                break;
+            }
             incoming = socket.next() => {
                 let Some(frame) = incoming else {
                     break;
@@ -514,16 +589,31 @@ where
                                 "relay frame missing request correlation prefix",
                             ));
                         }
-                        let request_id = &bytes[..8];
+                        let request_id = bytes[..8].to_vec();
                         let wire = bytes[8..].to_vec();
-                        let response = handler(wire).await;
+                        let response = tokio::select! {
+                            biased;
+                            _ = wait_for_shutdown(&mut shutdown) => {
+                                let _ = socket.close(None).await;
+                                return Ok(());
+                            }
+                            resp = handler(wire) => resp,
+                        };
+                        if shutdown.as_ref().is_some_and(|rx| *rx.borrow()) {
+                            break;
+                        }
                         let mut reply = Vec::with_capacity(8 + response.len());
-                        reply.extend_from_slice(request_id);
+                        reply.extend_from_slice(&request_id);
                         reply.extend_from_slice(&response);
-                        socket
-                            .send(Message::Binary(reply.into()))
-                            .await
-                            .map_err(ws_error_to_io)?;
+                        let send_res = tokio::select! {
+                            biased;
+                            _ = wait_for_shutdown(&mut shutdown) => {
+                                let _ = socket.close(None).await;
+                                return Ok(());
+                            }
+                            sent = socket.send(Message::Binary(reply.into())) => sent,
+                        };
+                        send_res.map_err(ws_error_to_io)?;
                         handled += 1;
                         if max_requests.is_some_and(|limit| handled >= limit) {
                             break;
@@ -976,5 +1066,105 @@ mod tests {
         assert!(err.to_string().contains("heartbeat pong timeout"));
         let pings = server.await.unwrap();
         assert!(pings >= 2, "expected at least 2 pings, got {pings}");
+    }
+
+    #[tokio::test]
+    async fn serve_outbound_relay_shutdown_cancels_inflight_handler_and_drops_reply() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let url = format!("ws://{addr}");
+        let signing = SigningKey::from_bytes(&[23u8; 32]);
+        let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+        let (inflight_started_tx, inflight_started_rx) = tokio::sync::oneshot::channel::<()>();
+        let started_tx = std::sync::Arc::new(std::sync::Mutex::new(Some(inflight_started_tx)));
+
+        let server = tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(tcp).await.unwrap();
+            let _ = ws.next().await.unwrap().unwrap();
+            ws.send(Message::Text(
+                serde_json::to_string(&RelayChallengeMessage {
+                    kind: "challenge".into(),
+                    org_id: "org-ks".into(),
+                    nonce: "nonce-ks".into(),
+                })
+                .unwrap()
+                .into(),
+            ))
+            .await
+            .unwrap();
+            let _ = ws.next().await.unwrap().unwrap();
+            ws.send(Message::Text(
+                serde_json::to_string(&RegisteredMessage {
+                    kind: "registered".into(),
+                    org_id: "org-ks".into(),
+                })
+                .unwrap()
+                .into(),
+            ))
+            .await
+            .unwrap();
+
+            // Send a binary request frame that triggers a slow 60s handler.
+            let mut frame = vec![1, 2, 3, 4, 5, 6, 7, 8];
+            frame.extend_from_slice(b"slow-request");
+            ws.send(Message::Binary(frame.into())).await.unwrap();
+
+            // Expect close/EOF without receiving any binary reply for the aborted request.
+            let mut saw_binary_reply = false;
+            while let Some(Ok(msg)) = ws.next().await {
+                match msg {
+                    Message::Binary(_) => {
+                        saw_binary_reply = true;
+                        break;
+                    }
+                    Message::Close(_) => break,
+                    _ => {}
+                }
+            }
+            assert!(
+                !saw_binary_reply,
+                "aborted in-flight request must never send a reply"
+            );
+        });
+
+        let serve_task = tokio::spawn(async move {
+            serve_outbound_relay_with_shutdown(
+                &url,
+                RelayRegistration {
+                    org_id: "org-ks",
+                    key_id: "org-ks-root",
+                    signing_key: &signing,
+                },
+                ClientConfig {
+                    allow_insecure_loopback: true,
+                },
+                None,
+                None,
+                Some(shutdown_rx),
+                || {},
+                move |_wire| {
+                    let started_tx = std::sync::Arc::clone(&started_tx);
+                    async move {
+                        if let Some(tx) = started_tx.lock().unwrap().take() {
+                            let _ = tx.send(());
+                        }
+                        tokio::time::sleep(Duration::from_secs(60)).await;
+                        b"should-never-be-sent".to_vec()
+                    }
+                },
+            )
+            .await
+        });
+
+        inflight_started_rx.await.unwrap();
+        let start = std::time::Instant::now();
+        let _ = shutdown_tx.send(true);
+        serve_task.await.unwrap().unwrap();
+        assert!(
+            start.elapsed() < Duration::from_secs(2),
+            "kill switch took too long to abort in-flight handler"
+        );
+        server.await.unwrap();
     }
 }

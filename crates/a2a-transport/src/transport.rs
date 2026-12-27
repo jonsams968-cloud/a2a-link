@@ -3,8 +3,9 @@
 //! `EncryptedOutbox` idempotent retry.
 
 use crate::client::{
-    send_envelope_with_config, serve_outbound_relay_with_heartbeat, ClientConfig, ConnectionPool,
-    RelayRegistration, DEFAULT_RELAY_HEARTBEAT_INTERVAL,
+    send_envelope_with_config, serve_outbound_relay_with_heartbeat,
+    serve_outbound_relay_with_shutdown, ClientConfig, ConnectionPool, RelayRegistration,
+    DEFAULT_RELAY_HEARTBEAT_INTERVAL,
 };
 use crate::outbox::EncryptedOutbox;
 use crate::session::{
@@ -143,6 +144,33 @@ impl OutboundRelayTransport {
         self.heartbeat_interval = interval;
         self
     }
+
+    pub async fn serve_with_shutdown(
+        &self,
+        max_requests: Option<usize>,
+        shutdown: tokio::sync::watch::Receiver<bool>,
+        on_ready: ProviderReadyCallback,
+        handler: ProviderRequestHandler,
+    ) -> io::Result<()> {
+        serve_outbound_relay_with_shutdown(
+            &self.url,
+            RelayRegistration {
+                org_id: &self.org_id,
+                key_id: &self.key_id,
+                signing_key: &self.signing_key,
+            },
+            self.config,
+            max_requests,
+            self.heartbeat_interval,
+            Some(shutdown),
+            on_ready,
+            move |wire| {
+                let handler = Arc::clone(&handler);
+                handler(wire)
+            },
+        )
+        .await
+    }
 }
 
 #[async_trait::async_trait]
@@ -270,6 +298,16 @@ impl SessionRelayClient {
 
     pub fn clear_sessions(&self) {
         self.sessions.lock().expect("session pool lock").clear();
+    }
+
+    /// Immediately invalidate and drop all idle sessions for `peer_org_id`
+    /// (e.g. upon peer trust revocation).
+    pub fn clear_peer_sessions(&self, peer_org_id: &str) -> usize {
+        self.sessions
+            .lock()
+            .expect("session pool lock")
+            .remove(peer_org_id)
+            .map_or(0, |list| list.len())
     }
 
     fn take_idle_session(&self, peer: &SessionPeer) -> Option<EstablishedSession> {

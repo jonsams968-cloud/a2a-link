@@ -1,25 +1,30 @@
 #![forbid(unsafe_code)]
 
+mod control;
 mod selfcheck;
 
 use a2a_protocol::{
     ProofGrade, DEFAULT_SURFACE_MAX_OUTPUT_BYTES, DEFAULT_SURFACE_TIMEOUT_MS, SPEC_PACKAGE_VERSION,
 };
 use a2a_runtime::{
-    audit, call, complete_remote_call, default_state_dir, export_peer, find_with_peers,
-    import_peer, init, load_agent_surface_config, migrate_legacy_keys,
-    prepare_remote_call_with_proof, resolve_surface_worker_program, rotate_keystore_passphrase,
-    save_agent_surface_config, validate_controlled_workdir, write_restricted_state_file,
+    accept_pairing_code, audit, call, complete_remote_call, create_pairing_offer,
+    default_state_dir, export_peer, find_with_peers, import_peer, init, list_pairings, list_peers,
+    load_agent_surface_config, load_local_node_summary, load_node_profile, load_stored_keys,
+    migrate_legacy_keys, parse_ttl_seconds, prepare_remote_call_with_proof,
+    record_local_audit_event, resolve_surface_worker_program, revoke_pairing, revoke_peer,
+    rotate_keystore_passphrase, save_agent_surface_config, save_node_profile,
+    validate_controlled_workdir, validate_surface_root, write_restricted_state_file,
     AgentProbeResult, AgentSurfaceConfig, AgentSurfaceRuntime, CustomAgentSpec, CustomPromptMode,
     HttpRevocationOracle, L0CardFormat, L0Error, LocalAgentRegistry, NodeClient, NodeServer,
-    OracleClientConfig, OracleIssuer, PeerBundle, PersistentSessionClient, ProbeContext,
-    ReferenceOracle, ReferenceOracleConfig, RevocationOracleRouter, SurfaceConfig,
+    OracleClientConfig, OracleIssuer, PairingEndpoints, PeerBundle, PersistentSessionClient,
+    ProbeContext, ReferenceOracle, ReferenceOracleConfig, RevocationOracleRouter, SurfaceConfig,
     AGENT_SURFACE_VERSION, BUILTIN_AGENT_IDS, DEFAULT_AGENT_MAX_OUTPUT_BYTES,
-    DEFAULT_AGENT_TIMEOUT_MS, DEFAULT_SURFACE_WORKER_BIN_ENV, PASSPHRASE_ENV_SELECTOR,
+    DEFAULT_AGENT_TIMEOUT_MS, DEFAULT_PAIRING_TTL_SECONDS, DEFAULT_SURFACE_WORKER_BIN_ENV,
+    PASSPHRASE_ENV_SELECTOR,
 };
 use a2a_transport::{
     bind_blind_relay_with_pins, send_envelope_with_config, validate_gateway_url, ClientConfig,
-    OutboundRelayTransport, ProviderTransport,
+    OutboundRelayTransport,
 };
 use ed25519_dalek::{SigningKey, VerifyingKey};
 use serde_json::json;
@@ -51,22 +56,30 @@ a2a-node - A2A-Link node and L0 local CLI
 USAGE:
   a2a-node --self-check
   a2a-node --version
+  a2a-node [--state-dir <path>] setup [--org <org>] [--principal <principal>] [--harness <harness>] [--relay <url>] [--revocation-oracle <url>] [--with-local-oracle] [--surface-root <dir> ...] [--agent <id[,id...]|auto>] [--agent-workdir <dir>] [--allow-insecure-loopback] [--non-interactive] [--json]
   a2a-node [--state-dir <path>] init --org <org> --principal <principal> --harness <harness>
   a2a-node [--state-dir <path>] find [--format json|a2a-agent-card] [--peers]
   a2a-node [--state-dir <path>] call --capability <id> --operation <op> --resource <uri> [--params <json>] [--relay <url>] [--session] [--proxy [<url>]] [--proxy-token-env <VAR>] [--peer <org>] [--data-scope <scope>] [--attestation-file <path>] [--allow-insecure-loopback]
   a2a-node [--state-dir <path>] client --relay <url> [--listen <addr>] [--pool-size <n>] [--allow-insecure-loopback] [--stdio]
+  a2a-node [--state-dir <path>] control [--listen <addr>]
   a2a-node [--state-dir <path>] audit [--verify]
   a2a-node [--state-dir <path>] keys migrate
   a2a-node [--state-dir <path>] keys rotate --new-passphrase-env <VAR>
+  a2a-node [--state-dir <path>] pair create [--ttl <5m>] [--relay <url>] [--oracle <url>] [--allow-insecure-loopback]
+  a2a-node [--state-dir <path>] pair accept <code> [--allow-insecure-loopback]
+  a2a-node [--state-dir <path>] pair list
+  a2a-node [--state-dir <path>] pair revoke <pairing-id>
   a2a-node [--state-dir <path>] peer export [--out <path>]
   a2a-node [--state-dir <path>] peer import --file <path>
+  a2a-node [--state-dir <path>] peer list
+  a2a-node [--state-dir <path>] peer revoke <org-id>
   a2a-node [--state-dir <path>] agents discover [--json]
   a2a-node [--state-dir <path>] agents select [<id> ...] [--default <id>] [--workdir <dir>] [--clear]
   a2a-node [--state-dir <path>] agents custom add --id <id> --command <exe> [--arg <arg> ...] [--prompt-mode arg|flag|stdin] [--prompt-flag <flag>] [--version-arg <arg> ...] [--description <text>]
   a2a-node [--state-dir <path>] agents custom remove --id <id>
   a2a-node relay [--listen <addr>] [--org-keys org=hex,...] [--pin-file <path>]
   a2a-node [--state-dir <path>] oracle [--listen <addr>] [--issuer org=state-dir,...] [--issuer-key org=file-or-env:VAR,...] [--network-id <id>] [--proof-ttl-seconds <n>] [--admin-token-env <VAR>] [--allow-non-loopback]
-  a2a-node [--state-dir <path>] serve --relay <url> [--revocation-oracle <url-or-org=url,...> ...] [--with-local-oracle] [--surface-root <dir>] [--surface-worker <path>] [--surface-max-output-bytes <n>] [--surface-timeout-ms <ms>] [--agent <id[,id...]|selected>] [--agent-workdir <dir>] [--agent-timeout-ms <ms>] [--agent-max-output-bytes <n>] [--data-scope <scope>] [--attestation-key <org>:<key-id>=<hex-or-file> ...] [--allow-insecure-loopback] [--once]
+  a2a-node [--state-dir <path>] serve --relay <url> [--revocation-oracle <url-or-org=url,...> ...] [--with-local-oracle] [--surface-root <dir>] [--surface-worker <path>] [--surface-max-output-bytes <n>] [--surface-timeout-ms <ms>] [--agent <id[,id...]|selected>] [--agent-workdir <dir>] [--agent-timeout-ms <ms>] [--agent-max-output-bytes <n>] [--data-scope <scope>] [--attestation-key <org>:<key-id>=<hex-or-file> ...] [--control-listen <loopback-addr>] [--allow-insecure-loopback] [--once]
 
 All state-loading commands read the private-key passphrase from $A2A_KEY_PASSPHRASE by default.
 Use --passphrase-env <VAR> to select another environment variable; never pass a passphrase on the command line.
@@ -147,8 +160,8 @@ fn run() -> Result<(), (u8, String)> {
                 print!("{HELP}");
                 return Ok(());
             }
-            "init" | "find" | "call" | "client" | "audit" | "keys" | "peer" | "agents"
-            | "relay" | "oracle" | "serve" => break,
+            "setup" | "init" | "find" | "call" | "client" | "control" | "audit" | "keys"
+            | "pair" | "peer" | "agents" | "relay" | "oracle" | "serve" => break,
             "surface-worker" => {
                 return Err((
                     2,
@@ -172,7 +185,7 @@ fn run() -> Result<(), (u8, String)> {
     let options = parsed.single;
     let multi_options = parsed.multi;
     let positionals = parsed.positionals;
-    if !matches!(subcommand, "peer" | "keys" | "agents") && !positionals.is_empty() {
+    if !matches!(subcommand, "peer" | "keys" | "agents" | "pair") && !positionals.is_empty() {
         return Err((2, format!("unexpected argument `{}`", positionals[0])));
     }
     if options.contains_key("passphrase") {
@@ -197,6 +210,9 @@ fn run() -> Result<(), (u8, String)> {
         .map_err(|_| (1, "failed to read clock".to_string()))?;
 
     match subcommand {
+        "setup" => {
+            handle_setup_subcommand(&state_dir, &options, &multi_options, &now)?;
+        }
         "init" => {
             let org = required(&options, "org")?;
             let principal = required(&options, "principal")?;
@@ -439,6 +455,32 @@ fn run() -> Result<(), (u8, String)> {
                 }
             })?;
         }
+        "control" => {
+            let listen = options
+                .get("listen")
+                .map(String::as_str)
+                .unwrap_or("127.0.0.1:0");
+            let handle = Arc::new(control::ControlRuntimeHandle::standalone(
+                state_dir.clone(),
+            )?);
+            futures_block_multi(async move {
+                let bound = control::BoundControlServer::bind(listen, handle).await?;
+                println!(
+                    "{}",
+                    json!({
+                        "status": "listening",
+                        "listen": bound.local_addr().to_string(),
+                        "url": bound.url(),
+                        "info_file": bound.info_path(),
+                    })
+                );
+                let _ = std::io::stdout().flush();
+                bound.run_until_shutdown(None).await
+            })?;
+        }
+        "pair" => {
+            handle_pair_subcommand(&state_dir, &positionals, &options, &now)?;
+        }
         "audit" => {
             let verify = options.contains_key("verify");
             let (summary, events) = audit(&state_dir, verify).map_err(to_exit)?;
@@ -488,11 +530,14 @@ fn run() -> Result<(), (u8, String)> {
             }
         }
         "peer" => {
-            if positionals.len() != 1 {
-                return Err((2, "usage: peer <export|import> ...".into()));
+            if positionals.is_empty() {
+                return Err((2, "usage: peer <export|import|list|revoke> ...".into()));
             }
             match positionals[0].as_str() {
                 "export" => {
+                    if positionals.len() != 1 {
+                        return Err((2, "usage: peer export [--out <path>]".into()));
+                    }
                     let bundle = export_peer(&state_dir, &now).map_err(to_exit)?;
                     let rendered = serde_json::to_string_pretty(&bundle)
                         .map_err(|error| (1, error.to_string()))?;
@@ -520,6 +565,9 @@ fn run() -> Result<(), (u8, String)> {
                     }
                 }
                 "import" => {
+                    if positionals.len() != 1 {
+                        return Err((2, "usage: peer import --file <path>".into()));
+                    }
                     let file_path = required(&options, "file")?;
                     let raw = fs::read_to_string(file_path)
                         .map_err(|error| (1, format!("failed to read {file_path}: {error}")))?;
@@ -536,10 +584,42 @@ fn run() -> Result<(), (u8, String)> {
                         .map_err(|error| (1, error.to_string()))?
                     );
                 }
+                "list" => {
+                    if positionals.len() != 1 {
+                        return Err((2, "usage: peer list".into()));
+                    }
+                    let peers = list_peers(&state_dir).map_err(to_exit)?;
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&json!({ "peers": peers }))
+                            .map_err(|error| (1, error.to_string()))?
+                    );
+                }
+                "revoke" => {
+                    let org_id = if let Some(arg) = positionals.get(1) {
+                        if positionals.len() > 2 {
+                            return Err((2, "usage: peer revoke <org-id>".into()));
+                        }
+                        arg.as_str()
+                    } else {
+                        required(&options, "org")?
+                    };
+                    let summary = revoke_peer(&state_dir, org_id, &now).map_err(to_exit)?;
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&json!({
+                            "revoked_org": summary.org_id,
+                            "removed_files": summary.removed_files,
+                        }))
+                        .map_err(|error| (1, error.to_string()))?
+                    );
+                }
                 other => {
                     return Err((
                         2,
-                        format!("unknown peer subcommand `{other}`; expected export or import"),
+                        format!(
+                            "unknown peer subcommand `{other}`; expected export, import, list, or revoke"
+                        ),
                     ))
                 }
             }
@@ -729,26 +809,48 @@ fn run() -> Result<(), (u8, String)> {
             })?;
         }
         "serve" => {
-            let relay_url = required(&options, "relay")?.to_string();
-            let allow_insecure_loopback = options.contains_key("allow-insecure-loopback");
+            let profile = load_node_profile(&state_dir).map_err(to_exit)?;
+            let relay_url = options
+                .get("relay")
+                .cloned()
+                .or_else(|| profile.as_ref().and_then(|p| p.default_relay_url.clone()))
+                .ok_or((2, "missing --relay".to_string()))?;
+            let allow_insecure_loopback = options.contains_key("allow-insecure-loopback")
+                || profile.as_ref().is_some_and(|p| p.allow_insecure_loopback);
             let config = ClientConfig {
                 allow_insecure_loopback,
             };
             validate_gateway_url(&relay_url, config).map_err(|error| (2, error.to_string()))?;
             let once = options.contains_key("once");
-            let with_local_oracle = options.contains_key("with-local-oracle");
-            let oracle_endpoints: Vec<String> = match multi_options.get("revocation-oracle") {
-                Some(values) if !values.is_empty() => values.clone(),
-                _ => match std::env::var("A2A_REVOCATION_ORACLE_URL") {
-                    Ok(value) if !value.trim().is_empty() => vec![value],
-                    _ if with_local_oracle => Vec::new(),
-                    _ => {
-                        return Err((
-                            2,
-                            "serve requires --revocation-oracle <https-url> (or <org>=<https-url>), A2A_REVOCATION_ORACLE_URL, or --with-local-oracle (fail closed)"
-                                .to_string(),
-                        ))
-                    }
+            let explicit_oracles = multi_options
+                .get("revocation-oracle")
+                .filter(|v| !v.is_empty())
+                .cloned();
+            let env_oracle = std::env::var("A2A_REVOCATION_ORACLE_URL")
+                .ok()
+                .filter(|value| !value.trim().is_empty());
+            let with_local_oracle = options.contains_key("with-local-oracle")
+                || (explicit_oracles.is_none()
+                    && env_oracle.is_none()
+                    && profile.as_ref().is_some_and(|p| p.with_local_oracle));
+            let oracle_endpoints: Vec<String> = match explicit_oracles {
+                Some(values) => values,
+                None => match env_oracle {
+                    Some(value) => vec![value],
+                    None if with_local_oracle => Vec::new(),
+                    None => match profile
+                        .as_ref()
+                        .filter(|p| !p.revocation_oracle_urls.is_empty())
+                    {
+                        Some(p) => p.revocation_oracle_urls.clone(),
+                        None => {
+                            return Err((
+                                2,
+                                "serve requires --revocation-oracle <https-url> (or <org>=<https-url>), A2A_REVOCATION_ORACLE_URL, or --with-local-oracle (fail closed)"
+                                    .to_string(),
+                            ))
+                        }
+                    },
                 },
             };
             let oracle_timeout = millis_option(&options, "revocation-timeout-ms", 2000)?;
@@ -759,29 +861,49 @@ fn run() -> Result<(), (u8, String)> {
                 cache_ttl: oracle_cache_ttl,
                 ..OracleClientConfig::default()
             };
-            let surface_config = match options.get("surface-root") {
+            let effective_surface_root =
+                options.get("surface-root").map(PathBuf::from).or_else(|| {
+                    profile
+                        .as_ref()
+                        .and_then(|p| p.surface_roots.first().cloned())
+                });
+            let surface_max_output_bytes = positive_u64_option(
+                &options,
+                "surface-max-output-bytes",
+                profile
+                    .as_ref()
+                    .and_then(|p| p.surface_max_output_bytes)
+                    .unwrap_or(DEFAULT_SURFACE_MAX_OUTPUT_BYTES as u64),
+            )?;
+            let surface_timeout = millis_option(
+                &options,
+                "surface-timeout-ms",
+                profile
+                    .as_ref()
+                    .and_then(|p| p.surface_timeout_ms)
+                    .unwrap_or(DEFAULT_SURFACE_TIMEOUT_MS),
+            )?;
+            let surface_worker_override = options.get("surface-worker").map(PathBuf::from);
+            let surface_config = match effective_surface_root {
                 Some(root) => {
+                    let validated_root = validate_surface_root(&root, &state_dir)
+                        .map_err(|error| (2, error.to_string()))?;
                     let current_exe = std::env::current_exe().map_err(|error| {
                         (1, format!("cannot resolve a2a-node executable: {error}"))
                     })?;
-                    let explicit_worker = options.get("surface-worker").map(PathBuf::from);
                     let env_worker = std::env::var_os(DEFAULT_SURFACE_WORKER_BIN_ENV)
                         .filter(|value| !value.is_empty())
                         .map(PathBuf::from);
                     let worker_program = resolve_surface_worker_program(
-                        explicit_worker.as_deref(),
+                        surface_worker_override.as_deref(),
                         env_worker.as_deref(),
                         &current_exe,
                     )
                     .map_err(|error| (2, error.to_string()))?;
                     Some(SurfaceConfig::new(
-                        PathBuf::from(root),
-                        positive_u64_option(
-                            &options,
-                            "surface-max-output-bytes",
-                            DEFAULT_SURFACE_MAX_OUTPUT_BYTES as u64,
-                        )?,
-                        millis_option(&options, "surface-timeout-ms", DEFAULT_SURFACE_TIMEOUT_MS)?,
+                        validated_root,
+                        surface_max_output_bytes,
+                        surface_timeout,
                         worker_program,
                     ))
                 }
@@ -796,12 +918,22 @@ fn run() -> Result<(), (u8, String)> {
             if let Some(var) = options.get("passphrase-env") {
                 scrubbed_env_vars.push(var.clone());
             }
+            let agent_scrubbed_env_vars = scrubbed_env_vars.clone();
+            let agent_timeout_ms =
+                millis_option(&options, "agent-timeout-ms", DEFAULT_AGENT_TIMEOUT_MS)?.as_millis()
+                    as u64;
+            let agent_max_output_bytes = positive_u64_option(
+                &options,
+                "agent-max-output-bytes",
+                DEFAULT_AGENT_MAX_OUTPUT_BYTES,
+            )?;
             let agent_surface = build_agent_surface_for_serve(
                 &state_dir,
                 &options,
                 &multi_options,
                 scrubbed_env_vars,
             )?;
+            let control_listen = options.get("control-listen").cloned();
 
             let data_scope = match options.get("data-scope") {
                 Some(scope) if scope.trim().is_empty() => {
@@ -908,6 +1040,70 @@ fn run() -> Result<(), (u8, String)> {
                 let relay_signing_key = server.relay_signing_key();
                 let shared = Arc::new(server);
 
+                let (kill_tx, kill_rx) = tokio::sync::watch::channel(false);
+                let mut control_handle: Option<Arc<control::ControlRuntimeHandle>> = None;
+                let mut control_shutdown_tx: Option<tokio::sync::watch::Sender<bool>> = None;
+                let mut control_task: Option<tokio::task::JoinHandle<()>> = None;
+
+                if let Some(listen_addr) = control_listen {
+                    let handle = Arc::new(control::ControlRuntimeHandle {
+                        state_dir: state_dir.clone(),
+                        node_server: Some(Arc::clone(&shared)),
+                        session_client: None,
+                        audit_signer: None,
+                        plane_state: std::sync::Mutex::new(control::ControlPlaneState {
+                            relay_status: control::RelayStatusSnapshot {
+                                configured: true,
+                                state: "connecting".into(),
+                                relay_url: Some(relay_url.clone()),
+                                reconnect_attempts: 0,
+                                last_error: None,
+                                updated_at: Some(
+                                    OffsetDateTime::now_utc()
+                                        .format(&Rfc3339)
+                                        .unwrap_or_default(),
+                                ),
+                            },
+                            kill_switch: control::KillSwitchState::default(),
+                        }),
+                        oracle_status: std::sync::Mutex::new(control::OracleStatusSnapshot {
+                            configured: true,
+                            with_local_oracle,
+                            local_oracle_url: local_oracle_url.clone(),
+                            endpoints: oracle_endpoints.clone(),
+                        }),
+                        kill_switch_tx: Some(kill_tx.clone()),
+                        mutation_lock: std::sync::Mutex::new(()),
+                        surface_worker_override,
+                        surface_max_output_bytes,
+                        surface_timeout_ms: surface_timeout.as_millis() as u64,
+                        agent_scrubbed_env_vars,
+                        agent_timeout_ms,
+                        agent_max_output_bytes,
+                        audit_notify: Arc::new(tokio::sync::Notify::new()),
+                    });
+                    let bound_ctrl =
+                        control::BoundControlServer::bind(&listen_addr, Arc::clone(&handle))
+                            .await?;
+                    println!(
+                        "{}",
+                        json!({
+                            "status": "control_listening",
+                            "listen": bound_ctrl.local_addr().to_string(),
+                            "url": bound_ctrl.url(),
+                            "info_file": bound_ctrl.info_path(),
+                            "org_id": org_id,
+                        })
+                    );
+                    let _ = std::io::stdout().flush();
+                    let (ctrl_tx, ctrl_rx) = tokio::sync::watch::channel(false);
+                    control_shutdown_tx = Some(ctrl_tx);
+                    control_handle = Some(handle);
+                    control_task = Some(tokio::spawn(async move {
+                        let _ = bound_ctrl.run_until_shutdown(Some(ctrl_rx)).await;
+                    }));
+                }
+
                 let result = run_serve_with_reconnect(
                     &relay_url,
                     &org_id,
@@ -919,8 +1115,16 @@ fn run() -> Result<(), (u8, String)> {
                     SERVE_RECONNECT_MAX,
                     local_oracle_url,
                     shared,
+                    kill_rx,
+                    control_handle,
                 )
                 .await;
+                if let Some(tx) = control_shutdown_tx {
+                    let _ = tx.send(true);
+                }
+                if let Some(task) = control_task {
+                    let _ = task.await;
+                }
                 if let Some(task) = oracle_task {
                     task.abort();
                 }
@@ -1005,6 +1209,8 @@ fn parse_options(args: &[String]) -> Result<ParsedOptions, (u8, String)> {
                     | "with-local-oracle"
                     | "session"
                     | "stdio"
+                    | "non-interactive"
+                    | "yes"
             ) {
                 single.insert(flag.into(), "true".into());
                 multi.entry(flag.into()).or_default().push("true".into());
@@ -1105,6 +1311,10 @@ fn is_value_option(flag: &str) -> bool {
             | "passphrase"
             | "proxy-token-env"
             | "pool-size"
+            | "ttl"
+            | "oracle"
+            | "control-listen"
+            | "code"
     )
 }
 
@@ -1135,6 +1345,8 @@ async fn run_serve_with_reconnect(
     max_backoff: Duration,
     local_oracle_url: Option<String>,
     shared: Arc<NodeServer>,
+    kill_rx: tokio::sync::watch::Receiver<bool>,
+    control_handle: Option<Arc<control::ControlRuntimeHandle>>,
 ) -> Result<(), (u8, String)> {
     let ready_org = org_id.to_string();
     let ready_relay = relay_url.to_string();
@@ -1147,13 +1359,18 @@ async fn run_serve_with_reconnect(
         relay_signing_key.clone(),
         config,
     );
-    run_serve_loop_with(
+    let ctrl_on_ready = control_handle.clone();
+    let ctrl_on_retry = control_handle.clone();
+    let ctrl_on_pause = control_handle;
+    run_serve_loop_with_kill(
         once,
         initial_backoff,
         max_backoff,
+        Some(kill_rx.clone()),
         |on_ready| {
             let shared = Arc::clone(&shared);
             let transport = transport.clone();
+            let kill_rx = kill_rx.clone();
             async move {
                 let handler = Arc::new(move |wire: Vec<u8>| {
                     let shared = Arc::clone(&shared);
@@ -1165,10 +1382,15 @@ async fn run_serve_with_reconnect(
                     })
                         as std::pin::Pin<Box<dyn std::future::Future<Output = Vec<u8>> + Send>>
                 });
-                transport.serve(once.then_some(1), on_ready, handler).await
+                transport
+                    .serve_with_shutdown(once.then_some(1), kill_rx, on_ready, handler)
+                    .await
             }
         },
         move |attempt| {
+            if let Some(ref ctrl) = ctrl_on_ready {
+                ctrl.set_relay_state("connected", attempt, None);
+            }
             let mut payload = if attempt == 0 {
                 json!({
                     "status": "connected",
@@ -1191,6 +1413,9 @@ async fn run_serve_with_reconnect(
             let _ = std::io::stdout().flush();
         },
         move |attempt, backoff, reason| {
+            if let Some(ref ctrl) = ctrl_on_retry {
+                ctrl.set_relay_state("reconnecting", attempt, Some(reason.to_string()));
+            }
             eprintln!(
                 "{}",
                 json!({
@@ -1203,23 +1428,64 @@ async fn run_serve_with_reconnect(
                 })
             );
         },
+        move |paused| {
+            if let Some(ref ctrl) = ctrl_on_pause {
+                if paused {
+                    ctrl.set_relay_state("paused", 0, Some("paused by kill switch".into()));
+                } else {
+                    ctrl.set_relay_state("connecting", 0, None);
+                }
+            }
+        },
     )
     .await
 }
 
+#[allow(dead_code)]
 async fn run_serve_loop_with<F, Fut, OnConnected, OnRetry>(
     once: bool,
     initial_backoff: Duration,
     max_backoff: Duration,
-    mut run_once: F,
+    run_once: F,
     on_connected: OnConnected,
-    mut on_retry: OnRetry,
+    on_retry: OnRetry,
 ) -> Result<(), (u8, String)>
 where
     F: FnMut(Box<dyn FnOnce() + Send>) -> Fut,
     Fut: std::future::Future<Output = std::io::Result<()>>,
     OnConnected: Fn(u32) + Send + Sync + 'static,
     OnRetry: FnMut(u32, Duration, &str),
+{
+    run_serve_loop_with_kill(
+        once,
+        initial_backoff,
+        max_backoff,
+        None,
+        run_once,
+        on_connected,
+        on_retry,
+        |_| {},
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_serve_loop_with_kill<F, Fut, OnConnected, OnRetry, OnPaused>(
+    once: bool,
+    initial_backoff: Duration,
+    max_backoff: Duration,
+    mut kill_rx: Option<tokio::sync::watch::Receiver<bool>>,
+    mut run_once: F,
+    on_connected: OnConnected,
+    mut on_retry: OnRetry,
+    mut on_paused: OnPaused,
+) -> Result<(), (u8, String)>
+where
+    F: FnMut(Box<dyn FnOnce() + Send>) -> Fut,
+    Fut: std::future::Future<Output = std::io::Result<()>>,
+    OnConnected: Fn(u32) + Send + Sync + 'static,
+    OnRetry: FnMut(u32, Duration, &str),
+    OnPaused: FnMut(bool),
 {
     let on_connected = Arc::new(on_connected);
     if once {
@@ -1232,6 +1498,20 @@ where
     let mut attempt: u32 = 0;
     let mut backoff = initial_backoff;
     loop {
+        if let Some(ref mut rx) = kill_rx {
+            if *rx.borrow() {
+                on_paused(true);
+                while *rx.borrow() {
+                    if rx.changed().await.is_err() {
+                        return Ok(());
+                    }
+                }
+                on_paused(false);
+                backoff = initial_backoff;
+                attempt = 0;
+            }
+        }
+
         let ready = Arc::new(AtomicBool::new(false));
         let ready_flag = Arc::clone(&ready);
         let on_connected_cb = Arc::clone(&on_connected);
@@ -1241,6 +1521,14 @@ where
             on_connected_cb(current_attempt);
         }))
         .await;
+
+        if let Some(ref rx) = kill_rx {
+            if *rx.borrow() {
+                backoff = initial_backoff;
+                attempt = 0;
+                continue;
+            }
+        }
 
         if ready.load(Ordering::SeqCst) {
             backoff = initial_backoff;
@@ -1257,8 +1545,363 @@ where
             Err(error) => error.to_string(),
         };
         on_retry(attempt, backoff, &reason);
-        tokio::time::sleep(backoff).await;
+        if let Some(ref mut rx) = kill_rx {
+            tokio::select! {
+                _ = tokio::time::sleep(backoff) => {}
+                changed = rx.changed() => {
+                    if changed.is_err() {
+                        return Ok(());
+                    }
+                    continue;
+                }
+            }
+        } else {
+            tokio::time::sleep(backoff).await;
+        }
         backoff = backoff.saturating_mul(2).min(max_backoff);
+    }
+}
+
+fn sanitize_setup_identifier(raw: &str, fallback: &str) -> String {
+    let mut cleaned: String = raw
+        .trim()
+        .chars()
+        .map(|ch| {
+            if ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_' | '.') {
+                ch
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    while cleaned.contains("..") {
+        cleaned = cleaned.replace("..", "-");
+    }
+    let trimmed = cleaned.trim_matches(|c| c == '.' || c == '-');
+    if trimmed.is_empty() {
+        fallback.to_string()
+    } else {
+        trimmed.chars().take(32).collect()
+    }
+}
+
+fn prompt_line_with_default(prompt: &str, default: &str) -> Result<String, (u8, String)> {
+    print!("{prompt} [{default}]: ");
+    let _ = std::io::stdout().flush();
+    let mut buf = String::new();
+    std::io::stdin()
+        .read_line(&mut buf)
+        .map_err(|error| (1, error.to_string()))?;
+    let trimmed = buf.trim();
+    if trimmed.is_empty() {
+        Ok(default.to_string())
+    } else {
+        Ok(trimmed.to_string())
+    }
+}
+
+fn handle_setup_subcommand(
+    state_dir: &Path,
+    options: &Options,
+    multi_options: &MultiOptions,
+    now: &str,
+) -> Result<(), (u8, String)> {
+    let non_interactive = options.contains_key("non-interactive")
+        || options.contains_key("yes")
+        || options.contains_key("json")
+        || !std::io::stdin().is_terminal()
+        || !std::io::stdout().is_terminal();
+
+    let host_default = std::env::var("HOSTNAME")
+        .or_else(|_| std::env::var("COMPUTERNAME"))
+        .ok()
+        .map(|h| format!("org-{}", sanitize_setup_identifier(&h, "local")))
+        .unwrap_or_else(|| "org-local".to_string());
+    let user_default = std::env::var("USER")
+        .or_else(|_| std::env::var("USERNAME"))
+        .map(|u| sanitize_setup_identifier(&u, "local-user"))
+        .unwrap_or_else(|_| "local-user".to_string());
+
+    let already_initialized = state_dir.join("config.json").exists();
+    let mut newly_initialized = false;
+    let node_summary = if already_initialized {
+        let _ = load_stored_keys(state_dir).map_err(to_exit)?;
+        load_local_node_summary(state_dir).map_err(to_exit)?
+    } else {
+        let (org, principal, harness) = if non_interactive {
+            (
+                options
+                    .get("org")
+                    .cloned()
+                    .unwrap_or_else(|| host_default.clone()),
+                options
+                    .get("principal")
+                    .cloned()
+                    .unwrap_or_else(|| user_default.clone()),
+                options
+                    .get("harness")
+                    .cloned()
+                    .unwrap_or_else(|| "local-harness".to_string()),
+            )
+        } else {
+            println!("A2A-Link Node Setup (state dir: {})", state_dir.display());
+            let org = match options.get("org") {
+                Some(v) => v.clone(),
+                None => prompt_line_with_default("Organization ID", &host_default)?,
+            };
+            let principal = match options.get("principal") {
+                Some(v) => v.clone(),
+                None => prompt_line_with_default("Principal ID", &user_default)?,
+            };
+            let harness = match options.get("harness") {
+                Some(v) => v.clone(),
+                None => prompt_line_with_default("Harness ID", "local-harness")?,
+            };
+            (org, principal, harness)
+        };
+        init(state_dir, &org, &principal, &harness, now).map_err(to_exit)?;
+        newly_initialized = true;
+        load_local_node_summary(state_dir).map_err(to_exit)?
+    };
+
+    // Probe local agents using `agents discover` logic.
+    let ctx = ProbeContext::from_env();
+    let mut agent_config = load_agent_surface_config(state_dir)
+        .map_err(to_exit)?
+        .unwrap_or_default();
+    let registry = LocalAgentRegistry::from_config(&agent_config, ctx.clone()).map_err(to_exit)?;
+    let discovered = registry.discover(&ctx, Some(&agent_config));
+
+    if let Some(agent_specs) = multi_options.get("agent") {
+        let mut tokens = Vec::new();
+        for spec in agent_specs {
+            for part in spec.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                tokens.push(part.to_string());
+            }
+        }
+        if tokens.len() == 1 && matches!(tokens[0].as_str(), "auto" | "ready") {
+            let ready_ids: Vec<String> = discovered
+                .iter()
+                .filter(|a| a.readiness == a2a_runtime::AgentReadiness::Ready)
+                .map(|a| a.id.clone())
+                .collect();
+            agent_config.selected_agents = ready_ids;
+            agent_config.default_agent = agent_config.selected_agents.first().cloned();
+        } else if !tokens.is_empty() {
+            agent_config.selected_agents = dedup_agent_ids(&tokens, &registry)?;
+            agent_config.default_agent = agent_config.selected_agents.first().cloned();
+        }
+    } else if !non_interactive {
+        print_agents_table(&discovered, Some(&agent_config));
+        let default_ready: Vec<String> = discovered
+            .iter()
+            .filter(|a| a.readiness == a2a_runtime::AgentReadiness::Ready)
+            .map(|a| a.id.clone())
+            .collect();
+        let suggestion = if default_ready.is_empty() {
+            String::new()
+        } else {
+            default_ready.join(",")
+        };
+        let entered = prompt_line_with_default(
+            "Allowlisted local agent IDs (comma-separated, or empty for none)",
+            &suggestion,
+        )?;
+        if !entered.trim().is_empty() {
+            let list: Vec<String> = entered
+                .split(',')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(String::from)
+                .collect();
+            if !list.is_empty() {
+                agent_config.selected_agents = dedup_agent_ids(&list, &registry)?;
+                agent_config.default_agent = agent_config.selected_agents.first().cloned();
+            }
+        }
+    }
+
+    if let Some(workdir) = options.get("agent-workdir") {
+        let normalized = validate_controlled_workdir(Path::new(workdir), Some(state_dir))
+            .map_err(|error| (2, error.to_string()))?;
+        agent_config.allowed_workdir = Some(normalized);
+    }
+    if !agent_config.selected_agents.is_empty() || agent_config.allowed_workdir.is_some() {
+        agent_config.version = AGENT_SURFACE_VERSION.into();
+        save_agent_surface_config(state_dir, &agent_config).map_err(to_exit)?;
+    }
+
+    let mut profile = load_node_profile(state_dir)
+        .map_err(to_exit)?
+        .unwrap_or_default();
+    if options.contains_key("allow-insecure-loopback") {
+        profile.allow_insecure_loopback = true;
+    }
+    if let Some(relay_url) = options.get("relay") {
+        profile.default_relay_url = Some(relay_url.clone());
+    } else if !non_interactive && profile.default_relay_url.is_none() {
+        let entered = prompt_line_with_default("Default Relay URL (wss://..., optional)", "")?;
+        if !entered.trim().is_empty() {
+            profile.default_relay_url = Some(entered.trim().to_string());
+        }
+    }
+    if let Some(oracles) = multi_options.get("revocation-oracle") {
+        profile.revocation_oracle_urls = oracles.clone();
+    }
+    if options.contains_key("with-local-oracle") {
+        profile.with_local_oracle = true;
+    }
+    if let Some(roots) = multi_options.get("surface-root") {
+        let mut validated = Vec::new();
+        let mut seen = BTreeSet::new();
+        for raw in roots {
+            let canonical = validate_surface_root(Path::new(raw), state_dir).map_err(to_exit)?;
+            if seen.insert(canonical.clone()) {
+                validated.push(canonical);
+            }
+        }
+        profile.surface_roots = validated;
+    }
+
+    let profile_path = save_node_profile(state_dir, &profile).map_err(to_exit)?;
+    let _ = record_local_audit_event(
+        state_dir,
+        "node.setup",
+        &json!({
+            "newly_initialized": newly_initialized,
+            "selected_agents": agent_config.selected_agents,
+            "surface_roots": profile.surface_roots,
+            "has_relay": profile.default_relay_url.is_some(),
+        }),
+        now,
+    )
+    .map_err(to_exit)?;
+
+    let summary = json!({
+        "state_dir": state_dir,
+        "newly_initialized": newly_initialized,
+        "org_id": node_summary.org_id,
+        "principal_id": node_summary.principal_id,
+        "harness_id": node_summary.harness_id,
+        "org_key_fingerprint": node_summary.org_key_fingerprint,
+        "profile_path": profile_path,
+        "default_relay_url": profile.default_relay_url,
+        "revocation_oracle_urls": profile.revocation_oracle_urls,
+        "with_local_oracle": profile.with_local_oracle,
+        "surface_roots": profile.surface_roots,
+        "selected_agents": agent_config.selected_agents,
+        "default_agent": agent_config.default_agent,
+        "allowed_workdir": agent_config.allowed_workdir,
+        "discovered_agents": discovered,
+        "next": [
+            "a2a-node pair create --ttl 5m",
+            "a2a-node serve --control-listen 127.0.0.1:0",
+        ],
+    });
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&summary).map_err(|error| (1, error.to_string()))?
+    );
+    Ok(())
+}
+
+fn handle_pair_subcommand(
+    state_dir: &Path,
+    positionals: &[String],
+    options: &Options,
+    now: &str,
+) -> Result<(), (u8, String)> {
+    let Some(sub) = positionals.first().map(String::as_str) else {
+        return Err((
+            2,
+            "usage: a2a-node [--state-dir <path>] pair <create|accept|list|revoke> ...".into(),
+        ));
+    };
+    let allow_insecure_loopback = options.contains_key("allow-insecure-loopback");
+    match sub {
+        "create" => {
+            if positionals.len() != 1 {
+                return Err((
+                    2,
+                    "usage: a2a-node pair create [--ttl <5m>] [--relay <url>] [--oracle <url>] [--allow-insecure-loopback]"
+                        .into(),
+                ));
+            }
+            let ttl_seconds = match options.get("ttl") {
+                Some(spec) => parse_ttl_seconds(spec).map_err(to_exit)?,
+                None => DEFAULT_PAIRING_TTL_SECONDS,
+            };
+            let endpoints = PairingEndpoints {
+                relay_url: options.get("relay").cloned(),
+                oracle_url: options.get("oracle").cloned(),
+            };
+            let summary = create_pairing_offer(
+                state_dir,
+                ttl_seconds,
+                endpoints,
+                allow_insecure_loopback,
+                now,
+            )
+            .map_err(to_exit)?;
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&summary).map_err(|error| (1, error.to_string()))?
+            );
+            Ok(())
+        }
+        "accept" => {
+            let code = if let Some(arg) = positionals.get(1) {
+                if positionals.len() > 2 {
+                    return Err((
+                        2,
+                        "usage: a2a-node pair accept <code> [--allow-insecure-loopback]".into(),
+                    ));
+                }
+                arg.as_str()
+            } else {
+                required(options, "code")?
+            };
+            let summary = accept_pairing_code(state_dir, code, allow_insecure_loopback, now)
+                .map_err(to_exit)?;
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&summary).map_err(|error| (1, error.to_string()))?
+            );
+            Ok(())
+        }
+        "list" => {
+            if positionals.len() != 1 {
+                return Err((2, "usage: a2a-node pair list".into()));
+            }
+            let pairings = list_pairings(state_dir, now).map_err(to_exit)?;
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&json!({ "pairings": pairings }))
+                    .map_err(|error| (1, error.to_string()))?
+            );
+            Ok(())
+        }
+        "revoke" => {
+            let pairing_id = if let Some(arg) = positionals.get(1) {
+                if positionals.len() > 2 {
+                    return Err((2, "usage: a2a-node pair revoke <pairing-id>".into()));
+                }
+                arg.as_str()
+            } else {
+                required(options, "id")?
+            };
+            let view = revoke_pairing(state_dir, pairing_id).map_err(to_exit)?;
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&json!({ "revoked": view }))
+                    .map_err(|error| (1, error.to_string()))?
+            );
+            Ok(())
+        }
+        other => Err((
+            2,
+            format!("unknown pair subcommand `{other}`; expected create, accept, list, or revoke"),
+        )),
     }
 }
 
