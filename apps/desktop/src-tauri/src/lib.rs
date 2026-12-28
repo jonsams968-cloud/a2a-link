@@ -6,7 +6,7 @@ use a2a_desktop_core::{
     ControlClient, ControlError, ControlToken, ManagedNodeSupervisor, SecretPassphrase,
     SetupStartRequest, SseEvent, StartupMode,
 };
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -365,17 +365,61 @@ async fn probe_local_node(
     connect_discovered_local_node(&app, state.inner()).await
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct SetupNodePayload {
+    org: String,
+    principal: String,
+    mode: StartupMode,
+    #[serde(default)]
+    relay_url: Option<String>,
+    #[serde(default)]
+    allow_insecure_loopback: bool,
+    passphrase: SecretPassphrase,
+}
+
+async fn ensure_no_external_node_conflict(
+    state_dir: &std::path::Path,
+    state: &DesktopState,
+) -> Result<(), String> {
+    let managed_serve = {
+        let mut sup = state
+            .supervisor
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        sup.is_serve_running()
+    };
+    if managed_serve {
+        return Ok(());
+    }
+    if let Ok(discovered) = discover_local_control_api(Some(state_dir)) {
+        if let Ok(client) = ControlClient::new(discovered.url, discovered.token) {
+            if client.get_status().await.is_ok() {
+                return Err(
+                    "检测到外部 a2a-node 正在运行并占用当前状态目录，请先停止外部节点后再由桌面端托管启动"
+                        .to_owned(),
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
 #[tauri::command]
 async fn get_bootstrap_status(
     state: State<'_, Arc<DesktopState>>,
 ) -> Result<BootstrapStatus, String> {
     let live_connected = state.client.read().await.is_some();
-    let (managed_running, managed_relay_running) = {
+    let (managed_running, managed_relay_running, managed_relay_url) = {
         let mut sup = state
             .supervisor
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        (sup.is_serve_running(), sup.is_relay_running())
+        (
+            sup.is_serve_running(),
+            sup.is_relay_running(),
+            sup.managed_relay_url(),
+        )
     };
     let state_dir = default_state_dir();
     Ok(inspect_bootstrap_state(
@@ -383,28 +427,22 @@ async fn get_bootstrap_status(
         live_connected,
         managed_running,
         managed_relay_running,
+        managed_relay_url.as_deref(),
     ))
 }
 
 #[tauri::command]
 async fn setup_and_start_node(
-    org: String,
-    principal: String,
-    mode: StartupMode,
-    relay_url: Option<String>,
-    allow_insecure_loopback: bool,
-    passphrase: SecretPassphrase,
+    payload: SetupNodePayload,
     app: AppHandle<Wry>,
     state: State<'_, Arc<DesktopState>>,
 ) -> Result<ConnectionProbeResult, String> {
-    let sidecars = resolve_sidecar_binaries()?;
     let state_dir = default_state_dir();
+    ensure_no_external_node_conflict(&state_dir, &state).await?;
+    let sidecars = resolve_sidecar_binaries()?;
     let supervisor = Arc::clone(&state.supervisor);
 
-    stop_sse_stream(&state);
-    *state.client.write().await = None;
-
-    tokio::task::spawn_blocking(move || {
+    let start_res = tokio::task::spawn_blocking(move || {
         let mut sup = supervisor
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -412,18 +450,33 @@ async fn setup_and_start_node(
             &state_dir,
             &sidecars,
             SetupStartRequest {
-                org: &org,
-                principal: &principal,
-                mode,
-                relay_url: relay_url.as_deref(),
-                allow_insecure_loopback,
+                org: &payload.org,
+                principal: &payload.principal,
+                mode: payload.mode,
+                relay_url: payload.relay_url.as_deref(),
+                allow_insecure_loopback: payload.allow_insecure_loopback,
             },
-            &passphrase,
+            &payload.passphrase,
         )
     })
     .await
-    .map_err(|e| format!("后台启动任务异常: {e}"))??;
+    .map_err(|e| format!("后台启动任务异常: {e}"))?;
 
+    if let Err(err) = start_res {
+        let still_running = state
+            .supervisor
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .is_serve_running();
+        if !still_running {
+            stop_sse_stream(&state);
+            *state.client.write().await = None;
+        }
+        return Err(err);
+    }
+
+    stop_sse_stream(&state);
+    *state.client.write().await = None;
     let probe = connect_discovered_local_node(&app, state.inner()).await?;
     if !probe.connected {
         let supervisor = Arc::clone(&state.supervisor);
@@ -449,14 +502,12 @@ async fn unlock_and_start_node(
     app: AppHandle<Wry>,
     state: State<'_, Arc<DesktopState>>,
 ) -> Result<ConnectionProbeResult, String> {
-    let sidecars = resolve_sidecar_binaries()?;
     let state_dir = default_state_dir();
+    ensure_no_external_node_conflict(&state_dir, &state).await?;
+    let sidecars = resolve_sidecar_binaries()?;
     let supervisor = Arc::clone(&state.supervisor);
 
-    stop_sse_stream(&state);
-    *state.client.write().await = None;
-
-    tokio::task::spawn_blocking(move || {
+    let start_res = tokio::task::spawn_blocking(move || {
         let mut sup = supervisor
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -466,8 +517,23 @@ async fn unlock_and_start_node(
         sup.unlock_and_start(&state_dir, &sidecars, &passphrase, override_ref)
     })
     .await
-    .map_err(|e| format!("后台解锁任务异常: {e}"))??;
+    .map_err(|e| format!("后台解锁任务异常: {e}"))?;
 
+    if let Err(err) = start_res {
+        let still_running = state
+            .supervisor
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .is_serve_running();
+        if !still_running {
+            stop_sse_stream(&state);
+            *state.client.write().await = None;
+        }
+        return Err(err);
+    }
+
+    stop_sse_stream(&state);
+    *state.client.write().await = None;
     let probe = connect_discovered_local_node(&app, state.inner()).await?;
     if !probe.connected {
         let supervisor = Arc::clone(&state.supervisor);
@@ -846,9 +912,11 @@ fn setup_tray(app: &AppHandle<Wry>, state: &Arc<DesktopState>) -> tauri::Result<
             }
             MENU_QUIT_ID => {
                 stop_sse_stream(&state_for_menu);
-                if let Ok(mut sup) = state_for_menu.supervisor.lock() {
-                    sup.stop_all();
-                }
+                state_for_menu
+                    .supervisor
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .stop_all();
                 app.exit(0);
             }
             _ => {}
@@ -944,9 +1012,11 @@ pub fn run() {
     app.run(move |_app_handle, event| {
         if let tauri::RunEvent::Exit = event {
             stop_sse_stream(&state_for_exit);
-            if let Ok(mut sup) = state_for_exit.supervisor.lock() {
-                sup.stop_all();
-            }
+            state_for_exit
+                .supervisor
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .stop_all();
         }
     });
 }

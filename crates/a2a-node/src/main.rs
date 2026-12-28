@@ -73,6 +73,7 @@ USAGE:
   a2a-node [--state-dir <path>] audit [--verify]
   a2a-node [--state-dir <path>] keys migrate
   a2a-node [--state-dir <path>] keys rotate --new-passphrase-env <VAR>
+  a2a-node [--state-dir <path>] keys verify
   a2a-node [--state-dir <path>] pair create [--ttl <5m>] [--relay <url>] [--oracle <url>] [--allow-insecure-loopback]
   a2a-node [--state-dir <path>] pair accept <code> [--allow-insecure-loopback]
   a2a-node [--state-dir <path>] pair list
@@ -555,7 +556,7 @@ fn run() -> Result<(), (u8, String)> {
             if positionals.len() != 1 {
                 return Err((
                     2,
-                    "usage: a2a-node --state-dir <path> keys <migrate|rotate --new-passphrase-env <VAR>> --passphrase-env <VAR>".into(),
+                    "usage: a2a-node --state-dir <path> keys <migrate|verify|rotate --new-passphrase-env <VAR>> --passphrase-env <VAR>".into(),
                 ));
             }
             match positionals[0].as_str() {
@@ -566,6 +567,10 @@ fn run() -> Result<(), (u8, String)> {
                         serde_json::to_string_pretty(&summary)
                             .map_err(|error| (1, error.to_string()))?
                     );
+                }
+                "verify" => {
+                    let _keys = load_stored_keys(&state_dir).map_err(to_exit)?;
+                    println!("{}", json!({ "verified": true }));
                 }
                 "rotate" => {
                     let new_env = required(&options, "new-passphrase-env")?;
@@ -580,7 +585,7 @@ fn run() -> Result<(), (u8, String)> {
                 _ => {
                     return Err((
                         2,
-                        "usage: a2a-node --state-dir <path> keys <migrate|rotate --new-passphrase-env <VAR>> --passphrase-env <VAR>".into(),
+                        "usage: a2a-node --state-dir <path> keys <migrate|verify|rotate --new-passphrase-env <VAR>> --passphrase-env <VAR>".into(),
                     ));
                 }
             }

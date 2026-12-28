@@ -303,4 +303,103 @@ describe("A2A-Link Desktop Svelte 5 Master-Detail Workspace", () => {
       '{"mcpServers":{"a2a-link":{"command":"/opt/A2A-Link/a2a-mcp"}}}',
     );
   });
+
+  it("preserves passphrase across Step 2 retry after error and blocks managed restart on external live node", async () => {
+    const onSetupAndStart = vi
+      .fn()
+      .mockRejectedValueOnce(new Error("中继地址格式无效"))
+      .mockResolvedValueOnce(undefined);
+    const onUnlockAndStart = vi.fn().mockResolvedValue(undefined);
+
+    const { unmount } = render(OnboardingView, {
+      props: {
+        bootstrap: {
+          stage: "needs_setup",
+          initialized: false,
+          managed_running: false,
+          managed_relay_running: false,
+          state_dir: "/tmp/a2a-test",
+          suggested_org: "org-studio-pc",
+          suggested_principal: "operator",
+          allow_insecure_loopback: false,
+          with_local_oracle: true,
+          sidecars_ready: true,
+          mcp_sidecar_path: "/opt/a2a/a2a-mcp",
+          mcp_config_json: '{"mcpServers":{}}',
+        },
+        theme: "light",
+        locale: "zh-CN",
+        m: getMessages("zh-CN"),
+        onTryDemo: () => {},
+        onToggleTheme: () => {},
+        onToggleLocale: () => {},
+        onSetupAndStart,
+        onUnlockAndStart,
+      },
+    });
+
+    const passInput = screen.getByPlaceholderText("至少 8 位字符，用于加密本地私钥") as HTMLInputElement;
+    const confirmInput = screen.getByPlaceholderText("再次输入密钥口令") as HTMLInputElement;
+    await fireEvent.input(passInput, { target: { value: "retry-pass-987" } });
+    await fireEvent.input(confirmInput, { target: { value: "retry-pass-987" } });
+    await fireEvent.click(screen.getByRole("button", { name: /下一步/ }));
+
+    await fireEvent.click(screen.getByRole("radio", { name: /跨设备互联/ }));
+    const relayInput = screen.getByPlaceholderText("wss://relay.example.com");
+    await fireEvent.input(relayInput, { target: { value: "bad-url" } });
+    await fireEvent.click(screen.getByRole("button", { name: "初始化并启动节点" }));
+    expect(await screen.findByText("中继地址格式无效")).toBeInTheDocument();
+
+    // Fix relay URL and retry without re-entering passphrase
+    await fireEvent.input(relayInput, { target: { value: "wss://relay.example.com" } });
+    await fireEvent.click(screen.getByRole("button", { name: "初始化并启动节点" }));
+    await waitFor(() => {
+      expect(onSetupAndStart).toHaveBeenCalledTimes(2);
+    });
+    expect(onSetupAndStart.mock.calls[1][0].passphrase).toBe("retry-pass-987");
+
+    unmount();
+
+    const demo = createInitialDemoStore();
+    render(SettingsWorkspace, {
+      props: {
+        status: demo.status,
+        mode: "live",
+        theme: "light",
+        locale: "zh-CN",
+        autostart: false,
+        minimizeToTray: true,
+        bootstrap: {
+          stage: "live",
+          initialized: true,
+          managed_running: false,
+          managed_relay_running: false,
+          state_dir: "/home/demo/.a2a-link",
+          suggested_org: "org-demo",
+          suggested_principal: "demo",
+          configured_relay_url: "wss://relay.example.com",
+          allow_insecure_loopback: false,
+          with_local_oracle: true,
+          sidecars_ready: true,
+          mcp_sidecar_path: "/opt/A2A-Link/a2a-mcp",
+          mcp_config_json: '{"mcpServers":{}}',
+        },
+        m: getMessages("zh-CN"),
+        onSwitchMode: async () => {},
+        onConnectManual: async () => {},
+        onStopManagedNode: async () => {},
+        onUnlockOrRestartNode: async () => {},
+        onCopyText: async () => true,
+        onSetTheme: () => {},
+        onSetLocale: () => {},
+        onToggleMinimizeToTray: async () => {},
+        onToggleAutostart: async () => {},
+      },
+    });
+
+    expect(
+      screen.getByText(/请先停止当前外部运行的 a2a-node 进程/),
+    ).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "启动 / 重启并应用" })).not.toBeInTheDocument();
+  });
 });

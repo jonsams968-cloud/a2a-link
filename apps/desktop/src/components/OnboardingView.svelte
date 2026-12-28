@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { onDestroy } from "svelte";
   import Icon from "./Icon.svelte";
   import type { Messages } from "../lib/i18n";
   import type { AppLocale, AppTheme, BootstrapStatus, StartupMode } from "../types/a2a";
@@ -54,8 +55,31 @@
     }
   });
 
+  function isValidIdentifier(raw: string): boolean {
+    const trimmed = raw.trim();
+    return (
+      trimmed.length >= 1 &&
+      trimmed.length <= 64 &&
+      trimmed !== "." &&
+      trimmed !== ".." &&
+      !trimmed.includes("..") &&
+      /^[A-Za-z0-9._-]+$/.test(trimmed)
+    );
+  }
+
+  function clearSecrets() {
+    passphrase = "";
+    confirmPassphrase = "";
+  }
+
+  onDestroy(clearSecrets);
+
   function goStep2() {
     errorMsg = null;
+    if (!isValidIdentifier(orgId) || !isValidIdentifier(principalId)) {
+      errorMsg = m.onboardErrInvalidId;
+      return;
+    }
     if (passphrase.length < 8) {
       errorMsg = m.onboardErrPassphraseShort;
       return;
@@ -78,9 +102,6 @@
       errorMsg = m.onboardErrRelayRequired;
       return;
     }
-    const secret = passphrase;
-    passphrase = "";
-    confirmPassphrase = "";
     busy = true;
     try {
       await onSetupAndStart({
@@ -89,8 +110,9 @@
         mode: startupMode,
         relayUrl: startupMode === "cross_device" ? relayUrl.trim() : undefined,
         allowInsecureLoopback: startupMode === "cross_device" ? allowLoopback : true,
-        passphrase: secret,
+        passphrase,
       });
+      clearSecrets();
     } catch (err) {
       errorMsg = err instanceof Error ? err.message : String(err);
     } finally {
@@ -109,11 +131,10 @@
       errorMsg = m.onboardErrPassphraseEmpty;
       return;
     }
-    const secret = passphrase;
-    passphrase = "";
     busy = true;
     try {
-      await onUnlockAndStart(secret);
+      await onUnlockAndStart(passphrase);
+      clearSecrets();
     } catch (err) {
       errorMsg = err instanceof Error ? err.message : String(err);
     } finally {
@@ -132,7 +153,14 @@
     </div>
 
     <div class="top-actions">
-      <button type="button" class="btn btn-sm btn-ghost" onclick={onTryDemo}>
+      <button
+        type="button"
+        class="btn btn-sm btn-ghost"
+        onclick={() => {
+          clearSecrets();
+          onTryDemo();
+        }}
+      >
         {m.onboardTryDemo}
       </button>
       <button

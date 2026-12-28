@@ -3,12 +3,11 @@ use serde_json::{json, Value};
 use std::fmt;
 use std::fs;
 use std::io::{BufRead, BufReader};
-use std::net::TcpStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::mpsc;
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use url::{Host, Url};
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
@@ -383,6 +382,7 @@ pub fn inspect_bootstrap_state(
     live_connected: bool,
     managed_running: bool,
     managed_relay_running: bool,
+    managed_relay_url: Option<&str>,
 ) -> BootstrapStatus {
     let initialized = is_node_initialized(state_dir);
     let stage = if live_connected {
@@ -402,8 +402,15 @@ pub fn inspect_bootstrap_state(
             .ok()
             .and_then(|raw| serde_json::from_str(&raw).ok());
 
-    let configured_relay_url = profile.as_ref().and_then(|p| p.default_relay_url.clone());
-    let allow_insecure_loopback = profile.as_ref().is_some_and(|p| p.allow_insecure_loopback);
+    let configured_relay_url = managed_relay_url
+        .filter(|_| managed_relay_running)
+        .map(str::to_owned)
+        .or_else(|| profile.as_ref().and_then(|p| p.default_relay_url.clone()));
+    let allow_insecure_loopback = if managed_relay_running && managed_relay_url.is_some() {
+        true
+    } else {
+        profile.as_ref().is_some_and(|p| p.allow_insecure_loopback)
+    };
     let with_local_oracle = profile.as_ref().is_some_and(|p| p.with_local_oracle);
 
     let (sidecars_ready, sidecar_error, mcp_sidecar_path) = match resolve_sidecar_binaries() {
@@ -460,7 +467,9 @@ pub fn sanitize_error_message(raw: &str, secret: Option<&str>) -> String {
         .take(4)
         .map(|line| {
             let trimmed = line.trim();
-            if trimmed.contains("A2A_KEY_PASSPHRASE") || trimmed.contains("Bearer ") {
+            if trimmed.contains("A2A_KEY_PASSPHRASE")
+                || trimmed.to_ascii_lowercase().contains("bearer ")
+            {
                 "[已脱敏内部错误信息]".to_owned()
             } else {
                 trimmed.to_owned()
@@ -550,11 +559,41 @@ fn update_profile_relay(
     }
     let encoded =
         serde_json::to_string_pretty(&profile).map_err(|e| format!("序列化节点配置失败: {e}"))?;
-    let tmp = state_dir.join(format!(".node-profile.tmp-{}", std::process::id()));
-    fs::write(&tmp, encoded.as_bytes()).map_err(|e| format!("写入节点配置失败: {e}"))?;
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let tmp = state_dir.join(format!(".node-profile.tmp-{}-{nanos}", std::process::id()));
+    #[cfg(unix)]
+    {
+        use std::io::Write;
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&tmp)
+            .map_err(|e| format!("写入节点配置失败: {e}"))?;
+        if let Err(err) = file
+            .write_all(encoded.as_bytes())
+            .and_then(|_| file.sync_all())
+        {
+            let _ = fs::remove_file(&tmp);
+            return Err(format!("写入节点配置失败: {err}"));
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        fs::write(&tmp, encoded.as_bytes()).map_err(|e| format!("写入节点配置失败: {e}"))?;
+    }
     if let Err(err) = fs::rename(&tmp, &profile_path) {
         let _ = fs::remove_file(&tmp);
         return Err(format!("保存节点配置失败: {err}"));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(&profile_path, fs::Permissions::from_mode(0o600));
     }
     Ok(())
 }
@@ -572,11 +611,29 @@ fn is_loopback_ws_addr(relay_url: &str) -> Option<String> {
     }
 }
 
-fn is_tcp_listening(addr: &str) -> bool {
-    let Ok(sock_addr) = addr.parse() else {
-        return false;
-    };
-    TcpStream::connect_timeout(&sock_addr, Duration::from_millis(200)).is_ok()
+fn verify_keystore_passphrase(
+    state_dir: &Path,
+    sidecars: &SidecarPaths,
+    passphrase: &SecretPassphrase,
+) -> Result<(), String> {
+    let mut cmd = Command::new(&sidecars.a2a_node);
+    cmd.arg("--state-dir")
+        .arg(state_dir)
+        .arg("keys")
+        .arg("verify")
+        .env("A2A_KEY_PASSPHRASE", passphrase.as_str())
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    configure_command_no_window(&mut cmd);
+    let out = cmd
+        .output()
+        .map_err(|e| format!("校验本机密钥口令失败: {e}"))?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        return Err(sanitize_error_message(&stderr, Some(passphrase.as_str())));
+    }
+    Ok(())
 }
 
 fn drain_stream<R: std::io::Read + Send + 'static>(reader: R) {
@@ -732,6 +789,14 @@ impl ManagedNodeSupervisor {
         }
     }
 
+    pub fn managed_relay_url(&mut self) -> Option<String> {
+        if self.is_relay_running() {
+            self.managed_relay_url.clone()
+        } else {
+            None
+        }
+    }
+
     pub fn stop_all(&mut self) {
         if let Some(mut child) = self.serve_child.take() {
             let _ = child.kill();
@@ -849,40 +914,35 @@ impl ManagedNodeSupervisor {
                 .and_then(|raw| serde_json::from_str(&raw).ok())
                 .unwrap_or_default();
 
-        let (target_relay, allow_loopback) = if let Some((raw_relay, allow_lb)) = relay_override {
-            let validated = validate_relay_url(raw_relay, allow_lb)?;
-            let is_lb = is_loopback_ws_addr(&validated).is_some();
-            update_profile_relay(
-                state_dir,
-                &validated,
-                allow_lb && is_lb,
-                existing_profile.with_local_oracle
-                    || existing_profile.revocation_oracle_urls.is_empty(),
-            )?;
-            (validated, allow_lb && is_lb)
-        } else if let Some(saved_relay) = existing_profile.default_relay_url.clone() {
-            let is_lb = is_loopback_ws_addr(&saved_relay).is_some();
-            (
-                saved_relay,
-                existing_profile.allow_insecure_loopback && is_lb,
-            )
-        } else {
-            (DEFAULT_LOCAL_RELAY_URL.to_owned(), true)
-        };
+        let (target_relay, allow_loopback, pending_profile_save) =
+            if let Some((raw_relay, allow_lb)) = relay_override {
+                let validated = validate_relay_url(raw_relay, allow_lb)?;
+                let is_lb = is_loopback_ws_addr(&validated).is_some();
+                (validated, allow_lb && is_lb, true)
+            } else if let Some(saved_relay) = existing_profile.default_relay_url.clone() {
+                let is_lb = is_loopback_ws_addr(&saved_relay).is_some();
+                (
+                    saved_relay,
+                    existing_profile.allow_insecure_loopback && is_lb,
+                    false,
+                )
+            } else {
+                (DEFAULT_LOCAL_RELAY_URL.to_owned(), true, false)
+            };
 
         let with_local_oracle = existing_profile.with_local_oracle
             || existing_profile.revocation_oracle_urls.is_empty();
 
+        // Verify the keystore passphrase read-only BEFORE stopping the currently
+        // running managed node or altering node-profile.json on disk.
+        verify_keystore_passphrase(state_dir, sidecars, passphrase)?;
+
         self.stop_all();
 
         let actual_relay_url = if let Some(listen_addr) = is_loopback_ws_addr(&target_relay) {
-            if is_tcp_listening(&listen_addr) {
-                target_relay
-            } else {
-                self.ensure_local_relay(state_dir, sidecars, &listen_addr)?
-            }
+            self.ensure_local_relay(state_dir, sidecars, &listen_addr)?
         } else {
-            target_relay
+            target_relay.clone()
         };
 
         if let Err(err) = self.spawn_serve(
@@ -897,6 +957,15 @@ impl ManagedNodeSupervisor {
             return Err(err);
         }
 
+        if pending_profile_save {
+            update_profile_relay(
+                state_dir,
+                &actual_relay_url,
+                allow_loopback,
+                with_local_oracle,
+            )?;
+        }
+
         Ok(actual_relay_url)
     }
 
@@ -906,9 +975,6 @@ impl ManagedNodeSupervisor {
         sidecars: &SidecarPaths,
         preferred_listen: &str,
     ) -> Result<String, String> {
-        if is_tcp_listening(preferred_listen) {
-            return Ok(format!("ws://{preferred_listen}"));
-        }
         let attempt = |listen: &str| -> Result<(Child, String), String> {
             let mut relay_cmd = Command::new(&sidecars.a2a_node);
             relay_cmd
@@ -1050,7 +1116,7 @@ mod tests {
     #[test]
     fn inspects_uninitialized_and_initialized_bootstrap_states() {
         let dir = temp_dir("bootstrap");
-        let s1 = inspect_bootstrap_state(&dir, false, false, false);
+        let s1 = inspect_bootstrap_state(&dir, false, false, false, None);
         assert_eq!(s1.stage, BootstrapStage::NeedsSetup);
         assert!(!s1.initialized);
         assert!(s1.mcp_config_json.contains("mcpServers"));
@@ -1069,23 +1135,28 @@ mod tests {
         )
         .unwrap();
 
-        let s2 = inspect_bootstrap_state(&dir, false, false, false);
+        let s2 = inspect_bootstrap_state(&dir, false, false, false, None);
         assert_eq!(s2.stage, BootstrapStage::NeedsUnlock);
         assert!(s2.initialized);
         assert_eq!(s2.configured_org_id.as_deref(), Some("org-test"));
         assert_eq!(s2.configured_relay_url.as_deref(), Some("wss://relay.test"));
         assert!(s2.mcp_config_json.contains("wss://relay.test"));
 
-        let s3 = inspect_bootstrap_state(&dir, true, true, false);
+        let s3 = inspect_bootstrap_state(&dir, true, true, true, Some("ws://127.0.0.1:44123"));
         assert_eq!(s3.stage, BootstrapStage::Live);
         assert!(s3.managed_running);
+        assert_eq!(
+            s3.configured_relay_url.as_deref(),
+            Some("ws://127.0.0.1:44123")
+        );
+        assert!(s3.mcp_config_json.contains("ws://127.0.0.1:44123"));
         let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn sanitizes_passphrase_and_internal_secrets_in_errors() {
         let msg = sanitize_error_message(
-            "failed with A2A_KEY_PASSPHRASE=supersecret123 and Bearer tok999",
+            "failed with A2A_KEY_PASSPHRASE=supersecret123 and bearer tok999",
             Some("supersecret123"),
         );
         assert!(!msg.contains("supersecret123"));
@@ -1093,6 +1164,21 @@ mod tests {
 
         let auth_err = sanitize_error_message("keystore AEAD decryption failed", None);
         assert!(auth_err.contains("口令"));
+    }
+
+    #[test]
+    fn update_profile_relay_persists_restricted_permissions() {
+        let dir = temp_dir("profile-perm");
+        update_profile_relay(&dir, "wss://relay.secure.example", false, true).unwrap();
+        let profile_path = dir.join("node-profile.json");
+        assert!(profile_path.is_file());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&profile_path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]
@@ -1104,6 +1190,11 @@ mod tests {
         let state_dir = temp_dir("real-e2e");
         let pass = SecretPassphrase::new("desktop-e2e-passphrase-123".to_owned());
         let mut sup = ManagedNodeSupervisor::default();
+
+        // Occupy 127.0.0.1:9000 with an unrelated TCP listener to verify
+        // LocalQuickstart never mistakes an arbitrary port-9000 service for an
+        // A2A relay and falls back cleanly to 127.0.0.1:0.
+        let dummy_9000 = std::net::TcpListener::bind("127.0.0.1:9000").ok();
 
         // 1. Setup + local quickstart (starts embedded relay + serve with --surface-worker)
         let relay_url = sup
@@ -1121,6 +1212,9 @@ mod tests {
             )
             .expect("setup_and_start");
         assert!(relay_url.starts_with("ws://127.0.0.1:"));
+        if dummy_9000.is_some() {
+            assert_ne!(relay_url, "ws://127.0.0.1:9000");
+        }
         assert!(sup.is_serve_running());
         assert!(sup.is_relay_running());
 
@@ -1129,17 +1223,27 @@ mod tests {
         let status = client.get_status().await.unwrap();
         assert_eq!(status["node"]["org_id"], "org-desktop-e2e");
 
-        // 2. Stop all managed processes cleanly
+        // 2. Wrong passphrase during live relay switch leaves running node &
+        // node-profile.json completely untouched (P1-2).
+        let wrong = SecretPassphrase::new("wrong-passphrase-999".to_owned());
+        let profile_before = fs::read_to_string(state_dir.join("node-profile.json")).unwrap();
+        let err = sup
+            .unlock_and_start(
+                &state_dir,
+                &sidecars,
+                &wrong,
+                Some(("wss://should-not-persist.example", false)),
+            )
+            .unwrap_err();
+        assert!(err.contains("口令"));
+        assert!(sup.is_serve_running());
+        let profile_after = fs::read_to_string(state_dir.join("node-profile.json")).unwrap();
+        assert_eq!(profile_before, profile_after);
+
+        // 3. Stop all managed processes cleanly
         sup.stop_all();
         assert!(!sup.is_serve_running());
         assert!(!sup.is_relay_running());
-
-        // 3. Wrong passphrase on unlock fails closed
-        let wrong = SecretPassphrase::new("wrong-passphrase-999".to_owned());
-        let err = sup
-            .unlock_and_start(&state_dir, &sidecars, &wrong, None)
-            .unwrap_err();
-        assert!(err.contains("口令"));
 
         // 4. Correct passphrase unlocks and restarts cleanly
         let relay_url2 = sup
@@ -1151,6 +1255,7 @@ mod tests {
         sup.stop_all();
         assert!(!sup.is_serve_running());
         assert!(!sup.is_relay_running());
+        drop(dummy_9000);
         let _ = fs::remove_dir_all(&state_dir);
     }
 }

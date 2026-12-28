@@ -174,6 +174,7 @@ export interface Messages {
   settingsManagedSection: string;
   settingsManagedRunning: string;
   settingsManagedExternal: string;
+  settingsManagedExternalHint: string;
   settingsManagedStopped: string;
   settingsStopNodeBtn: string;
   settingsRelayInputLabel: string;
@@ -222,6 +223,7 @@ export interface Messages {
   onboardErrPassphraseShort: string;
   onboardErrPassphraseMismatch: string;
   onboardErrPassphraseEmpty: string;
+  onboardErrInvalidId: string;
   onboardErrRelayRequired: string;
   onboardErrSidecarMissing: string;
 
@@ -418,6 +420,7 @@ const ZH: Messages = {
   settingsManagedSection: "托管节点与中继控制",
   settingsManagedRunning: "当前由桌面端后台托管运行中",
   settingsManagedExternal: "已接入外部运行的本机节点（不会干预其进程）",
+  settingsManagedExternalHint: "如需由桌面端托管启动或切换中继，请先停止当前外部运行的 a2a-node 进程。",
   settingsManagedStopped: "本机节点未在后台运行",
   settingsStopNodeBtn: "停止托管节点",
   settingsRelayInputLabel: "Relay 中继地址",
@@ -465,6 +468,7 @@ const ZH: Messages = {
   onboardErrPassphraseShort: "密钥口令长度至少需要 8 位字符",
   onboardErrPassphraseMismatch: "两次输入的密钥口令不一致",
   onboardErrPassphraseEmpty: "请输入本机密钥口令",
+  onboardErrInvalidId: "标识格式无效：请使用 1-64 位字母、数字、点、下划线或连字符（不能包含 ..）",
   onboardErrRelayRequired: "请填写有效的 wss:// 中继服务器地址",
   onboardErrSidecarMissing: "未检测到内置节点 Sidecar 组件，请确认安装包完整或通过「节点设置」手动连接",
 
@@ -659,6 +663,7 @@ const EN: Messages = {
   settingsManagedSection: "Managed node & relay",
   settingsManagedRunning: "Managed in background by this desktop instance",
   settingsManagedExternal: "Connected to an externally launched local node",
+  settingsManagedExternalHint: "Stop the external a2a-node process first if you want the desktop app to manage or switch relays.",
   settingsManagedStopped: "Local node is not running",
   settingsStopNodeBtn: "Stop managed node",
   settingsRelayInputLabel: "Relay server URL",
@@ -706,6 +711,7 @@ const EN: Messages = {
   onboardErrPassphraseShort: "Passphrase must be at least 8 characters",
   onboardErrPassphraseMismatch: "Passphrases do not match",
   onboardErrPassphraseEmpty: "Please enter your keystore passphrase",
+  onboardErrInvalidId: "Invalid ID format: use 1-64 chars of [A-Za-z0-9._-] without ..",
   onboardErrRelayRequired: "Please enter a valid wss:// relay URL",
   onboardErrSidecarMissing: "Bundled sidecar binaries were not found in this installation directory",
 

@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { onDestroy } from "svelte";
   import Icon from "./Icon.svelte";
   import type { Messages } from "../lib/i18n";
   import type {
@@ -85,15 +86,22 @@
     }
   });
 
+  onDestroy(() => {
+    restartPassphrase = "";
+  });
+
   async function handleRestartApply(e: SubmitEvent) {
     e.preventDefault();
     if (!onUnlockOrRestartNode) return;
     restartError = null;
-    const secret = restartPassphrase;
-    restartPassphrase = "";
     restarting = true;
     try {
-      await onUnlockOrRestartNode(secret, relayInput.trim() || undefined, relayLoopback);
+      await onUnlockOrRestartNode(
+        restartPassphrase,
+        relayInput.trim() || undefined,
+        relayLoopback,
+      );
+      restartPassphrase = "";
     } catch (err) {
       restartError = err instanceof Error ? err.message : String(err);
     } finally {
@@ -219,7 +227,9 @@
           </div>
         {/if}
 
-        {#if bootstrap.initialized && onUnlockOrRestartNode}
+        {#if mode === "live" && !bootstrap.managed_running}
+          <p class="row-hint">{m.settingsManagedExternalHint}</p>
+        {:else if bootstrap.initialized && onUnlockOrRestartNode}
           <form class="managed-form" onsubmit={(e) => void handleRestartApply(e)}>
             <label class="field-col">
               <span>{m.settingsRelayInputLabel}</span>

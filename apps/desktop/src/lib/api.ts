@@ -50,12 +50,14 @@ export async function setupAndStartNode(params: {
     throw new Error("Node initialization requires the desktop application.");
   }
   return invoke<ConnectionProbeResult>("setup_and_start_node", {
-    org: params.org,
-    principal: params.principal,
-    mode: params.mode,
-    relayUrl: params.relayUrl?.trim() || null,
-    allowInsecureLoopback: params.allowInsecureLoopback,
-    passphrase: params.passphrase,
+    payload: {
+      org: params.org,
+      principal: params.principal,
+      mode: params.mode,
+      relayUrl: params.relayUrl?.trim() || null,
+      allowInsecureLoopback: params.allowInsecureLoopback,
+      passphrase: params.passphrase,
+    },
   });
 }
 

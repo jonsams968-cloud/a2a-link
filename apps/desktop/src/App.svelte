@@ -81,6 +81,7 @@
   let nodeUrl = $state<string | undefined>(undefined);
   let discovery = $state<ControlApiDiscovery | undefined>(undefined);
   let bootstrap = $state<BootstrapStatus | null>(null);
+  let bootstrapLoaded = $state(!isTauriRuntime());
   let demoBypassed = $state(false);
   let autostart = $state(false);
   let minimizeToTray = $state(true);
@@ -268,7 +269,9 @@
   }
 
   onMount(() => {
-    void runProbe(false);
+    void runProbe(false).finally(() => {
+      bootstrapLoaded = true;
+    });
     void getAutostartEnabled().then((v) => (autostart = v));
     void getMinimizeToTray().then((v) => (minimizeToTray = v));
 
@@ -387,19 +390,24 @@
     allowInsecureLoopback: boolean;
     passphrase: string;
   }) {
-    const res = await setupAndStartNode(params);
-    if (res.connected && res.status) {
-      mode = "live";
-      demoBypassed = false;
-      nodeUrl = res.url;
-      discovery = res.discovery;
-      liveStatus = res.status;
-      await refreshLive();
-      await refreshBootstrap();
-      if (params.mode === "cross_device") {
-        section = "devices";
+    try {
+      const res = await setupAndStartNode(params);
+      if (res.connected && res.status) {
+        mode = "live";
+        demoBypassed = false;
+        nodeUrl = res.url;
+        discovery = res.discovery;
+        liveStatus = res.status;
+        await refreshLive();
+        await refreshBootstrap();
+        if (params.mode === "cross_device") {
+          section = "devices";
+        }
+        showToast(m.toastConnected);
       }
-      showToast(m.toastConnected);
+    } catch (err) {
+      await refreshBootstrap();
+      throw err;
     }
   }
 
@@ -408,20 +416,34 @@
     relayUrl?: string,
     allowLoopback?: boolean,
   ) {
-    const res = await unlockAndStartNode({
-      passphrase,
-      relayUrl,
-      allowInsecureLoopback: allowLoopback,
-    });
-    if (res.connected && res.status) {
-      mode = "live";
-      demoBypassed = false;
-      nodeUrl = res.url;
-      discovery = res.discovery;
-      liveStatus = res.status;
-      await refreshLive();
+    try {
+      const res = await unlockAndStartNode({
+        passphrase,
+        relayUrl,
+        allowInsecureLoopback: allowLoopback,
+      });
+      if (res.connected && res.status) {
+        mode = "live";
+        demoBypassed = false;
+        nodeUrl = res.url;
+        discovery = res.discovery;
+        liveStatus = res.status;
+        await refreshLive();
+        await refreshBootstrap();
+        showToast(m.toastConnected);
+      }
+    } catch (err) {
       await refreshBootstrap();
-      showToast(m.toastConnected);
+      if (mode === "live" && !bootstrap?.managed_running) {
+        const probe = await probeLocalNode().catch(() => null);
+        if (!probe?.connected) {
+          mode = "demo";
+          sseState = "offline";
+          nodeUrl = undefined;
+          discovery = undefined;
+        }
+      }
+      throw err;
     }
   }
 
@@ -720,7 +742,9 @@
 
 <svelte:window onkeydown={onGlobalKeydown} />
 
-{#if showOnboarding && bootstrap}
+{#if isTauriRuntime() && !bootstrapLoaded}
+  <div class="boot-blank"></div>
+{:else if showOnboarding && bootstrap}
   <OnboardingView
     {bootstrap}
     {theme}
@@ -882,6 +906,12 @@
     min-width: 0;
     min-height: 0;
     overflow: hidden;
+  }
+
+  .boot-blank {
+    height: 100vh;
+    width: 100vw;
+    background: var(--bg);
   }
 
   .toast {
