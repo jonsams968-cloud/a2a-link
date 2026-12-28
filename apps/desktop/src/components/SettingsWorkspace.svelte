@@ -85,16 +85,14 @@
         <div class="seg-inline" role="group">
           <button
             type="button"
-            class="seg-opt"
-            class:active={mode === "demo"}
+            class={["seg-opt", mode === "demo" && "active"]}
             onclick={() => void onSwitchMode("demo")}
           >
             {m.modeDemo}
           </button>
           <button
             type="button"
-            class="seg-opt"
-            class:active={mode === "live"}
+            class={["seg-opt", mode === "live" && "active"]}
             onclick={() => void onSwitchMode("live")}
           >
             {m.modeLive}
@@ -150,16 +148,14 @@
         <div class="seg-inline" role="group">
           <button
             type="button"
-            class="seg-opt"
-            class:active={theme === "light"}
+            class={["seg-opt", theme === "light" && "active"]}
             onclick={() => onSetTheme("light")}
           >
             {m.themeLight}
           </button>
           <button
             type="button"
-            class="seg-opt"
-            class:active={theme === "dark"}
+            class={["seg-opt", theme === "dark" && "active"]}
             onclick={() => onSetTheme("dark")}
           >
             {m.themeDark}
@@ -175,16 +171,14 @@
         <div class="seg-inline" role="group">
           <button
             type="button"
-            class="seg-opt"
-            class:active={locale === "zh-CN"}
+            class={["seg-opt", locale === "zh-CN" && "active"]}
             onclick={() => onSetLocale("zh-CN")}
           >
             简体中文
           </button>
           <button
             type="button"
-            class="seg-opt"
-            class:active={locale === "en"}
+            class={["seg-opt", locale === "en" && "active"]}
             onclick={() => onSetLocale("en")}
           >
             English
@@ -243,7 +237,7 @@
         onclick={() => (showDiagnostics = !showDiagnostics)}
       >
         <span>{m.settingsDiagnosticsToggle}</span>
-        <span class="chev" class:open={showDiagnostics}>
+        <span class={["chev", showDiagnostics && "open"]}>
           <Icon name="chevron" size={13} />
         </span>
       </button>

@@ -110,15 +110,19 @@
 <svelte:window onkeydown={onKeydown} />
 
 {#if open}
-  <div class="backdrop" role="presentation" onclick={onClose}>
+  <div
+    class="backdrop"
+    role="presentation"
+    onclick={(e) => {
+      if (e.target === e.currentTarget) onClose();
+    }}
+  >
     <div
       class="palette"
       role="dialog"
       aria-modal="true"
       aria-label={m.searchPlaceholder}
       tabindex="-1"
-      onclick={(e) => e.stopPropagation()}
-      onkeydown={(e) => e.stopPropagation()}
     >
       <div class="input-row">
         <Icon name="search" size={14} />
@@ -137,8 +141,7 @@
           {#each filtered as item, idx}
             <button
               type="button"
-              class="row"
-              class:selected={idx === selectedIdx}
+              class={["row", idx === selectedIdx && "selected"]}
               onmouseenter={() => (selectedIdx = idx)}
               onclick={() => {
                 item.run();

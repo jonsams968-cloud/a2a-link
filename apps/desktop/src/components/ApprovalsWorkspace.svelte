@@ -129,6 +129,41 @@
     recentAudit.find((r) => r.sequence === selectedAuditSeq) ?? recentAudit[0] ?? null,
   );
 
+  let selectedAuditHuman = $derived(
+    selectedAuditRow ? humanizeAuditRow(selectedAuditRow, locale) : null,
+  );
+
+  let approvalRows = $derived(
+    approvals.map((item) => {
+      const rem = remainingMsFor(item);
+      const expired = rem <= 0;
+      const urgent = !expired && rem <= 10_000;
+      return {
+        item,
+        view: formatApprovalView(item, locale),
+        rem,
+        expired,
+        urgent,
+        isSelected: selectedApproval?.approval_id === item.approval_id,
+      };
+    }),
+  );
+
+  let recentRows = $derived(
+    recentAudit.slice(0, 6).map((row) => ({
+      row,
+      human: humanizeAuditRow(row, locale),
+      isAuditSel: !selectedApproval && selectedAuditRow?.sequence === row.sequence,
+    })),
+  );
+
+  function dotToneClass(tone: "ok" | "warn" | "danger" | "neutral"): string {
+    if (tone === "ok") return "dot-ok";
+    if (tone === "danger") return "dot-danger";
+    if (tone === "warn") return "dot-warn";
+    return "dot-muted";
+  }
+
   async function handleSubmit(decision: "allow_once" | "deny") {
     if (!selectedApproval || selectedApprovalExpired || submittingId) return;
     submitError = null;
@@ -212,32 +247,30 @@
       </div>
 
       <div class="table-body">
-        {#each approvals as item (item.approval_id)}
-          {@const view = formatApprovalView(item, locale)}
-          {@const rem = remainingMsFor(item)}
-          {@const expired = rem <= 0}
-          {@const urgent = !expired && rem <= 10_000}
-          {@const isSelected = selectedApproval?.approval_id === item.approval_id}
+        {#each approvalRows as entry (entry.item.approval_id)}
           <button
             type="button"
-            class="table-row queue-cols"
-            class:selected={isSelected}
-            class:urgent={urgent || expired}
-            data-approval-id={item.approval_id}
+            class={[
+              "table-row",
+              "queue-cols",
+              entry.isSelected && "selected",
+              (entry.urgent || entry.expired) && "urgent",
+            ]}
+            data-approval-id={entry.item.approval_id}
             onclick={() => {
-              selectedId = item.approval_id;
+              selectedId = entry.item.approval_id;
               showTechPayload = false;
               submitError = null;
             }}
           >
             <span class="cell-primary">
-              <span class="dot" class:dot-danger={urgent || expired} class:dot-warn={!urgent && !expired}></span>
-              <span class="truncate">{view.title}</span>
+              <span class={["dot", entry.urgent || entry.expired ? "dot-danger" : "dot-warn"]}></span>
+              <span class="truncate">{entry.view.title}</span>
             </span>
-            <span class="cell-muted truncate">{view.callerName}</span>
-            <span class="cell-muted truncate">{view.targetName}</span>
-            <span class="cell-time right mono nums" class:text-danger={urgent || expired}>
-              {expired ? (locale === "en" ? "Expired" : "已超时") : formatCountdown(rem)}
+            <span class="cell-muted truncate">{entry.view.callerName}</span>
+            <span class="cell-muted truncate">{entry.view.targetName}</span>
+            <span class={["cell-time", "right", "mono", "nums", (entry.urgent || entry.expired) && "text-danger"]}>
+              {entry.expired ? (locale === "en" ? "Expired" : "已超时") : formatCountdown(entry.rem)}
             </span>
           </button>
         {/each}
@@ -266,34 +299,25 @@
       </div>
 
       <div class="table-body">
-        {#each recentAudit.slice(0, 6) as row (row.sequence)}
-          {@const human = humanizeAuditRow(row, locale)}
-          {@const isAuditSel = !selectedApproval && selectedAuditRow?.sequence === row.sequence}
+        {#each recentRows as entry (entry.row.sequence)}
           <button
             type="button"
-            class="table-row recent-cols"
-            class:selected-neutral={isAuditSel}
+            class={["table-row", "recent-cols", entry.isAuditSel && "selected-neutral"]}
             onclick={() => {
               if (!selectedApproval) {
-                selectedAuditSeq = row.sequence;
+                selectedAuditSeq = entry.row.sequence;
               } else {
                 onOpenAudit();
               }
             }}
           >
-            <span class="cell-muted mono nums">{formatClockTime(row.event.occurred_at)}</span>
-            <span class="cell-status" class:text-danger={human.tone === "danger"}>
-              <span
-                class="dot"
-                class:dot-ok={human.tone === "ok"}
-                class:dot-danger={human.tone === "danger"}
-                class:dot-warn={human.tone === "warn"}
-                class:dot-muted={human.tone === "neutral"}
-              ></span>
-              <span>{human.outcomeLabel}</span>
+            <span class="cell-muted mono nums">{formatClockTime(entry.row.event.occurred_at)}</span>
+            <span class={["cell-status", entry.human.tone === "danger" && "text-danger"]}>
+              <span class={["dot", dotToneClass(entry.human.tone)]}></span>
+              <span>{entry.human.outcomeLabel}</span>
             </span>
-            <span class="cell-primary truncate">{human.title}</span>
-            <span class="cell-muted truncate">{human.sourceName}</span>
+            <span class="cell-primary truncate">{entry.human.title}</span>
+            <span class="cell-muted truncate">{entry.human.sourceName}</span>
           </button>
         {/each}
       </div>
@@ -305,19 +329,16 @@
     {#if selectedApproval && selectedApprovalView}
       <div class="progress-rail">
         <div
-          class="progress-fill"
-          class:danger={selectedApprovalUrgent || selectedApprovalExpired}
+          class={["progress-fill", (selectedApprovalUrgent || selectedApprovalExpired) && "danger"]}
           style="width: {selectedApprovalPct}%"
         ></div>
       </div>
 
       <div class="inspector-body">
         <div class="insp-top-meta">
-          <span class="insp-state" class:danger={selectedApprovalUrgent || selectedApprovalExpired}>
+          <span class={["insp-state", (selectedApprovalUrgent || selectedApprovalExpired) && "danger"]}>
             <span
-              class="dot"
-              class:dot-danger={selectedApprovalUrgent || selectedApprovalExpired}
-              class:dot-warn={!selectedApprovalUrgent && !selectedApprovalExpired}
+              class={["dot", selectedApprovalUrgent || selectedApprovalExpired ? "dot-danger" : "dot-warn"]}
             ></span>
             <span>
               {selectedApprovalExpired
@@ -329,7 +350,7 @@
                   : "等待单次确认"}
             </span>
           </span>
-          <span class="mono nums insp-timer" class:text-danger={selectedApprovalUrgent || selectedApprovalExpired}>
+          <span class={["mono", "nums", "insp-timer", (selectedApprovalUrgent || selectedApprovalExpired) && "text-danger"]}>
             {selectedApprovalExpired ? "0:00" : formatCountdown(selectedApprovalRemaining)}
           </span>
         </div>
@@ -372,7 +393,7 @@
             onclick={() => (showTechPayload = !showTechPayload)}
           >
             <span>{m.techPayloadToggle}</span>
-            <span class="chev" class:open={showTechPayload}>
+            <span class={["chev", showTechPayload && "open"]}>
               <Icon name="chevron" size={13} />
             </span>
           </button>
@@ -435,33 +456,26 @@ ${JSON.stringify(selectedApproval.params_summary || {}, null, 2)}`}</pre>
           </div>
         {/if}
       </div>
-    {:else if selectedAuditRow}
-      {@const human = humanizeAuditRow(selectedAuditRow, locale)}
+    {:else if selectedAuditRow && selectedAuditHuman}
       <div class="inspector-body">
         <div class="insp-top-meta">
-          <span class="insp-state" class:danger={human.tone === "danger"}>
-            <span
-              class="dot"
-              class:dot-ok={human.tone === "ok"}
-              class:dot-danger={human.tone === "danger"}
-              class:dot-warn={human.tone === "warn"}
-              class:dot-muted={human.tone === "neutral"}
-            ></span>
-            <span>{human.outcomeLabel}</span>
+          <span class={["insp-state", selectedAuditHuman.tone === "danger" && "danger"]}>
+            <span class={["dot", dotToneClass(selectedAuditHuman.tone)]}></span>
+            <span>{selectedAuditHuman.outcomeLabel}</span>
           </span>
           <span class="mono nums insp-timer">#{selectedAuditRow.sequence}</span>
         </div>
 
         <div class="insp-heading">
-          <h2 class="ts-title">{human.title}</h2>
-          {#if human.reasonDetail}
-            <p class="insp-sub text-danger">{human.reasonDetail}</p>
+          <h2 class="ts-title">{selectedAuditHuman.title}</h2>
+          {#if selectedAuditHuman.reasonDetail}
+            <p class="insp-sub text-danger">{selectedAuditHuman.reasonDetail}</p>
           {/if}
         </div>
 
         <dl class="facts-grid">
           <dt>{m.auditFieldActor}</dt>
-          <dd>{human.sourceName}</dd>
+          <dd>{selectedAuditHuman.sourceName}</dd>
           <dt>{m.auditFieldTime}</dt>
           <dd class="mono nums">{formatClockTime(selectedAuditRow.event.occurred_at)}</dd>
           <dt>{m.auditFieldHash}</dt>

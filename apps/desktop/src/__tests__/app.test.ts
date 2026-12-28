@@ -124,8 +124,34 @@ describe("A2A-Link Desktop Svelte 5 Master-Detail Workspace", () => {
 
     // Open Command Palette via Ctrl+K and confirm Y does not approve behind modal
     await fireEvent.keyDown(window, { key: "k", ctrlKey: true });
-    expect(await screen.findByPlaceholderText(/输入页面名称或操作指令/)).toBeInTheDocument();
-    await fireEvent.keyDown(window, { key: "y" });
+    const paletteInput = await screen.findByPlaceholderText(/输入页面名称或操作指令/);
+    expect(paletteInput).toBeInTheDocument();
+    await fireEvent.keyDown(paletteInput, { key: "y" });
     expect(screen.getAllByText("语音转写 · 会议录音").length).toBeGreaterThanOrEqual(1);
+
+    // Keyboard Escape from focused palette input closes the palette cleanly
+    await fireEvent.keyDown(paletteInput, { key: "Escape" });
+    await waitFor(() => {
+      expect(screen.queryByPlaceholderText(/输入页面名称或操作指令/)).not.toBeInTheDocument();
+    });
+
+    // Keyboard ArrowDown + Enter from focused palette input navigates and executes
+    await fireEvent.keyDown(window, { key: "k", ctrlKey: true });
+    const paletteInput2 = await screen.findByPlaceholderText(/输入页面名称或操作指令/);
+    // Index 0 = Approvals, 1 = Simulate sample, 2 = Audit log
+    await fireEvent.keyDown(paletteInput2, { key: "ArrowDown" });
+    await fireEvent.keyDown(paletteInput2, { key: "ArrowDown" });
+    await fireEvent.keyDown(paletteInput2, { key: "Enter" });
+    expect(await screen.findByText("签名链完整")).toBeInTheDocument();
+
+    // Open Pairing Modal, focus inside modal, and confirm Escape closes it
+    await fireEvent.click(screen.getByRole("button", { name: /已信设备/ }));
+    await fireEvent.click(screen.getByRole("button", { name: /配对新设备/ }));
+    const pairBtn = await screen.findByRole("button", { name: /生成一次性配对码/ });
+    pairBtn.focus();
+    await fireEvent.keyDown(pairBtn, { key: "Escape" });
+    await waitFor(() => {
+      expect(screen.queryByRole("dialog", { name: "配对新设备" })).not.toBeInTheDocument();
+    });
   });
 });

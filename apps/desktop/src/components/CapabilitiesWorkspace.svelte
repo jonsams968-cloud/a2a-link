@@ -58,6 +58,22 @@
     return compute.jobs.find((j) => j.id === jobId) ?? compute.jobs[0] ?? null;
   });
 
+  let agentRows = $derived(
+    agents.agents.map((agent) => ({
+      agent,
+      checked: selectedIds.includes(agent.id),
+      placeholder: agent.id === "custom" && !agent.installed && !agent.selected,
+    })),
+  );
+
+  let computeRows = $derived(
+    compute.jobs.map((job) => ({
+      job,
+      isSelected: focus.kind === "compute" && focus.jobId === job.id,
+      isReadOnly: job.approval_policy === "read_only_controlled",
+    })),
+  );
+
   function formatQuota(timeout: number, bytes: number): string {
     const sec = timeout >= 1000 && timeout % 1000 === 0 ? `${timeout / 1000} s` : `${timeout} ms`;
     const size =
@@ -163,38 +179,35 @@
     <div class="cap-group">
       <button
         type="button"
-        class="group-bar"
-        class:focused={focus.kind === "agents"}
+        class={["group-bar", focus.kind === "agents" && "focused"]}
         onclick={() => (focus = { kind: "agents" })}
       >
         <span class="group-name">{m.capGroupAgents}</span>
         <span class="group-policy">{m.capPolicyApproval}</span>
       </button>
 
-      {#if agents.agents.length === 0}
+      {#if agentRows.length === 0}
         <div class="empty-line">{m.capNoAgents}</div>
       {:else}
-        {#each agents.agents as agent (agent.id)}
-          {@const checked = selectedIds.includes(agent.id)}
-          {@const placeholder = agent.id === "custom" && !agent.installed && !agent.selected}
+        {#each agentRows as entry (entry.agent.id)}
           <div class="cap-row">
             <div class="cap-row-left">
-              <span class="row-title">{agent.display_name || agent.id}</span>
-              {#if defaultAgent === agent.id && checked}
+              <span class="row-title">{entry.agent.display_name || entry.agent.id}</span>
+              {#if defaultAgent === entry.agent.id && entry.checked}
                 <span class="subtle-tag">{m.capDefaultTag}</span>
               {/if}
-              {#if agent.version}
-                <span class="row-meta mono">v{agent.version}</span>
+              {#if entry.agent.version}
+                <span class="row-meta mono">v{entry.agent.version}</span>
               {/if}
             </div>
             <button
               type="button"
               role="switch"
-              aria-checked={checked}
-              aria-label={agent.display_name || agent.id}
-              disabled={placeholder}
+              aria-checked={entry.checked}
+              aria-label={entry.agent.display_name || entry.agent.id}
+              disabled={entry.placeholder}
               class="switch"
-              onclick={() => void toggleAgent(agent.id, !checked)}
+              onclick={() => void toggleAgent(entry.agent.id, !entry.checked)}
             >
               <span class="switch-thumb"></span>
             </button>
@@ -207,8 +220,7 @@
     <div class="cap-group">
       <button
         type="button"
-        class="group-bar"
-        class:focused={focus.kind === "folders"}
+        class={["group-bar", focus.kind === "folders" && "focused"]}
         onclick={() => (focus = { kind: "folders" })}
       >
         <span class="group-name">{m.capGroupFolders}</span>
@@ -262,24 +274,21 @@
         </span>
       </div>
 
-      {#if compute.jobs.length === 0}
+      {#if computeRows.length === 0}
         <div class="empty-line">{m.capNoCompute}</div>
       {:else}
-        {#each compute.jobs as job (job.id)}
-          {@const isSelected = focus.kind === "compute" && focus.jobId === job.id}
-          {@const isReadOnly = job.approval_policy === "read_only_controlled"}
+        {#each computeRows as entry (entry.job.id)}
           <button
             type="button"
-            class="cap-row clickable"
-            class:selected-neutral={isSelected}
-            onclick={() => (focus = { kind: "compute", jobId: job.id })}
+            class={["cap-row", "clickable", entry.isSelected && "selected-neutral"]}
+            onclick={() => (focus = { kind: "compute", jobId: entry.job.id })}
           >
             <div class="cap-row-left">
-              <span class="row-title mono">{job.id}</span>
-              <span class="row-meta">{job.device_label || job.device}</span>
+              <span class="row-title mono">{entry.job.id}</span>
+              <span class="row-meta">{entry.job.device_label || entry.job.device}</span>
             </div>
-            <span class="group-policy" class:ok={isReadOnly}>
-              {isReadOnly ? m.capPolicyReadOnly : m.capPolicyApproval}
+            <span class={["group-policy", entry.isReadOnly && "ok"]}>
+              {entry.isReadOnly ? m.capPolicyReadOnly : m.capPolicyApproval}
             </span>
           </button>
         {/each}

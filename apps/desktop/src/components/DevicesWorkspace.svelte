@@ -64,6 +64,16 @@
     peers.find((p) => p.org_id === selectedOrgId) ?? peers[0] ?? null,
   );
 
+  let peerRows = $derived(
+    peers.map((peer) => ({
+      peer,
+      caps: peerCapabilities(peer),
+      isSelected: selectedPeer?.org_id === peer.org_id,
+    })),
+  );
+
+  let selectedPeerCaps = $derived(selectedPeer ? peerCapabilities(selectedPeer) : []);
+
   let pendingPairings = $derived(
     pairings.filter((p) => p.status === "pending" && !p.expired),
   );
@@ -168,27 +178,22 @@
       </div>
 
       <div class="table-body">
-        {#each peers as peer (peer.org_id)}
-          {@const caps = peerCapabilities(peer)}
-          {@const isSelected = selectedPeer?.org_id === peer.org_id}
+        {#each peerRows as row (row.peer.org_id)}
           <button
             type="button"
-            class="table-row peer-cols"
-            class:selected-neutral={isSelected}
-            onclick={() => (selectedOrgId = peer.org_id)}
+            class={["table-row", "peer-cols", row.isSelected && "selected-neutral"]}
+            onclick={() => (selectedOrgId = row.peer.org_id)}
           >
-            <span class="cell-primary truncate">{formatPeerDisplayName(peer, locale)}</span>
-            <span class="cell-muted truncate">{caps.join(" · ") || "-"}</span>
+            <span class="cell-primary truncate">{formatPeerDisplayName(row.peer, locale)}</span>
+            <span class="cell-muted truncate">{row.caps.join(" · ") || "-"}</span>
             <span class="cell-status right">
               <span
-                class="dot"
-                class:dot-ok={peer.online === true}
-                class:dot-muted={peer.online !== true}
+                class={["dot", row.peer.online === true ? "dot-ok" : "dot-muted"]}
               ></span>
               <span>
-                {peer.online === true
+                {row.peer.online === true
                   ? m.devicesStateOnline
-                  : peer.online === false
+                  : row.peer.online === false
                     ? m.devicesStateOffline
                     : m.devicesStateTrusted}
               </span>
@@ -223,11 +228,10 @@
   <!-- Right Device Inspector -->
   <aside class="workspace-inspector" aria-label="Device details">
     {#if selectedPeer}
-      {@const caps = peerCapabilities(selectedPeer)}
       <div class="inspector-body">
         <div class="insp-top">
           <span class="insp-status">
-            <span class="dot" class:dot-ok={selectedPeer.online === true} class:dot-muted={selectedPeer.online !== true}></span>
+            <span class={["dot", selectedPeer.online === true ? "dot-ok" : "dot-muted"]}></span>
             <span>
               {selectedPeer.online === true
                 ? m.devicesStateOnline
@@ -243,7 +247,7 @@
 
         <dl class="facts-grid">
           <dt>{m.devicesAuthorizedCaps}</dt>
-          <dd>{caps.join("、") || "-"}</dd>
+          <dd>{selectedPeerCaps.join("、") || "-"}</dd>
           <dt>Org ID</dt>
           <dd class="mono" data-selectable="true">{selectedPeer.org_id}</dd>
           <dt>Instance</dt>
@@ -275,15 +279,19 @@
 
 <!-- Centered Pairing Modal -->
 {#if pairModalOpen}
-  <div class="modal-backdrop" role="presentation" onclick={onClosePairModal}>
+  <div
+    class="modal-backdrop"
+    role="presentation"
+    onclick={(e) => {
+      if (e.target === e.currentTarget) onClosePairModal();
+    }}
+  >
     <div
       class="modal-card"
       role="dialog"
       aria-modal="true"
       aria-label={m.pairModalTitle}
       tabindex="-1"
-      onclick={(e) => e.stopPropagation()}
-      onkeydown={(e) => e.stopPropagation()}
     >
       <div class="modal-head">
         <h2 class="ts-title">{m.pairModalTitle}</h2>
@@ -295,8 +303,7 @@
       <div class="modal-tabs">
         <button
           type="button"
-          class="mtab"
-          class:active={modalTab === "create"}
+          class={["mtab", modalTab === "create" && "active"]}
           onclick={() => {
             modalTab = "create";
             modalError = null;
@@ -306,8 +313,7 @@
         </button>
         <button
           type="button"
-          class="mtab"
-          class:active={modalTab === "accept"}
+          class={["mtab", modalTab === "accept" && "active"]}
           onclick={() => {
             modalTab = "accept";
             modalError = null;
@@ -325,8 +331,7 @@
               {#each ["5m", "15m", "1h", "24h"] as opt}
                 <button
                   type="button"
-                  class="ttl-opt"
-                  class:active={ttl === opt}
+                  class={["ttl-opt", ttl === opt && "active"]}
                   onclick={() => (ttl = opt)}
                 >
                   {opt}

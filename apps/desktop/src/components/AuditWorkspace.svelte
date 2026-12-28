@@ -57,6 +57,21 @@
     selectedRow ? humanizeAuditRow(selectedRow, locale) : null,
   );
 
+  let auditRows = $derived(
+    filtered.map((row) => ({
+      row,
+      h: humanizeAuditRow(row, locale),
+      isSelected: selectedRow?.sequence === row.sequence,
+    })),
+  );
+
+  function dotToneClass(tone: "ok" | "warn" | "danger" | "neutral"): string {
+    if (tone === "ok") return "dot-ok";
+    if (tone === "danger") return "dot-danger";
+    if (tone === "warn") return "dot-warn";
+    return "dot-muted";
+  }
+
   async function handleReload() {
     reloading = true;
     try {
@@ -81,8 +96,8 @@
       <div class="audit-title-row">
         <div class="title-left">
           <h1 class="ts-title page-h1">{m.auditHeading}</h1>
-          <span class="chain-state" class:broken={!audit.verified}>
-            <span class="dot" class:dot-ok={audit.verified} class:dot-danger={!audit.verified}></span>
+          <span class={["chain-state", !audit.verified && "broken"]}>
+            <span class={["dot", audit.verified ? "dot-ok" : "dot-danger"]}></span>
             <span>{audit.verified ? m.auditVerified : m.auditBroken}</span>
           </span>
           <span class="meta-count nums">{audit.total_events} {m.auditTotalUnit}</span>
@@ -115,8 +130,7 @@
               type="button"
               role="tab"
               aria-selected={filterCategory === cat.id}
-              class="ftab"
-              class:active={filterCategory === cat.id}
+              class={["ftab", filterCategory === cat.id && "active"]}
               onclick={() => (filterCategory = cat.id)}
             >
               {cat.label()}
@@ -134,32 +148,27 @@
     </div>
 
     <div class="table-body">
-      {#if filtered.length === 0}
+      {#if auditRows.length === 0}
         <div class="empty-msg">{m.auditEmpty}</div>
       {:else}
-        {#each filtered as row (row.sequence)}
-          {@const h = humanizeAuditRow(row, locale)}
-          {@const isSelected = selectedRow?.sequence === row.sequence}
+        {#each auditRows as entry (entry.row.sequence)}
           <button
             type="button"
-            class="table-row audit-cols"
-            class:selected={isSelected && h.tone === "danger"}
-            class:selected-neutral={isSelected && h.tone !== "danger"}
-            onclick={() => (selectedSeq = row.sequence)}
+            class={[
+              "table-row",
+              "audit-cols",
+              entry.isSelected && entry.h.tone === "danger" && "selected",
+              entry.isSelected && entry.h.tone !== "danger" && "selected-neutral",
+            ]}
+            onclick={() => (selectedSeq = entry.row.sequence)}
           >
-            <span class="cell-muted mono nums">{formatClockTime(row.event.occurred_at)}</span>
-            <span class="cell-status" class:text-danger={h.tone === "danger"}>
-              <span
-                class="dot"
-                class:dot-ok={h.tone === "ok"}
-                class:dot-danger={h.tone === "danger"}
-                class:dot-warn={h.tone === "warn"}
-                class:dot-muted={h.tone === "neutral"}
-              ></span>
-              <span>{h.outcomeLabel}</span>
+            <span class="cell-muted mono nums">{formatClockTime(entry.row.event.occurred_at)}</span>
+            <span class={["cell-status", entry.h.tone === "danger" && "text-danger"]}>
+              <span class={["dot", dotToneClass(entry.h.tone)]}></span>
+              <span>{entry.h.outcomeLabel}</span>
             </span>
-            <span class="cell-event truncate">{h.title}</span>
-            <span class="cell-muted truncate">{h.sourceName}</span>
+            <span class="cell-event truncate">{entry.h.title}</span>
+            <span class="cell-muted truncate">{entry.h.sourceName}</span>
           </button>
         {/each}
       {/if}
@@ -171,14 +180,8 @@
     {#if selectedRow && selectedHuman}
       <div class="inspector-body">
         <div class="insp-top">
-          <span class="insp-status" class:text-danger={selectedHuman.tone === "danger"}>
-            <span
-              class="dot"
-              class:dot-ok={selectedHuman.tone === "ok"}
-              class:dot-danger={selectedHuman.tone === "danger"}
-              class:dot-warn={selectedHuman.tone === "warn"}
-              class:dot-muted={selectedHuman.tone === "neutral"}
-            ></span>
+          <span class={["insp-status", selectedHuman.tone === "danger" && "text-danger"]}>
+            <span class={["dot", dotToneClass(selectedHuman.tone)]}></span>
             <span>{selectedHuman.outcomeLabel}</span>
           </span>
           <span class="mono nums seq-tag">#{selectedRow.sequence}</span>

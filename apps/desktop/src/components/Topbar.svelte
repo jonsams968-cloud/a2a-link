@@ -59,7 +59,7 @@
   });
 </script>
 
-<header class="topbar" class:paused={killActive}>
+<header class={["topbar", killActive && "paused"]}>
   <div class="bar-left">
     <span class="crumb">
       <span class="crumb-root">{nodeLabel}</span>
@@ -70,16 +70,14 @@
     <div class="seg" role="group" aria-label="Mode">
       <button
         type="button"
-        class="seg-btn"
-        class:active={mode === "demo"}
+        class={["seg-btn", mode === "demo" && "active"]}
         onclick={() => onSwitchMode("demo")}
       >
         {m.modeDemo}
       </button>
       <button
         type="button"
-        class="seg-btn"
-        class:active={mode === "live"}
+        class={["seg-btn", mode === "live" && "active"]}
         onclick={() => onSwitchMode("live")}
       >
         {m.modeLive}
@@ -103,11 +101,13 @@
 
     <div class="status-readout">
       <span
-        class="dot"
-        class:dot-ok={statusMeta.tone === "ok"}
-        class:dot-danger={statusMeta.tone === "danger"}
-        class:dot-warn={statusMeta.tone === "warn"}
-        class:dot-muted={statusMeta.tone === "muted"}
+        class={[
+          "dot",
+          statusMeta.tone === "ok" && "dot-ok",
+          statusMeta.tone === "danger" && "dot-danger",
+          statusMeta.tone === "warn" && "dot-warn",
+          statusMeta.tone === "muted" && "dot-muted",
+        ]}
       ></span>
       <span>{statusMeta.label}</span>
     </div>

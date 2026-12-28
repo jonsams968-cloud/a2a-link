@@ -113,13 +113,10 @@
 
   function applyTheme(next: AppTheme) {
     theme = next;
-    document.documentElement.dataset.theme = next;
-    void syncWindowTheme(next);
   }
 
   function applyLocale(next: AppLocale) {
     locale = next;
-    document.documentElement.lang = next;
   }
 
   $effect(() => {
@@ -620,7 +617,7 @@
 
 <svelte:window onkeydown={onGlobalKeydown} />
 
-<div class="app-shell" class:collapsed={sidebarCollapsed}>
+<div class={["app-shell", sidebarCollapsed && "collapsed"]}>
   <Sidebar
     active={section}
     collapsed={sidebarCollapsed}
@@ -751,8 +748,8 @@
 />
 
 {#if toast}
-  <div class="toast" class:error={toast.isError} role="status" aria-live="polite">
-    <span class="dot" class:dot-danger={toast.isError} class:dot-ok={!toast.isError}></span>
+  <div class={["toast", toast.isError && "error"]} role="status" aria-live="polite">
+    <span class={["dot", toast.isError ? "dot-danger" : "dot-ok"]}></span>
     <span>{toast.text}</span>
   </div>
 {/if}

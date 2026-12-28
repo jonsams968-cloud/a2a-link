@@ -66,7 +66,7 @@
   }
 </script>
 
-<aside class="rail" class:collapsed>
+<aside class={["rail", collapsed && "collapsed"]}>
   <div class="rail-top">
     <div class="brand-row">
       {#if !collapsed}
@@ -96,25 +96,22 @@
         <div class="group-label">{m.navGroupPrimary}</div>
       {/if}
       {#each primaryItems as item}
-        {@const isCurrent = active === item.id}
-        {@const isApprovals = item.id === "approvals"}
         <button
           type="button"
-          class="nav-item"
-          class:active={isCurrent}
-          aria-current={isCurrent ? "page" : undefined}
+          class={["nav-item", active === item.id && "active"]}
+          aria-current={active === item.id ? "page" : undefined}
           title={collapsed ? labelFor(item.id) : undefined}
           onclick={() => onSelect(item.id)}
         >
           <Icon name={item.icon} size={15} />
           {#if !collapsed}
             <span class="nav-label">{labelFor(item.id)}</span>
-            {#if isApprovals && (pendingCount > 0 || killActive)}
+            {#if item.id === "approvals" && (pendingCount > 0 || killActive)}
               <em class="count hot nums">{killActive ? "!" : pendingCount}</em>
             {:else if item.id === "audit" && auditCount > 0}
               <em class="count nums">{auditCount}</em>
             {/if}
-          {:else if isApprovals && (pendingCount > 0 || killActive)}
+          {:else if item.id === "approvals" && (pendingCount > 0 || killActive)}
             <span class="collapsed-dot" aria-hidden="true"></span>
           {/if}
         </button>
@@ -127,12 +124,10 @@
       {/if}
 
       {#each nodeItems as item}
-        {@const isCurrent = active === item.id}
         <button
           type="button"
-          class="nav-item"
-          class:active={isCurrent}
-          aria-current={isCurrent ? "page" : undefined}
+          class={["nav-item", active === item.id && "active"]}
+          aria-current={active === item.id ? "page" : undefined}
           title={collapsed ? labelFor(item.id) : undefined}
           onclick={() => onSelect(item.id)}
         >
@@ -151,12 +146,17 @@
   <div class="rail-foot">
     {#if !collapsed}
       <div class="foot-mode">
-        <span class="dot" class:dot-ok={mode === "live" && !killActive} class:dot-danger={killActive} class:dot-muted={mode === "demo" && !killActive}></span>
+        <span
+          class={[
+            "dot",
+            killActive ? "dot-danger" : mode === "live" ? "dot-ok" : "dot-muted",
+          ]}
+        ></span>
         <span class="foot-mode-text">{mode === "live" ? m.appSubtitleLive : m.appSubtitleDemo}</span>
       </div>
     {/if}
 
-    <div class="foot-controls" class:stacked={collapsed}>
+    <div class={["foot-controls", collapsed && "stacked"]}>
       <button
         type="button"
         class="foot-btn"
