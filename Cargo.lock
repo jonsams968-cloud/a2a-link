@@ -4,7 +4,7 @@ version = 4
 
 [[package]]
 name = "a2a-adapter"
-version = "0.5.2"
+version = "0.5.3"
 dependencies = [
  "a2a-protocol",
  "async-trait",
@@ -12,7 +12,7 @@ dependencies = [
 
 [[package]]
 name = "a2a-adapter-postgres"
-version = "0.5.2"
+version = "0.5.3"
 dependencies = [
  "a2a-adapter",
  "a2a-protocol",
@@ -23,7 +23,7 @@ dependencies = [
 
 [[package]]
 name = "a2a-conformance"
-version = "0.5.2"
+version = "0.5.3"
 dependencies = [
  "a2a-crypto",
  "a2a-identity-policy",
@@ -35,7 +35,7 @@ dependencies = [
 
 [[package]]
 name = "a2a-crypto"
-version = "0.5.2"
+version = "0.5.3"
 dependencies = [
  "a2a-protocol",
  "base64",
@@ -57,7 +57,7 @@ dependencies = [
 
 [[package]]
 name = "a2a-identity-policy"
-version = "0.5.2"
+version = "0.5.3"
 dependencies = [
  "a2a-crypto",
  "a2a-protocol",
@@ -71,7 +71,7 @@ dependencies = [
 
 [[package]]
 name = "a2a-mcp"
-version = "0.5.2"
+version = "0.5.3"
 dependencies = [
  "a2a-protocol",
  "a2a-runtime",
@@ -85,7 +85,7 @@ dependencies = [
 
 [[package]]
 name = "a2a-node"
-version = "0.5.2"
+version = "0.5.3"
 dependencies = [
  "a2a-adapter-postgres",
  "a2a-crypto",
@@ -104,7 +104,7 @@ dependencies = [
 
 [[package]]
 name = "a2a-protocol"
-version = "0.5.2"
+version = "0.5.3"
 dependencies = [
  "bigdecimal",
  "serde",
@@ -113,7 +113,7 @@ dependencies = [
 
 [[package]]
 name = "a2a-runtime"
-version = "0.5.2"
+version = "0.5.3"
 dependencies = [
  "a2a-adapter",
  "a2a-adapter-postgres",
@@ -141,7 +141,7 @@ dependencies = [
 
 [[package]]
 name = "a2a-surface-worker"
-version = "0.5.2"
+version = "0.5.3"
 dependencies = [
  "libc",
  "serde",
@@ -150,7 +150,7 @@ dependencies = [
 
 [[package]]
 name = "a2a-transport"
-version = "0.5.2"
+version = "0.5.3"
 dependencies = [
  "a2a-crypto",
  "a2a-protocol",

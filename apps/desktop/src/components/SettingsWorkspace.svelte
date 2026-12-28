@@ -30,6 +30,7 @@
       passphrase: string,
       relayUrl?: string,
       allowLoopback?: boolean,
+      relayMode?: StartupMode,
     ) => Promise<void>;
     onCopyText?: (text: string) => Promise<boolean>;
     onSetTheme: (theme: AppTheme) => void;
@@ -79,7 +80,11 @@
     status.relay.relay_url || bootstrap?.configured_relay_url || DEFAULT_LOCAL_RELAY_URL,
   );
   let activeRelayMode = $derived(
-    inferRelayMode(activeRelayUrl, Boolean(bootstrap?.managed_relay_running)),
+    inferRelayMode(
+      activeRelayUrl,
+      Boolean(bootstrap?.managed_relay_running),
+      bootstrap?.configured_relay_mode,
+    ),
   );
 
   $effect(() => {
@@ -123,7 +128,12 @@
 
     restarting = true;
     try {
-      await onUnlockOrRestartNode(restartPassphrase, targetRelayUrl, targetAllowLoopback);
+      await onUnlockOrRestartNode(
+        restartPassphrase,
+        targetRelayUrl,
+        targetAllowLoopback,
+        selectedRelayMode,
+      );
       restartPassphrase = "";
       relayStateSynced = false;
     } catch (err) {

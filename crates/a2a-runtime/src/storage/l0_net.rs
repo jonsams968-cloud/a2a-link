@@ -42,17 +42,20 @@ use a2a_protocol::{
     CapabilityCard, CapabilityGrant, DecisionRequest, EncryptedPayload, EndpointRef, Envelope,
     ErrorCode, HarnessRecord, Hop, HpkeEncryption, InstanceLease, KeyRotation,
     OperationDigestInput, PrincipalRecord, ProofAttestation, ProofGrade, ProofProvenance,
-    RevocationEpoch, RevocationEpochPair, RiskClass, SideEffect, Signature, TaskReceipt, TaskState,
-    TraceBudget, DIGEST_DOMAIN, PROOF_SPEC_VERSION, SPEC_PACKAGE_VERSION, SPEC_VERSION,
+    RevocationEpoch, RevocationEpochPair, RevocationProof, RevocationSubjectType, RiskClass,
+    SideEffect, Signature, SubjectStatus, TaskReceipt, TaskState, TraceBudget, DIGEST_DOMAIN,
+    PROOF_SPEC_VERSION, SPEC_PACKAGE_VERSION, SPEC_VERSION,
 };
 use a2a_transport::{
     decode_envelope, decode_session_handshake_request, decode_session_record, encode_envelope,
     encode_session_error, encode_session_handshake_response, encode_session_record, open_envelope,
-    parse_envelope, seal_and_sign_envelope, session_record_aad, verify_envelope,
-    verify_session_envelope, ClientConfig, DeliveryCache, DeliveryInflightGuard, DeliveryLookup,
-    EncryptedOutbox, RelayClient, SessionCipher, SessionId, SessionPeer, SessionRelayClient,
-    SessionResponder, SESSION_CONFIRM_AAD, SESSION_HANDSHAKE_MAGIC, SESSION_RECORD_MAGIC,
+    parse_envelope, seal_and_sign_envelope, send_envelope_with_config, session_record_aad,
+    verify_envelope, verify_session_envelope, ClientConfig, DeliveryCache, DeliveryInflightGuard,
+    DeliveryLookup, EncryptedOutbox, RelayClient, SessionCipher, SessionId, SessionPeer,
+    SessionRelayClient, SessionResponder, SESSION_CONFIRM_AAD, SESSION_HANDSHAKE_MAGIC,
+    SESSION_RECORD_MAGIC,
 };
+use async_trait::async_trait;
 use ed25519_dalek::{SigningKey, VerifyingKey};
 use rand08::{rngs::OsRng, RngCore};
 use serde::{Deserialize, Serialize};
@@ -159,6 +162,12 @@ pub struct PeerBundle {
 }
 
 pub const CALLER_GRANT_EXTENSION: &str = "a2a-l0-caller-grant/v1";
+const MAX_PENDING_REVOCATION_CHALLENGES: usize = 512;
+const MAX_PENDING_CHALLENGES_PER_PEER: usize = 128;
+const REVOCATION_CHALLENGE_TTL_SECS: i64 = 30;
+const MAX_INBAND_PROOF_TTL_SECS: i64 = 60;
+const MAX_INBAND_PROOF_CLOCK_SKEW_SECS: i64 = 5;
+const MAX_INBAND_CHALLENGE_LEN: usize = 512;
 
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -168,6 +177,28 @@ struct RemoteRequestPayload {
     capability_grant: CapabilityGrant,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     proof_provenance: Option<ProofProvenance>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    caller_revocation_proof: Option<RevocationProof>,
+}
+
+/// Single-use in-band revocation challenge returned by a `--with-local-oracle`
+/// provider when no external revocation oracle is configured for the caller org.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RevocationChallengePrompt {
+    pub challenge: String,
+    pub issuer_org_id: String,
+    pub subject_id: String,
+    pub subject_type: RevocationSubjectType,
+    pub expires_at: String,
+}
+
+/// Outcome of processing one remote call response before optional 1-RTT
+/// challenge-response retry.
+#[derive(Debug, Clone, PartialEq)]
+pub enum RemoteCallOutcome {
+    Completed(Box<L0CallSummary>),
+    RevocationChallenge(RevocationChallengePrompt),
 }
 
 /// Prepared encrypted request awaiting transport over a blind relay.
@@ -227,6 +258,16 @@ struct SessionCallResponse {
     code: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     message: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    challenge: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    issuer_org_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    subject_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    subject_type: Option<RevocationSubjectType>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    expires_at: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1106,6 +1147,7 @@ fn build_remote_call_draft(
     data_scope: Option<&str>,
     proof_grade: Option<ProofGrade>,
     attestation_signer: Option<(&SigningKey, &str, &str)>,
+    caller_revocation_proof: Option<RevocationProof>,
 ) -> L0Result<RemoteCallDraft> {
     let action = parse_action(operation)?;
     let (peer, _org_key, _human_key, _instance_key, peer_encryption_public, card) =
@@ -1305,6 +1347,7 @@ fn build_remote_call_draft(
         request,
         capability_grant,
         proof_provenance,
+        caller_revocation_proof,
     };
 
     let envelope = Envelope {
@@ -1481,6 +1524,7 @@ pub fn prepare_remote_call_with_proof(
         data_scope,
         proof_grade,
         attestation_signer,
+        None,
     )?;
     finalize_hpke_remote_call(&state, draft)
 }
@@ -1497,7 +1541,7 @@ pub fn complete_remote_call(
     let state = load_state(dir)?;
     let peer = load_peer_by_org(dir, &prepared.peer_org_id)?;
     let (peer_org_verifying, _, peer_instance_verifying, _) = verify_peer_bundle(&peer)?;
-    complete_hpke_call_with_loaded(
+    match complete_hpke_call_with_loaded(
         dir,
         &state,
         &peer.org_id,
@@ -1506,7 +1550,13 @@ pub fn complete_remote_call(
         prepared,
         response_wire,
         now,
-    )
+    )? {
+        RemoteCallOutcome::Completed(summary) => Ok(*summary),
+        RemoteCallOutcome::RevocationChallenge(_) => Err(L0Error::State(
+            "unexpected revocation_challenge response (use NodeClient 1-RTT challenge retry)"
+                .into(),
+        )),
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1519,7 +1569,7 @@ fn complete_hpke_call_with_loaded(
     prepared: &RemoteCallRequest,
     response_wire: &[u8],
     now: &str,
-) -> L0Result<L0CallSummary> {
+) -> L0Result<RemoteCallOutcome> {
     if let Ok(value) = serde_json::from_slice::<Value>(response_wire) {
         if value.get("error").is_some() && value.get("spec_version").is_none() {
             let code = value
@@ -1548,6 +1598,10 @@ fn complete_hpke_call_with_loaded(
         }
         return Err(L0Error::State(format!("{}: {}", err.code, err.message)));
     }
+    if envelope.message_type == "revocation_challenge" {
+        let prompt: RevocationChallengePrompt = serde_json::from_slice(&plaintext)?;
+        return Ok(RemoteCallOutcome::RevocationChallenge(prompt));
+    }
     if envelope.message_type != "task.result" {
         return Err(L0Error::State(format!(
             "unexpected response message_type `{}`",
@@ -1556,7 +1610,7 @@ fn complete_hpke_call_with_loaded(
     }
 
     let payload: RemoteResultPayload = serde_json::from_slice(&plaintext)?;
-    record_call_completion(
+    let summary = record_call_completion(
         dir,
         state,
         peer_org_verifying,
@@ -1568,7 +1622,8 @@ fn complete_hpke_call_with_loaded(
         payload.receipt,
         payload.result,
         now,
-    )
+    )?;
+    Ok(RemoteCallOutcome::Completed(Box::new(summary)))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1660,8 +1715,64 @@ impl NodeClient {
         &self.state.config.org_id
     }
 
+    pub fn principal_id(&self) -> &str {
+        &self.state.config.principal_id
+    }
+
+    pub fn network_id(&self) -> &str {
+        &self.state.config.network_id
+    }
+
     pub fn org_signing_key(&self) -> SigningKey {
         self.state.org_key.clone()
+    }
+
+    /// Validate a server-issued `revocation_challenge` prompt against this
+    /// node's identity and sign a short-lived `spec/v0.2.1` `RevocationProof`.
+    pub fn sign_inband_revocation_proof(
+        &self,
+        prompt: &RevocationChallengePrompt,
+        now: &str,
+        revocation_epoch: u64,
+    ) -> L0Result<RevocationProof> {
+        if prompt.subject_type != RevocationSubjectType::Principal
+            || prompt.issuer_org_id != self.state.config.org_id
+            || prompt.subject_id != self.state.config.principal_id
+            || prompt.challenge.trim().is_empty()
+            || prompt.challenge.len() > MAX_INBAND_CHALLENGE_LEN
+        {
+            return Err(L0Error::Protocol(ErrorCode::IdRevocationStateStale));
+        }
+        let _ = OffsetDateTime::parse(&prompt.expires_at, &Rfc3339)
+            .map_err(|_| L0Error::Protocol(ErrorCode::IdRevocationStateStale))?;
+        if revocation_epoch == 0 {
+            return Err(L0Error::Protocol(ErrorCode::IdRevocationStateStale));
+        }
+        // Keep the proof's total validity window strictly <= 60s while giving
+        // cross-device callers +15s / -44s clock-skew tolerance against peers.
+        let issued_at = offset(now, -15)?;
+        let expires_at = offset(now, 45)?;
+        let mut proof = RevocationProof {
+            record_type: "RevocationProof".into(),
+            proof_id: format!("proof-inband-{}", unique_suffix(now)),
+            network_id: self.state.config.network_id.clone(),
+            issuer_org_id: self.state.config.org_id.clone(),
+            subject_type: RevocationSubjectType::Principal,
+            subject_id: self.state.config.principal_id.clone(),
+            status: SubjectStatus::Active,
+            revocation_epoch,
+            as_of: issued_at,
+            expires_at,
+            nonce: prompt.challenge.clone(),
+            signature: empty_signature(&self.state.config.org_key_id),
+        };
+        proof.signature = sign_excluding(
+            &proof,
+            &["signature"],
+            &self.state.org_key,
+            &self.state.config.org_key_id,
+        )?;
+        Ok(proof)
     }
 
     pub fn peer_for_org(&self, peer_org: &str) -> L0Result<SessionPeer> {
@@ -1694,6 +1805,27 @@ impl NodeClient {
         params: &str,
         now: &str,
     ) -> L0Result<RemoteCallRequest> {
+        self.prepare_remote_call_with_options(
+            peer_org, capability, operation, resource, params, now, 1, 1, None, None, None, None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn prepare_remote_call_with_options(
+        &self,
+        peer_org: Option<&str>,
+        capability: &str,
+        operation: &str,
+        resource: &str,
+        params: &str,
+        now: &str,
+        caller_epoch: u64,
+        resource_epoch: u64,
+        data_scope: Option<&str>,
+        proof_grade: Option<ProofGrade>,
+        attestation_signer: Option<(&SigningKey, &str, &str)>,
+        caller_revocation_proof: Option<RevocationProof>,
+    ) -> L0Result<RemoteCallRequest> {
         let draft = build_remote_call_draft(
             &self.dir,
             &self.state,
@@ -1704,11 +1836,12 @@ impl NodeClient {
             resource,
             params,
             now,
-            1,
-            1,
-            None,
-            None,
-            None,
+            caller_epoch,
+            resource_epoch,
+            data_scope,
+            proof_grade,
+            attestation_signer,
+            caller_revocation_proof,
         )?;
         finalize_hpke_remote_call(&self.state, draft)
     }
@@ -1719,6 +1852,20 @@ impl NodeClient {
         response_wire: &[u8],
         now: &str,
     ) -> L0Result<L0CallSummary> {
+        match self.complete_remote_call_step(prepared, response_wire, now)? {
+            RemoteCallOutcome::Completed(summary) => Ok(*summary),
+            RemoteCallOutcome::RevocationChallenge(_) => Err(L0Error::State(
+                "unexpected revocation_challenge response after retry limit".into(),
+            )),
+        }
+    }
+
+    pub fn complete_remote_call_step(
+        &self,
+        prepared: &RemoteCallRequest,
+        response_wire: &[u8],
+        now: &str,
+    ) -> L0Result<RemoteCallOutcome> {
         let cached = load_cached_peer(&self.dir, &self.peers, &prepared.peer_org_id)?;
         let _audit_guard = self.audit_lock.lock().expect("client audit lock");
         complete_hpke_call_with_loaded(
@@ -1731,6 +1878,91 @@ impl NodeClient {
             response_wire,
             now,
         )
+    }
+
+    /// Execute a single-packet HPKE call over a relay, handling at most one
+    /// in-band `revocation_challenge` round-trip automatically.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn call_remote_with_proof(
+        &self,
+        relay_url: &str,
+        config: ClientConfig,
+        peer_org: Option<&str>,
+        capability: &str,
+        operation: &str,
+        resource: &str,
+        params: &str,
+        now: &str,
+        caller_epoch: u64,
+        resource_epoch: u64,
+        data_scope: Option<&str>,
+        proof_grade: Option<ProofGrade>,
+        attestation_signer: Option<(&SigningKey, &str, &str)>,
+    ) -> L0Result<RemoteCallSummary> {
+        let prepared = self.prepare_remote_call_with_options(
+            peer_org,
+            capability,
+            operation,
+            resource,
+            params,
+            now,
+            caller_epoch,
+            resource_epoch,
+            data_scope,
+            proof_grade,
+            attestation_signer,
+            None,
+        )?;
+        let response_wire =
+            send_envelope_with_config(relay_url, prepared.envelope_wire.clone(), config)
+                .await
+                .map_err(|error| L0Error::State(format!("relay transport error: {error}")))?;
+        let reply_now = OffsetDateTime::now_utc()
+            .format(&Rfc3339)
+            .unwrap_or_else(|_| now.to_string());
+        match self.complete_remote_call_step(&prepared, &response_wire, &reply_now)? {
+            RemoteCallOutcome::Completed(call) => Ok(RemoteCallSummary {
+                peer_org_id: prepared.peer_org_id,
+                call: *call,
+            }),
+            RemoteCallOutcome::RevocationChallenge(prompt) => {
+                let retry_now = OffsetDateTime::now_utc()
+                    .format(&Rfc3339)
+                    .unwrap_or(reply_now);
+                let caller_proof =
+                    self.sign_inband_revocation_proof(&prompt, &retry_now, caller_epoch)?;
+                let retry_prepared = self.prepare_remote_call_with_options(
+                    Some(prepared.peer_org_id.as_str()),
+                    capability,
+                    operation,
+                    resource,
+                    params,
+                    &retry_now,
+                    caller_epoch,
+                    resource_epoch,
+                    data_scope,
+                    proof_grade,
+                    attestation_signer,
+                    Some(caller_proof),
+                )?;
+                let retry_wire = send_envelope_with_config(
+                    relay_url,
+                    retry_prepared.envelope_wire.clone(),
+                    config,
+                )
+                .await
+                .map_err(|error| L0Error::State(format!("relay transport error: {error}")))?;
+                let retry_reply_now = OffsetDateTime::now_utc()
+                    .format(&Rfc3339)
+                    .unwrap_or(retry_now);
+                let call =
+                    self.complete_remote_call(&retry_prepared, &retry_wire, &retry_reply_now)?;
+                Ok(RemoteCallSummary {
+                    peer_org_id: retry_prepared.peer_org_id,
+                    call,
+                })
+            }
+        }
     }
 
     pub fn prepare_session_call(
@@ -1762,6 +1994,38 @@ impl NodeClient {
         proof_grade: Option<ProofGrade>,
         attestation_signer: Option<(&SigningKey, &str, &str)>,
     ) -> L0Result<PreparedSessionCall> {
+        self.prepare_session_call_with_options(
+            peer_org,
+            capability,
+            operation,
+            resource,
+            params,
+            now,
+            caller_epoch,
+            resource_epoch,
+            data_scope,
+            proof_grade,
+            attestation_signer,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn prepare_session_call_with_options(
+        &self,
+        peer_org: Option<&str>,
+        capability: &str,
+        operation: &str,
+        resource: &str,
+        params: &str,
+        now: &str,
+        caller_epoch: u64,
+        resource_epoch: u64,
+        data_scope: Option<&str>,
+        proof_grade: Option<ProofGrade>,
+        attestation_signer: Option<(&SigningKey, &str, &str)>,
+        caller_revocation_proof: Option<RevocationProof>,
+    ) -> L0Result<PreparedSessionCall> {
         let draft = build_remote_call_draft(
             &self.dir,
             &self.state,
@@ -1777,6 +2041,7 @@ impl NodeClient {
             data_scope,
             proof_grade,
             attestation_signer,
+            caller_revocation_proof,
         )?;
         finalize_session_call(draft)
     }
@@ -1787,6 +2052,20 @@ impl NodeClient {
         response_bytes: &[u8],
         now: &str,
     ) -> L0Result<L0CallSummary> {
+        match self.complete_session_call_step(prepared, response_bytes, now)? {
+            RemoteCallOutcome::Completed(summary) => Ok(*summary),
+            RemoteCallOutcome::RevocationChallenge(_) => Err(L0Error::State(
+                "unexpected revocation_challenge response after retry limit".into(),
+            )),
+        }
+    }
+
+    pub fn complete_session_call_step(
+        &self,
+        prepared: &PreparedSessionCall,
+        response_bytes: &[u8],
+        now: &str,
+    ) -> L0Result<RemoteCallOutcome> {
         let response: SessionCallResponse = serde_json::from_slice(response_bytes)?;
         if response.message_type == "task.error" {
             let code = response.code.as_deref().unwrap_or("REMOTE_ERROR");
@@ -1799,12 +2078,6 @@ impl NodeClient {
             }
             return Err(L0Error::State(format!("{code}: {message}")));
         }
-        if response.message_type != "task.result" {
-            return Err(L0Error::State(format!(
-                "unexpected session response message_type `{}`",
-                response.message_type
-            )));
-        }
         if response
             .message_id
             .as_deref()
@@ -1814,6 +2087,38 @@ impl NodeClient {
                 "session response message_id mismatch".into(),
             ));
         }
+        if response.message_type == "revocation_challenge" {
+            let challenge = response
+                .challenge
+                .ok_or_else(|| L0Error::State("revocation_challenge missing challenge".into()))?;
+            let issuer_org_id = response.issuer_org_id.ok_or_else(|| {
+                L0Error::State("revocation_challenge missing issuer_org_id".into())
+            })?;
+            let subject_id = response
+                .subject_id
+                .ok_or_else(|| L0Error::State("revocation_challenge missing subject_id".into()))?;
+            let subject_type = response.subject_type.ok_or_else(|| {
+                L0Error::State("revocation_challenge missing subject_type".into())
+            })?;
+            let expires_at = response
+                .expires_at
+                .ok_or_else(|| L0Error::State("revocation_challenge missing expires_at".into()))?;
+            return Ok(RemoteCallOutcome::RevocationChallenge(
+                RevocationChallengePrompt {
+                    challenge,
+                    issuer_org_id,
+                    subject_id,
+                    subject_type,
+                    expires_at,
+                },
+            ));
+        }
+        if response.message_type != "task.result" {
+            return Err(L0Error::State(format!(
+                "unexpected session response message_type `{}`",
+                response.message_type
+            )));
+        }
         let receipt = response
             .receipt
             .ok_or_else(|| L0Error::State("session response missing TaskReceipt".into()))?;
@@ -1822,7 +2127,7 @@ impl NodeClient {
             .ok_or_else(|| L0Error::State("session response missing result".into()))?;
         let cached = load_cached_peer(&self.dir, &self.peers, &prepared.peer_org_id)?;
         let _audit_guard = self.audit_lock.lock().expect("client audit lock");
-        record_call_completion(
+        let summary = record_call_completion(
             &self.dir,
             &self.state,
             &cached.org_key,
@@ -1834,7 +2139,8 @@ impl NodeClient {
             receipt,
             result,
             now,
-        )
+        )?;
+        Ok(RemoteCallOutcome::Completed(Box::new(summary)))
     }
 }
 
@@ -1920,7 +2226,7 @@ impl PersistentSessionClient {
         proof_grade: Option<ProofGrade>,
         attestation_signer: Option<(&SigningKey, &str, &str)>,
     ) -> L0Result<RemoteCallSummary> {
-        let prepared = self.client.prepare_session_call_with_proof(
+        let prepared = self.client.prepare_session_call_with_options(
             peer_org,
             capability,
             operation,
@@ -1932,6 +2238,7 @@ impl PersistentSessionClient {
             data_scope,
             proof_grade,
             attestation_signer,
+            None,
         )?;
         let peer = self.client.peer_for_org(&prepared.peer_org_id)?;
         let response_bytes = self
@@ -1948,13 +2255,60 @@ impl PersistentSessionClient {
         let reply_now = OffsetDateTime::now_utc()
             .format(&Rfc3339)
             .unwrap_or_else(|_| now.to_string());
-        let call = self
+        match self
             .client
-            .complete_session_call(&prepared, &response_bytes, &reply_now)?;
-        Ok(RemoteCallSummary {
-            peer_org_id: prepared.peer_org_id,
-            call,
-        })
+            .complete_session_call_step(&prepared, &response_bytes, &reply_now)?
+        {
+            RemoteCallOutcome::Completed(call) => Ok(RemoteCallSummary {
+                peer_org_id: prepared.peer_org_id,
+                call: *call,
+            }),
+            RemoteCallOutcome::RevocationChallenge(prompt) => {
+                let retry_now = OffsetDateTime::now_utc()
+                    .format(&Rfc3339)
+                    .unwrap_or(reply_now);
+                let caller_proof =
+                    self.client
+                        .sign_inband_revocation_proof(&prompt, &retry_now, caller_epoch)?;
+                let retry_prepared = self.client.prepare_session_call_with_options(
+                    Some(prepared.peer_org_id.as_str()),
+                    capability,
+                    operation,
+                    resource,
+                    params,
+                    &retry_now,
+                    caller_epoch,
+                    resource_epoch,
+                    data_scope,
+                    proof_grade,
+                    attestation_signer,
+                    Some(caller_proof),
+                )?;
+                let retry_response_bytes = self
+                    .session_client
+                    .send_session_with_outbox(
+                        &peer,
+                        &retry_prepared.message_id,
+                        &retry_prepared.plaintext_wire,
+                        3,
+                        Duration::from_millis(50),
+                    )
+                    .await
+                    .map_err(|error| L0Error::State(format!("relay session error: {error}")))?;
+                let retry_reply_now = OffsetDateTime::now_utc()
+                    .format(&Rfc3339)
+                    .unwrap_or(retry_now);
+                let call = self.client.complete_session_call(
+                    &retry_prepared,
+                    &retry_response_bytes,
+                    &retry_reply_now,
+                )?;
+                Ok(RemoteCallSummary {
+                    peer_org_id: retry_prepared.peer_org_id,
+                    call,
+                })
+            }
+        }
     }
 
     pub async fn flush_prepared_outbox(
@@ -2083,6 +2437,157 @@ impl ServerSessionTable {
     }
 }
 
+#[derive(Debug, Clone)]
+struct PendingRevocationChallenge {
+    caller_org_id: String,
+    subject_principal_id: String,
+    expires_at: OffsetDateTime,
+}
+
+#[derive(Debug, Default)]
+struct PendingRevocationChallengeTable {
+    entries: BTreeMap<String, PendingRevocationChallenge>,
+    order: VecDeque<String>,
+}
+
+impl PendingRevocationChallengeTable {
+    fn purge_expired(&mut self, now: OffsetDateTime) {
+        let mut expired = Vec::new();
+        self.entries.retain(|challenge, entry| {
+            if entry.expires_at <= now {
+                expired.push(challenge.clone());
+                false
+            } else {
+                true
+            }
+        });
+        if !expired.is_empty() {
+            let expired_set: BTreeSet<String> = expired.into_iter().collect();
+            self.order.retain(|id| !expired_set.contains(id));
+        }
+    }
+
+    fn issue(
+        &mut self,
+        caller_org_id: &str,
+        subject_principal_id: &str,
+        now: OffsetDateTime,
+    ) -> Result<(String, String), ErrorCode> {
+        self.purge_expired(now);
+
+        // Per-peer bound so one noisy peer cannot evict other peers' challenges.
+        let mut peer_count = self
+            .entries
+            .values()
+            .filter(|entry| entry.caller_org_id == caller_org_id)
+            .count();
+        if peer_count >= MAX_PENDING_CHALLENGES_PER_PEER {
+            let mut evicted = Vec::new();
+            for id in &self.order {
+                if peer_count < MAX_PENDING_CHALLENGES_PER_PEER {
+                    break;
+                }
+                if self
+                    .entries
+                    .get(id)
+                    .is_some_and(|entry| entry.caller_org_id == caller_org_id)
+                {
+                    self.entries.remove(id);
+                    evicted.push(id.clone());
+                    peer_count -= 1;
+                }
+            }
+            if !evicted.is_empty() {
+                let evicted_set: BTreeSet<String> = evicted.into_iter().collect();
+                self.order.retain(|id| !evicted_set.contains(id));
+            }
+        }
+
+        while self.entries.len() >= MAX_PENDING_REVOCATION_CHALLENGES {
+            if let Some(oldest) = self.order.pop_front() {
+                self.entries.remove(&oldest);
+            } else {
+                break;
+            }
+        }
+
+        let mut random_bytes = [0u8; 24];
+        OsRng.fill_bytes(&mut random_bytes);
+        let challenge = format!("rc-{}", hex_encode(&random_bytes));
+        let expires_at_dt = now + time::Duration::seconds(REVOCATION_CHALLENGE_TTL_SECS);
+        let expires_at = expires_at_dt
+            .format(&Rfc3339)
+            .map_err(|_| ErrorCode::EnvPayloadInvalid)?;
+        self.entries.insert(
+            challenge.clone(),
+            PendingRevocationChallenge {
+                caller_org_id: caller_org_id.to_string(),
+                subject_principal_id: subject_principal_id.to_string(),
+                expires_at: expires_at_dt,
+            },
+        );
+        self.order.push_back(challenge.clone());
+        Ok((challenge, expires_at))
+    }
+
+    fn consume(
+        &mut self,
+        challenge: &str,
+        caller_org_id: &str,
+        subject_principal_id: &str,
+        now: OffsetDateTime,
+    ) -> Result<(), ErrorCode> {
+        let Some(entry) = self.entries.get(challenge) else {
+            self.purge_expired(now);
+            return Err(ErrorCode::IdRevocationStateStale);
+        };
+        if entry.caller_org_id != caller_org_id
+            || entry.subject_principal_id != subject_principal_id
+        {
+            self.purge_expired(now);
+            return Err(ErrorCode::IdRevocationStateStale);
+        }
+        let removed = self
+            .entries
+            .remove(challenge)
+            .ok_or(ErrorCode::IdRevocationStateStale)?;
+        self.order.retain(|id| id != challenge);
+        self.purge_expired(now);
+        if now >= removed.expires_at {
+            return Err(ErrorCode::IdRevocationStateStale);
+        }
+        Ok(())
+    }
+
+    fn remove_peer(&mut self, caller_org_id: &str) -> usize {
+        let mut removed = Vec::new();
+        self.entries.retain(|challenge, entry| {
+            if entry.caller_org_id == caller_org_id {
+                removed.push(challenge.clone());
+                false
+            } else {
+                true
+            }
+        });
+        if !removed.is_empty() {
+            let removed_set: BTreeSet<String> = removed.iter().cloned().collect();
+            self.order.retain(|id| !removed_set.contains(id));
+        }
+        removed.len()
+    }
+
+    fn clear(&mut self) -> usize {
+        let count = self.entries.len();
+        self.entries.clear();
+        self.order.clear();
+        count
+    }
+
+    fn len(&self) -> usize {
+        self.entries.len()
+    }
+}
+
 /// Provider-side L0 runtime handling forwarded encrypted envelopes and
 /// authenticated `a2a-session-aead-v1` frames from a blind relay via
 /// [`LightweightGateway`].
@@ -2093,6 +2598,7 @@ pub struct NodeServer {
     gateway: Mutex<LightweightGateway>,
     revocation: RevocationOracleRouter,
     revocation_guard: Mutex<PrecommitRevocationGuard>,
+    pending_revocation_challenges: Mutex<PendingRevocationChallengeTable>,
     delivery_cache: Mutex<DeliveryCache>,
     peers: RwLock<BTreeMap<String, CachedPeer>>,
     sessions: Mutex<ServerSessionTable>,
@@ -2273,6 +2779,7 @@ impl NodeServer {
             gateway: Mutex::new(gateway),
             revocation,
             revocation_guard: Mutex::new(PrecommitRevocationGuard::default()),
+            pending_revocation_challenges: Mutex::new(PendingRevocationChallengeTable::default()),
             delivery_cache: Mutex::new(delivery_cache),
             peers: RwLock::new(BTreeMap::new()),
             sessions: Mutex::new(ServerSessionTable::default()),
@@ -2292,6 +2799,11 @@ impl NodeServer {
         self.kill_switch.store(active, Ordering::SeqCst);
         if active {
             let _ = self.clear_all_sessions();
+            let _ = self
+                .pending_revocation_challenges
+                .lock()
+                .expect("pending challenges lock")
+                .clear();
         }
     }
 
@@ -2303,10 +2815,23 @@ impl NodeServer {
         self.sessions.lock().expect("server session lock").len()
     }
 
+    pub fn pending_revocation_challenge_count(&self) -> usize {
+        self.pending_revocation_challenges
+            .lock()
+            .expect("pending challenges lock")
+            .len()
+    }
+
     /// Immediately evict `org_id` from the in-memory peer cache and terminate
-    /// all active `a2a-session-aead-v1` sessions belonging to that peer.
+    /// all active `a2a-session-aead-v1` sessions and pending revocation
+    /// challenges belonging to that peer.
     pub fn invalidate_peer(&self, org_id: &str) -> usize {
         self.peers.write().expect("peer cache lock").remove(org_id);
+        let _ = self
+            .pending_revocation_challenges
+            .lock()
+            .expect("pending challenges lock")
+            .remove_peer(org_id);
         self.sessions
             .lock()
             .expect("server session lock")
@@ -2707,6 +3232,11 @@ impl NodeServer {
                 result: None,
                 code: Some(format!("{:?}", err.code)),
                 message: Some(err.message),
+                challenge: None,
+                issuer_org_id: None,
+                subject_id: None,
+                subject_type: None,
+                expires_at: None,
             })
             .unwrap_or_else(|_| br#"{"message_type":"task.error","code":"INTERNAL"}"#.to_vec()),
         };
@@ -2823,6 +3353,7 @@ impl NodeServer {
             now,
             &self.revocation,
             &self.revocation_guard,
+            &self.pending_revocation_challenges,
             &challenge,
             &self.surface_executors,
             &self.attestation_keys,
@@ -2832,7 +3363,8 @@ impl NodeServer {
         .await;
 
         match executed {
-            Ok((receipt, result)) => {
+            Ok(PayloadExecution::Completed(completed)) => {
+                let (receipt, result) = *completed;
                 let response = SessionCallResponse {
                     message_type: "task.result".into(),
                     message_id: Some(verified.envelope().message_id.clone()),
@@ -2841,6 +3373,11 @@ impl NodeServer {
                     result: Some(result),
                     code: None,
                     message: None,
+                    challenge: None,
+                    issuer_org_id: None,
+                    subject_id: None,
+                    subject_type: None,
+                    expires_at: None,
                 };
                 let serialized = serde_json::to_string(&response)
                     .map_err(|_| ErrorCode::EnvPayloadInvalid)
@@ -2854,6 +3391,29 @@ impl NodeServer {
                     ));
                 }
                 Ok(serialized.into_bytes())
+            }
+            Ok(PayloadExecution::Challenge(prompt)) => {
+                guard.abort(ticket);
+                let response = SessionCallResponse {
+                    message_type: "revocation_challenge".into(),
+                    message_id: Some(verified.envelope().message_id.clone()),
+                    task_id: None,
+                    receipt: None,
+                    result: None,
+                    code: None,
+                    message: None,
+                    challenge: Some(prompt.challenge),
+                    issuer_org_id: Some(prompt.issuer_org_id),
+                    subject_id: Some(prompt.subject_id),
+                    subject_type: Some(prompt.subject_type),
+                    expires_at: Some(prompt.expires_at),
+                };
+                serde_json::to_vec(&response).map_err(|_| {
+                    WireError::plain(
+                        ErrorCode::EnvPayloadInvalid,
+                        "failed to encode revocation challenge response",
+                    )
+                })
             }
             Err(code) => {
                 guard.abort(ticket);
@@ -2954,6 +3514,7 @@ impl NodeServer {
             now,
             &self.revocation,
             &self.revocation_guard,
+            &self.pending_revocation_challenges,
             &challenge,
             &self.surface_executors,
             &self.attestation_keys,
@@ -2962,7 +3523,7 @@ impl NodeServer {
         )
         .await;
         match executed {
-            Ok(result) => {
+            Ok(WireRequestOutcome::Completed(result)) => {
                 let persisted = guard.finish(ticket, &result);
                 if let Err(code) = persisted {
                     return Err(WireError {
@@ -2975,6 +3536,10 @@ impl NodeServer {
                     });
                 }
                 Ok(result.into_bytes())
+            }
+            Ok(WireRequestOutcome::Challenge(challenge_wire)) => {
+                guard.abort(ticket);
+                Ok(challenge_wire)
             }
             Err(code) => {
                 guard.abort(ticket);
@@ -3042,8 +3607,100 @@ fn load_cached_peer(
     Ok(entry)
 }
 
+enum PayloadExecution {
+    Completed(Box<(TaskReceipt, Value)>),
+    Challenge(RevocationChallengePrompt),
+}
+
+enum WireRequestOutcome {
+    Completed(String),
+    Challenge(Vec<u8>),
+}
+
+struct InBandHybridOracle<'a> {
+    router: &'a RevocationOracleRouter,
+    caller_org_id: &'a str,
+    caller_proof: RevocationProof,
+}
+
+#[async_trait]
+impl OnlineRevocationOracle for InBandHybridOracle<'_> {
+    async fn query_revocation_proof(
+        &self,
+        issuer_org_id: &str,
+        subject_id: &str,
+        subject_type: RevocationSubjectType,
+        challenge: &str,
+    ) -> Result<RevocationProof, ErrorCode> {
+        if issuer_org_id == self.caller_org_id
+            && subject_type == RevocationSubjectType::Principal
+            && subject_id == self.caller_proof.subject_id
+        {
+            return Ok(self.caller_proof.clone());
+        }
+        self.router
+            .query_revocation_proof(issuer_org_id, subject_id, subject_type, challenge)
+            .await
+    }
+
+    fn record_verified_proof(&self, proof: &RevocationProof) {
+        if proof.issuer_org_id != self.caller_org_id {
+            self.router.record_verified_proof(proof);
+        }
+    }
+
+    fn record_verification_failure(
+        &self,
+        issuer_org_id: &str,
+        subject_id: &str,
+        subject_type: RevocationSubjectType,
+        challenge: &str,
+    ) {
+        if issuer_org_id != self.caller_org_id {
+            self.router.record_verification_failure(
+                issuer_org_id,
+                subject_id,
+                subject_type,
+                challenge,
+            );
+        }
+    }
+}
+
+fn validate_inband_proof_metadata(
+    proof: &RevocationProof,
+    expected_caller_org: &str,
+    expected_principal_id: &str,
+    now_dt: OffsetDateTime,
+) -> Result<(), ErrorCode> {
+    if proof.record_type != "RevocationProof"
+        || proof.issuer_org_id != expected_caller_org
+        || proof.subject_id != expected_principal_id
+        || proof.subject_type != RevocationSubjectType::Principal
+        || proof.nonce.trim().is_empty()
+    {
+        return Err(ErrorCode::IdRevocationStateStale);
+    }
+    let as_of_dt = OffsetDateTime::parse(&proof.as_of, &Rfc3339)
+        .map_err(|_| ErrorCode::IdRevocationStateStale)?;
+    let expires_at_dt = OffsetDateTime::parse(&proof.expires_at, &Rfc3339)
+        .map_err(|_| ErrorCode::IdRevocationStateStale)?;
+    if expires_at_dt <= now_dt || expires_at_dt <= as_of_dt {
+        return Err(ErrorCode::IdRevocationStateStale);
+    }
+    let remaining = expires_at_dt - now_dt;
+    let total_span = expires_at_dt - as_of_dt;
+    if remaining > time::Duration::seconds(MAX_INBAND_PROOF_TTL_SECS)
+        || total_span
+            > time::Duration::seconds(MAX_INBAND_PROOF_TTL_SECS + MAX_INBAND_PROOF_CLOCK_SKEW_SECS)
+    {
+        return Err(ErrorCode::IdRevocationStateStale);
+    }
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
-async fn execute_remote_request<O>(
+async fn execute_remote_request(
     dir: &Path,
     gateway: &Mutex<LightweightGateway>,
     state: &LoadedState,
@@ -3056,17 +3713,15 @@ async fn execute_remote_request<O>(
     verified_envelope: &Envelope,
     plaintext: &[u8],
     now: &str,
-    oracle: &O,
+    revocation: &RevocationOracleRouter,
     revocation_guard: &Mutex<PrecommitRevocationGuard>,
+    pending_revocation_challenges: &Mutex<PendingRevocationChallengeTable>,
     challenge: &RevocationChallenge,
     surface_executors: &RwLock<Vec<Arc<dyn SurfaceExecutor>>>,
     attestation_keys: &BTreeMap<String, BTreeMap<String, VerifyingKey>>,
     remote_data_scope: Option<&str>,
     kill_switch: &AtomicBool,
-) -> Result<String, ErrorCode>
-where
-    O: OnlineRevocationOracle,
-{
+) -> Result<WireRequestOutcome, ErrorCode> {
     let payload: RemoteRequestPayload = match serde_json::from_slice(plaintext) {
         Ok(payload) => payload,
         Err(_) => {
@@ -3078,7 +3733,7 @@ where
             return Err(ErrorCode::EnvPayloadInvalid);
         }
     };
-    let (receipt, result) = execute_remote_payload_core(
+    match execute_remote_payload_core(
         dir,
         gateway,
         state,
@@ -3091,34 +3746,56 @@ where
         plaintext,
         payload,
         now,
-        oracle,
+        revocation,
         revocation_guard,
+        pending_revocation_challenges,
         challenge,
         surface_executors,
         attestation_keys,
         remote_data_scope,
         kill_switch,
     )
-    .await?;
-    let payload_bytes = serde_json::to_vec(&json!({
-        "receipt": receipt,
-        "result": result,
-    }))
-    .map_err(|_| ErrorCode::EnvPayloadInvalid)?;
-    let response_wire = seal_response_envelope(
-        state,
-        peer,
-        verified_envelope,
-        "task.result",
-        &payload_bytes,
-        peer_encryption_public,
-        now,
-    )?;
-    String::from_utf8(response_wire).map_err(|_| ErrorCode::EnvPayloadInvalid)
+    .await?
+    {
+        PayloadExecution::Completed(completed) => {
+            let (receipt, result) = *completed;
+            let payload_bytes = serde_json::to_vec(&json!({
+                "receipt": receipt,
+                "result": result,
+            }))
+            .map_err(|_| ErrorCode::EnvPayloadInvalid)?;
+            let response_wire = seal_response_envelope(
+                state,
+                peer,
+                verified_envelope,
+                "task.result",
+                &payload_bytes,
+                peer_encryption_public,
+                now,
+            )?;
+            let text =
+                String::from_utf8(response_wire).map_err(|_| ErrorCode::EnvPayloadInvalid)?;
+            Ok(WireRequestOutcome::Completed(text))
+        }
+        PayloadExecution::Challenge(prompt) => {
+            let payload_bytes =
+                serde_json::to_vec(&prompt).map_err(|_| ErrorCode::EnvPayloadInvalid)?;
+            let response_wire = seal_response_envelope(
+                state,
+                peer,
+                verified_envelope,
+                "revocation_challenge",
+                &payload_bytes,
+                peer_encryption_public,
+                now,
+            )?;
+            Ok(WireRequestOutcome::Challenge(response_wire))
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn execute_remote_payload_core<O>(
+async fn execute_remote_payload_core(
     dir: &Path,
     gateway: &Mutex<LightweightGateway>,
     state: &LoadedState,
@@ -3131,17 +3808,15 @@ async fn execute_remote_payload_core<O>(
     plaintext: &[u8],
     payload: RemoteRequestPayload,
     now: &str,
-    oracle: &O,
+    revocation: &RevocationOracleRouter,
     revocation_guard: &Mutex<PrecommitRevocationGuard>,
+    pending_revocation_challenges: &Mutex<PendingRevocationChallengeTable>,
     challenge: &RevocationChallenge,
     surface_executors: &RwLock<Vec<Arc<dyn SurfaceExecutor>>>,
     attestation_keys: &BTreeMap<String, BTreeMap<String, VerifyingKey>>,
     remote_data_scope: Option<&str>,
     kill_switch: &AtomicBool,
-) -> Result<(TaskReceipt, Value), ErrorCode>
-where
-    O: OnlineRevocationOracle,
-{
+) -> Result<PayloadExecution, ErrorCode> {
     if payload.extension != CALLER_GRANT_EXTENSION {
         return Err(ErrorCode::EnvPayloadInvalid);
     }
@@ -3290,15 +3965,80 @@ where
         .lock()
         .map_err(|_| ErrorCode::PolicyDenied)?
         .prepare_local(&execution)?;
-    authorize_concurrent(
-        revocation_guard,
-        &capability_grant,
-        oracle,
-        challenge,
-        now,
-        &keyring,
-    )
-    .await?;
+    if kill_switch.load(Ordering::SeqCst) {
+        return Err(ErrorCode::PolicyDenied);
+    }
+    let has_external_caller_oracle = revocation.has_route_for(&peer.org_id);
+    if has_external_caller_oracle || !revocation.is_inband_caller_proof_enabled() {
+        // Explicit external oracle (per-org or default) or non-local-oracle mode:
+        // strictly use the configured RevocationOracleRouter and never accept
+        // in-band caller proofs as an override/bypass.
+        authorize_concurrent(
+            revocation_guard,
+            &capability_grant,
+            revocation,
+            challenge,
+            now,
+            &keyring,
+        )
+        .await?;
+    } else {
+        // `--with-local-oracle` enabled, peer pinned locally, and no external
+        // oracle configured for `peer.org_id`: run 1-RTT challenge-response
+        // in-band revocation proof for caller Principal while keeping
+        // resource_org Organization & Capability checks on the local ReferenceOracle.
+        if !peer_path(dir, &peer.org_id).exists() {
+            if let Ok(mut pending) = pending_revocation_challenges.lock() {
+                pending.remove_peer(&peer.org_id);
+            }
+            return Err(ErrorCode::IdOwnershipChainInvalid);
+        }
+        let now_dt =
+            OffsetDateTime::parse(now, &Rfc3339).map_err(|_| ErrorCode::EnvPayloadInvalid)?;
+        let Some(caller_proof) = payload.caller_revocation_proof else {
+            let (challenge_str, expires_at) = pending_revocation_challenges
+                .lock()
+                .map_err(|_| ErrorCode::IdRevocationStateStale)?
+                .issue(&peer.org_id, &capability_grant.subject.principal_id, now_dt)?;
+            return Ok(PayloadExecution::Challenge(RevocationChallengePrompt {
+                challenge: challenge_str,
+                issuer_org_id: peer.org_id.clone(),
+                subject_id: capability_grant.subject.principal_id.clone(),
+                subject_type: RevocationSubjectType::Principal,
+                expires_at,
+            }));
+        };
+        pending_revocation_challenges
+            .lock()
+            .map_err(|_| ErrorCode::IdRevocationStateStale)?
+            .consume(
+                &caller_proof.nonce,
+                &peer.org_id,
+                &capability_grant.subject.principal_id,
+                now_dt,
+            )?;
+        validate_inband_proof_metadata(
+            &caller_proof,
+            &peer.org_id,
+            &capability_grant.subject.principal_id,
+            now_dt,
+        )?;
+        let inband_challenge = RevocationChallenge::new(caller_proof.nonce.clone())?;
+        let hybrid_oracle = InBandHybridOracle {
+            router: revocation,
+            caller_org_id: &peer.org_id,
+            caller_proof,
+        };
+        authorize_concurrent(
+            revocation_guard,
+            &capability_grant,
+            &hybrid_oracle,
+            &inband_challenge,
+            now,
+            &keyring,
+        )
+        .await?;
+    }
     let response_capability = card.card_id.clone();
     let response_resource = request.resource.clone();
     let requested_op = match request.parameters.get("op") {
@@ -3372,7 +4112,10 @@ where
         outcome
     };
 
-    Ok((outcome.receipt, outcome.result))
+    Ok(PayloadExecution::Completed(Box::new((
+        outcome.receipt,
+        outcome.result,
+    ))))
 }
 
 fn build_error_envelope(
@@ -3636,5 +4379,444 @@ mod tests {
             .is_err());
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pending_revocation_challenge_table_enforces_bounds_ttl_binding_and_atomic_consume() {
+        let mut table = PendingRevocationChallengeTable::default();
+        let t0 = OffsetDateTime::parse("2026-12-28T00:00:00Z", &Rfc3339).unwrap();
+
+        // Global bound: 512 entries across multiple peers.
+        let mut first_challenge = String::new();
+        for idx in 0..(MAX_PENDING_REVOCATION_CHALLENGES + 16) {
+            let org = format!("org-p{}", idx / 64);
+            let (ch, _) = table.issue(&org, "alice", t0).unwrap();
+            if idx == 0 {
+                first_challenge = ch;
+            }
+        }
+        assert_eq!(table.len(), MAX_PENDING_REVOCATION_CHALLENGES);
+        assert_eq!(
+            table.consume(&first_challenge, "org-p0", "alice", t0),
+            Err(ErrorCode::IdRevocationStateStale)
+        );
+
+        // Per-peer bound: 128 entries for one noisy peer without evicting others.
+        let mut per_peer = PendingRevocationChallengeTable::default();
+        let (other_ch, _) = per_peer.issue("org-other", "bob", t0).unwrap();
+        for _ in 0..(MAX_PENDING_CHALLENGES_PER_PEER + 10) {
+            per_peer.issue("org-noisy", "alice", t0).unwrap();
+        }
+        assert_eq!(per_peer.len(), MAX_PENDING_CHALLENGES_PER_PEER + 1);
+        assert!(per_peer.consume(&other_ch, "org-other", "bob", t0).is_ok());
+
+        // Atomic single-use + binding + TTL checks.
+        let (ch, _) = per_peer.issue("org-a", "alice", t0).unwrap();
+        assert_eq!(
+            per_peer.consume(&ch, "org-b", "alice", t0),
+            Err(ErrorCode::IdRevocationStateStale)
+        );
+        assert_eq!(
+            per_peer.consume(&ch, "org-a", "mallory", t0),
+            Err(ErrorCode::IdRevocationStateStale)
+        );
+        assert!(per_peer.consume(&ch, "org-a", "alice", t0).is_ok());
+        // Replay rejected.
+        assert_eq!(
+            per_peer.consume(&ch, "org-a", "alice", t0),
+            Err(ErrorCode::IdRevocationStateStale)
+        );
+
+        // Expired after 30s TTL.
+        let (exp_ch, _) = per_peer.issue("org-a", "alice", t0).unwrap();
+        let t_expired = t0 + time::Duration::seconds(REVOCATION_CHALLENGE_TTL_SECS);
+        assert_eq!(
+            per_peer.consume(&exp_ch, "org-a", "alice", t_expired),
+            Err(ErrorCode::IdRevocationStateStale)
+        );
+
+        // remove_peer & clear.
+        let (c1, _) = per_peer.issue("org-a", "alice", t0).unwrap();
+        let (c2, _) = per_peer.issue("org-c", "carol", t0).unwrap();
+        assert_eq!(per_peer.remove_peer("org-a"), 1);
+        assert_eq!(
+            per_peer.consume(&c1, "org-a", "alice", t0),
+            Err(ErrorCode::IdRevocationStateStale)
+        );
+        assert_eq!(per_peer.clear(), 1);
+        assert_eq!(
+            per_peer.consume(&c2, "org-c", "carol", t0),
+            Err(ErrorCode::IdRevocationStateStale)
+        );
+    }
+
+    #[tokio::test]
+    async fn inband_revocation_challenge_response_unit_and_redteam_matrix() {
+        use crate::kernel::revocation::HttpRevocationOracle;
+        use crate::storage::oracle::{OracleIssuer, ReferenceOracle, ReferenceOracleConfig};
+        use a2a_crypto::ed25519_generate_keypair;
+
+        let base = std::env::temp_dir().join(format!(
+            "a2a-l0net-inband-test-{}-{}",
+            std::process::id(),
+            unique_suffix("2026-12-28T12:00:00Z")
+        ));
+        let dir_a = base.join("a");
+        let dir_b = base.join("b");
+        let now_dt = OffsetDateTime::now_utc();
+        let now = now_dt.format(&Rfc3339).unwrap();
+
+        let issuer_b = {
+            let _lock = crate::support::TEST_ENV_LOCK.lock().unwrap();
+            std::env::set_var("A2A_KEY_PASSPHRASE", "test-passphrase-inband");
+            let _ = fs::remove_dir_all(&base);
+            fs::create_dir_all(&dir_a).unwrap();
+            fs::create_dir_all(&dir_b).unwrap();
+            crate::storage::l0::init(&dir_a, "org-a", "alice", "harness-a", &now).unwrap();
+            crate::storage::l0::init(&dir_b, "org-b", "bob", "harness-b", &now).unwrap();
+            let peer_a = export_peer(&dir_a, &now).unwrap();
+            let peer_b = export_peer(&dir_b, &now).unwrap();
+            import_peer(&dir_a, &peer_b).unwrap();
+            import_peer(&dir_b, &peer_a).unwrap();
+            OracleIssuer::from_state_dir(&dir_b).unwrap()
+        };
+
+        // Local oracle ONLY for org-b (resource_org); org-a has no external route.
+        let local_oracle = ReferenceOracle::new(ReferenceOracleConfig {
+            listen: "127.0.0.1:0".into(),
+            network_id: Some(crate::storage::l0::DEFAULT_NETWORK_ID.into()),
+            issuers: vec![issuer_b],
+            proof_ttl_seconds: 60,
+            admin_token: None,
+            allow_non_loopback: false,
+        })
+        .unwrap();
+        let bound_oracle = local_oracle.bind("127.0.0.1:0").await.unwrap();
+        let local_url = bound_oracle.query_url();
+        let oracle_task = tokio::spawn(async move {
+            let _ = bound_oracle.run().await;
+        });
+
+        let local_client = HttpRevocationOracle::with_config(
+            &local_url,
+            crate::storage::l0::DEFAULT_NETWORK_ID,
+            OracleClientConfig {
+                allow_insecure_loopback: true,
+                ..OracleClientConfig::default()
+            },
+        )
+        .unwrap();
+        let mut routes = BTreeMap::new();
+        routes.insert("org-b".to_string(), local_client.clone());
+        let mut inband_router = RevocationOracleRouter::from_parts(None, routes).unwrap();
+        inband_router.set_inband_caller_proof_enabled(true);
+
+        let (server, client_a) = {
+            let _lock = crate::support::TEST_ENV_LOCK.lock().unwrap();
+            std::env::set_var("A2A_KEY_PASSPHRASE", "test-passphrase-inband");
+            (
+                NodeServer::load_with_router(&dir_b, inband_router, None, None).unwrap(),
+                NodeClient::load(&dir_a).unwrap(),
+            )
+        };
+
+        // Client rejects mismatched challenge prompt (wrong org or wrong subject_id).
+        let wrong_org_prompt = RevocationChallengePrompt {
+            challenge: "rc-test".into(),
+            issuer_org_id: "org-evil".into(),
+            subject_id: "alice".into(),
+            subject_type: RevocationSubjectType::Principal,
+            expires_at: offset(&now, 30).unwrap(),
+        };
+        assert!(client_a
+            .sign_inband_revocation_proof(&wrong_org_prompt, &now, 1)
+            .is_err());
+        let wrong_sub_prompt = RevocationChallengePrompt {
+            issuer_org_id: "org-a".into(),
+            subject_id: "mallory".into(),
+            ..wrong_org_prompt.clone()
+        };
+        assert!(client_a
+            .sign_inband_revocation_proof(&wrong_sub_prompt, &now, 1)
+            .is_err());
+        let oversized_challenge_prompt = RevocationChallengePrompt {
+            challenge: "x".repeat(MAX_INBAND_CHALLENGE_LEN + 1),
+            issuer_org_id: "org-a".into(),
+            subject_id: "alice".into(),
+            ..wrong_org_prompt.clone()
+        };
+        assert!(client_a
+            .sign_inband_revocation_proof(&oversized_challenge_prompt, &now, 1)
+            .is_err());
+
+        // 1. Happy path HPKE 1-RTT challenge-response.
+        let req1 = client_a
+            .prepare_remote_call(
+                Some("org-b"),
+                "cap-org-b-harness-b",
+                "resource.read",
+                "a2a://org-b.local",
+                "{}",
+                &now,
+            )
+            .unwrap();
+        let resp1 = server.handle_wire(&req1.envelope_wire, &now).await;
+        let prompt = match client_a
+            .complete_remote_call_step(&req1, &resp1, &now)
+            .unwrap()
+        {
+            RemoteCallOutcome::RevocationChallenge(p) => p,
+            RemoteCallOutcome::Completed(_) => panic!("expected revocation challenge"),
+        };
+        assert_eq!(prompt.issuer_org_id, "org-a");
+        assert_eq!(prompt.subject_id, "alice");
+        assert_eq!(prompt.subject_type, RevocationSubjectType::Principal);
+
+        let proof = client_a
+            .sign_inband_revocation_proof(&prompt, &now, 1)
+            .unwrap();
+        let req2 = client_a
+            .prepare_remote_call_with_options(
+                Some("org-b"),
+                "cap-org-b-harness-b",
+                "resource.read",
+                "a2a://org-b.local",
+                "{}",
+                &now,
+                1,
+                1,
+                None,
+                None,
+                None,
+                Some(proof.clone()),
+            )
+            .unwrap();
+        let resp2 = server.handle_wire(&req2.envelope_wire, &now).await;
+        let summary = client_a.complete_remote_call(&req2, &resp2, &now).unwrap();
+        assert_eq!(summary.receipt.task_state, TaskState::Succeeded);
+
+        // 1b. Cross-device clock skew (+10s caller ahead of server) still passes within <= 60s span.
+        let skew_req = client_a
+            .prepare_remote_call(
+                Some("org-b"),
+                "cap-org-b-harness-b",
+                "resource.read",
+                "a2a://org-b.local",
+                "{}",
+                &now,
+            )
+            .unwrap();
+        let skew_resp = server.handle_wire(&skew_req.envelope_wire, &now).await;
+        let skew_prompt = match client_a
+            .complete_remote_call_step(&skew_req, &skew_resp, &now)
+            .unwrap()
+        {
+            RemoteCallOutcome::RevocationChallenge(p) => p,
+            RemoteCallOutcome::Completed(_) => panic!("expected revocation challenge"),
+        };
+        let caller_fast_now = offset(&now, 10).unwrap();
+        let skew_proof = client_a
+            .sign_inband_revocation_proof(&skew_prompt, &caller_fast_now, 1)
+            .unwrap();
+        let skew_retry = client_a
+            .prepare_remote_call_with_options(
+                Some("org-b"),
+                "cap-org-b-harness-b",
+                "resource.read",
+                "a2a://org-b.local",
+                "{}",
+                &caller_fast_now,
+                1,
+                1,
+                None,
+                None,
+                None,
+                Some(skew_proof),
+            )
+            .unwrap();
+        let skew_retry_resp = server.handle_wire(&skew_retry.envelope_wire, &now).await;
+        let skew_summary = client_a
+            .complete_remote_call(&skew_retry, &skew_retry_resp, &caller_fast_now)
+            .unwrap();
+        assert_eq!(skew_summary.receipt.task_state, TaskState::Succeeded);
+
+        // 2. Replay consumed challenge -> IdRevocationStateStale.
+        let req_replay = client_a
+            .prepare_remote_call_with_options(
+                Some("org-b"),
+                "cap-org-b-harness-b",
+                "resource.read",
+                "a2a://org-b.local",
+                "{}",
+                &now,
+                1,
+                1,
+                None,
+                None,
+                None,
+                Some(proof),
+            )
+            .unwrap();
+        let resp_replay = server.handle_wire(&req_replay.envelope_wire, &now).await;
+        let err_replay = client_a
+            .complete_remote_call(&req_replay, &resp_replay, &now)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err_replay.contains("IdRevocationStateStale"),
+            "{err_replay}"
+        );
+
+        // 3. Forged signature on valid fresh challenge -> rejected & challenge burned.
+        let fresh_req = client_a
+            .prepare_remote_call(
+                Some("org-b"),
+                "cap-org-b-harness-b",
+                "resource.read",
+                "a2a://org-b.local",
+                "{}",
+                &now,
+            )
+            .unwrap();
+        let fresh_resp = server.handle_wire(&fresh_req.envelope_wire, &now).await;
+        let fresh_prompt = match client_a
+            .complete_remote_call_step(&fresh_req, &fresh_resp, &now)
+            .unwrap()
+        {
+            RemoteCallOutcome::RevocationChallenge(p) => p,
+            _ => panic!("expected challenge"),
+        };
+        let (rogue_key, _) = ed25519_generate_keypair();
+        let mut forged = client_a
+            .sign_inband_revocation_proof(&fresh_prompt, &now, 1)
+            .unwrap();
+        forged.signature =
+            sign_excluding(&forged, &["signature"], &rogue_key, "org-a-root").unwrap();
+        let req_forged = client_a
+            .prepare_remote_call_with_options(
+                Some("org-b"),
+                "cap-org-b-harness-b",
+                "resource.read",
+                "a2a://org-b.local",
+                "{}",
+                &now,
+                1,
+                1,
+                None,
+                None,
+                None,
+                Some(forged),
+            )
+            .unwrap();
+        let resp_forged = server.handle_wire(&req_forged.envelope_wire, &now).await;
+        assert!(client_a
+            .complete_remote_call(&req_forged, &resp_forged, &now)
+            .is_err());
+
+        // 4. Excessive TTL (> 60s) -> IdRevocationStateStale.
+        let ttl_req = client_a
+            .prepare_remote_call(
+                Some("org-b"),
+                "cap-org-b-harness-b",
+                "resource.read",
+                "a2a://org-b.local",
+                "{}",
+                &now,
+            )
+            .unwrap();
+        let ttl_resp = server.handle_wire(&ttl_req.envelope_wire, &now).await;
+        let ttl_prompt = match client_a
+            .complete_remote_call_step(&ttl_req, &ttl_resp, &now)
+            .unwrap()
+        {
+            RemoteCallOutcome::RevocationChallenge(p) => p,
+            _ => panic!("expected challenge"),
+        };
+        let mut long_proof = client_a
+            .sign_inband_revocation_proof(&ttl_prompt, &now, 1)
+            .unwrap();
+        long_proof.expires_at = offset(&now, 120).unwrap();
+        long_proof.signature = sign_excluding(
+            &long_proof,
+            &["signature"],
+            &client_a.org_signing_key(),
+            "org-a-root",
+        )
+        .unwrap();
+        let req_long = client_a
+            .prepare_remote_call_with_options(
+                Some("org-b"),
+                "cap-org-b-harness-b",
+                "resource.read",
+                "a2a://org-b.local",
+                "{}",
+                &now,
+                1,
+                1,
+                None,
+                None,
+                None,
+                Some(long_proof),
+            )
+            .unwrap();
+        let resp_long = server.handle_wire(&req_long.envelope_wire, &now).await;
+        let err_long = client_a
+            .complete_remote_call(&req_long, &resp_long, &now)
+            .unwrap_err()
+            .to_string();
+        assert!(err_long.contains("IdRevocationStateStale"), "{err_long}");
+
+        // 5. invalidate_peer and set_kill_switch(true) clear pending challenges immediately.
+        let inv_req = client_a
+            .prepare_remote_call(
+                Some("org-b"),
+                "cap-org-b-harness-b",
+                "resource.read",
+                "a2a://org-b.local",
+                "{}",
+                &now,
+            )
+            .unwrap();
+        let _ = server.handle_wire(&inv_req.envelope_wire, &now).await;
+        assert_eq!(server.pending_revocation_challenge_count(), 1);
+        server.invalidate_peer("org-a");
+        assert_eq!(server.pending_revocation_challenge_count(), 0);
+
+        let ks_req = client_a
+            .prepare_remote_call(
+                Some("org-b"),
+                "cap-org-b-harness-b",
+                "resource.read",
+                "a2a://org-b.local",
+                "{}",
+                &now,
+            )
+            .unwrap();
+        let _ = server.handle_wire(&ks_req.envelope_wire, &now).await;
+        assert_eq!(server.pending_revocation_challenge_count(), 1);
+        server.set_kill_switch(true);
+        assert_eq!(server.pending_revocation_challenge_count(), 0);
+
+        // 6. Without `inband_caller_proof_enabled`, unmapped org-a fails closed with IdRevocationStateStale.
+        let mut strict_routes = BTreeMap::new();
+        strict_routes.insert("org-b".to_string(), local_client);
+        let strict_router = RevocationOracleRouter::from_parts(None, strict_routes).unwrap();
+        let strict_server = {
+            let _lock = crate::support::TEST_ENV_LOCK.lock().unwrap();
+            std::env::set_var("A2A_KEY_PASSPHRASE", "test-passphrase-inband");
+            NodeServer::load_with_router(&dir_b, strict_router, None, None).unwrap()
+        };
+        let strict_resp = strict_server.handle_wire(&req1.envelope_wire, &now).await;
+        let strict_err = client_a
+            .complete_remote_call(&req1, &strict_resp, &now)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            strict_err.contains("IdRevocationStateStale"),
+            "{strict_err}"
+        );
+
+        oracle_task.abort();
+        let _ = fs::remove_dir_all(&base);
     }
 }

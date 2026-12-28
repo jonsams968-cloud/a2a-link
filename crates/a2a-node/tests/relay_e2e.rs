@@ -2,13 +2,14 @@ use a2a_crypto::{sha256_jcs, sign_jcs};
 use a2a_identity_policy::{public_key_bytes, signature_value};
 use a2a_protocol::{
     Action, DecimalString, DecisionRequest, EncryptedPayload, EndpointRef, Envelope, Hop,
-    HpkeEncryption, IdentityChain, KeyRotation, ProofGrade, RotationReason, Signature, TraceBudget,
-    SPEC_VERSION,
+    HpkeEncryption, IdentityChain, KeyRotation, ProofGrade, RevocationProof, RevocationSubjectType,
+    RotationReason, Signature, SubjectStatus, TraceBudget, SPEC_VERSION,
 };
 use a2a_runtime::{
     audit, export_peer, import_peer, init, load_peers, load_stored_keys, prepare_remote_call,
     prepare_remote_call_with_epochs, prepare_remote_call_with_proof, NodeClient, NodeServer,
-    OracleClientConfig, PeerBundle, PersistentSessionClient,
+    OracleClientConfig, PeerBundle, PersistentSessionClient, RemoteCallOutcome,
+    RevocationChallengePrompt,
 };
 use a2a_transport::{
     bind_blind_relay, decode_envelope, encode_envelope, encode_session_record, open_envelope,
@@ -7010,5 +7011,746 @@ fn approval_gate_interactive_cli_stale_prompt_never_auto_approves_next_request()
     assert!(
         pre_y.contains("[APPROVAL IGNORED]"),
         "bare y with no active prompt must be ignored, got: {pre_y}"
+    );
+}
+
+#[test]
+fn inband_revocation_local_oracle_relay_e2e_session_and_hpke() {
+    ensure_test_env();
+    let dir_a = temp_dir("inband-pos-a");
+    let dir_b = temp_dir("inband-pos-b");
+    let surface_root = temp_dir("inband-pos-surface");
+    fs::write(surface_root.join("greeting.txt"), "hello-inband-v053\n").unwrap();
+
+    run_ok(
+        &dir_a,
+        &[
+            "setup",
+            "--org",
+            "org-a",
+            "--principal",
+            "alice",
+            "--harness",
+            "harness-a",
+            "--non-interactive",
+            "--json",
+        ],
+    );
+    run_ok(
+        &dir_b,
+        &[
+            "setup",
+            "--org",
+            "org-b",
+            "--principal",
+            "bob",
+            "--harness",
+            "harness-b",
+            "--with-local-oracle",
+            "--non-interactive",
+            "--json",
+        ],
+    );
+
+    let relay_state = temp_dir("inband-pos-relay");
+    let mut relay_guard = ChildGuard(
+        Command::new(bin())
+            .arg("--state-dir")
+            .arg(&relay_state)
+            .args(["relay", "--listen", "127.0.0.1:0"])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn relay"),
+    );
+    let relay_ready = read_ready_line(&mut relay_guard.0, "relay");
+    let ws_url = relay_ready["ws_url"].as_str().unwrap().to_string();
+
+    // Mutual one-time pairing (B -> A offer, A -> B ack).
+    let created = run_ok(
+        &dir_b,
+        &[
+            "pair",
+            "create",
+            "--ttl",
+            "5m",
+            "--relay",
+            &ws_url,
+            "--allow-insecure-loopback",
+        ],
+    );
+    let offer = created["code"].as_str().unwrap();
+    let acc_a = run_ok(
+        &dir_a,
+        &["pair", "accept", offer, "--allow-insecure-loopback"],
+    );
+    let ack = acc_a["ack_code"].as_str().unwrap();
+    let acc_b = run_ok(
+        &dir_b,
+        &["pair", "accept", ack, "--allow-insecure-loopback"],
+    );
+    assert_eq!(acc_b["peer_org_id"], "org-a");
+
+    // Provider `org-b` runs ONLY `--with-local-oracle` (zero external `--revocation-oracle`),
+    // first without `--surface-root` to verify default `resource.read`.
+    let mut serve_plain = ChildGuard(
+        Command::new(bin())
+            .env("A2A_KEY_PASSPHRASE", TEST_PASSPHRASE)
+            .arg("--state-dir")
+            .arg(&dir_b)
+            .args([
+                "serve",
+                "--relay",
+                &ws_url,
+                "--with-local-oracle",
+                "--allow-insecure-loopback",
+            ])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn serve --with-local-oracle plain"),
+    );
+    let serve_plain_ready = read_ready_line(&mut serve_plain.0, "serve plain");
+    assert_eq!(serve_plain_ready["status"], "connected");
+
+    // 1. `--session` default `resource.read`.
+    let session_default = run_ok(
+        &dir_a,
+        &[
+            "call",
+            "--session",
+            "--relay",
+            &ws_url,
+            "--allow-insecure-loopback",
+            "--peer",
+            "org-b",
+            "--capability",
+            "cap-org-b-harness-b",
+            "--operation",
+            "resource.read",
+            "--resource",
+            "a2a://org-b.local",
+            "--params",
+            r#"{"ping":"session-default"}"#,
+        ],
+    );
+    assert_eq!(session_default["receipt"]["task_state"], "succeeded");
+    assert_eq!(
+        session_default["result"]["parameters"]["ping"],
+        "session-default"
+    );
+    drop(serve_plain);
+
+    // Re-launch `org-b` with `--with-local-oracle --surface-root <dir>`.
+    let mut serve_guard = ChildGuard(
+        Command::new(bin())
+            .env("A2A_KEY_PASSPHRASE", TEST_PASSPHRASE)
+            .arg("--state-dir")
+            .arg(&dir_b)
+            .args([
+                "serve",
+                "--relay",
+                &ws_url,
+                "--with-local-oracle",
+                "--surface-root",
+                surface_root.to_str().unwrap(),
+                "--allow-insecure-loopback",
+            ])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn serve --with-local-oracle"),
+    );
+    let serve_ready = read_ready_line(&mut serve_guard.0, "serve");
+    assert_eq!(serve_ready["status"], "connected");
+
+    // 2. `--session` read-only surface `list` and `read`.
+    let session_list = run_ok(
+        &dir_a,
+        &[
+            "call",
+            "--session",
+            "--relay",
+            &ws_url,
+            "--allow-insecure-loopback",
+            "--peer",
+            "org-b",
+            "--capability",
+            "cap-org-b-harness-b",
+            "--operation",
+            "resource.read",
+            "--resource",
+            "a2a://org-b.local",
+            "--params",
+            r#"{"op":"list","path":"."}"#,
+        ],
+    );
+    assert_eq!(session_list["receipt"]["task_state"], "succeeded");
+
+    let session_read = run_ok(
+        &dir_a,
+        &[
+            "call",
+            "--session",
+            "--relay",
+            &ws_url,
+            "--allow-insecure-loopback",
+            "--peer",
+            "org-b",
+            "--capability",
+            "cap-org-b-harness-b",
+            "--operation",
+            "resource.read",
+            "--resource",
+            "a2a://org-b.local",
+            "--params",
+            r#"{"op":"read","path":"greeting.txt"}"#,
+        ],
+    );
+    assert_eq!(
+        session_read["result"]["data"]["content"],
+        "hello-inband-v053\n"
+    );
+
+    // 3. Single-packet HPKE (without `--session`).
+    let hpke_read = run_ok(
+        &dir_a,
+        &[
+            "call",
+            "--relay",
+            &ws_url,
+            "--allow-insecure-loopback",
+            "--peer",
+            "org-b",
+            "--capability",
+            "cap-org-b-harness-b",
+            "--operation",
+            "resource.read",
+            "--resource",
+            "a2a://org-b.local",
+            "--params",
+            r#"{"op":"read","path":"greeting.txt"}"#,
+        ],
+    );
+    assert_eq!(hpke_read["receipt"]["task_state"], "succeeded");
+    assert_eq!(
+        hpke_read["result"]["data"]["content"],
+        "hello-inband-v053\n"
+    );
+
+    // 4. `a2a-node client --stdio` proxy path.
+    let mut client_stdio = Command::new(bin())
+        .env("A2A_KEY_PASSPHRASE", TEST_PASSPHRASE)
+        .arg("--state-dir")
+        .arg(&dir_a)
+        .args([
+            "client",
+            "--stdio",
+            "--relay",
+            &ws_url,
+            "--allow-insecure-loopback",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn client --stdio");
+    let client_ready = read_ready_line(&mut client_stdio, "client --stdio");
+    assert_eq!(client_ready["status"], "ready");
+    {
+        let stdin = client_stdio.stdin.as_mut().unwrap();
+        writeln!(
+            stdin,
+            "{}",
+            json!({
+                "peer": "org-b",
+                "capability": "cap-org-b-harness-b",
+                "operation": "resource.read",
+                "resource": "a2a://org-b.local",
+                "params": { "op": "read", "path": "greeting.txt" }
+            })
+        )
+        .unwrap();
+    }
+    drop(client_stdio.stdin.take());
+    let stdio_out = client_stdio.wait_with_output().unwrap();
+    assert!(stdio_out.status.success());
+    let stdio_resp: Value = serde_json::from_slice(&stdio_out.stdout).unwrap();
+    assert_eq!(stdio_resp["ok"], true);
+    assert_eq!(
+        stdio_resp["result"]["data"]["content"],
+        "hello-inband-v053\n"
+    );
+}
+
+#[test]
+fn inband_revocation_redteam_rejects_forged_replay_expired_mismatch_external_override_and_revoke() {
+    let (dir_a, dir_b) = setup_two_orgs("inband-redteam");
+
+    let relay_state = temp_dir("inband-rt-relay");
+    let mut relay_guard = ChildGuard(
+        Command::new(bin())
+            .arg("--state-dir")
+            .arg(&relay_state)
+            .args(["relay", "--listen", "127.0.0.1:0"])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn relay"),
+    );
+    let relay_ready = read_ready_line(&mut relay_guard.0, "relay");
+    let ws_url = relay_ready["ws_url"].as_str().unwrap().to_string();
+
+    // A. Without `--with-local-oracle`, unmapped org-a fails closed (`IdRevocationStateStale`).
+    let oracle_b_only = TestOracle::new(&[("org-b", &dir_b)]);
+    let mut serve_no_local = ChildGuard(
+        Command::new(bin())
+            .env("A2A_KEY_PASSPHRASE", TEST_PASSPHRASE)
+            .arg("--state-dir")
+            .arg(&dir_b)
+            .args([
+                "serve",
+                "--relay",
+                &ws_url,
+                "--revocation-oracle",
+                &format!("org-b={}", oracle_b_only.url()),
+                "--allow-insecure-loopback",
+                "--once",
+            ])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn serve without local oracle"),
+    );
+    assert_eq!(
+        read_ready_line(&mut serve_no_local.0, "serve-no-local")["status"],
+        "connected"
+    );
+    let no_local_out = run(
+        &dir_a,
+        &[
+            "call",
+            "--relay",
+            &ws_url,
+            "--allow-insecure-loopback",
+            "--capability",
+            "cap-org-b-harness-b",
+            "--operation",
+            "resource.read",
+            "--resource",
+            "a2a://org-b.local",
+        ],
+    );
+    assert!(!no_local_out.status.success());
+    assert!(
+        String::from_utf8_lossy(&no_local_out.stderr).contains("IdRevocationStateStale"),
+        "expected IdRevocationStateStale without --with-local-oracle, got: {}",
+        String::from_utf8_lossy(&no_local_out.stderr)
+    );
+    let _ = serve_no_local.0.wait();
+
+    // B. Explicit `--revocation-oracle org-a=<unreachable>` with `--with-local-oracle`:
+    //    even if caller sends a signed in-band proof, external oracle MUST NOT be bypassed.
+    let dead_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let dead_port = dead_listener.local_addr().unwrap().port();
+    drop(dead_listener);
+    let dead_oracle_url = format!("http://127.0.0.1:{dead_port}/revocation/query");
+    let mut serve_ext_override = ChildGuard(
+        Command::new(bin())
+            .env("A2A_KEY_PASSPHRASE", TEST_PASSPHRASE)
+            .arg("--state-dir")
+            .arg(&dir_b)
+            .args([
+                "serve",
+                "--relay",
+                &ws_url,
+                "--with-local-oracle",
+                "--revocation-oracle",
+                &format!("org-a={dead_oracle_url}"),
+                "--revocation-timeout-ms",
+                "300",
+                "--allow-insecure-loopback",
+            ])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn serve external priority"),
+    );
+    assert_eq!(
+        read_ready_line(&mut serve_ext_override.0, "serve-ext")["status"],
+        "connected"
+    );
+    let client_a = NodeClient::load(&dir_a).unwrap();
+    let now_live = time::OffsetDateTime::now_utc()
+        .format(&time::format_description::well_known::Rfc3339)
+        .unwrap();
+    let fake_prompt = RevocationChallengePrompt {
+        challenge: "rc-should-not-bypass-external".into(),
+        issuer_org_id: "org-a".into(),
+        subject_id: "alice".into(),
+        subject_type: RevocationSubjectType::Principal,
+        expires_at: now_live.clone(),
+    };
+    let inband_proof = client_a
+        .sign_inband_revocation_proof(&fake_prompt, &now_live, 1)
+        .unwrap();
+    let pre_signed_req = client_a
+        .prepare_remote_call_with_options(
+            Some("org-b"),
+            "cap-org-b-harness-b",
+            "resource.read",
+            "a2a://org-b.local",
+            "{}",
+            &now_live,
+            1,
+            1,
+            None,
+            None,
+            None,
+            Some(inband_proof),
+        )
+        .unwrap();
+    let ext_resp = block_on(send_envelope_with_config(
+        &ws_url,
+        pre_signed_req.envelope_wire.clone(),
+        ClientConfig {
+            allow_insecure_loopback: true,
+        },
+    ))
+    .unwrap();
+    let ext_err = client_a
+        .complete_remote_call(&pre_signed_req, &ext_resp, &now_live)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        ext_err.contains("IdRevocationStateStale"),
+        "external oracle priority must fail closed, got: {ext_err}"
+    );
+    drop(serve_ext_override);
+
+    // C. In-band challenge-response red-team matrix over blind relay (`--with-local-oracle` + `--control-listen`).
+    let mut serve_guard = ChildGuard(
+        Command::new(bin())
+            .env("A2A_KEY_PASSPHRASE", TEST_PASSPHRASE)
+            .arg("--state-dir")
+            .arg(&dir_b)
+            .args([
+                "serve",
+                "--relay",
+                &ws_url,
+                "--with-local-oracle",
+                "--control-listen",
+                "127.0.0.1:0",
+                "--allow-insecure-loopback",
+            ])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn serve inband redteam"),
+    );
+    let ctrl_ready = read_ready_line(&mut serve_guard.0, "serve ctrl");
+    let ctrl_url = ctrl_ready["url"].as_str().unwrap().to_string();
+    let ctrl_addr = ctrl_url.strip_prefix("http://").unwrap().to_string();
+    assert_eq!(
+        read_ready_line(&mut serve_guard.0, "serve conn")["status"],
+        "connected"
+    );
+    let ctrl_info: Value =
+        serde_json::from_str(&fs::read_to_string(dir_b.join("control-api.json")).unwrap()).unwrap();
+    let ctrl_token = ctrl_info["token"].as_str().unwrap().to_string();
+
+    let send_hpke = |wire: Vec<u8>| {
+        block_on(send_envelope_with_config(
+            &ws_url,
+            wire,
+            ClientConfig {
+                allow_insecure_loopback: true,
+            },
+        ))
+        .unwrap()
+    };
+    let fetch_challenge = |now_str: &str| {
+        let req = client_a
+            .prepare_remote_call(
+                Some("org-b"),
+                "cap-org-b-harness-b",
+                "resource.read",
+                "a2a://org-b.local",
+                "{}",
+                now_str,
+            )
+            .unwrap();
+        let resp = send_hpke(req.envelope_wire.clone());
+        match client_a
+            .complete_remote_call_step(&req, &resp, now_str)
+            .unwrap()
+        {
+            RemoteCallOutcome::RevocationChallenge(prompt) => prompt,
+            RemoteCallOutcome::Completed(_) => panic!("expected revocation_challenge"),
+        }
+    };
+
+    // C1. Fabricated unissued challenge -> IdRevocationStateStale.
+    let t_now = time::OffsetDateTime::now_utc();
+    let now_s = t_now
+        .format(&time::format_description::well_known::Rfc3339)
+        .unwrap();
+    let fabricated_prompt = RevocationChallengePrompt {
+        challenge: "rc-fabricated-never-issued".into(),
+        issuer_org_id: "org-a".into(),
+        subject_id: "alice".into(),
+        subject_type: RevocationSubjectType::Principal,
+        expires_at: now_s.clone(),
+    };
+    let fab_proof = client_a
+        .sign_inband_revocation_proof(&fabricated_prompt, &now_s, 1)
+        .unwrap();
+    let fab_req = client_a
+        .prepare_remote_call_with_options(
+            Some("org-b"),
+            "cap-org-b-harness-b",
+            "resource.read",
+            "a2a://org-b.local",
+            "{}",
+            &now_s,
+            1,
+            1,
+            None,
+            None,
+            None,
+            Some(fab_proof),
+        )
+        .unwrap();
+    let fab_err = client_a
+        .complete_remote_call(&fab_req, &send_hpke(fab_req.envelope_wire.clone()), &now_s)
+        .unwrap_err()
+        .to_string();
+    assert!(fab_err.contains("IdRevocationStateStale"), "{fab_err}");
+
+    // C2. Valid challenge -> succeeds once, then replay -> IdRevocationStateStale.
+    let prompt_ok = fetch_challenge(&now_s);
+    let proof_ok = client_a
+        .sign_inband_revocation_proof(&prompt_ok, &now_s, 1)
+        .unwrap();
+    let ok_req = client_a
+        .prepare_remote_call_with_options(
+            Some("org-b"),
+            "cap-org-b-harness-b",
+            "resource.read",
+            "a2a://org-b.local",
+            "{}",
+            &now_s,
+            1,
+            1,
+            None,
+            None,
+            None,
+            Some(proof_ok.clone()),
+        )
+        .unwrap();
+    let ok_res = client_a
+        .complete_remote_call(&ok_req, &send_hpke(ok_req.envelope_wire.clone()), &now_s)
+        .unwrap();
+    assert_eq!(
+        ok_res.receipt.task_state,
+        a2a_protocol::TaskState::Succeeded
+    );
+
+    let replay_req = client_a
+        .prepare_remote_call_with_options(
+            Some("org-b"),
+            "cap-org-b-harness-b",
+            "resource.read",
+            "a2a://org-b.local",
+            "{}",
+            &now_s,
+            1,
+            1,
+            None,
+            None,
+            None,
+            Some(proof_ok),
+        )
+        .unwrap();
+    let replay_err = client_a
+        .complete_remote_call(
+            &replay_req,
+            &send_hpke(replay_req.envelope_wire.clone()),
+            &now_s,
+        )
+        .unwrap_err()
+        .to_string();
+    assert!(
+        replay_err.contains("IdRevocationStateStale"),
+        "{replay_err}"
+    );
+
+    // C3. Forged signature (signed with wrong org_key) -> rejected.
+    let prompt_sig = fetch_challenge(&now_s);
+    let rogue_key = SigningKey::from_bytes(&[77u8; 32]);
+    let mut bad_sig_proof = client_a
+        .sign_inband_revocation_proof(&prompt_sig, &now_s, 1)
+        .unwrap();
+    bad_sig_proof.signature =
+        sign_excluding(&bad_sig_proof, &["signature"], &rogue_key, "org-a-root");
+    let bad_sig_req = client_a
+        .prepare_remote_call_with_options(
+            Some("org-b"),
+            "cap-org-b-harness-b",
+            "resource.read",
+            "a2a://org-b.local",
+            "{}",
+            &now_s,
+            1,
+            1,
+            None,
+            None,
+            None,
+            Some(bad_sig_proof),
+        )
+        .unwrap();
+    assert!(client_a
+        .complete_remote_call(
+            &bad_sig_req,
+            &send_hpke(bad_sig_req.envelope_wire.clone()),
+            &now_s
+        )
+        .is_err());
+
+    // C4. Expired RevocationProof -> IdRevocationStateStale.
+    let prompt_exp = fetch_challenge(&now_s);
+    let past_as_of = (t_now - time::Duration::seconds(120))
+        .format(&time::format_description::well_known::Rfc3339)
+        .unwrap();
+    let past_exp = (t_now - time::Duration::seconds(65))
+        .format(&time::format_description::well_known::Rfc3339)
+        .unwrap();
+    let mut expired_proof = RevocationProof {
+        record_type: "RevocationProof".into(),
+        proof_id: "proof-expired".into(),
+        network_id: client_a.network_id().into(),
+        issuer_org_id: "org-a".into(),
+        subject_type: RevocationSubjectType::Principal,
+        subject_id: "alice".into(),
+        status: SubjectStatus::Active,
+        revocation_epoch: 1,
+        as_of: past_as_of,
+        expires_at: past_exp,
+        nonce: prompt_exp.challenge,
+        signature: Signature {
+            algorithm: "Ed25519".into(),
+            key_id: "org-a-root".into(),
+            value: String::new(),
+        },
+    };
+    expired_proof.signature = sign_excluding(
+        &expired_proof,
+        &["signature"],
+        &client_a.org_signing_key(),
+        "org-a-root",
+    );
+    let exp_req = client_a
+        .prepare_remote_call_with_options(
+            Some("org-b"),
+            "cap-org-b-harness-b",
+            "resource.read",
+            "a2a://org-b.local",
+            "{}",
+            &now_s,
+            1,
+            1,
+            None,
+            None,
+            None,
+            Some(expired_proof),
+        )
+        .unwrap();
+    let exp_err = client_a
+        .complete_remote_call(&exp_req, &send_hpke(exp_req.envelope_wire.clone()), &now_s)
+        .unwrap_err()
+        .to_string();
+    assert!(exp_err.contains("IdRevocationStateStale"), "{exp_err}");
+
+    // C5. Mismatched subject_id -> rejected.
+    let prompt_mis = fetch_challenge(&now_s);
+    let mut mis_proof = client_a
+        .sign_inband_revocation_proof(&prompt_mis, &now_s, 1)
+        .unwrap();
+    mis_proof.subject_id = "bob".into();
+    mis_proof.signature = sign_excluding(
+        &mis_proof,
+        &["signature"],
+        &client_a.org_signing_key(),
+        "org-a-root",
+    );
+    let mis_req = client_a
+        .prepare_remote_call_with_options(
+            Some("org-b"),
+            "cap-org-b-harness-b",
+            "resource.read",
+            "a2a://org-b.local",
+            "{}",
+            &now_s,
+            1,
+            1,
+            None,
+            None,
+            None,
+            Some(mis_proof),
+        )
+        .unwrap();
+    let mis_err = client_a
+        .complete_remote_call(&mis_req, &send_hpke(mis_req.envelope_wire.clone()), &now_s)
+        .unwrap_err()
+        .to_string();
+    assert!(mis_err.contains("IdRevocationStateStale"), "{mis_err}");
+
+    // C6. `peer revoke org-a`: previously issued unconsumed challenge AND subsequent calls are rejected immediately.
+    let prompt_before_revoke = fetch_challenge(&now_s);
+    let proof_before_revoke = client_a
+        .sign_inband_revocation_proof(&prompt_before_revoke, &now_s, 1)
+        .unwrap();
+
+    let revoke_body = json!({ "org_id": "org-a" }).to_string();
+    let (rev_st, _) = http_control_raw(
+        &ctrl_addr,
+        "POST",
+        "/api/v1/peers/revoke",
+        &ctrl_addr,
+        Some(&ctrl_url),
+        Some("same-origin"),
+        Some(&ctrl_token),
+        Some(&revoke_body),
+    );
+    assert_eq!(rev_st, 200);
+
+    let after_revoke_req = client_a
+        .prepare_remote_call_with_options(
+            Some("org-b"),
+            "cap-org-b-harness-b",
+            "resource.read",
+            "a2a://org-b.local",
+            "{}",
+            &now_s,
+            1,
+            1,
+            None,
+            None,
+            None,
+            Some(proof_before_revoke),
+        )
+        .unwrap();
+    let after_revoke_err = client_a
+        .complete_remote_call(
+            &after_revoke_req,
+            &send_hpke(after_revoke_req.envelope_wire.clone()),
+            &now_s,
+        )
+        .unwrap_err()
+        .to_string();
+    assert!(
+        after_revoke_err.contains("IdOwnershipChainInvalid")
+            || after_revoke_err.contains("IdRevocationStateStale"),
+        "expected immediate rejection after peer revoke, got: {after_revoke_err}"
     );
 }

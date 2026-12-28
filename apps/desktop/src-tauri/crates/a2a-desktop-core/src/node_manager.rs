@@ -112,6 +112,8 @@ pub struct BootstrapStatus {
     pub configured_principal_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub configured_relay_url: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub configured_relay_mode: Option<StartupMode>,
     pub allow_insecure_loopback: bool,
     pub with_local_oracle: bool,
     pub sidecars_ready: bool,
@@ -122,7 +124,7 @@ pub struct BootstrapStatus {
     pub mcp_config_json: String,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum StartupMode {
     LocalQuickstart,
@@ -155,6 +157,8 @@ struct StoredNodeProfile {
     surface_max_output_bytes: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     surface_timeout_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    relay_mode: Option<StartupMode>,
 }
 
 impl Default for StoredNodeProfile {
@@ -168,6 +172,7 @@ impl Default for StoredNodeProfile {
             surface_roots: Vec::new(),
             surface_max_output_bytes: None,
             surface_timeout_ms: None,
+            relay_mode: None,
         }
     }
 }
@@ -436,6 +441,7 @@ pub fn inspect_bootstrap_state(
         configured_org_id: cfg.as_ref().and_then(|c| c.org_id.clone()),
         configured_principal_id: cfg.as_ref().and_then(|c| c.principal_id.clone()),
         configured_relay_url,
+        configured_relay_mode: profile.as_ref().and_then(|p| p.relay_mode),
         allow_insecure_loopback,
         with_local_oracle,
         sidecars_ready,
@@ -538,11 +544,28 @@ fn has_registered_compute_jobs(state_dir: &Path) -> bool {
     !parsed.jobs.is_empty()
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 fn update_profile_relay(
     state_dir: &Path,
     relay_url: &str,
     allow_insecure_loopback: bool,
     with_local_oracle: bool,
+) -> Result<(), String> {
+    update_profile_relay_with_mode(
+        state_dir,
+        relay_url,
+        allow_insecure_loopback,
+        with_local_oracle,
+        None,
+    )
+}
+
+fn update_profile_relay_with_mode(
+    state_dir: &Path,
+    relay_url: &str,
+    allow_insecure_loopback: bool,
+    with_local_oracle: bool,
+    relay_mode: Option<StartupMode>,
 ) -> Result<(), String> {
     let profile_path = state_dir.join("node-profile.json");
     let mut profile: StoredNodeProfile = if profile_path.is_file() {
@@ -554,6 +577,9 @@ fn update_profile_relay(
     };
     profile.default_relay_url = Some(relay_url.to_owned());
     profile.allow_insecure_loopback = allow_insecure_loopback;
+    if let Some(mode) = relay_mode {
+        profile.relay_mode = Some(mode);
+    }
     if with_local_oracle || profile.revocation_oracle_urls.is_empty() {
         profile.with_local_oracle = true;
     }
@@ -820,7 +846,8 @@ impl ManagedNodeSupervisor {
         let clean_principal = validate_identifier("负责人 ID", req.principal)?;
         passphrase.validate_for_setup()?;
 
-        let (effective_relay_url, allow_loopback, start_local_relay) = match req.mode {
+        let mode = req.mode;
+        let (effective_relay_url, allow_loopback, start_local_relay) = match mode {
             StartupMode::LocalQuickstart => (DEFAULT_LOCAL_RELAY_URL.to_owned(), true, true),
             StartupMode::CrossDevice => {
                 let raw = req.relay_url.unwrap_or("");
@@ -893,6 +920,14 @@ impl ManagedNodeSupervisor {
             return Err(err);
         }
 
+        update_profile_relay_with_mode(
+            state_dir,
+            &actual_relay_url,
+            allow_loopback,
+            true,
+            Some(mode),
+        )?;
+
         Ok(actual_relay_url)
     }
 
@@ -902,6 +937,17 @@ impl ManagedNodeSupervisor {
         sidecars: &SidecarPaths,
         passphrase: &SecretPassphrase,
         relay_override: Option<(&str, bool)>,
+    ) -> Result<String, String> {
+        self.unlock_and_start_with_mode(state_dir, sidecars, passphrase, relay_override, None)
+    }
+
+    pub fn unlock_and_start_with_mode(
+        &mut self,
+        state_dir: &Path,
+        sidecars: &SidecarPaths,
+        passphrase: &SecretPassphrase,
+        relay_override: Option<(&str, bool)>,
+        relay_mode_override: Option<StartupMode>,
     ) -> Result<String, String> {
         if !is_node_initialized(state_dir) {
             return Err("本机节点尚未初始化，请先完成首次引导设置".to_owned());
@@ -914,20 +960,33 @@ impl ManagedNodeSupervisor {
                 .and_then(|raw| serde_json::from_str(&raw).ok())
                 .unwrap_or_default();
 
-        let (target_relay, allow_loopback, pending_profile_save) =
+        let (target_relay, allow_loopback, effective_mode, pending_profile_save) =
             if let Some((raw_relay, allow_lb)) = relay_override {
                 let validated = validate_relay_url(raw_relay, allow_lb)?;
                 let is_lb = is_loopback_ws_addr(&validated).is_some();
-                (validated, allow_lb && is_lb, true)
+                let mode = relay_mode_override.unwrap_or_else(|| {
+                    if validated == DEFAULT_LOCAL_RELAY_URL {
+                        StartupMode::LocalQuickstart
+                    } else {
+                        StartupMode::CrossDevice
+                    }
+                });
+                (validated, allow_lb && is_lb, Some(mode), true)
             } else if let Some(saved_relay) = existing_profile.default_relay_url.clone() {
                 let is_lb = is_loopback_ws_addr(&saved_relay).is_some();
                 (
                     saved_relay,
                     existing_profile.allow_insecure_loopback && is_lb,
-                    false,
+                    relay_mode_override.or(existing_profile.relay_mode),
+                    relay_mode_override.is_some(),
                 )
             } else {
-                (DEFAULT_LOCAL_RELAY_URL.to_owned(), true, false)
+                (
+                    DEFAULT_LOCAL_RELAY_URL.to_owned(),
+                    true,
+                    relay_mode_override.or(Some(StartupMode::LocalQuickstart)),
+                    relay_mode_override.is_some(),
+                )
             };
 
         let with_local_oracle = existing_profile.with_local_oracle
@@ -939,10 +998,20 @@ impl ManagedNodeSupervisor {
 
         self.stop_all();
 
-        let actual_relay_url = if let Some(listen_addr) = is_loopback_ws_addr(&target_relay) {
-            self.ensure_local_relay(state_dir, sidecars, &listen_addr)?
-        } else {
-            target_relay.clone()
+        let actual_relay_url = match effective_mode {
+            Some(StartupMode::LocalQuickstart) => {
+                let preferred = is_loopback_ws_addr(&target_relay)
+                    .unwrap_or_else(|| DEFAULT_LOCAL_RELAY_LISTEN.to_owned());
+                self.ensure_local_relay(state_dir, sidecars, &preferred)?
+            }
+            Some(StartupMode::CrossDevice) => target_relay.clone(),
+            None => {
+                if let Some(listen_addr) = is_loopback_ws_addr(&target_relay) {
+                    self.ensure_local_relay(state_dir, sidecars, &listen_addr)?
+                } else {
+                    target_relay.clone()
+                }
+            }
         };
 
         if let Err(err) = self.spawn_serve(
@@ -957,12 +1026,13 @@ impl ManagedNodeSupervisor {
             return Err(err);
         }
 
-        if pending_profile_save {
-            update_profile_relay(
+        if pending_profile_save || actual_relay_url != target_relay {
+            update_profile_relay_with_mode(
                 state_dir,
                 &actual_relay_url,
                 allow_loopback,
                 with_local_oracle,
+                effective_mode,
             )?;
         }
 
@@ -1150,6 +1220,36 @@ mod tests {
             Some("ws://127.0.0.1:44123")
         );
         assert!(s3.mcp_config_json.contains("ws://127.0.0.1:44123"));
+
+        update_profile_relay_with_mode(
+            &dir,
+            "ws://127.0.0.1:44123",
+            true,
+            true,
+            Some(StartupMode::LocalQuickstart),
+        )
+        .unwrap();
+        let s4 = inspect_bootstrap_state(&dir, false, false, false, None);
+        assert_eq!(s4.configured_relay_mode, Some(StartupMode::LocalQuickstart));
+        assert_eq!(
+            s4.configured_relay_url.as_deref(),
+            Some("ws://127.0.0.1:44123")
+        );
+
+        update_profile_relay_with_mode(
+            &dir,
+            "ws://127.0.0.1:9443",
+            true,
+            true,
+            Some(StartupMode::CrossDevice),
+        )
+        .unwrap();
+        let s5 = inspect_bootstrap_state(&dir, false, false, false, None);
+        assert_eq!(s5.configured_relay_mode, Some(StartupMode::CrossDevice));
+        assert_eq!(
+            s5.configured_relay_url.as_deref(),
+            Some("ws://127.0.0.1:9443")
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 

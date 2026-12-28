@@ -59,6 +59,8 @@ pub struct NodeProfile {
     pub surface_max_output_bytes: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub surface_timeout_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relay_mode: Option<String>,
 }
 
 impl Default for NodeProfile {
@@ -72,6 +74,7 @@ impl Default for NodeProfile {
             surface_roots: Vec::new(),
             surface_max_output_bytes: None,
             surface_timeout_ms: None,
+            relay_mode: None,
         }
     }
 }

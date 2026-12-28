@@ -219,6 +219,7 @@ export interface BootstrapStatus {
   configured_org_id?: string;
   configured_principal_id?: string;
   configured_relay_url?: string;
+  configured_relay_mode?: StartupMode;
   allow_insecure_loopback: boolean;
   with_local_oracle: boolean;
   sidecars_ready: boolean;

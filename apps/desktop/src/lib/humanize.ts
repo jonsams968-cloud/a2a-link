@@ -95,13 +95,20 @@ export function isLoopbackRelayUrl(raw: string | undefined): boolean {
 export function inferRelayMode(
   relayUrl: string | undefined,
   managedRelayRunning = false,
+  configuredRelayMode?: StartupMode,
 ): StartupMode {
   const trimmed = relayUrl?.trim();
-  if (!trimmed || trimmed === DEFAULT_LOCAL_RELAY_URL) {
-    return "local_quickstart";
+  if (!trimmed) {
+    return configuredRelayMode ?? "local_quickstart";
   }
-  if (managedRelayRunning && isLoopbackRelayUrl(trimmed)) {
-    return "local_quickstart";
+  if (isLoopbackRelayUrl(trimmed)) {
+    if (managedRelayRunning) {
+      return "local_quickstart";
+    }
+    if (configuredRelayMode) {
+      return configuredRelayMode;
+    }
+    return trimmed === DEFAULT_LOCAL_RELAY_URL ? "local_quickstart" : "cross_device";
   }
   return "cross_device";
 }

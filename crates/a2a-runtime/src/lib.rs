@@ -50,7 +50,8 @@ pub use storage::l0_net::{
     prepare_remote_call, prepare_remote_call_with_epochs, prepare_remote_call_with_proof,
     write_restricted_state_file, NodeClient, NodeServer, PeerAgentSurface, PeerBundle,
     PeerComputeJob, PeerComputeParam, PeerComputeSurface, PersistentSessionClient,
-    PreparedSessionCall, RemoteCallRequest, RemoteCallSummary,
+    PreparedSessionCall, RemoteCallOutcome, RemoteCallRequest, RemoteCallSummary,
+    RevocationChallengePrompt,
 };
 pub use storage::oracle::{
     BoundReferenceOracle, OracleIssuer, ReferenceOracle, ReferenceOracleConfig,
