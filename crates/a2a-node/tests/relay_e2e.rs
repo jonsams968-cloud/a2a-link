@@ -3181,6 +3181,72 @@ fn serve_surface_worker_discovery_fails_closed_and_supports_overrides() {
         "reserved"
     );
     assert!(serve_guard.0.wait().unwrap().success());
+
+    // 5. Missing `--surface-worker` without `--surface-root` still fails closed.
+    let missing_without_root = Command::new(bin())
+        .env("A2A_KEY_PASSPHRASE", TEST_PASSPHRASE)
+        .arg("--state-dir")
+        .arg(&dir_b)
+        .args([
+            "serve",
+            "--relay",
+            &ws_url,
+            "--revocation-oracle",
+            oracle.url(),
+            "--surface-worker",
+            missing_worker.to_str().unwrap(),
+            "--allow-insecure-loopback",
+            "--once",
+        ])
+        .output()
+        .expect("run serve with missing worker and no surface-root");
+    assert!(!missing_without_root.status.success());
+
+    // 6. Valid `--surface-worker` without `--surface-root` starts cleanly so
+    // desktop sidecar mode can mount folders later via the Control API.
+    let valid_without_root = Command::new(bin())
+        .env("A2A_KEY_PASSPHRASE", TEST_PASSPHRASE)
+        .arg("--state-dir")
+        .arg(&dir_b)
+        .args([
+            "serve",
+            "--relay",
+            &ws_url,
+            "--revocation-oracle",
+            oracle.url(),
+            "--surface-worker",
+            worker_bin.to_str().unwrap(),
+            "--allow-insecure-loopback",
+            "--once",
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn serve with valid worker and no surface-root");
+    let mut valid_guard = ChildGuard(valid_without_root);
+    let ready_no_root = read_ready_line(&mut valid_guard.0, "serve-worker-no-root");
+    assert_eq!(ready_no_root["status"], "connected");
+    let _ = Command::new(bin())
+        .env("A2A_KEY_PASSPHRASE", TEST_PASSPHRASE)
+        .arg("--state-dir")
+        .arg(&dir_a)
+        .args([
+            "call",
+            "--relay",
+            &ws_url,
+            "--allow-insecure-loopback",
+            "--capability",
+            "cap-org-b-harness-b",
+            "--operation",
+            "resource.read",
+            "--resource",
+            "a2a://org-b.local",
+            "--params",
+            r#"{"entry_id":"e1"}"#,
+        ])
+        .output()
+        .expect("complete single --once cycle");
+    assert!(valid_guard.0.wait().unwrap().success());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

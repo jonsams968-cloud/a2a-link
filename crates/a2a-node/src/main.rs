@@ -967,8 +967,13 @@ fn run() -> Result<(), (u8, String)> {
                     ))
                 }
                 None => {
-                    if options.contains_key("surface-worker") {
-                        return Err((2, "--surface-worker requires --surface-root <dir>".into()));
+                    if let Some(worker_path) = surface_worker_override.as_deref() {
+                        let current_exe = std::env::current_exe().map_err(|error| {
+                            (1, format!("cannot resolve a2a-node executable: {error}"))
+                        })?;
+                        let _ =
+                            resolve_surface_worker_program(Some(worker_path), None, &current_exe)
+                                .map_err(|error| (2, error.to_string()))?;
                     }
                     None
                 }

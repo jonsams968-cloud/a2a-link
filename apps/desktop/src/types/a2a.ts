@@ -206,3 +206,25 @@ export interface ConnectionProbeResult {
   status?: NodeStatusResponse;
   error?: string;
 }
+
+export type BootstrapStage = "live" | "needs_setup" | "needs_unlock";
+export type StartupMode = "local_quickstart" | "cross_device";
+
+export interface BootstrapStatus {
+  stage: BootstrapStage;
+  initialized: boolean;
+  managed_running: boolean;
+  managed_relay_running: boolean;
+  state_dir: string;
+  suggested_org: string;
+  suggested_principal: string;
+  configured_org_id?: string;
+  configured_principal_id?: string;
+  configured_relay_url?: string;
+  allow_insecure_loopback: boolean;
+  with_local_oracle: boolean;
+  sidecars_ready: boolean;
+  sidecar_error?: string;
+  mcp_sidecar_path?: string;
+  mcp_config_json: string;
+}

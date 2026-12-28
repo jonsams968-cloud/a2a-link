@@ -1,12 +1,12 @@
 # `@a2a-link/sdk` (TypeScript)
 
-Zero-runtime-dependency TypeScript SDK (`0.5.0`) for **A2A-Link** (`a2a-protocol/v0.2.1`), built exclusively on Node.js 22 built-ins (`node:crypto` and `WebSocket`).
+Zero-runtime-dependency TypeScript SDK (`0.5.1`) for **A2A-Link** (`a2a-protocol/v0.2.1`), built exclusively on Node.js 22 built-ins (`node:crypto` and `WebSocket`).
 
 ## Features
 
 - **Strict I-JSON & RFC 8785 JCS**: recursive duplicate-key rejection, IEEE-754 safe-integer checks, UTF-16 code-unit canonicalization.
 - **16-field `OperationDigestInput`**: `DecimalString` normalization, explicit whitelisted `normalizeNfc`, unordered UTF-8 byte-ordered `regions` sorting/dedup, strict field/schema checks, byte-identical to `spec/v0.2.1/a2a-v0.2-golden-v21a.json` (`1457 bytes`, `sha256:kh9KHMmTiPT-qRxxC9xdnfhdWbnjgJG2N-9hEpVXdPs`).
-- **Ed25519 + RFC 9180 HPKE Base Mode**: `DHKEM_X25519_HKDF_SHA256_HKDF_SHA256_CHACHA20_POLY1305` (`info="a2a-link/v0.2"`, AAD domain `a2a-hpke-aad/v0.2`), wire-compatible with Rust `a2a-crypto` and `a2a-transport` (`a2a-node serve` v0.5.0 preserves 100% single-shot HPKE compatibility alongside `a2a-session-aead-v1`).
+- **Ed25519 + RFC 9180 HPKE Base Mode**: `DHKEM_X25519_HKDF_SHA256_HKDF_SHA256_CHACHA20_POLY1305` (`info="a2a-link/v0.2"`, AAD domain `a2a-hpke-aad/v0.2`), wire-compatible with Rust `a2a-crypto` and `a2a-transport` (`a2a-node serve` v0.5.1 preserves 100% single-shot HPKE compatibility alongside `a2a-session-aead-v1`).
 - **Rust `a2a-node` Interop**:
   - Bidirectional public-only `PeerBundle` exchange (`exportPeerBundle` / `importPeerBundle`, verifying `lease.instance_public_key` and `harness.signing_keys` consistency) plus **`assertPeerContinuity(previous, incoming)`** enforcing pinned key continuity and full `KeyRotation` chain validation (monotonic `valid_from`, `old_key_id`/`org_key_id` binding, routine/compromise/recovery quorum).
   - Blind-relay **`callViaRelay`** signing and wrapping a caller-signed `CapabilityGrant` (`a2a-l0-caller-grant/v1`) inside the HPKE+AAD envelope (A-class `resource.read` only, including remote read-only data surface `list`/`read` and allowlisted local agent `ask`; B/C fails closed).

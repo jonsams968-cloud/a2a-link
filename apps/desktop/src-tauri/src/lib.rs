@@ -1,8 +1,10 @@
 #![forbid(unsafe_code)]
 
 use a2a_desktop_core::{
-    discover_local_control_api, validate_loopback_control_url, ControlApiDiscovery, ControlClient,
-    ControlError, ControlToken, SseEvent,
+    default_state_dir, discover_local_control_api, inspect_bootstrap_state,
+    resolve_sidecar_binaries, validate_loopback_control_url, BootstrapStatus, ControlApiDiscovery,
+    ControlClient, ControlError, ControlToken, ManagedNodeSupervisor, SecretPassphrase,
+    SetupStartRequest, SseEvent, StartupMode,
 };
 use serde::Serialize;
 use serde_json::{json, Value};
@@ -38,6 +40,7 @@ struct DesktopState {
     sse_cancel: Mutex<Option<watch::Sender<bool>>>,
     tray_icon: Mutex<Option<TrayIcon<Wry>>>,
     tray_kill_item: Mutex<Option<MenuItem<Wry>>>,
+    supervisor: Arc<Mutex<ManagedNodeSupervisor>>,
     minimize_to_tray: AtomicBool,
     kill_active: AtomicBool,
     max_audit_seq: AtomicUsize,
@@ -52,6 +55,7 @@ impl Default for DesktopState {
             sse_cancel: Mutex::new(None),
             tray_icon: Mutex::new(None),
             tray_kill_item: Mutex::new(None),
+            supervisor: Arc::new(Mutex::new(ManagedNodeSupervisor::default())),
             minimize_to_tray: AtomicBool::new(true),
             kill_active: AtomicBool::new(false),
             max_audit_seq: AtomicUsize::new(0),
@@ -99,18 +103,18 @@ fn apply_tray_visual(state: &DesktopState, status: TrayVisualStatus, mode_label:
     let (icon_bytes, tooltip, kill_label) = match status {
         TrayVisualStatus::Paused => (
             TRAY_ICON_PAUSED,
-            format!("A2A-Link ({mode_label}) · 已急停 (PAUSED)"),
-            "解除急停恢复连接",
+            format!("A2A-Link ({mode_label}) · 已暂停 (PAUSED)"),
+            "恢复连接",
         ),
         TrayVisualStatus::Pending(count) if count > 0 => (
             TRAY_ICON_PENDING,
             format!("A2A-Link ({mode_label}) · 待审批 {count} 项"),
-            "触发紧急急停",
+            "暂停节点",
         ),
         _ => (
             TRAY_ICON_NORMAL,
             format!("A2A-Link ({mode_label}) · 运行正常"),
-            "触发紧急急停",
+            "暂停节点",
         ),
     };
 
@@ -296,15 +300,14 @@ fn start_sse_stream(app: AppHandle<Wry>, state: Arc<DesktopState>, client: Contr
     });
 }
 
-#[tauri::command]
-async fn probe_local_node(
-    app: AppHandle<Wry>,
-    state: State<'_, Arc<DesktopState>>,
+async fn connect_discovered_local_node(
+    app: &AppHandle<Wry>,
+    state: &Arc<DesktopState>,
 ) -> Result<ConnectionProbeResult, String> {
     let discovered = match discover_local_control_api(None) {
         Ok(conn) => conn,
         Err(err) => {
-            stop_sse_stream(&state);
+            stop_sse_stream(state);
             *state.client.write().await = None;
             *state.discovery.write().await = None;
             return Ok(ConnectionProbeResult {
@@ -323,12 +326,12 @@ async fn probe_local_node(
     match client.get_status().await {
         Ok(status) => {
             if let Ok(latest_audit) = client.get_audit(1).await {
-                update_max_seq_from_audit(&state, &latest_audit);
+                update_max_seq_from_audit(state, &latest_audit);
             }
-            sync_tray_from_status_payload(&state, &status);
+            sync_tray_from_status_payload(state, &status);
             *state.client.write().await = Some(client.clone());
             *state.discovery.write().await = Some(discovered.meta.clone());
-            start_sse_stream(app, Arc::clone(state.inner()), client);
+            start_sse_stream(app.clone(), Arc::clone(state), client);
             Ok(ConnectionProbeResult {
                 connected: true,
                 mode: "live".to_owned(),
@@ -339,7 +342,7 @@ async fn probe_local_node(
             })
         }
         Err(err) => {
-            stop_sse_stream(&state);
+            stop_sse_stream(state);
             *state.client.write().await = None;
             *state.discovery.write().await = Some(discovered.meta.clone());
             Ok(ConnectionProbeResult {
@@ -352,6 +355,153 @@ async fn probe_local_node(
             })
         }
     }
+}
+
+#[tauri::command]
+async fn probe_local_node(
+    app: AppHandle<Wry>,
+    state: State<'_, Arc<DesktopState>>,
+) -> Result<ConnectionProbeResult, String> {
+    connect_discovered_local_node(&app, state.inner()).await
+}
+
+#[tauri::command]
+async fn get_bootstrap_status(
+    state: State<'_, Arc<DesktopState>>,
+) -> Result<BootstrapStatus, String> {
+    let live_connected = state.client.read().await.is_some();
+    let (managed_running, managed_relay_running) = {
+        let mut sup = state
+            .supervisor
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        (sup.is_serve_running(), sup.is_relay_running())
+    };
+    let state_dir = default_state_dir();
+    Ok(inspect_bootstrap_state(
+        &state_dir,
+        live_connected,
+        managed_running,
+        managed_relay_running,
+    ))
+}
+
+#[tauri::command]
+async fn setup_and_start_node(
+    org: String,
+    principal: String,
+    mode: StartupMode,
+    relay_url: Option<String>,
+    allow_insecure_loopback: bool,
+    passphrase: SecretPassphrase,
+    app: AppHandle<Wry>,
+    state: State<'_, Arc<DesktopState>>,
+) -> Result<ConnectionProbeResult, String> {
+    let sidecars = resolve_sidecar_binaries()?;
+    let state_dir = default_state_dir();
+    let supervisor = Arc::clone(&state.supervisor);
+
+    stop_sse_stream(&state);
+    *state.client.write().await = None;
+
+    tokio::task::spawn_blocking(move || {
+        let mut sup = supervisor
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        sup.setup_and_start(
+            &state_dir,
+            &sidecars,
+            SetupStartRequest {
+                org: &org,
+                principal: &principal,
+                mode,
+                relay_url: relay_url.as_deref(),
+                allow_insecure_loopback,
+            },
+            &passphrase,
+        )
+    })
+    .await
+    .map_err(|e| format!("后台启动任务异常: {e}"))??;
+
+    let probe = connect_discovered_local_node(&app, state.inner()).await?;
+    if !probe.connected {
+        let supervisor = Arc::clone(&state.supervisor);
+        let _ = tokio::task::spawn_blocking(move || {
+            let mut sup = supervisor
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            sup.stop_all();
+        })
+        .await;
+        return Err(probe
+            .error
+            .unwrap_or_else(|| "已拉起节点但无法连接控制面".to_owned()));
+    }
+    Ok(probe)
+}
+
+#[tauri::command]
+async fn unlock_and_start_node(
+    passphrase: SecretPassphrase,
+    relay_url: Option<String>,
+    allow_insecure_loopback: Option<bool>,
+    app: AppHandle<Wry>,
+    state: State<'_, Arc<DesktopState>>,
+) -> Result<ConnectionProbeResult, String> {
+    let sidecars = resolve_sidecar_binaries()?;
+    let state_dir = default_state_dir();
+    let supervisor = Arc::clone(&state.supervisor);
+
+    stop_sse_stream(&state);
+    *state.client.write().await = None;
+
+    tokio::task::spawn_blocking(move || {
+        let mut sup = supervisor
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let override_ref = relay_url
+            .as_deref()
+            .map(|r| (r, allow_insecure_loopback.unwrap_or(false)));
+        sup.unlock_and_start(&state_dir, &sidecars, &passphrase, override_ref)
+    })
+    .await
+    .map_err(|e| format!("后台解锁任务异常: {e}"))??;
+
+    let probe = connect_discovered_local_node(&app, state.inner()).await?;
+    if !probe.connected {
+        let supervisor = Arc::clone(&state.supervisor);
+        let _ = tokio::task::spawn_blocking(move || {
+            let mut sup = supervisor
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            sup.stop_all();
+        })
+        .await;
+        return Err(probe
+            .error
+            .unwrap_or_else(|| "已解锁节点但无法连接控制面".to_owned()));
+    }
+    Ok(probe)
+}
+
+#[tauri::command]
+async fn stop_managed_node(state: State<'_, Arc<DesktopState>>) -> Result<(), String> {
+    stop_sse_stream(&state);
+    state.max_audit_seq.store(0, Ordering::SeqCst);
+    *state.client.write().await = None;
+    *state.discovery.write().await = None;
+    let supervisor = Arc::clone(&state.supervisor);
+    tokio::task::spawn_blocking(move || {
+        let mut sup = supervisor
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        sup.stop_all();
+    })
+    .await
+    .map_err(|e| format!("停止节点任务异常: {e}"))?;
+    apply_tray_visual(&state, TrayVisualStatus::Normal, "离线演示");
+    Ok(())
 }
 
 #[tauri::command]
@@ -652,8 +802,7 @@ fn setup_tray(app: &AppHandle<Wry>, state: &Arc<DesktopState>) -> tauri::Result<
         true,
         None::<&str>,
     )?;
-    let kill_item =
-        MenuItem::with_id(app, MENU_KILL_TOGGLE_ID, "触发紧急急停", true, None::<&str>)?;
+    let kill_item = MenuItem::with_id(app, MENU_KILL_TOGGLE_ID, "暂停节点", true, None::<&str>)?;
     let sep = PredefinedMenuItem::separator(app)?;
     let quit_item = MenuItem::with_id(app, MENU_QUIT_ID, "退出 A2A-Link", true, None::<&str>)?;
 
@@ -697,6 +846,9 @@ fn setup_tray(app: &AppHandle<Wry>, state: &Arc<DesktopState>) -> tauri::Result<
             }
             MENU_QUIT_ID => {
                 stop_sse_stream(&state_for_menu);
+                if let Ok(mut sup) = state_for_menu.supervisor.lock() {
+                    sup.stop_all();
+                }
                 app.exit(0);
             }
             _ => {}
@@ -727,8 +879,9 @@ pub fn run() {
     let desktop_state = Arc::new(DesktopState::default());
     let state_for_setup = Arc::clone(&desktop_state);
     let state_for_window = Arc::clone(&desktop_state);
+    let state_for_exit = Arc::clone(&desktop_state);
 
-    tauri::Builder::default()
+    let app = tauri::Builder::default()
         .manage(desktop_state)
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
             show_main_window(app);
@@ -754,6 +907,10 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             probe_local_node,
+            get_bootstrap_status,
+            setup_and_start_node,
+            unlock_and_start_node,
+            stop_managed_node,
             connect_manual,
             disconnect_node,
             control_status,
@@ -781,6 +938,15 @@ pub fn run() {
             get_autostart,
             set_autostart,
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running A2A-Link Desktop");
+        .build(tauri::generate_context!())
+        .expect("error while building A2A-Link Desktop");
+
+    app.run(move |_app_handle, event| {
+        if let tauri::RunEvent::Exit = event {
+            stop_sse_stream(&state_for_exit);
+            if let Ok(mut sup) = state_for_exit.supervisor.lock() {
+                sup.stop_all();
+            }
+        }
+    });
 }

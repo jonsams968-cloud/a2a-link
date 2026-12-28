@@ -70,18 +70,24 @@ jobs:
         include:
           - platform: ubuntu-22.04
             label: linux-x64
+            target: x86_64-unknown-linux-gnu
+            ext: ""
             bundles: appimage,deb
             bundle_paths: |
               apps/desktop/src-tauri/target/release/bundle/appimage/*.AppImage
               apps/desktop/src-tauri/target/release/bundle/deb/*.deb
           - platform: windows-latest
             label: windows-x64
+            target: x86_64-pc-windows-msvc
+            ext: ".exe"
             bundles: msi,nsis
             bundle_paths: |
               apps/desktop/src-tauri/target/release/bundle/msi/*.msi
               apps/desktop/src-tauri/target/release/bundle/nsis/*.exe
           - platform: macos-latest
             label: macos-arm64
+            target: aarch64-apple-darwin
+            ext: ""
             bundles: dmg
             bundle_paths: |
               apps/desktop/src-tauri/target/release/bundle/dmg/*.dmg
@@ -125,6 +131,24 @@ jobs:
       - name: Build frontend bundle
         working-directory: apps/desktop
         run: npm run build
+
+      - name: Build and stage native sidecar binaries
+        shell: bash
+        run: |
+          cargo build --release --locked -p a2a-node -p a2a-surface-worker -p a2a-mcp
+          mkdir -p apps/desktop/src-tauri/binaries
+          TARGET="${{ matrix.target }}"
+          EXT="${{ matrix.ext }}"
+          for bin in a2a-node a2a-surface-worker a2a-mcp; do
+            src="target/release/${bin}${EXT}"
+            dest="apps/desktop/src-tauri/binaries/${bin}-${TARGET}${EXT}"
+            cp -f "$src" "$dest"
+            if [ -z "$EXT" ]; then
+              chmod 0755 "$dest"
+            fi
+            "$dest" --version
+          done
+          ls -lh apps/desktop/src-tauri/binaries/
 
       - name: Cargo check & clippy (Tauri desktop)
         run: |

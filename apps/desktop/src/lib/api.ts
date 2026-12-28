@@ -5,11 +5,13 @@ import type {
   AppTheme,
   AuditEventRow,
   AuditResponse,
+  BootstrapStatus,
   ComputeResponse,
   ConnectionProbeResult,
   NodeStatusResponse,
   PairingRecord,
   PendingApproval,
+  StartupMode,
   SurfacesResponse,
   TrustedPeer,
 } from "../types/a2a";
@@ -27,6 +29,55 @@ export async function probeLocalNode(): Promise<ConnectionProbeResult> {
     };
   }
   return invoke<ConnectionProbeResult>("probe_local_node");
+}
+
+export async function getBootstrapStatus(): Promise<BootstrapStatus | null> {
+  if (!isTauriRuntime()) {
+    return null;
+  }
+  return invoke<BootstrapStatus>("get_bootstrap_status");
+}
+
+export async function setupAndStartNode(params: {
+  org: string;
+  principal: string;
+  mode: StartupMode;
+  relayUrl?: string;
+  allowInsecureLoopback: boolean;
+  passphrase: string;
+}): Promise<ConnectionProbeResult> {
+  if (!isTauriRuntime()) {
+    throw new Error("Node initialization requires the desktop application.");
+  }
+  return invoke<ConnectionProbeResult>("setup_and_start_node", {
+    org: params.org,
+    principal: params.principal,
+    mode: params.mode,
+    relayUrl: params.relayUrl?.trim() || null,
+    allowInsecureLoopback: params.allowInsecureLoopback,
+    passphrase: params.passphrase,
+  });
+}
+
+export async function unlockAndStartNode(params: {
+  passphrase: string;
+  relayUrl?: string;
+  allowInsecureLoopback?: boolean;
+}): Promise<ConnectionProbeResult> {
+  if (!isTauriRuntime()) {
+    throw new Error("Unlocking local node requires the desktop application.");
+  }
+  return invoke<ConnectionProbeResult>("unlock_and_start_node", {
+    passphrase: params.passphrase,
+    relayUrl: params.relayUrl?.trim() || null,
+    allowInsecureLoopback:
+      params.allowInsecureLoopback === undefined ? null : params.allowInsecureLoopback,
+  });
+}
+
+export async function stopManagedNode(): Promise<void> {
+  if (!isTauriRuntime()) return;
+  await invoke("stop_managed_node");
 }
 
 export async function connectManual(url: string, token: string): Promise<ConnectionProbeResult> {

@@ -5,6 +5,7 @@
     AppLocale,
     AppMode,
     AppTheme,
+    BootstrapStatus,
     ControlApiDiscovery,
     NodeStatusResponse,
   } from "../types/a2a";
@@ -16,11 +17,19 @@
     locale: AppLocale;
     nodeUrl?: string;
     discovery?: ControlApiDiscovery;
+    bootstrap?: BootstrapStatus | null;
     autostart: boolean;
     minimizeToTray: boolean;
     m: Messages;
     onSwitchMode: (mode: AppMode) => Promise<void>;
     onConnectManual: (url: string, token: string) => Promise<void>;
+    onStopManagedNode?: () => Promise<void>;
+    onUnlockOrRestartNode?: (
+      passphrase: string,
+      relayUrl?: string,
+      allowLoopback?: boolean,
+    ) => Promise<void>;
+    onCopyText?: (text: string) => Promise<boolean>;
     onSetTheme: (theme: AppTheme) => void;
     onSetLocale: (locale: AppLocale) => void;
     onToggleMinimizeToTray: (next: boolean) => Promise<void>;
@@ -34,11 +43,15 @@
     locale,
     nodeUrl,
     discovery,
+    bootstrap = null,
     autostart,
     minimizeToTray,
     m,
     onSwitchMode,
     onConnectManual,
+    onStopManagedNode,
+    onUnlockOrRestartNode,
+    onCopyText,
     onSetTheme,
     onSetLocale,
     onToggleMinimizeToTray,
@@ -51,9 +64,53 @@
   let connectError = $state<string | null>(null);
   let showDiagnostics = $state(false);
 
+  let relayInput = $state("");
+  let relayLoopback = $state(false);
+  let restartPassphrase = $state("");
+  let restarting = $state(false);
+  let restartError = $state<string | null>(null);
+  let mcpCopied = $state(false);
+
   $effect(() => {
     if (nodeUrl) manualUrl = nodeUrl;
   });
+
+  $effect(() => {
+    const fallbackRelay =
+      bootstrap?.configured_relay_url || status.relay.relay_url || "ws://127.0.0.1:9000";
+    if (!relayInput && fallbackRelay) {
+      relayInput = fallbackRelay;
+      relayLoopback =
+        bootstrap?.allow_insecure_loopback ?? fallbackRelay.startsWith("ws://127.0.0.1");
+    }
+  });
+
+  async function handleRestartApply(e: SubmitEvent) {
+    e.preventDefault();
+    if (!onUnlockOrRestartNode) return;
+    restartError = null;
+    const secret = restartPassphrase;
+    restartPassphrase = "";
+    restarting = true;
+    try {
+      await onUnlockOrRestartNode(secret, relayInput.trim() || undefined, relayLoopback);
+    } catch (err) {
+      restartError = err instanceof Error ? err.message : String(err);
+    } finally {
+      restarting = false;
+    }
+  }
+
+  async function handleCopyMcp() {
+    if (!bootstrap?.mcp_config_json || !onCopyText) return;
+    const ok = await onCopyText(bootstrap.mcp_config_json);
+    if (ok) {
+      mcpCopied = true;
+      window.setTimeout(() => {
+        mcpCopied = false;
+      }, 2200);
+    }
+  }
 
   async function handleConnect(e: SubmitEvent) {
     e.preventDefault();
@@ -133,6 +190,100 @@
         <div class="err-line">{connectError}</div>
       {/if}
     </div>
+
+    {#if bootstrap}
+      <!-- Section 1b: Managed Node & Relay Control -->
+      <div class="setting-section">
+        <div class="sec-head">
+          <h2>{m.settingsManagedSection}</h2>
+          <p>
+            {#if bootstrap.managed_running}
+              {m.settingsManagedRunning}
+            {:else if mode === "live"}
+              {m.settingsManagedExternal}
+            {:else}
+              {m.settingsManagedStopped}
+            {/if}
+          </p>
+        </div>
+
+        {#if bootstrap.managed_running && onStopManagedNode}
+          <div class="mode-actions">
+            <button
+              type="button"
+              class="btn btn-danger-outline"
+              onclick={() => void onStopManagedNode?.()}
+            >
+              {m.settingsStopNodeBtn}
+            </button>
+          </div>
+        {/if}
+
+        {#if bootstrap.initialized && onUnlockOrRestartNode}
+          <form class="managed-form" onsubmit={(e) => void handleRestartApply(e)}>
+            <label class="field-col">
+              <span>{m.settingsRelayInputLabel}</span>
+              <input
+                bind:value={relayInput}
+                class="field mono"
+                placeholder="wss://relay.example.com"
+                disabled={restarting}
+              />
+            </label>
+
+            <label class="check-inline">
+              <input type="checkbox" bind:checked={relayLoopback} disabled={restarting} />
+              <span>{m.settingsLoopbackAllowLabel}</span>
+            </label>
+
+            <div class="restart-row">
+              <label class="field-col flex-1">
+                <span>{m.settingsRestartPassphraseLabel}</span>
+                <input
+                  type="password"
+                  autocomplete="off"
+                  bind:value={restartPassphrase}
+                  class="field mono"
+                  placeholder={m.settingsRestartPassphrasePlaceholder}
+                  disabled={restarting}
+                />
+              </label>
+              <button type="submit" class="btn btn-primary submit-col" disabled={restarting}>
+                {restarting ? m.settingsRestarting : m.settingsRestartApplyBtn}
+              </button>
+            </div>
+
+            {#if restartError}
+              <div class="err-line">{restartError}</div>
+            {/if}
+          </form>
+        {/if}
+      </div>
+
+      <!-- Section 1c: Host AI Tool MCP Integration -->
+      <div class="setting-section">
+        <div class="sec-head">
+          <h2>{m.settingsMcpSection}</h2>
+          <p>{m.settingsMcpHelp}</p>
+        </div>
+
+        {#if bootstrap.mcp_sidecar_path}
+          <div class="mcp-path-row">
+            <span class="mcp-path-label">{m.settingsMcpPathLabel}</span>
+            <code class="mono mcp-path-val" data-selectable="true">{bootstrap.mcp_sidecar_path}</code>
+          </div>
+        {/if}
+
+        <pre class="code-block" data-selectable="true">{bootstrap.mcp_config_json}</pre>
+
+        <div class="mode-actions">
+          <button type="button" class="btn btn-secondary" onclick={() => void handleCopyMcp()}>
+            <Icon name={mcpCopied ? "check" : "copy"} size={13} />
+            <span>{mcpCopied ? m.settingsMcpCopied : m.settingsMcpCopyBtn}</span>
+          </button>
+        </div>
+      </div>
+    {/if}
 
     <!-- Section 2: Appearance & Language -->
     <div class="setting-section">
@@ -413,9 +564,52 @@
     grid-template-columns: 120px minmax(0, 1fr);
   }
 
+  .managed-form {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+  }
+
+  .check-inline {
+    display: inline-flex;
+    align-items: center;
+    gap: 7px;
+    font-size: 12px;
+    color: var(--ink-2);
+  }
+
+  .restart-row {
+    display: flex;
+    align-items: flex-end;
+    gap: 10px;
+  }
+
+  .flex-1 {
+    flex: 1;
+  }
+
+  .mcp-path-row {
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+    font-size: 12px;
+  }
+
+  .mcp-path-label {
+    color: var(--muted);
+  }
+
+  .mcp-path-val {
+    color: var(--ink);
+    word-break: break-all;
+  }
+
   @media (max-width: 720px) {
-    .connect-form {
+    .connect-form,
+    .restart-row {
       grid-template-columns: 1fr;
+      flex-direction: column;
+      align-items: stretch;
     }
   }
 </style>
