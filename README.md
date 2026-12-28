@@ -1,7 +1,7 @@
 # A2A-Link
 
 [![CI](https://github.com/jonsams968-cloud/a2a-link/actions/workflows/ci.yml/badge.svg)](https://github.com/jonsams968-cloud/a2a-link/actions/workflows/ci.yml)
-[![Release](https://img.shields.io/badge/release-v0.4.0-blue.svg)](https://github.com/jonsams968-cloud/a2a-link/releases/tag/v0.4.0)
+[![Release](https://img.shields.io/badge/release-v0.5.0-blue.svg)](https://github.com/jonsams968-cloud/a2a-link/releases/tag/v0.5.0)
 [![License: MITNC-1.0](https://img.shields.io/badge/License-MITNC--1.0-red.svg)](LICENSE)
 
 **English** | [简体中文](README.zh-CN.md)
@@ -28,19 +28,31 @@ paired with extension schemas `spec/m2/bounded-preauth-v0.2.json` and
 - **Standalone Sandboxed Data Surface (`a2a-surface-worker`)**: `a2a-node serve --surface-root <dir>` derives a 12-field signed `SurfaceDescriptor` (`a2a-surface/v0.1`), enforces `claimed` vs `attested` provenance (`--data-scope`, `--attestation-file`, `--attestation-key`), and executes file `list`/`read` calls inside the standalone zero-network/zero-DB/zero-keystore `a2a-surface-worker` binary (`env_clear()`, canonicalized root confinement, traversal/symlink/FIFO rejection, Linux `RLIMIT_AS`/`RLIMIT_CPU`/`RLIMIT_NOFILE` hard limits, byte caps, and hard timeout kills).
 - **Orca-Style Local Agent Surface (BYOS)**: `a2a-node agents discover` probes installed local CLI agents (`codex`, `agy`, `gemini`, `opencode`, `claude`, or allowlisted `custom` commands); `a2a-node agents select` persists user choices and `--workdir`; `a2a-node serve --agent ...` lets trusted peers send `{"op":"ask","prompt":"..."}` to selected local agents via direct `Command::new` (no shell), scrubbing `A2A_*` secrets and enforcing timeouts and output caps.
 - **Encrypted Keystore & Pin Continuity**: Private keys are stored encrypted in `keys/keystore.json` (`0600`, scrypt + ChaCha20-Poly1305 + AAD) unlocked via `$A2A_KEY_PASSPHRASE` / `--passphrase-env`, with atomic peer key pinning (`.pin`), `KeyRotation` verification, and passphrase rotation (`keys rotate`).
-- **Cross-Device MCP Gateway & Zero-Runtime-Dep TypeScript SDK**: Warm stdio MCP server (`a2a-mcp`, default-locked `--state-dir` and `--relay`) supporting cross-Relay peer discovery and `list`/`read`/`ask` calls, plus `@a2a-link/sdk` `0.4.0` (`sdk/typescript/`, Node 22+ built-ins only).
+- **Zero-Friction Setup, Pairing & Loopback Control API**: `a2a-node setup` guided initialization, short-TTL signed one-time pairing codes (`a2a-node pair create|accept|list|revoke`), `a2a-node peer revoke`, and a loopback-only (`127.0.0.1` / `::1`) Control API (`control-api.json`, `0600` 256-bit Bearer token, strict `Host`/`Origin` validation, Kill Switch, and SSE `/api/v1/audit/stream`).
+- **Embedded Local Web Console (`a2a-node ui`) & Standalone Tauri v2 Desktop App (`apps/desktop`)**:
+  - `a2a-node ui` / `serve --ui`: zero-dependency static SPA compiled directly into `a2a-node` (`include_str!`, zero Node/Electron runtime, strict CSP `default-src 'self'`) with Overview & Kill Switch, Peers & SVG-QR Pairing, Local Agents/Surfaces/Compute, and Live Audit Timeline.
+  - `apps/desktop`: lightweight cross-platform desktop workbench built with **Rust Tauri v2 + Svelte 5 + TypeScript**, featuring a 3-pane layout (`Approvals`, `Audit log`, `Trusted devices`, `Capabilities`, `Settings`), bilingual English / 简体中文 switcher, Light/Dark theme synced with the native window titlebar, system tray & OS approval notifications, and seamless switching between offline Sample mode and auto-discovered local `a2a-node`.
+- **Pluggable Controllable Compute / GPU Surface & Cryptographic Approval Gate**: `a2a-node compute list|register|remove` + `serve --compute` exposes explicitly allowlisted CPU/GPU/NPU job templates (`<state-dir>/compute-surface.json`) with typed parameter validation, bound `workdir`, `A2A_*` env scrubbing, and hard timeout/output caps (no arbitrary shell execution). High-risk remote compute or B/C actions require a cryptographically bound single-use `ApprovalTicket` (`x-a2a-link.approval_ticket/v1`, canonical JCS `request_hash`, 128-bit nonce, ≤60s TTL, fail-closed) approved in `a2a-node ui`, the desktop app, or `serve --interactive-approval`.
+- **Cross-Device MCP Gateway & Zero-Runtime-Dep TypeScript SDK**: Warm stdio MCP server (`a2a-mcp`, default-locked `--state-dir` and `--relay`) supporting cross-Relay peer discovery and `list`/`read`/`ask` calls, plus `@a2a-link/sdk` `0.5.0` (`sdk/typescript/`, Node 22+ built-ins only).
 
 ## Install & 3-Minute Quick Start
 
-### 1. Download prebuilt binaries (recommended)
+### 1. Download Desktop Installers or Prebuilt CLI Binaries (recommended)
 
-Grab the latest `v0.4.0` release archives (`linux-x86_64`, `linux-aarch64`, `windows-x86_64`, `macos-arm64`, `macos-x86_64`, with `SHA256SUMS.txt` verification) from [GitHub Releases](https://github.com/jonsams968-cloud/a2a-link/releases/tag/v0.4.0). Each archive bundles `a2a-node`, `a2a-mcp`, `a2a-surface-worker`, `README.md`, and `LICENSE`:
+Grab the latest `v0.5.0` release assets from [GitHub Releases](https://github.com/jonsams968-cloud/a2a-link/releases/tag/v0.5.0):
+
+- **Desktop App Installers (Rust Tauri v2 + Svelte 5, `SHA256SUMS-desktop.txt`)**:
+  - **Windows (`x64`)**: `A2A-Link_0.5.0_x64_en-US.msi` / `A2A-Link_0.5.0_x64-setup.exe`
+  - **macOS (`arm64`)**: `A2A-Link_0.5.0_aarch64.dmg`
+  - **Linux (`x64`)**: `A2A-Link_0.5.0_amd64.AppImage` / `A2A-Link_0.5.0_amd64.deb`
+  - Launch right after install to explore built-in **Sample mode** immediately, or start a local `a2a-node` (`ui` or `serve --control-listen 127.0.0.1:0`) so the desktop app auto-discovers `$A2A_STATE_DIR/control-api.json` (`~/.a2a-link/control-api.json`).
+- **5-Platform CLI Archives (`linux-x86_64`, `linux-aarch64`, `windows-x86_64`, `macos-arm64`, `macos-x86_64`, with `SHA256SUMS.txt`)**: each archive bundles `a2a-node`, `a2a-mcp`, `a2a-surface-worker`, `README.md`, and `LICENSE`:
 
 ```bash
-tar -xzf a2a-link-v0.4.0-linux-x86_64.tar.gz
-export PATH="$PWD/a2a-link-v0.4.0-linux-x86_64:$PATH"
-a2a-node --version             # a2a-node 0.4.0 (protocol 0.2.1)
-a2a-surface-worker --version   # a2a-surface-worker 0.4.0
+tar -xzf a2a-link-v0.5.0-linux-x86_64.tar.gz
+export PATH="$PWD/a2a-link-v0.5.0-linux-x86_64:$PATH"
+a2a-node --version             # a2a-node 0.5.0 (protocol 0.2.1)
+a2a-surface-worker --version   # a2a-surface-worker 0.5.0
 ```
 
 Or build natively from source on Linux, macOS, or Windows:
@@ -100,13 +112,14 @@ harness A / a2a-mcp ── a2a-node ─┐                      ┌─ a2a-node 
 | `a2a-identity-policy` | ownership chains, rotation/recovery, revocation, capability cards/grants, provenance policy |
 | `a2a-adapter` | dangerous-adapter contract (`prepare`/`commit`/`query`/`compensate`/`fence`) |
 | `a2a-adapter-postgres` | reference PostgreSQL conditional-write fencing + linearized memory mirror |
-| `a2a-runtime` | 3-layer decoupled runtime: `kernel/` (policy, B/C, recovery, revocation), `storage/` (encrypted keystore, L0, relay client/server, reference oracle), `surfaces/` (pluggable `SurfaceExecutor`, file surface & local agent surface) |
+| `a2a-runtime` | 3-layer decoupled runtime: `kernel/` (policy, B/C, recovery, revocation), `storage/` (encrypted keystore, L0, pairing, relay client/server, reference oracle), `surfaces/` (pluggable `SurfaceExecutor`, file/agent/compute surfaces & `ApprovalTicket` gate) |
 | `a2a-transport` | strict I-JSON codec, `ConnectionPool`, `EncryptedOutbox`, session AEAD (`a2a-session-aead-v1`), `A2RH` blind relay, O(1) WAL delivery cache, native `wss://` TLS |
 | `a2a-surface-worker` | standalone zero-network/zero-DB/zero-keystore read-only file sandbox worker binary (with Linux `RLIMIT_AS`/`RLIMIT_CPU`/`RLIMIT_NOFILE`) |
-| `a2a-node` | runnable node CLI (`init/find/call/client/audit`, `keys`, `peer`, `agents`, `relay`, `oracle`, `serve`, `--self-check`) |
+| `a2a-node` | runnable node CLI (`setup/init/find/call/client/control/ui/audit`, `keys`, `pair`, `peer`, `agents`, `compute`, `relay`, `oracle`, `serve`, `--self-check`) |
 | `a2a-mcp` | warm stdio MCP server exposing `a2a_find`, `a2a_call` (local + cross-Relay `list`/`read`/`ask`), `a2a_audit` |
 | `a2a-conformance` | 82-vector conformance matrix (73 live + 9 M3 deferred) and surface/digest/identity vectors |
-| `sdk/typescript` | Zero-runtime-dep TypeScript SDK (`@a2a-link/sdk` `0.4.0`, Node 22+ built-ins only) |
+| `apps/desktop` | standalone cross-platform desktop workbench (`Rust Tauri v2 + Svelte 5 + TypeScript` + `a2a-desktop-core`, excluded from root Cargo workspace) |
+| `sdk/typescript` | Zero-runtime-dep TypeScript SDK (`@a2a-link/sdk` `0.5.0`, Node 22+ built-ins only) |
 
 ## Cross-Node Blind Relay, Local Agents & Read-Only Surface Gateway
 
@@ -220,6 +233,66 @@ a2a-node --state-dir /tmp/org-a call --proxy auto \
 
 For `attested:` or `high_sensitivity:` scopes, configure the provider with `--data-scope attested:surface.read --attestation-key <verified_by>:<key_id>=<hex-or-file>` and pass `--data-scope` + `--attestation-file <path>` on the caller (`attestation.json` contains `{"grade":"attested","verified_by":"...","key_id":"...","signing_key_env":"A2A_ATTEST_KEY"}`). Missing or invalid third-party attestations fail closed.
 
+### One-command setup, one-time pairing, local Web UI & Desktop Workbench (`v0.5`)
+
+1. **Guided node setup & one-time pairing codes** (replaces manual JSON card copy when bootstrapping peers):
+
+```bash
+export A2A_KEY_PASSPHRASE='choose-a-strong-local-passphrase'
+
+# Interactive or non-interactive onboarding (init + profile + agent probe + surface roots)
+a2a-node --state-dir /tmp/org-b setup \
+  --org org-b --principal bob --harness harness-b \
+  --relay ws://127.0.0.1:9000 --with-local-oracle \
+  --surface-root /tmp/org-b-surface --agent auto --agent-workdir /tmp/org-b-surface \
+  --allow-insecure-loopback --non-interactive
+
+# Generate a short-lived signed one-time pairing code on Org B and accept on Org A
+a2a-node --state-dir /tmp/org-b pair create --ttl 5m --relay ws://127.0.0.1:9000 --allow-insecure-loopback
+a2a-node --state-dir /tmp/org-a pair accept "<pairing-code>" --allow-insecure-loopback
+a2a-node --state-dir /tmp/org-a pair list
+a2a-node --state-dir /tmp/org-a peer revoke org-b   # instant local trust + session revocation
+```
+
+2. **Embedded local Web console (`a2a-node ui`) & Standalone Desktop Workbench (`apps/desktop`)**:
+
+```bash
+# Open the zero-dependency embedded Web UI (loopback 127.0.0.1 + strict CSP + 0600 control-api.json)
+a2a-node --state-dir /tmp/org-b ui
+# Or co-host the Control API & Web UI inside `serve` (auto-discovered by the Tauri v2 desktop app):
+a2a-node --state-dir /tmp/org-b serve \
+  --relay ws://127.0.0.1:9000 --with-local-oracle \
+  --surface-root /tmp/org-b-surface --agent selected --compute \
+  --ui --allow-insecure-loopback
+```
+
+- **Browser Web UI (`a2a-node ui`)**: 4 panels (Overview & Kill Switch, Peers & SVG-QR Pairing, Local Agents/Surfaces/Compute, Live Audit Timeline) + real-time Approval Gate banner. Pass `--no-open` in headless environments and sign in using the token from `<state-dir>/control-api.json`.
+- **Desktop Workbench (`apps/desktop`)**: Native **Rust Tauri v2 + Svelte 5 + TypeScript** 3-pane workspace with **Approvals** (`Y` allow once / `N` deny, collapsible raw payload), **Audit log**, **Trusted devices** (QR pairing modal), **Capabilities** (Agents / Folders / Compute), and **Settings** (Light/Dark theme synced with native titlebar, English/简体中文 toggle, system tray, autostart, and offline Sample mode vs live `control-api.json` auto-probe).
+
+3. **Controllable Compute/GPU Surface & Human Approval Gate (`compute` + `--interactive-approval`)**:
+
+```bash
+# Register an allowlisted compute/GPU job template (never arbitrary shell commands)
+a2a-node --state-dir /tmp/org-b compute register \
+  --id gpu-infer --executable /usr/local/bin/run-infer \
+  --workdir /tmp/org-b-surface --device gpu --device-label "RTX-4090" \
+  --approval-policy require_approval \
+  --arg "--model" --arg "{model}" --param "model:enum:small,medium" \
+  --timeout-ms 60000 --max-output-bytes 65536
+a2a-node --state-dir /tmp/org-b compute list
+
+# Serve with compute surface and either Web/Desktop UI or terminal interactive approval
+a2a-node --state-dir /tmp/org-b serve \
+  --relay ws://127.0.0.1:9000 --with-local-oracle \
+  --compute --ui --interactive-approval --approval-timeout-ms 60000 --allow-insecure-loopback
+
+# Remote caller lists catalog or triggers a compute job (blocks until single-use ApprovalTicket is granted or fails closed)
+a2a-node --state-dir /tmp/org-a call \
+  --relay ws://127.0.0.1:9000 --session --allow-insecure-loopback \
+  --capability cap-org-b-harness-b --operation resource.read --resource a2a://org-b.local \
+  --params '{"op":"list_jobs"}'
+```
+
 ### One-command container demo (relay + oracle + Org B surface provider)
 
 ```bash
@@ -250,7 +323,7 @@ For local loopback testing, add `--allow-insecure-loopback` with `ws://127.0.0.1
 
 ## TypeScript SDK (`sdk/typescript`)
 
-`@a2a-link/sdk` (`0.4.0`) requires Node.js >= 22 with zero third-party runtime dependencies (`node:crypto` + `WebSocket`), passing 21/21 unit and Rust cross-implementation E2E tests. Verified tarball contents (`npm pack --dry-run`) include compiled `.js` + `.d.ts` declarations, `README.md`, and `LICENSE` (`MITNC-1.0` §1). See [`sdk/typescript/README.md`](sdk/typescript/README.md) for API examples and installation details.
+`@a2a-link/sdk` (`0.5.0`) requires Node.js >= 22 with zero third-party runtime dependencies (`node:crypto` + `WebSocket`), passing 21/21 unit and Rust cross-implementation E2E tests. Verified tarball contents (`npm pack --dry-run`) include compiled `.js` + `.d.ts` declarations, `README.md`, and `LICENSE` (`MITNC-1.0` §1). See [`sdk/typescript/README.md`](sdk/typescript/README.md) for API examples and installation details.
 
 ## Security & Performance
 
@@ -266,7 +339,7 @@ aarch64-musl cross-build configuration lives in `.cargo/config.musl.toml`; after
 `scripts/bootstrap-aarch64.sh`, copy it to `.cargo/config.toml` only for an explicit cross build.
 
 ```bash
-# Full verification suite (222/222 tests: 201 Rust + 21 TypeScript)
+# Core workspace seven-gate verification
 python3 spec/v0.2.1/a2a-v0.2-verify.py
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets --locked -- -D warnings
@@ -275,25 +348,37 @@ cargo run -p a2a-node --locked -- --self-check
 docker compose config --quiet
 (cd sdk/typescript && npm ci && npm run typecheck && npm test && npm pack --dry-run)
 
+# Desktop workbench checks (apps/desktop, excluded from root workspace)
+(cd apps/desktop && npm ci && npm run typecheck && npm test && npm run build)
+cargo fmt --manifest-path apps/desktop/src-tauri/Cargo.toml --all -- --check
+cargo clippy --manifest-path apps/desktop/src-tauri/Cargo.toml -p a2a-desktop-core --all-targets --locked -- -D warnings
+cargo test --manifest-path apps/desktop/src-tauri/Cargo.toml -p a2a-desktop-core --locked
+
 # Optional PostgreSQL 16 integration tests (requires Docker)
 docker compose up -d postgres
 export A2A_TEST_DATABASE_URL=postgres://a2a:a2a-local-only@127.0.0.1:5432/a2a_link
 cargo test --locked -p a2a-adapter-postgres
 ```
 
-Release artifacts are built by `.github/workflows/release.yml` when pushing a `v*` tag or running `workflow_dispatch`:
-- `a2a-link-<tag>-linux-x86_64.tar.gz` (`a2a-node`, `a2a-mcp`, `a2a-surface-worker`, `README.md`, `LICENSE`)
-- `a2a-link-<tag>-linux-aarch64.tar.gz` (`a2a-node`, `a2a-mcp`, `a2a-surface-worker`, `README.md`, `LICENSE`)
-- `a2a-link-<tag>-windows-x86_64.zip` (`a2a-node.exe`, `a2a-mcp.exe`, `a2a-surface-worker.exe`, `README.md`, `LICENSE`)
-- `a2a-link-<tag>-macos-arm64.tar.gz` (`a2a-node`, `a2a-mcp`, `a2a-surface-worker`, `README.md`, `LICENSE`)
-- `a2a-link-<tag>-macos-x86_64.tar.gz` (`a2a-node`, `a2a-mcp`, `a2a-surface-worker`, `README.md`, `LICENSE`)
-- `a2a-link-<tag>-spec-v0.2.1.tar.gz` (`spec/v0.2.1/`)
-- `SHA256SUMS.txt` (all release archives)
+Release artifacts are published seamlessly to the same GitHub Release when pushing a `v*` tag by `.github/workflows/release.yml` and `.github/workflows/desktop.yml`:
+- **CLI & Spec Archives (`.github/workflows/release.yml`)**:
+  - `a2a-link-<tag>-linux-x86_64.tar.gz` (`a2a-node`, `a2a-mcp`, `a2a-surface-worker`, `README.md`, `LICENSE`)
+  - `a2a-link-<tag>-linux-aarch64.tar.gz` (`a2a-node`, `a2a-mcp`, `a2a-surface-worker`, `README.md`, `LICENSE`)
+  - `a2a-link-<tag>-windows-x86_64.zip` (`a2a-node.exe`, `a2a-mcp.exe`, `a2a-surface-worker.exe`, `README.md`, `LICENSE`)
+  - `a2a-link-<tag>-macos-arm64.tar.gz` (`a2a-node`, `a2a-mcp`, `a2a-surface-worker`, `README.md`, `LICENSE`)
+  - `a2a-link-<tag>-macos-x86_64.tar.gz` (`a2a-node`, `a2a-mcp`, `a2a-surface-worker`, `README.md`, `LICENSE`)
+  - `a2a-link-<tag>-spec-v0.2.1.tar.gz` (`spec/v0.2.1/`)
+  - `SHA256SUMS.txt` (CLI & spec archives)
+- **3-Platform Desktop Installers (`.github/workflows/desktop.yml`)**:
+  - Windows (`x64`): `.msi` + NSIS `.exe`
+  - macOS (`arm64`): `.dmg`
+  - Linux (`x64`): `.AppImage` + `.deb`
+  - `SHA256SUMS-desktop.txt` (desktop installers)
 
 ## Documentation
 
-- [`CHANGELOG.md`](CHANGELOG.md) — release history (`v0.4.0`, `v0.3.0`).
-- [`ROADMAP.md`](ROADMAP.md) — milestone execution history, `v0.4.0` closure, and `v0.5` / M3–M4 roadmap.
+- [`CHANGELOG.md`](CHANGELOG.md) — release history (`v0.5.0`, `v0.4.0`, `v0.3.0`).
+- [`ROADMAP.md`](ROADMAP.md) — milestone execution history, `v0.5.0` closure, and M3–M4 roadmap.
 - [`docs/CONFORMANCE_MATRIX.md`](docs/CONFORMANCE_MATRIX.md) — 82/82 vector conformance matrix.
 - [`docs/ONBOARDING.md`](docs/ONBOARDING.md) — multi-org static genesis and OIDC/JWKS onboarding.
 - [`docs/INCIDENT_RESPONSE.md`](docs/INCIDENT_RESPONSE.md) — key compromise, revocation, and `manual_required` triage.

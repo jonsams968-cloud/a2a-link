@@ -1,6 +1,6 @@
 # A2A-Link Execution Roadmap
 
-This document tracks the vertical-slice delivery plan for **A2A-Link** (Rust reference implementation, `a2a-protocol/v0.2.1`). M0 + M1 (W1–W8) + M2 (M2-1/2/3) + **Wave 1–3** (`v0.3.0`) + **`v0.4.0`** (`ONE-212` / `ONE-221` / `ONE-213` / `ONE-222` / `ONE-214` / `ONE-215`, merged through `main@a77bd11`, 201 Rust + 21 TypeScript = **222/222 tests passing**) are complete, while `spec/v0.2.1/` remains strictly frozen.
+This document tracks the vertical-slice delivery plan for **A2A-Link** (Rust reference implementation, `a2a-protocol/v0.2.1`). M0 + M1 (W1–W8) + M2 (M2-1/2/3) + **Wave 1–3** (`v0.3.0`) + **`v0.4.0`** + **`v0.5.0`** (`ONE-228` / `ONE-224` / `ONE-225` / `ONE-227` / `ONE-229` / `ONE-226`, merged through `main@49f07d8f`) are complete, while `spec/v0.2.1/` remains strictly frozen.
 
 ## Current Baseline
 
@@ -28,7 +28,13 @@ This document tracks the vertical-slice delivery plan for **A2A-Link** (Rust ref
 | **v0.4-1C** | Orca-style local CLI agent auto-discovery (`codex`, `agy`, `gemini`, `opencode`, `claude`, `custom`), manual selection (`agents discover/select/custom`), `serve --agent`, `--with-local-oracle`, transient oracle timeout retry | **Merged on `main`** | `ONE-222` |
 | **v0.4-2A** | `ConnectionPool` + `a2a-session-aead-v1` + `EncryptedOutbox` + `PersistentSessionClient` + `a2a-node client` local proxy wired into `call`/`serve` hot path (`hotpath_bench`: `370.3 req/s`, `76.3×` vs cold CLI baseline) | **Merged on `main`** | PR #25 (`881f220`) |
 | **v0.4-2B** | Cross-device Relay calls in `a2a-mcp` (`a2a_find(include_peers)` + warm pooled `a2a_call` for `list`/`read`/`ask` + `--passphrase-env`/`--relay`/`--pool-size`), `a2a-node call --data-scope / --attestation-file`, `serve --attestation-key` | **Merged on `main`** | PR #26 (`a77bd11`) |
-| **v0.4-3 (`v0.4.0`)** | Public & KB documentation sync, `@a2a-link/sdk@0.4.0` npm packaging compliance (`LICENSE` + `.d.ts` + zero runtime deps), `0.4.0` workspace bump & release pipeline verification | **Release Prep** | `ONE-216` |
+| **v0.4-3 (`v0.4.0`)** | Public & KB documentation sync, `@a2a-link/sdk@0.4.0` npm packaging compliance (`LICENSE` + `.d.ts` + zero runtime deps), `0.4.0` workspace bump & release pipeline verification | **Released (`v0.4.0`)** | PR #27 (`24d6c73`) |
+| **v0.5-1A** | Zero-friction `a2a-node setup`, one-time signed pairing (`pair create/accept/list/revoke`), `peer revoke`, and loopback Control API (`control-api.json`, `0600` Bearer token, `Host`/`Origin` checks, SSE) | **Merged on `main`** | PR #28 (`220d845`) |
+| **v0.5-1B** | Pluggable controllable compute/GPU execution surface (`ComputeSurfaceExecutor`, `<state-dir>/compute-surface.json`, `a2a-node compute`, `serve --compute`) | **Merged on `main`** | PR #29 (`9cf529a`) |
+| **v0.5-2** | Embedded zero-dependency local Web console (`a2a-node ui` / `serve --ui`, strict CSP, 4 control panels + SVG QR pairing) | **Merged on `main`** | PR #30 (`b543028`) |
+| **v0.5-3** | Cryptographic single-use human approval gate (`ApprovalTicket` `x-a2a-link.approval_ticket/v1`, JCS `request_hash`, replay guard, fail-closed, UI banner & `--interactive-approval`) | **Merged on `main`** | PR #31 (`e028a4b`) |
+| **v0.5-Desktop** | Standalone cross-platform desktop workbench (`apps/desktop`: Rust Tauri v2 + Svelte 5 + TypeScript 3-pane UI, bilingual EN/中文, Light/Dark native titlebar sync, tray & OS notifications, offline Sample mode, 3-platform CI installers) | **Merged on `main`** | PR #32 (`739a896`), PR #33 (`49f07d8`) |
+| **v0.5-4 (`v0.5.0`)** | Bilingual docs & KB sync, `0.5.0` version alignment across workspace/TS SDK/desktop, race-free Release + Desktop workflow merge & `v0.5.0` publication | **Release Prep** | `ONE-226` |
 
 ---
 
@@ -154,11 +160,24 @@ This document tracks the vertical-slice delivery plan for **A2A-Link** (Rust ref
 
 ---
 
-## Remaining Scope (v0.5 & M3–M4)
+## v0.5.0 Execution Summary (`main@49f07d8`)
 
-- **v0.5 (Zero-Friction Local Console, Pairing & Compute Surface)**:
-  - Embedded zero-dependency local web console (`a2a-node ui`, reusing loopback HTTP + Bearer token + `Origin` checks for status, one-click pairing, local agent/directory selection, and live audit/revocation).
-  - One-click cross-device pairing codes/bundles.
-  - Controllable local GPU/compute execution surface (Scenario B) and cross-node B/C human approval gate UI/flow.
+- **v0.5-1A (PR #28 — `220d845`, `ONE-228`) — Guided Setup, One-Time Pairing & Loopback Control API**:
+  - Added `a2a-node setup`, signed short-TTL pairing codes (`a2a-node pair create|accept|list|revoke`), `a2a-node peer revoke`, and a loopback-only (`127.0.0.1`/`::1`) Control API (`control-api.json`, `0600` 256-bit Bearer token, strict `Host`/`Origin` validation, Kill Switch, and SSE `/api/v1/audit/stream`).
+- **v0.5-1B (PR #29 — `9cf529a`, `ONE-224`) — Pluggable Local Compute / GPU Execution Surface**:
+  - Implemented `ComputeSurfaceExecutor` (`crates/a2a-runtime/src/surfaces/compute.rs`) and `a2a-node compute list|register|remove` + `serve --compute`, exposing allowlisted CPU/GPU/NPU job templates with typed parameters, bound working directories, `A2A_*` env scrubbing, and hard timeout/output caps (no arbitrary shell execution).
+- **v0.5-2 (PR #30 — `b543028`, `ONE-225`) — Embedded Zero-Dependency Local Web Console (`a2a-node ui`)**:
+  - Embedded static HTML/CSS/JS assets directly into `a2a-node` (`crates/a2a-node/src/ui/`, strict CSP `default-src 'self'`, zero Node/Electron runtime) launched via `a2a-node ui` or `serve --ui`, covering Overview & Kill Switch, Peers & SVG-QR Pairing, Local Agents/Surfaces/Compute, and Live Audit Timeline.
+- **v0.5-3 (PR #31 — `e028a4b`, `ONE-227`) — Cryptographic Single-Use Human Approval Gate**:
+  - Delivered `ApprovalTicket` (`x-a2a-link.approval_ticket/v1`) binding canonical JCS `request_hash`, 128-bit single-use `nonce`, and short `expires_at` (≤60s) with persistent replay protection (`approval-consumed-nonces.jsonl`), fail-closed timeout/queue-saturation handling, real-time `a2a-node ui` approval banners, and CLI `--interactive-approval` fallback.
+- **v0.5-Desktop (PR #32 `739a896` + PR #33 `49f07d8`, `ONE-229`) — Standalone Rust Tauri v2 + Svelte 5 Desktop Workbench**:
+  - Built `apps/desktop` (`Rust Tauri v2 + Svelte 5 + TypeScript` + `a2a-desktop-core`, excluded from the root Cargo workspace), providing a 3-pane workbench (`Approvals`, `Audit log`, `Trusted devices`, `Capabilities`, `Settings`), EN/简体中文 toggle, Light/Dark theme synced with the native titlebar, system tray & OS approval notifications, offline Sample mode + live `control-api.json` auto-discovery, and 3-platform installers via `.github/workflows/desktop.yml` (`.msi`/`.exe`, `.dmg`, `.AppImage`/`.deb`).
+- **v0.5-4 (`ONE-226`) — Documentation Sync, `0.5.0` Alignment & Unified Release**:
+  - Aligned Rust workspace crates, `@a2a-link/sdk`, and `apps/desktop` to `0.5.0`; updated bilingual READMEs, `CHANGELOG.md`, `ROADMAP.md`, `sdk/typescript/README.md`, and workspace KB docs; hardened `.github/workflows/release.yml` and `.github/workflows/desktop.yml` against concurrent `gh release create` races on `v*` tag pushes.
+
+---
+
+## Remaining Scope (M3–M4)
+
 - **M3 (Shadow → Live Governance & Reputation)**: 70/30 bicameral voting, live `MainNetworkResolution`, formal fork execution (`V-15`), multi-dimensional decaying reputation sandbox, read-only `InspectionReport` patrol pipelines.
 - **M4 (Open Network Evolution)**: Pluggable P2P/NAT transport, permissionless onboarding, optional settlement/billing adapters.
