@@ -162,12 +162,16 @@ jobs:
     steps:
       - uses: actions/download-artifact@v8
         with:
-          path: desktop-dist
+          path: desktop-raw
           pattern: a2a-link-desktop-*
           merge-multiple: true
 
-      - name: Generate desktop SHA256SUMS
+      - name: Flatten installers and generate desktop SHA256SUMS
         run: |
+          mkdir -p desktop-dist
+          while IFS= read -r -d '' installer; do
+            cp -f "$installer" "desktop-dist/$(basename "$installer")"
+          done < <(find desktop-raw -type f \( -name '*.msi' -o -name '*.exe' -o -name '*.dmg' -o -name '*.AppImage' -o -name '*.deb' \) -print0)
           cd desktop-dist
           shopt -s nullglob
           files=(./*)
@@ -175,7 +179,7 @@ jobs:
             echo "No desktop installer artifacts found in desktop-dist/" >&2
             exit 1
           fi
-          sha256sum "${files[@]}" | sed 's|^\([0-9a-f]*\)  \./|\1  |' > SHA256SUMS-desktop.txt
+          LC_ALL=C sha256sum "${files[@]}" | sed 's|^\([0-9a-f]*\)  \./|\1  |' > SHA256SUMS-desktop.txt
           sha256sum -c SHA256SUMS-desktop.txt
           cat SHA256SUMS-desktop.txt
 
