@@ -1,18 +1,16 @@
 <script lang="ts">
   import Icon from "./Icon.svelte";
   import { commandShortcutLabel, type Messages } from "../lib/i18n";
-  import type { AppMode, NavSection, SseConnectionState } from "../types/a2a";
+  import type { NavSection, SseConnectionState } from "../types/a2a";
 
   interface Props {
     section: NavSection;
     nodeLabel: string;
-    mode: AppMode;
+    connected: boolean;
     sseState: SseConnectionState;
     killActive: boolean;
     busyKill: boolean;
     m: Messages;
-    onSwitchMode: (mode: AppMode) => void;
-    onSimulate: () => void;
     onOpenCommand: () => void;
     onRefresh: () => void;
     onToggleKill: () => void;
@@ -21,13 +19,11 @@
   let {
     section,
     nodeLabel,
-    mode,
+    connected,
     sseState,
     killActive,
     busyKill,
     m,
-    onSwitchMode,
-    onSimulate,
     onOpenCommand,
     onRefresh,
     onToggleKill,
@@ -52,7 +48,7 @@
 
   let statusMeta = $derived.by(() => {
     if (killActive) return { label: m.statusPaused, tone: "danger" as const };
-    if (mode === "demo") return { label: m.statusSample, tone: "muted" as const };
+    if (!connected) return { label: m.statusOffline, tone: "muted" as const };
     if (sseState === "unauthorized") return { label: m.statusUnauthorized, tone: "danger" as const };
     if (sseState === "reconnecting") return { label: m.statusReconnecting, tone: "warn" as const };
     return { label: m.statusRunning, tone: "ok" as const };
@@ -66,39 +62,9 @@
       <span class="crumb-sep">/</span>
       <strong class="crumb-cur">{sectionTitle}</strong>
     </span>
-
-    <div class="seg" role="group" aria-label="Mode">
-      <button
-        type="button"
-        class={["seg-btn", mode === "demo" && "active"]}
-        onclick={() => onSwitchMode("demo")}
-      >
-        {m.modeDemo}
-      </button>
-      <button
-        type="button"
-        class={["seg-btn", mode === "live" && "active"]}
-        onclick={() => onSwitchMode("live")}
-      >
-        {m.modeLive}
-      </button>
-    </div>
-
-    {#if mode === "demo"}
-      <button type="button" class="btn btn-sm btn-secondary" onclick={onSimulate}>
-        <Icon name="plus" size={13} />
-        <span>{m.simulateRequest}</span>
-      </button>
-    {/if}
   </div>
 
   <div class="bar-right">
-    <button type="button" class="search-trigger" onclick={onOpenCommand}>
-      <Icon name="search" size={13} />
-      <span>{m.searchPlaceholder}</span>
-      <kbd>{shortcut}</kbd>
-    </button>
-
     <div class="status-readout">
       <span
         class={[
@@ -111,6 +77,12 @@
       ></span>
       <span>{statusMeta.label}</span>
     </div>
+
+    <button type="button" class="search-trigger" onclick={onOpenCommand}>
+      <Icon name="search" size={13} />
+      <span>{m.searchPlaceholder}</span>
+      <kbd>{shortcut}</kbd>
+    </button>
 
     <button
       type="button"
@@ -126,7 +98,7 @@
       <button
         type="button"
         class="btn btn-sm btn-danger-solid"
-        disabled={busyKill}
+        disabled={busyKill || !connected}
         onclick={onToggleKill}
       >
         <Icon name="play" size={12} />
@@ -136,7 +108,7 @@
       <button
         type="button"
         class="btn btn-sm btn-danger-outline"
-        disabled={busyKill}
+        disabled={busyKill || !connected}
         onclick={onToggleKill}
       >
         <Icon name="pause" size={12} />
@@ -194,35 +166,6 @@
   .crumb-cur {
     color: var(--ink);
     font-weight: 560;
-  }
-
-  .seg {
-    display: inline-flex;
-    height: 26px;
-    padding: 2px;
-    border-radius: var(--radius-md);
-    background: var(--rail);
-    box-shadow: inset 0 0 0 1px var(--line);
-    flex: none;
-  }
-
-  .seg-btn {
-    padding: 0 9px;
-    border-radius: var(--radius-sm);
-    font-size: 11.5px;
-    font-weight: 500;
-    color: var(--muted);
-    transition: background-color 130ms var(--ease-out), color 130ms var(--ease-out);
-  }
-
-  .seg-btn:hover {
-    color: var(--ink);
-  }
-
-  .seg-btn.active {
-    background: var(--surface);
-    color: var(--ink);
-    box-shadow: var(--shadow-active-nav);
   }
 
   .search-trigger {

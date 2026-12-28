@@ -24,7 +24,6 @@ export async function probeLocalNode(): Promise<ConnectionProbeResult> {
   if (!isTauriRuntime()) {
     return {
       connected: false,
-      mode: "demo",
       error: "preview",
     };
   }
@@ -177,12 +176,12 @@ export async function fetchAudit(limit = 200): Promise<AuditResponse> {
 }
 
 export async function syncTrayState(
-  mode: "live" | "demo",
+  connected: boolean,
   pendingCount: number,
   killActive: boolean,
 ): Promise<void> {
   if (!isTauriRuntime()) return;
-  await invoke("set_tray_state", { mode, pendingCount, killActive }).catch(() => {});
+  await invoke("set_tray_state", { connected, pendingCount, killActive }).catch(() => {});
 }
 
 export async function syncWindowTheme(theme: AppTheme): Promise<void> {

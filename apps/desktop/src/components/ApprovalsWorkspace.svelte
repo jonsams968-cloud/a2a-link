@@ -9,7 +9,6 @@
   import type { Messages } from "../lib/i18n";
   import type {
     AppLocale,
-    AppMode,
     AuditEventRow,
     NodeStatusResponse,
     PendingApproval,
@@ -20,14 +19,12 @@
     approvals: PendingApproval[];
     approvalSyncedAtMs: number;
     recentAudit: AuditEventRow[];
-    mode: AppMode;
     locale: AppLocale;
     busyKill: boolean;
     shortcutsDisabled: boolean;
     m: Messages;
     onDecide: (approvalId: string, decision: "allow_once" | "deny") => Promise<void>;
     onDismissExpired: (approvalId: string) => void;
-    onSimulate: () => void;
     onResumeNode: () => Promise<void>;
     onOpenAudit: () => void;
   }
@@ -37,14 +34,12 @@
     approvals,
     approvalSyncedAtMs,
     recentAudit,
-    mode,
     locale,
     busyKill,
     shortcutsDisabled,
     m,
     onDecide,
     onDismissExpired,
-    onSimulate,
     onResumeNode,
     onOpenAudit,
   }: Props = $props();
@@ -423,15 +418,6 @@ ${JSON.stringify(selectedApproval.params_summary || {}, null, 2)}`}</pre>
             >
               {m.approvalDismissExpired}
             </button>
-            {#if mode === "demo"}
-              <button
-                type="button"
-                class="ts-button flex-1"
-                onclick={onSimulate}
-              >
-                {m.approvalDismissNew}
-              </button>
-            {/if}
           </div>
         {:else}
           <div class="footer-btn-row">

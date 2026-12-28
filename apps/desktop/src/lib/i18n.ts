@@ -11,7 +11,11 @@ export function commandShortcutLabel(): string {
 
 export interface Messages {
   appSubtitleLive: string;
-  appSubtitleDemo: string;
+  sidebarRelayLocal: string;
+  sidebarRelayCross: string;
+  sidebarRelayPaused: string;
+  sidebarRelayOffline: string;
+  sidebarRelayClickHint: string;
   navGroupPrimary: string;
   navGroupNode: string;
   navApprovals: string;
@@ -19,15 +23,12 @@ export interface Messages {
   navDevices: string;
   navCapabilities: string;
   navSettings: string;
-  modeDemo: string;
-  modeLive: string;
-  simulateRequest: string;
   searchPlaceholder: string;
   statusRunning: string;
   statusReconnecting: string;
   statusPaused: string;
   statusUnauthorized: string;
-  statusSample: string;
+  statusOffline: string;
   killSwitchEngage: string;
   killSwitchResume: string;
   killSwitchBannerTitle: string;
@@ -36,6 +37,12 @@ export interface Messages {
   themeDark: string;
   langSwitchLabel: string;
   refreshTitle: string;
+
+  // Browser preview / disconnected state
+  previewTitle: string;
+  previewBody: string;
+  previewRetryBtn: string;
+  previewManualToggle: string;
 
   // Approvals workspace
   approvalsHeading: string;
@@ -57,7 +64,6 @@ export interface Messages {
   approvalSigning: string;
   approvalExpiredNote: string;
   approvalDismissExpired: string;
-  approvalDismissNew: string;
   approvalScopeNotice: string;
   approvalShortcutsHint: string;
   fieldCaller: string;
@@ -177,11 +183,13 @@ export interface Messages {
   settingsManagedExternalHint: string;
   settingsManagedStopped: string;
   settingsStopNodeBtn: string;
+  settingsCurrentRelayLabel: string;
   settingsRelayInputLabel: string;
   settingsLoopbackAllowLabel: string;
   settingsRestartPassphraseLabel: string;
   settingsRestartPassphrasePlaceholder: string;
   settingsRestartApplyBtn: string;
+  settingsUnlockStartBtn: string;
   settingsRestarting: string;
   settingsMcpSection: string;
   settingsMcpHelp: string;
@@ -189,8 +197,17 @@ export interface Messages {
   settingsMcpCopyBtn: string;
   settingsMcpCopied: string;
 
+  // Relay 2-choice selector
+  relayModeLocalTitle: string;
+  relayModeLocalDesc: string;
+  relayModeCrossTitle: string;
+  relayModeCrossDesc: string;
+  relayModeActiveBadge: string;
+  relayModeRecommendedBadge: string;
+  relayAdvancedToggle: string;
+  relayLoopbackAllow: string;
+
   // Onboarding & Unlock
-  onboardTryDemo: string;
   onboardStep1Tag: string;
   onboardStep2Tag: string;
   onboardTitleSetup: string;
@@ -218,8 +235,12 @@ export interface Messages {
   onboardUnlockSubtitle: string;
   onboardUnlockNodeLabel: string;
   onboardUnlockRelayLabel: string;
+  onboardUnlockModeLabel: string;
+  onboardUnlockSwitchRelay: string;
+  onboardUnlockHideRelay: string;
   onboardUnlockBtn: string;
   onboardUnlocking: string;
+  onboardManualToggle: string;
   onboardErrPassphraseShort: string;
   onboardErrPassphraseMismatch: string;
   onboardErrPassphraseEmpty: string;
@@ -235,7 +256,6 @@ export interface Messages {
   cmdNavDevices: string;
   cmdNavCapabilities: string;
   cmdNavSettings: string;
-  cmdSimulate: string;
   cmdPairDevice: string;
   cmdProbeNode: string;
   cmdToggleTheme: string;
@@ -244,12 +264,12 @@ export interface Messages {
   // Toasts
   toastConnected: string;
   toastProbeFailed: string;
-  toastDemoSwitched: string;
+  toastNodeStopped: string;
+  toastRelaySwitched: string;
   toastApproved: string;
   toastDenied: string;
   toastKillEngaged: string;
   toastKillResumed: string;
-  toastSimulated: string;
   toastPeerRevoked: string;
   toastPairingVoided: string;
   toastAgentsSaved: string;
@@ -262,7 +282,11 @@ export interface Messages {
 
 const ZH: Messages = {
   appSubtitleLive: "本机安全节点",
-  appSubtitleDemo: "离线演示数据",
+  sidebarRelayLocal: "本机中继",
+  sidebarRelayCross: "跨设备中继",
+  sidebarRelayPaused: "节点已暂停",
+  sidebarRelayOffline: "节点未连接",
+  sidebarRelayClickHint: "点击前往节点设置切换中继",
   navGroupPrimary: "日常处理",
   navGroupNode: "节点管理",
   navApprovals: "审批队列",
@@ -270,15 +294,12 @@ const ZH: Messages = {
   navDevices: "已信设备",
   navCapabilities: "本机能力",
   navSettings: "节点设置",
-  modeDemo: "演示",
-  modeLive: "本机节点",
-  simulateRequest: "模拟请求",
   searchPlaceholder: "搜索或指令",
   statusRunning: "运行正常",
   statusReconnecting: "重连中",
   statusPaused: "已暂停",
   statusUnauthorized: "令牌失效",
-  statusSample: "演示数据",
+  statusOffline: "未连接",
   killSwitchEngage: "暂停节点",
   killSwitchResume: "恢复连接",
   killSwitchBannerTitle: "节点已暂停，远端调用已全部阻断",
@@ -287,6 +308,11 @@ const ZH: Messages = {
   themeDark: "深色",
   langSwitchLabel: "EN",
   refreshTitle: "刷新数据",
+
+  previewTitle: "请在桌面端启动或手动连接控制面",
+  previewBody: "当前未接入运行中的本机安全节点。请在 A2A-Link 桌面端中初始化或解锁节点，或输入本地控制地址与令牌手动接入。",
+  previewRetryBtn: "探测本机节点",
+  previewManualToggle: "手动连接外部控制面",
 
   approvalsHeading: "审批队列",
   approvalsPendingSuffix: "项待处理",
@@ -307,7 +333,6 @@ const ZH: Messages = {
   approvalSigning: "正在签名确认…",
   approvalExpiredNote: "该请求已超出确认时限，系统已自动阻断，不会执行任何操作。",
   approvalDismissExpired: "移除记录",
-  approvalDismissNew: "再模拟一条",
   approvalScopeNotice: "批准仅对本次参数生效，执行后立即作废。",
   approvalShortcutsHint: "快捷键 Y 允许 · N 拒绝",
   fieldCaller: "来源设备",
@@ -398,7 +423,7 @@ const ZH: Messages = {
   capSaving: "正在保存…",
 
   settingsHeading: "节点设置",
-  settingsModeSection: "运行模式与节点连接",
+  settingsModeSection: "控制面连接与探测",
   settingsModeHelp: "仅允许连接本机回环地址（127.0.0.1），控制令牌仅保存在本机内存中。",
   settingsProbeBtn: "自动探测节点",
   settingsConnectBtn: "连接",
@@ -423,11 +448,13 @@ const ZH: Messages = {
   settingsManagedExternalHint: "如需由桌面端托管启动或切换中继，请先停止当前外部运行的 a2a-node 进程。",
   settingsManagedStopped: "本机节点未在后台运行",
   settingsStopNodeBtn: "停止托管节点",
+  settingsCurrentRelayLabel: "当前中继地址",
   settingsRelayInputLabel: "Relay 中继地址",
   settingsLoopbackAllowLabel: "允许本地回环 ws:// 调试连接",
   settingsRestartPassphraseLabel: "输入密钥口令以应用并重启",
   settingsRestartPassphrasePlaceholder: "输入本机密钥口令（仅内存传递，不落盘）",
-  settingsRestartApplyBtn: "启动 / 重启并应用",
+  settingsRestartApplyBtn: "应用并重启节点",
+  settingsUnlockStartBtn: "解锁并启动节点",
   settingsRestarting: "正在启动节点…",
   settingsMcpSection: "宿主 AI 工具接入（a2a-mcp）",
   settingsMcpHelp: "复制下方 JSON 片段至 Claude Code、Codex、Cursor 或 Antigravity 的 MCP 配置中，并替换为你的本机口令即可直连。",
@@ -435,7 +462,15 @@ const ZH: Messages = {
   settingsMcpCopyBtn: "一键复制 MCP 配置",
   settingsMcpCopied: "已复制配置",
 
-  onboardTryDemo: "先体验离线演示",
+  relayModeLocalTitle: "本机快速中继",
+  relayModeLocalDesc: "自动使用内嵌本地中继（ws://127.0.0.1:9000，默认自动启用回环），无需手动填写地址。",
+  relayModeCrossTitle: "跨设备公网中继",
+  relayModeCrossDesc: "连接 wss:// 加密中继服务器，支持多台设备跨网络配对与远程协同。",
+  relayModeActiveBadge: "当前使用中",
+  relayModeRecommendedBadge: "推荐",
+  relayAdvancedToggle: "高级选项（本地调试）",
+  relayLoopbackAllow: "本地调试允许 ws:// 回环地址",
+
   onboardStep1Tag: "步骤 1 / 2 · 本机身份与密钥口令",
   onboardStep2Tag: "步骤 2 / 2 · 选择启动模式",
   onboardTitleSetup: "欢迎使用 A2A-Link",
@@ -462,15 +497,19 @@ const ZH: Messages = {
   onboardUnlockTitle: "解锁并启动本机节点",
   onboardUnlockSubtitle: "检测到本机已完成密钥初始化，输入口令即可后台拉起托管节点。",
   onboardUnlockNodeLabel: "本机节点",
-  onboardUnlockRelayLabel: "默认中继",
+  onboardUnlockRelayLabel: "已配置中继",
+  onboardUnlockModeLabel: "中继模式",
+  onboardUnlockSwitchRelay: "切换中继模式",
+  onboardUnlockHideRelay: "收起中继切换",
   onboardUnlockBtn: "解锁并启动本机节点",
   onboardUnlocking: "正在解锁并启动…",
+  onboardManualToggle: "手动连接外部控制面",
   onboardErrPassphraseShort: "密钥口令长度至少需要 8 位字符",
   onboardErrPassphraseMismatch: "两次输入的密钥口令不一致",
   onboardErrPassphraseEmpty: "请输入本机密钥口令",
   onboardErrInvalidId: "标识格式无效：请使用 1-64 位字母、数字、点、下划线或连字符（不能包含 ..）",
   onboardErrRelayRequired: "请填写有效的 wss:// 中继服务器地址",
-  onboardErrSidecarMissing: "未检测到内置节点 Sidecar 组件，请确认安装包完整或通过「节点设置」手动连接",
+  onboardErrSidecarMissing: "未检测到内置节点 Sidecar 组件，请确认安装包完整或通过下方手动连接外部控制面",
 
   cmdPlaceholder: "输入页面名称或操作指令…",
   cmdEmpty: "没有匹配的指令",
@@ -479,20 +518,19 @@ const ZH: Messages = {
   cmdNavDevices: "打开已信设备",
   cmdNavCapabilities: "打开本机能力",
   cmdNavSettings: "打开节点设置",
-  cmdSimulate: "模拟一条新的审批请求",
   cmdPairDevice: "配对新设备",
   cmdProbeNode: "重新探测本机节点",
   cmdToggleTheme: "切换浅色 / 深色外观",
   cmdToggleLocale: "切换界面语言（中文 / English）",
 
   toastConnected: "已连接本机安全节点",
-  toastProbeFailed: "未检测到运行中的本机节点，当前使用演示数据",
-  toastDemoSwitched: "已切换至离线演示数据",
+  toastProbeFailed: "未检测到运行中的本机节点",
+  toastNodeStopped: "已停止托管节点",
+  toastRelaySwitched: "已应用新中继配置并重启节点",
   toastApproved: "已签发单次执行许可",
   toastDenied: "已拒绝该请求",
   toastKillEngaged: "已暂停节点并断开远端会话",
   toastKillResumed: "已恢复节点连接",
-  toastSimulated: "已新增一条模拟审批请求",
   toastPeerRevoked: "已撤销设备信任",
   toastPairingVoided: "已作废配对码",
   toastAgentsSaved: "已保存 AI 助手策略",
@@ -505,7 +543,11 @@ const ZH: Messages = {
 
 const EN: Messages = {
   appSubtitleLive: "Local security node",
-  appSubtitleDemo: "Offline sample data",
+  sidebarRelayLocal: "Local relay",
+  sidebarRelayCross: "Cross-device relay",
+  sidebarRelayPaused: "Node paused",
+  sidebarRelayOffline: "Node offline",
+  sidebarRelayClickHint: "Click to configure relay in Settings",
   navGroupPrimary: "Workspace",
   navGroupNode: "Node",
   navApprovals: "Approvals",
@@ -513,15 +555,12 @@ const EN: Messages = {
   navDevices: "Trusted devices",
   navCapabilities: "Capabilities",
   navSettings: "Settings",
-  modeDemo: "Sample",
-  modeLive: "Local node",
-  simulateRequest: "Add sample",
   searchPlaceholder: "Search or command",
   statusRunning: "Running",
   statusReconnecting: "Reconnecting",
   statusPaused: "Paused",
   statusUnauthorized: "Token expired",
-  statusSample: "Sample data",
+  statusOffline: "Offline",
   killSwitchEngage: "Pause node",
   killSwitchResume: "Resume node",
   killSwitchBannerTitle: "Node paused. All remote calls are blocked.",
@@ -530,6 +569,11 @@ const EN: Messages = {
   themeDark: "Dark",
   langSwitchLabel: "中文",
   refreshTitle: "Refresh",
+
+  previewTitle: "Launch in desktop app or connect manually",
+  previewBody: "No running local node is attached. Start or unlock the managed node in the A2A-Link desktop app, or connect manually to an external local control plane.",
+  previewRetryBtn: "Detect local node",
+  previewManualToggle: "Connect manually to external control plane",
 
   approvalsHeading: "Approvals",
   approvalsPendingSuffix: "pending",
@@ -550,7 +594,6 @@ const EN: Messages = {
   approvalSigning: "Signing decision…",
   approvalExpiredNote: "This request timed out and was blocked automatically.",
   approvalDismissExpired: "Remove entry",
-  approvalDismissNew: "Add new sample",
   approvalScopeNotice: "Approval applies only to these exact parameters and expires after one run.",
   approvalShortcutsHint: "Press Y to allow, N to deny",
   fieldCaller: "Source device",
@@ -641,7 +684,7 @@ const EN: Messages = {
   capSaving: "Saving…",
 
   settingsHeading: "Settings",
-  settingsModeSection: "Connection & mode",
+  settingsModeSection: "Control plane connection",
   settingsModeHelp: "Connections are restricted to loopback addresses (127.0.0.1). Tokens stay in memory.",
   settingsProbeBtn: "Detect local node",
   settingsConnectBtn: "Connect",
@@ -666,11 +709,13 @@ const EN: Messages = {
   settingsManagedExternalHint: "Stop the external a2a-node process first if you want the desktop app to manage or switch relays.",
   settingsManagedStopped: "Local node is not running",
   settingsStopNodeBtn: "Stop managed node",
+  settingsCurrentRelayLabel: "Active relay URL",
   settingsRelayInputLabel: "Relay server URL",
   settingsLoopbackAllowLabel: "Allow insecure loopback ws:// for local testing",
   settingsRestartPassphraseLabel: "Keystore passphrase to start / apply",
   settingsRestartPassphrasePlaceholder: "Enter local passphrase (memory-only, never stored)",
-  settingsRestartApplyBtn: "Start / restart & apply",
+  settingsRestartApplyBtn: "Apply & restart node",
+  settingsUnlockStartBtn: "Unlock & start node",
   settingsRestarting: "Starting node…",
   settingsMcpSection: "Host AI tool integration (a2a-mcp)",
   settingsMcpHelp: "Copy this JSON snippet into Claude Code, Codex, Cursor, or Antigravity MCP settings and fill in your local passphrase.",
@@ -678,7 +723,15 @@ const EN: Messages = {
   settingsMcpCopyBtn: "Copy MCP config",
   settingsMcpCopied: "Copied",
 
-  onboardTryDemo: "Try offline sample",
+  relayModeLocalTitle: "Local Quickstart Relay",
+  relayModeLocalDesc: "Automatically uses the bundled local relay (ws://127.0.0.1:9000 with loopback enabled)—no manual URL needed.",
+  relayModeCrossTitle: "Cross-Device Public Relay",
+  relayModeCrossDesc: "Connect via an encrypted wss:// relay server for cross-device pairing and remote collaboration.",
+  relayModeActiveBadge: "Active",
+  relayModeRecommendedBadge: "Recommended",
+  relayAdvancedToggle: "Advanced (local debug)",
+  relayLoopbackAllow: "Allow ws:// loopback for local testing",
+
   onboardStep1Tag: "Step 1 of 2 · Identity & passphrase",
   onboardStep2Tag: "Step 2 of 2 · Launch mode",
   onboardTitleSetup: "Welcome to A2A-Link",
@@ -706,8 +759,12 @@ const EN: Messages = {
   onboardUnlockSubtitle: "An encrypted keystore already exists on this machine. Enter your passphrase to launch the background node.",
   onboardUnlockNodeLabel: "Local node",
   onboardUnlockRelayLabel: "Configured relay",
+  onboardUnlockModeLabel: "Relay mode",
+  onboardUnlockSwitchRelay: "Switch relay mode",
+  onboardUnlockHideRelay: "Hide relay options",
   onboardUnlockBtn: "Unlock & start node",
   onboardUnlocking: "Unlocking & starting…",
+  onboardManualToggle: "Connect manually to external control plane",
   onboardErrPassphraseShort: "Passphrase must be at least 8 characters",
   onboardErrPassphraseMismatch: "Passphrases do not match",
   onboardErrPassphraseEmpty: "Please enter your keystore passphrase",
@@ -722,20 +779,19 @@ const EN: Messages = {
   cmdNavDevices: "Open Trusted devices",
   cmdNavCapabilities: "Open Capabilities",
   cmdNavSettings: "Open Settings",
-  cmdSimulate: "Add a sample approval request",
   cmdPairDevice: "Pair a new device",
   cmdProbeNode: "Detect local node",
   cmdToggleTheme: "Toggle light / dark theme",
   cmdToggleLocale: "Switch language (中文 / English)",
 
   toastConnected: "Connected to local node",
-  toastProbeFailed: "No running local node found; showing sample data",
-  toastDemoSwitched: "Switched to offline sample data",
+  toastProbeFailed: "No running local node detected",
+  toastNodeStopped: "Managed node stopped",
+  toastRelaySwitched: "Relay settings applied and node restarted",
   toastApproved: "Single-use approval issued",
   toastDenied: "Request denied",
   toastKillEngaged: "Node paused and remote sessions closed",
   toastKillResumed: "Node connection resumed",
-  toastSimulated: "Sample approval request added",
   toastPeerRevoked: "Device trust revoked",
   toastPairingVoided: "Pairing code revoked",
   toastAgentsSaved: "Agent access policy saved",

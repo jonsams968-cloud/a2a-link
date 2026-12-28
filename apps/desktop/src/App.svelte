@@ -1,5 +1,7 @@
 <script lang="ts">
-  import { onMount } from "svelte";
+  import { onDestroy, onMount } from "svelte";
+  import logoUrl from "./assets/logo.png";
+  import Icon from "./components/Icon.svelte";
   import Sidebar from "./components/Sidebar.svelte";
   import Topbar from "./components/Topbar.svelte";
   import ApprovalsWorkspace from "./components/ApprovalsWorkspace.svelte";
@@ -14,7 +16,6 @@
     connectManual,
     createPairing,
     decideApproval,
-    disconnectNode,
     engageKillSwitch,
     fetchAgents,
     fetchApprovals,
@@ -28,7 +29,6 @@
     getBootstrapStatus,
     getMinimizeToTray,
     isTauriRuntime,
-    notifyNativeApproval,
     probeLocalNode,
     resumeNode,
     revokePairing,
@@ -44,15 +44,12 @@
     unlockAndStartNode,
     updateSurfaces,
   } from "./lib/api";
-  import { createDemoApproval, createInitialDemoStore, type DemoStore } from "./lib/demoData";
   import { formatNodeDisplayName } from "./lib/humanize";
   import { getMessages } from "./lib/i18n";
   import type {
     AgentsResponse,
     AppLocale,
-    AppMode,
     AppTheme,
-    AuditEventRow,
     AuditResponse,
     BootstrapStatus,
     ComputeResponse,
@@ -67,11 +64,15 @@
     TrustedPeer,
   } from "./types/a2a";
 
+  const EMPTY_AGENTS: AgentsResponse = { agents: [] };
+  const EMPTY_SURFACES: SurfacesResponse = { surface_roots: [], worker_available: false };
+  const EMPTY_COMPUTE: ComputeResponse = { configured: false, active_on_node: false, jobs: [] };
+  const EMPTY_AUDIT: AuditResponse = { verified: true, total_events: 0, events: [] };
+
   let section = $state<NavSection>("approvals");
   let sidebarCollapsed = $state(false);
   let theme = $state<AppTheme>("light");
   let locale = $state<AppLocale>("zh-CN");
-  let mode = $state<AppMode>("demo");
   let sseState = $state<SseConnectionState>("offline");
   let commandOpen = $state(false);
   let pairModalOpen = $state(false);
@@ -82,11 +83,9 @@
   let discovery = $state<ControlApiDiscovery | undefined>(undefined);
   let bootstrap = $state<BootstrapStatus | null>(null);
   let bootstrapLoaded = $state(!isTauriRuntime());
-  let demoBypassed = $state(false);
   let autostart = $state(false);
   let minimizeToTray = $state(true);
 
-  let demoStore = $state<DemoStore>(createInitialDemoStore());
   let liveStatus = $state<NodeStatusResponse | null>(null);
   let liveApprovals = $state<PendingApproval[]>([]);
   let livePeers = $state<TrustedPeer[]>([]);
@@ -97,28 +96,27 @@
   let liveAudit = $state<AuditResponse | null>(null);
   let approvalSyncedAtMs = $state(Date.now());
 
-  let demoSeq = 3;
+  let previewManualOpen = $state(false);
+  let previewUrl = $state("http://127.0.0.1:41234");
+  let previewToken = $state("");
+  let previewBusy = $state(false);
+  let previewError = $state<string | null>(null);
+
   let toastTimer: number | null = null;
 
   let m = $derived(getMessages(locale));
-  let showOnboarding = $derived(
-    isTauriRuntime() &&
-      bootstrap !== null &&
-      bootstrap.stage !== "live" &&
-      !demoBypassed &&
-      mode !== "live",
-  );
-  let activeStatus = $derived(mode === "live" && liveStatus ? liveStatus : demoStore.status);
-  let activeApprovals = $derived(mode === "live" ? liveApprovals : demoStore.approvals);
-  let activePeers = $derived(mode === "live" ? livePeers : demoStore.peers);
-  let activePairings = $derived(mode === "live" ? livePairings : demoStore.pairings);
-  let activeAgents = $derived(mode === "live" && liveAgents ? liveAgents : demoStore.agents);
-  let activeSurfaces = $derived(mode === "live" && liveSurfaces ? liveSurfaces : demoStore.surfaces);
-  let activeCompute = $derived(mode === "live" && liveCompute ? liveCompute : demoStore.compute);
-  let activeAudit = $derived(mode === "live" && liveAudit ? liveAudit : demoStore.audit);
+  let connected = $derived(liveStatus !== null);
+  let showOnboarding = $derived(isTauriRuntime() && !connected && bootstrap !== null);
+
+  let activeAgents = $derived(liveAgents ?? EMPTY_AGENTS);
+  let activeSurfaces = $derived(liveSurfaces ?? EMPTY_SURFACES);
+  let activeCompute = $derived(liveCompute ?? EMPTY_COMPUTE);
+  let activeAudit = $derived(liveAudit ?? EMPTY_AUDIT);
 
   let nodeLabel = $derived(
-    formatNodeDisplayName(activeStatus.node.org_id, activeStatus.node.principal_id, locale),
+    liveStatus
+      ? formatNodeDisplayName(liveStatus.node.org_id, liveStatus.node.principal_id, locale)
+      : formatNodeDisplayName(bootstrap?.configured_org_id, bootstrap?.configured_principal_id, locale),
   );
 
   function showToast(text: string, isError = false) {
@@ -147,66 +145,26 @@
   });
 
   $effect(() => {
-    void syncTrayState(mode, activeApprovals.length, activeStatus.kill_switch.active);
+    void syncTrayState(connected, liveApprovals.length, Boolean(liveStatus?.kill_switch.active));
   });
 
-  function appendDemoAudit(
-    store: DemoStore,
-    eventName: string,
-    actorOrg: string,
-    taskState?: "succeeded" | "failed",
-    errorCode?: string,
-  ): AuditResponse {
-    const nextSeq = (store.audit.events[0]?.sequence ?? 100) + 1;
-    const newRow: AuditEventRow = {
-      sequence: nextSeq,
-      isNew: true,
-      event: {
-        event_name: eventName,
-        occurred_at: new Date().toISOString(),
-        actor: {
-          org_id: actorOrg,
-          principal_id: actorOrg.replace(/^org:/, ""),
-          harness_id: "a2a-desktop",
-        },
-        task_id: `task_${nextSeq}`,
-        trace_id: `tr_${nextSeq.toString(16)}`,
-        event_hash: `sha256:sample_${nextSeq.toString(16)}9a4e1c`,
-      },
-      receipt: taskState ? { task_state: taskState, error_code: errorCode } : undefined,
-    };
-    return {
-      verified: true,
-      total_events: store.audit.total_events + 1,
-      last_event_hash: newRow.event.event_hash,
-      events: [newRow, ...store.audit.events].slice(0, 200),
-    };
-  }
+  onDestroy(() => {
+    previewToken = "";
+    if (toastTimer !== null) window.clearTimeout(toastTimer);
+  });
 
-  function engageDemoKill() {
-    demoStore = {
-      ...demoStore,
-      status: {
-        ...demoStore.status,
-        relay: { ...demoStore.status.relay, state: "paused" },
-        kill_switch: { active: true, updated_at: new Date().toISOString() },
-        sessions: { active_server_sessions: 0 },
-      },
-      audit: appendDemoAudit(demoStore, "control.kill_switch_engaged", demoStore.status.node.org_id),
-    };
-  }
-
-  function resumeDemoNode() {
-    demoStore = {
-      ...demoStore,
-      status: {
-        ...demoStore.status,
-        relay: { ...demoStore.status.relay, state: "connected" },
-        kill_switch: { active: false, updated_at: new Date().toISOString() },
-        sessions: { active_server_sessions: 1 },
-      },
-      audit: appendDemoAudit(demoStore, "control.kill_switch_resumed", demoStore.status.node.org_id),
-    };
+  function resetLiveState() {
+    liveStatus = null;
+    liveApprovals = [];
+    livePeers = [];
+    livePairings = [];
+    liveAgents = null;
+    liveSurfaces = null;
+    liveCompute = null;
+    liveAudit = null;
+    sseState = "offline";
+    nodeUrl = undefined;
+    discovery = undefined;
   }
 
   async function refreshLive() {
@@ -242,24 +200,20 @@
       discovery = res.discovery;
       nodeUrl = res.url;
       if (res.connected && res.status) {
-        mode = "live";
-        demoBypassed = false;
         liveStatus = res.status;
         await refreshLive();
         await refreshBootstrap();
         showToast(m.toastConnected);
         return true;
       }
-      mode = "demo";
-      sseState = "offline";
+      resetLiveState();
       await refreshBootstrap();
       if (explicit) {
         showToast(m.toastProbeFailed, true);
       }
       return false;
     } catch (err) {
-      mode = "demo";
-      sseState = "offline";
+      resetLiveState();
       await refreshBootstrap();
       if (explicit) {
         showToast(err instanceof Error ? err.message : m.toastProbeFailed, true);
@@ -311,22 +265,11 @@
         if (liveAudit) liveAudit = { ...liveAudit, verified: false };
         showToast(payload.error ? `${m.toastAuditBroken}: ${payload.error}` : m.toastAuditBroken, true);
       },
-      onTrayToggleKill: (targetActive) => {
-        if (mode === "demo") {
-          if (targetActive) {
-            engageDemoKill();
-            showToast(m.toastKillEngaged);
-          } else {
-            resumeDemoNode();
-            showToast(m.toastKillResumed);
-          }
-        }
-      },
       onWindowFocused: () => {
-        if (activeApprovals.length > 0) section = "approvals";
+        if (liveApprovals.length > 0) section = "approvals";
       },
       onRefreshRequested: () => {
-        if (mode === "live") {
+        if (connected) {
           void refreshLive().catch((err) => {
             showToast(err instanceof Error ? err.message : "Refresh failed", true);
           });
@@ -343,37 +286,16 @@
   });
 
   function onGlobalKeydown(e: KeyboardEvent) {
+    if (!connected) return;
     if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") {
       e.preventDefault();
       commandOpen = !commandOpen;
     }
   }
 
-  async function handleSwitchMode(nextMode: AppMode) {
-    if (nextMode === "demo") {
-      try {
-        await disconnectNode();
-        mode = "demo";
-        demoBypassed = true;
-        sseState = "offline";
-        await refreshBootstrap();
-        showToast(m.toastDemoSwitched);
-      } catch (err) {
-        showToast(err instanceof Error ? err.message : "Failed", true);
-      }
-    } else {
-      const ok = await runProbe(true);
-      if (!ok && isTauriRuntime() && bootstrap && bootstrap.stage !== "live") {
-        demoBypassed = false;
-      }
-    }
-  }
-
   async function handleConnectManual(url: string, token: string) {
     const res = await connectManual(url, token);
     if (res.connected && res.status) {
-      mode = "live";
-      demoBypassed = false;
       nodeUrl = res.url;
       liveStatus = res.status;
       await refreshLive();
@@ -393,8 +315,6 @@
     try {
       const res = await setupAndStartNode(params);
       if (res.connected && res.status) {
-        mode = "live";
-        demoBypassed = false;
         nodeUrl = res.url;
         discovery = res.discovery;
         liveStatus = res.status;
@@ -416,6 +336,7 @@
     relayUrl?: string,
     allowLoopback?: boolean,
   ) {
+    const wasRunning = Boolean(liveStatus);
     try {
       const res = await unlockAndStartNode({
         passphrase,
@@ -423,24 +344,19 @@
         allowInsecureLoopback: allowLoopback,
       });
       if (res.connected && res.status) {
-        mode = "live";
-        demoBypassed = false;
         nodeUrl = res.url;
         discovery = res.discovery;
         liveStatus = res.status;
         await refreshLive();
         await refreshBootstrap();
-        showToast(m.toastConnected);
+        showToast(wasRunning && relayUrl ? m.toastRelaySwitched : m.toastConnected);
       }
     } catch (err) {
       await refreshBootstrap();
-      if (mode === "live" && !bootstrap?.managed_running) {
+      if (liveStatus && !bootstrap?.managed_running) {
         const probe = await probeLocalNode().catch(() => null);
         if (!probe?.connected) {
-          mode = "demo";
-          sseState = "offline";
-          nodeUrl = undefined;
-          discovery = undefined;
+          resetLiveState();
         }
       }
       throw err;
@@ -450,13 +366,9 @@
   async function handleStopManagedNode() {
     try {
       await stopManagedNode();
-      mode = "demo";
-      demoBypassed = true;
-      sseState = "offline";
-      nodeUrl = undefined;
-      discovery = undefined;
+      resetLiveState();
       await refreshBootstrap();
-      showToast(m.toastDemoSwitched);
+      showToast(m.toastNodeStopped);
     } catch (err) {
       showToast(err instanceof Error ? err.message : "Failed", true);
     }
@@ -473,89 +385,31 @@
   }
 
   async function handleDecideApproval(approvalId: string, decision: "allow_once" | "deny") {
-    if (mode === "live") {
-      await decideApproval(
-        approvalId,
-        decision,
-        decision === "deny" ? "rejected in desktop console" : undefined,
-      );
-      showToast(decision === "allow_once" ? m.toastApproved : m.toastDenied);
-      await refreshLive();
-      return;
-    }
-    const target = demoStore.approvals.find((a) => a.approval_id === approvalId);
-    const remaining = demoStore.approvals.filter((a) => a.approval_id !== approvalId);
-    const evName = decision === "allow_once" ? "approval.ticket_issued" : "approval.denied";
-    demoStore = {
-      ...demoStore,
-      approvals: remaining,
-      audit: appendDemoAudit(
-        demoStore,
-        evName,
-        target?.caller_org_id || "org:macbook-studio",
-        decision === "allow_once" ? "succeeded" : "failed",
-        decision === "deny" ? "USER_DENIED" : undefined,
-      ),
-      status: {
-        ...demoStore.status,
-        counts: { ...demoStore.status.counts, pending_approvals: remaining.length },
-      },
-    };
+    await decideApproval(
+      approvalId,
+      decision,
+      decision === "deny" ? "rejected in desktop console" : undefined,
+    );
     showToast(decision === "allow_once" ? m.toastApproved : m.toastDenied);
+    await refreshLive();
   }
 
   function handleDismissExpired(approvalId: string) {
-    if (mode === "live") {
-      liveApprovals = liveApprovals.filter((a) => a.approval_id !== approvalId);
-      return;
-    }
-    const remaining = demoStore.approvals.filter((a) => a.approval_id !== approvalId);
-    demoStore = {
-      ...demoStore,
-      approvals: remaining,
-      status: {
-        ...demoStore.status,
-        counts: { ...demoStore.status.counts, pending_approvals: remaining.length },
-      },
-    };
-  }
-
-  function handleSimulateApproval() {
-    const nextItem = createDemoApproval(demoSeq++);
-    demoStore = {
-      ...demoStore,
-      approvals: [nextItem, ...demoStore.approvals],
-      audit: appendDemoAudit(demoStore, "approval.requested", nextItem.caller_org_id),
-      status: {
-        ...demoStore.status,
-        counts: { ...demoStore.status.counts, pending_approvals: demoStore.approvals.length + 1 },
-      },
-    };
-    approvalSyncedAtMs = Date.now();
-    section = "approvals";
-    void notifyNativeApproval(nextItem.approval_id, "A2A-Link", nextItem.job_id || nextItem.operation);
-    showToast(m.toastSimulated);
+    liveApprovals = liveApprovals.filter((a) => a.approval_id !== approvalId);
   }
 
   async function handleToggleKill() {
+    if (!liveStatus) return;
     busyKill = true;
     try {
-      const active = activeStatus.kill_switch.active;
+      const active = liveStatus.kill_switch.active;
       if (active) {
-        if (mode === "live") {
-          await resumeNode();
-          await refreshLive();
-        } else {
-          resumeDemoNode();
-        }
+        await resumeNode();
+        await refreshLive();
         showToast(m.toastKillResumed);
       } else {
-        if (mode === "live") {
-          await engageKillSwitch("triggered in desktop console");
-          await refreshLive();
-        } else {
-          engageDemoKill();
-        }
+        await engageKillSwitch("triggered in desktop console");
+        await refreshLive();
         showToast(m.toastKillEngaged);
       }
     } catch (err) {
@@ -567,18 +421,8 @@
 
   async function handleRevokePeer(orgId: string) {
     try {
-      if (mode === "live") {
-        await revokePeer(orgId);
-        await refreshLive();
-      } else {
-        const nextPeers = demoStore.peers.filter((p) => p.org_id !== orgId);
-        demoStore = {
-          ...demoStore,
-          peers: nextPeers,
-          audit: appendDemoAudit(demoStore, "peer.revoked", orgId),
-          status: { ...demoStore.status, counts: { ...demoStore.status.counts, peers: nextPeers.length } },
-        };
-      }
+      await revokePeer(orgId);
+      await refreshLive();
       showToast(m.toastPeerRevoked);
     } catch (err) {
       showToast(err instanceof Error ? err.message : "Failed", true);
@@ -586,62 +430,21 @@
   }
 
   async function handleCreatePairing(ttl: string, allowLoopback: boolean) {
-    if (mode === "live") {
-      const res = await createPairing(ttl, allowLoopback);
-      await refreshLive();
-      return res;
-    }
-    const id = `pair_${Math.random().toString(36).slice(2, 8)}`;
-    const code = `a2a-pair-v1.sample.${id}.${ttl}.ed25519sig`;
-    const expiresAt = new Date(Date.now() + 5 * 60_000).toISOString();
-    demoStore = {
-      ...demoStore,
-      pairings: [{ pairing_id: id, kind: "offer", status: "pending", expires_at: expiresAt }, ...demoStore.pairings],
-      audit: appendDemoAudit(demoStore, "peer.pairing.created", demoStore.status.node.org_id),
-    };
-    return { pairing_id: id, code, expires_at: expiresAt };
+    const res = await createPairing(ttl, allowLoopback);
+    await refreshLive();
+    return res;
   }
 
   async function handleAcceptPairing(code: string, allowLoopback: boolean) {
-    if (mode === "live") {
-      const res = await acceptPairing(code, allowLoopback);
-      await refreshLive();
-      return res;
-    }
-    const newOrg = `org:peer-${Math.random().toString(36).slice(2, 6)}`;
-    const nextPeers: TrustedPeer[] = [
-      {
-        org_id: newOrg,
-        principal_id: newOrg.replace(/^org:/, ""),
-        harness_id: "a2a-node",
-        instance_id: "inst-new-01",
-        org_key_id: "ed25519:5c2a19",
-        key_fingerprint: "SHA256:9a4e7c10f2b83d6e1a5c9b04",
-        online: true,
-        surface_descriptor: { mode: "read_only" },
-      },
-      ...demoStore.peers,
-    ];
-    demoStore = {
-      ...demoStore,
-      peers: nextPeers,
-      audit: appendDemoAudit(demoStore, "peer.paired", newOrg),
-      status: { ...demoStore.status, counts: { ...demoStore.status.counts, peers: nextPeers.length } },
-    };
-    return { peer_org_id: newOrg, kind: "offer", ack_code: `a2a-pair-ack-v1.sample.${newOrg}` };
+    const res = await acceptPairing(code, allowLoopback);
+    await refreshLive();
+    return res;
   }
 
   async function handleRevokePairing(pairingId: string) {
     try {
-      if (mode === "live") {
-        await revokePairing(pairingId);
-        await refreshLive();
-      } else {
-        demoStore = {
-          ...demoStore,
-          pairings: demoStore.pairings.filter((p) => p.pairing_id !== pairingId),
-        };
-      }
+      await revokePairing(pairingId);
+      await refreshLive();
       showToast(m.toastPairingVoided);
     } catch (err) {
       showToast(err instanceof Error ? err.message : "Failed", true);
@@ -650,29 +453,12 @@
 
   async function handleSaveAgents(selectedIds: string[], defaultAgent: string, workdir: string) {
     try {
-      if (mode === "live") {
-        await selectAgents({
-          selected_agents: selectedIds,
-          default_agent: defaultAgent || undefined,
-          allowed_workdir: workdir || undefined,
-        });
-        await refreshLive();
-      } else {
-        demoStore = {
-          ...demoStore,
-          agents: {
-            ...demoStore.agents,
-            allowed_workdir: workdir,
-            default_agent: defaultAgent,
-            agents: demoStore.agents.agents.map((a) => ({
-              ...a,
-              selected: selectedIds.includes(a.id),
-              default: a.id === defaultAgent,
-            })),
-          },
-          audit: appendDemoAudit(demoStore, "control.agents_updated", demoStore.status.node.org_id),
-        };
-      }
+      await selectAgents({
+        selected_agents: selectedIds,
+        default_agent: defaultAgent || undefined,
+        allowed_workdir: workdir || undefined,
+      });
+      await refreshLive();
       showToast(m.toastAgentsSaved);
     } catch (err) {
       showToast(err instanceof Error ? err.message : "Failed", true);
@@ -682,25 +468,12 @@
 
   async function handleSaveSurfaces(roots: string[], maxOutputBytes?: number, timeoutMs?: number) {
     try {
-      if (mode === "live") {
-        await updateSurfaces({
-          surface_roots: roots,
-          max_output_bytes: maxOutputBytes,
-          timeout_ms: timeoutMs,
-        });
-        await refreshLive();
-      } else {
-        demoStore = {
-          ...demoStore,
-          surfaces: {
-            ...demoStore.surfaces,
-            surface_roots: roots,
-            max_output_bytes: maxOutputBytes ?? demoStore.surfaces.max_output_bytes,
-            timeout_ms: timeoutMs ?? demoStore.surfaces.timeout_ms,
-          },
-          audit: appendDemoAudit(demoStore, "control.surfaces_updated", demoStore.status.node.org_id),
-        };
-      }
+      await updateSurfaces({
+        surface_roots: roots,
+        max_output_bytes: maxOutputBytes,
+        timeout_ms: timeoutMs,
+      });
+      await refreshLive();
       showToast(m.toastFoldersSaved);
     } catch (err) {
       showToast(err instanceof Error ? err.message : "Failed", true);
@@ -709,15 +482,11 @@
   }
 
   async function handleReloadAudit() {
-    if (mode === "live") {
-      try {
-        liveAudit = await fetchAudit(200);
-        showToast(liveAudit.verified ? m.toastAuditReverified : m.toastAuditBroken, !liveAudit.verified);
-      } catch (err) {
-        showToast(err instanceof Error ? err.message : m.toastAuditBroken, true);
-      }
-    } else {
-      showToast(m.toastAuditReverified);
+    try {
+      liveAudit = await fetchAudit(200);
+      showToast(liveAudit.verified ? m.toastAuditReverified : m.toastAuditBroken, !liveAudit.verified);
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : m.toastAuditBroken, true);
     }
   }
 
@@ -738,6 +507,20 @@
       showToast(err instanceof Error ? err.message : "Failed", true);
     }
   }
+
+  async function submitPreviewManual(e: SubmitEvent) {
+    e.preventDefault();
+    previewError = null;
+    previewBusy = true;
+    try {
+      await handleConnectManual(previewUrl, previewToken);
+      previewToken = "";
+    } catch (err) {
+      previewError = err instanceof Error ? err.message : String(err);
+    } finally {
+      previewBusy = false;
+    }
+  }
 </script>
 
 <svelte:window onkeydown={onGlobalKeydown} />
@@ -750,146 +533,228 @@
     {theme}
     {locale}
     {m}
-    onTryDemo={() => (demoBypassed = true)}
     onToggleTheme={() => applyTheme(theme === "light" ? "dark" : "light")}
     onToggleLocale={() => applyLocale(locale === "zh-CN" ? "en" : "zh-CN")}
     onSetupAndStart={handleSetupAndStart}
-    onUnlockAndStart={(secret) => handleUnlockAndStart(secret)}
+    onUnlockAndStart={handleUnlockAndStart}
+    onConnectManual={handleConnectManual}
+    onProbeLocal={() => runProbe(true)}
   />
-{:else}
-<div class={["app-shell", sidebarCollapsed && "collapsed"]}>
-  <Sidebar
-    active={section}
-    collapsed={sidebarCollapsed}
-    pendingCount={activeApprovals.length}
-    auditCount={activeAudit.total_events}
-    peerCount={activePeers.length}
-    killActive={activeStatus.kill_switch.active}
-    {mode}
-    {theme}
-    {locale}
-    {nodeLabel}
-    {m}
-    onSelect={(s) => (section = s)}
-    onToggleCollapse={() => (sidebarCollapsed = !sidebarCollapsed)}
-    onToggleTheme={() => applyTheme(theme === "light" ? "dark" : "light")}
-    onToggleLocale={() => applyLocale(locale === "zh-CN" ? "en" : "zh-CN")}
-  />
+{:else if connected && liveStatus}
+  <div class={["app-shell", sidebarCollapsed && "collapsed"]}>
+    <Sidebar
+      active={section}
+      collapsed={sidebarCollapsed}
+      pendingCount={liveApprovals.length}
+      auditCount={activeAudit.total_events}
+      peerCount={livePeers.length}
+      killActive={liveStatus.kill_switch.active}
+      {connected}
+      {sseState}
+      relayUrl={liveStatus.relay.relay_url || bootstrap?.configured_relay_url}
+      managedRelayRunning={Boolean(bootstrap?.managed_relay_running)}
+      {theme}
+      {locale}
+      {nodeLabel}
+      {m}
+      onSelect={(s) => (section = s)}
+      onToggleCollapse={() => (sidebarCollapsed = !sidebarCollapsed)}
+      onToggleTheme={() => applyTheme(theme === "light" ? "dark" : "light")}
+      onToggleLocale={() => applyLocale(locale === "zh-CN" ? "en" : "zh-CN")}
+    />
 
-  <Topbar
-    {section}
-    {nodeLabel}
-    {mode}
-    {sseState}
-    killActive={activeStatus.kill_switch.active}
-    {busyKill}
-    {m}
-    onSwitchMode={(next) => void handleSwitchMode(next)}
-    onSimulate={handleSimulateApproval}
-    onOpenCommand={() => (commandOpen = true)}
-    onRefresh={() => {
-      if (mode === "live") {
+    <Topbar
+      {section}
+      {nodeLabel}
+      {connected}
+      {sseState}
+      killActive={liveStatus.kill_switch.active}
+      {busyKill}
+      {m}
+      onOpenCommand={() => (commandOpen = true)}
+      onRefresh={() => {
         void refreshLive().catch((err) => {
           showToast(err instanceof Error ? err.message : "Refresh failed", true);
         });
-      } else {
-        void runProbe(true);
-      }
+      }}
+      onToggleKill={() => void handleToggleKill()}
+    />
+
+    <main class="stage">
+      {#if section === "approvals"}
+        <ApprovalsWorkspace
+          status={liveStatus}
+          approvals={liveApprovals}
+          {approvalSyncedAtMs}
+          recentAudit={activeAudit.events}
+          {locale}
+          {busyKill}
+          shortcutsDisabled={commandOpen || pairModalOpen}
+          {m}
+          onDecide={handleDecideApproval}
+          onDismissExpired={handleDismissExpired}
+          onResumeNode={handleToggleKill}
+          onOpenAudit={() => (section = "audit")}
+        />
+      {:else if section === "audit"}
+        <AuditWorkspace
+          audit={activeAudit}
+          {locale}
+          {m}
+          onReload={handleReloadAudit}
+        />
+      {:else if section === "devices"}
+        <DevicesWorkspace
+          peers={livePeers}
+          pairings={livePairings}
+          {pairModalOpen}
+          {locale}
+          {m}
+          onOpenPairModal={() => (pairModalOpen = true)}
+          onClosePairModal={() => (pairModalOpen = false)}
+          onRevokePeer={handleRevokePeer}
+          onCreatePairing={handleCreatePairing}
+          onAcceptPairing={handleAcceptPairing}
+          onRevokePairing={handleRevokePairing}
+        />
+      {:else if section === "capabilities"}
+        <CapabilitiesWorkspace
+          agents={activeAgents}
+          surfaces={activeSurfaces}
+          compute={activeCompute}
+          {m}
+          onSaveAgents={handleSaveAgents}
+          onSaveSurfaces={handleSaveSurfaces}
+        />
+      {:else if section === "settings"}
+        <SettingsWorkspace
+          status={liveStatus}
+          {theme}
+          {locale}
+          {nodeUrl}
+          {discovery}
+          {bootstrap}
+          {autostart}
+          {minimizeToTray}
+          {m}
+          onProbeLocal={() => runProbe(true)}
+          onConnectManual={handleConnectManual}
+          onStopManagedNode={handleStopManagedNode}
+          onUnlockOrRestartNode={handleUnlockAndStart}
+          onCopyText={handleCopyText}
+          onSetTheme={applyTheme}
+          onSetLocale={applyLocale}
+          onToggleMinimizeToTray={handleToggleMinimizeToTray}
+          onToggleAutostart={handleToggleAutostart}
+        />
+      {/if}
+    </main>
+  </div>
+
+  <CommandPalette
+    open={commandOpen}
+    killActive={liveStatus.kill_switch.active}
+    {m}
+    onClose={() => (commandOpen = false)}
+    onNavigate={(s) => (section = s)}
+    onOpenPair={() => {
+      section = "devices";
+      pairModalOpen = true;
     }}
     onToggleKill={() => void handleToggleKill()}
+    onProbeLocal={() => void runProbe(true)}
+    onToggleTheme={() => applyTheme(theme === "light" ? "dark" : "light")}
+    onToggleLocale={() => applyLocale(locale === "zh-CN" ? "en" : "zh-CN")}
   />
+{:else}
+  <div class="preview-shell">
+    <header class="preview-top">
+      <div class="preview-brand">
+        <span class="preview-brand-mark">
+          <img src={logoUrl} alt="A2A-Link" class="preview-brand-logo" />
+        </span>
+        <span class="preview-brand-name ts-title">A2A-Link</span>
+      </div>
 
-  <main class="stage">
-    {#if section === "approvals"}
-      <ApprovalsWorkspace
-        status={activeStatus}
-        approvals={activeApprovals}
-        {approvalSyncedAtMs}
-        recentAudit={activeAudit.events}
-        {mode}
-        {locale}
-        {busyKill}
-        shortcutsDisabled={commandOpen || pairModalOpen}
-        {m}
-        onDecide={handleDecideApproval}
-        onDismissExpired={handleDismissExpired}
-        onSimulate={handleSimulateApproval}
-        onResumeNode={handleToggleKill}
-        onOpenAudit={() => (section = "audit")}
-      />
-    {:else if section === "audit"}
-      <AuditWorkspace
-        audit={activeAudit}
-        {locale}
-        {m}
-        onReload={handleReloadAudit}
-      />
-    {:else if section === "devices"}
-      <DevicesWorkspace
-        peers={activePeers}
-        pairings={activePairings}
-        {pairModalOpen}
-        {locale}
-        {m}
-        onOpenPairModal={() => (pairModalOpen = true)}
-        onClosePairModal={() => (pairModalOpen = false)}
-        onRevokePeer={handleRevokePeer}
-        onCreatePairing={handleCreatePairing}
-        onAcceptPairing={handleAcceptPairing}
-        onRevokePairing={handleRevokePairing}
-      />
-    {:else if section === "capabilities"}
-      <CapabilitiesWorkspace
-        agents={activeAgents}
-        surfaces={activeSurfaces}
-        compute={activeCompute}
-        {m}
-        onSaveAgents={handleSaveAgents}
-        onSaveSurfaces={handleSaveSurfaces}
-      />
-    {:else if section === "settings"}
-      <SettingsWorkspace
-        status={activeStatus}
-        {mode}
-        {theme}
-        {locale}
-        {nodeUrl}
-        {discovery}
-        {bootstrap}
-        {autostart}
-        {minimizeToTray}
-        {m}
-        onSwitchMode={handleSwitchMode}
-        onConnectManual={handleConnectManual}
-        onStopManagedNode={handleStopManagedNode}
-        onUnlockOrRestartNode={handleUnlockAndStart}
-        onCopyText={handleCopyText}
-        onSetTheme={applyTheme}
-        onSetLocale={applyLocale}
-        onToggleMinimizeToTray={handleToggleMinimizeToTray}
-        onToggleAutostart={handleToggleAutostart}
-      />
-    {/if}
-  </main>
-</div>
+      <div class="preview-top-actions">
+        <button
+          type="button"
+          class="btn btn-sm btn-ghost"
+          onclick={() => applyTheme(theme === "light" ? "dark" : "light")}
+          title={theme === "light" ? m.themeDark : m.themeLight}
+          aria-label={theme === "light" ? m.themeDark : m.themeLight}
+        >
+          <Icon name={theme === "light" ? "moon" : "sun"} size={13} />
+        </button>
+        <button
+          type="button"
+          class="btn btn-sm btn-ghost"
+          onclick={() => applyLocale(locale === "zh-CN" ? "en" : "zh-CN")}
+          title={locale === "zh-CN" ? "Switch to English" : "切换为简体中文"}
+        >
+          <Icon name="globe" size={13} />
+          <span>{m.langSwitchLabel}</span>
+        </button>
+      </div>
+    </header>
 
-<CommandPalette
-  open={commandOpen}
-  {mode}
-  killActive={activeStatus.kill_switch.active}
-  {m}
-  onClose={() => (commandOpen = false)}
-  onNavigate={(s) => (section = s)}
-  onOpenPair={() => {
-    section = "devices";
-    pairModalOpen = true;
-  }}
-  onToggleKill={() => void handleToggleKill()}
-  onProbeLocal={() => void runProbe(true)}
-  onToggleTheme={() => applyTheme(theme === "light" ? "dark" : "light")}
-  onToggleLocale={() => applyLocale(locale === "zh-CN" ? "en" : "zh-CN")}
-  onSimulate={handleSimulateApproval}
-/>
+    <main class="preview-stage">
+      <div class="preview-card">
+        <div class="preview-status-row">
+          <span class="dot dot-muted"></span>
+          <span>{m.statusOffline}</span>
+        </div>
+        <h1 class="ts-title">{m.previewTitle}</h1>
+        <p>{m.previewBody}</p>
+
+        <div class="preview-actions">
+          <button type="button" class="btn btn-primary" onclick={() => void runProbe(true)}>
+            <Icon name="refresh" size={13} />
+            <span>{m.previewRetryBtn}</span>
+          </button>
+          <button
+            type="button"
+            class="btn btn-secondary"
+            aria-expanded={previewManualOpen}
+            onclick={() => (previewManualOpen = !previewManualOpen)}
+          >
+            <span>{m.previewManualToggle}</span>
+          </button>
+        </div>
+
+        {#if previewManualOpen}
+          <form class="preview-manual-form" onsubmit={(e) => void submitPreviewManual(e)}>
+            <label class="preview-field">
+              <span>{m.settingsUrlLabel}</span>
+              <input
+                bind:value={previewUrl}
+                class="field mono"
+                placeholder="http://127.0.0.1:41234"
+                disabled={previewBusy}
+              />
+            </label>
+            <label class="preview-field">
+              <span>{m.settingsTokenLabel}</span>
+              <input
+                type="password"
+                autocomplete="off"
+                bind:value={previewToken}
+                class="field mono"
+                placeholder={m.settingsTokenPlaceholder}
+                disabled={previewBusy}
+              />
+            </label>
+            {#if previewError}
+              <div class="preview-error" role="alert">{previewError}</div>
+            {/if}
+            <button type="submit" class="btn btn-primary" disabled={previewBusy}>
+              {previewBusy ? m.settingsConnecting : m.settingsConnectBtn}
+            </button>
+          </form>
+        {/if}
+      </div>
+    </main>
+  </div>
 {/if}
 
 {#if toast}
@@ -912,6 +777,137 @@
     height: 100vh;
     width: 100vw;
     background: var(--bg);
+  }
+
+  .preview-shell {
+    display: flex;
+    flex-direction: column;
+    height: 100vh;
+    width: 100vw;
+    background: var(--bg);
+    color: var(--ink);
+  }
+
+  .preview-top {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    height: 50px;
+    padding: 0 22px;
+    border-bottom: 1px solid var(--line);
+    background: var(--rail);
+  }
+
+  .preview-brand {
+    display: inline-flex;
+    align-items: center;
+    gap: 10px;
+  }
+
+  .preview-brand-mark {
+    width: 28px;
+    height: 28px;
+    border-radius: 7px;
+    background: var(--surface);
+    box-shadow: 0 0 0 1px var(--line);
+    display: grid;
+    place-items: center;
+  }
+
+  .preview-brand-logo {
+    width: 20px;
+    height: 20px;
+    object-fit: contain;
+    display: block;
+  }
+
+  :global([data-theme="dark"]) .preview-brand-logo {
+    filter: invert(1);
+  }
+
+  .preview-brand-name {
+    font-size: 14px;
+    color: var(--ink);
+  }
+
+  .preview-top-actions {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+  }
+
+  .preview-stage {
+    flex: 1;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: 24px;
+  }
+
+  .preview-card {
+    width: 100%;
+    max-width: 480px;
+    padding: 26px 28px;
+    border-radius: var(--radius-lg);
+    background: var(--surface);
+    box-shadow: var(--shadow-modal);
+    display: flex;
+    flex-direction: column;
+    gap: 14px;
+  }
+
+  .preview-status-row {
+    display: inline-flex;
+    align-items: center;
+    gap: 7px;
+    font-size: 12px;
+    color: var(--muted);
+  }
+
+  .preview-card h1 {
+    margin: 0;
+    font-size: 18px;
+    color: var(--ink);
+  }
+
+  .preview-card p {
+    margin: 0;
+    font-size: 12.5px;
+    color: var(--muted);
+    line-height: 1.55;
+  }
+
+  .preview-actions {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    flex-wrap: wrap;
+    margin-top: 2px;
+  }
+
+  .preview-manual-form {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    padding-top: 12px;
+    border-top: 1px solid var(--line);
+  }
+
+  .preview-field {
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+    font-size: 12px;
+    color: var(--ink-2);
+  }
+
+  .preview-error {
+    padding: 8px 10px;
+    border-radius: var(--radius-md);
+    background: var(--accent-soft);
+    color: var(--accent);
+    box-shadow: inset 0 0 0 1px var(--accent-line);
+    font-size: 12px;
   }
 
   .toast {

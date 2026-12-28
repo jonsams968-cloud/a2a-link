@@ -3,6 +3,17 @@
 All notable changes to **A2A-Link** are documented in this file.
 The frozen protocol core `spec/v0.2.1/` remains strictly untouched across releases.
 
+## [0.5.2] - 2026-12-28
+
+### Added
+- **Explicit Two-Option Relay Mode Switcher (`RelayModeSelector`)**: Upgraded Settings (`托管节点与中继控制`) and the Unlock view (`解锁并启动本机节点`) to an explicit two-card selector matching first-run onboarding: **① Local Quickstart Relay** (`ws://127.0.0.1:9000` with automatic loopback) vs. **② Cross-Device Public Relay** (`wss://...` input with collapsible local-debug `ws://` loopback option), clearly marking the active mode and preserving pre-stop `a2a-node keys verify` and external-node conflict checks.
+- **New Brand Logo & Light-Paper App/Tray Icons**: Replaced the placeholder brand icon across `Sidebar.svelte`, `OnboardingView.svelte`, `apps/desktop/src/assets/logo.png` (transparent-background pure-black `A` mark with dark-theme `filter: invert(1)`), all Tauri desktop app icons (`icon.png`, `128x128@2x.png`, `128x128.png`, `32x32.png`, `icon.ico`, `icon.icns` on a modern `#FAFAFA`/`#FFFFFF` rounded card), and `tray-normal.png` / `tray-paused.png` / `tray-pending.png`.
+
+### Changed
+- **Removed Desktop Demo Mode & Fake Data**: Deleted `apps/desktop/src/lib/demoData.ts` and all demo branches (`mode === "demo"`, `demoStore`, `simulateRequest`, `onboardTryDemo`, segmented demo/live switchers, and simulate command items). The desktop lifecycle now converges strictly to real states: 2-step first-run onboarding (with collapsible manual control-plane connect), clean unlock screen when stopped/initialized, live 3-pane workbench, and an honest connection prompt in non-Tauri browser preview. Updated Rust tray tooltips (`节点未启动` when stopped).
+- **Sidebar & Topbar Visual Polish**: Refined `Sidebar.svelte` (`224px` expanded / `60px` collapsed with smooth grid transition, `34px` nav rows with `16px` icons and active left indicator bar, persistent centered Logo when collapsed, clickable bottom relay status card linking directly to Settings, and aligned theme/locale controls) and streamlined `Topbar.svelte`.
+- **Version Alignment (`0.5.2`)**: Bumped Rust workspace crates, `apps/desktop`, `@a2a-link/sdk`, and bilingual documentation to `0.5.2` while keeping `spec/v0.2.1/` strictly untouched.
+
 ## [0.5.1] - 2026-12-28
 
 ### Added

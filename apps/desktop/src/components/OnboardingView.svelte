@@ -1,6 +1,9 @@
 <script lang="ts">
   import { onDestroy } from "svelte";
+  import logoUrl from "../assets/logo.png";
   import Icon from "./Icon.svelte";
+  import RelayModeSelector from "./RelayModeSelector.svelte";
+  import { DEFAULT_LOCAL_RELAY_URL, inferRelayMode } from "../lib/humanize";
   import type { Messages } from "../lib/i18n";
   import type { AppLocale, AppTheme, BootstrapStatus, StartupMode } from "../types/a2a";
 
@@ -9,7 +12,6 @@
     theme: AppTheme;
     locale: AppLocale;
     m: Messages;
-    onTryDemo: () => void;
     onToggleTheme: () => void;
     onToggleLocale: () => void;
     onSetupAndStart: (params: {
@@ -20,7 +22,13 @@
       allowInsecureLoopback: boolean;
       passphrase: string;
     }) => Promise<void>;
-    onUnlockAndStart: (passphrase: string) => Promise<void>;
+    onUnlockAndStart: (
+      passphrase: string,
+      relayUrl?: string,
+      allowInsecureLoopback?: boolean,
+    ) => Promise<void>;
+    onConnectManual?: (url: string, token: string) => Promise<void>;
+    onProbeLocal?: () => Promise<boolean>;
   }
 
   let {
@@ -28,11 +36,12 @@
     theme,
     locale,
     m,
-    onTryDemo,
     onToggleTheme,
     onToggleLocale,
     onSetupAndStart,
     onUnlockAndStart,
+    onConnectManual,
+    onProbeLocal,
   }: Props = $props();
 
   let step = $state<1 | 2>(1);
@@ -43,8 +52,25 @@
   let startupMode = $state<StartupMode>("local_quickstart");
   let relayUrl = $state("");
   let allowLoopback = $state(false);
+
+  let switchRelayOpen = $state(false);
+  let unlockMode = $state<StartupMode>("local_quickstart");
+  let unlockRelayUrl = $state("");
+  let unlockAllowLoopback = $state(false);
+  let unlockSyncInit = $state(false);
+
+  let manualOpen = $state(false);
+  let manualUrl = $state("http://127.0.0.1:41234");
+  let manualToken = $state("");
+  let manualBusy = $state(false);
+  let manualError = $state<string | null>(null);
+
   let busy = $state(false);
   let errorMsg = $state<string | null>(null);
+
+  let savedRelayMode = $derived(
+    inferRelayMode(bootstrap.configured_relay_url, bootstrap.managed_relay_running),
+  );
 
   $effect(() => {
     if (!orgId && bootstrap.suggested_org) {
@@ -52,6 +78,17 @@
     }
     if (!principalId && bootstrap.suggested_principal) {
       principalId = bootstrap.suggested_principal;
+    }
+  });
+
+  $effect(() => {
+    if (!unlockSyncInit && bootstrap.stage === "needs_unlock") {
+      unlockSyncInit = true;
+      unlockMode = savedRelayMode;
+      if (savedRelayMode === "cross_device" && bootstrap.configured_relay_url) {
+        unlockRelayUrl = bootstrap.configured_relay_url;
+        unlockAllowLoopback = bootstrap.allow_insecure_loopback;
+      }
     }
   });
 
@@ -70,6 +107,7 @@
   function clearSecrets() {
     passphrase = "";
     confirmPassphrase = "";
+    manualToken = "";
   }
 
   onDestroy(clearSecrets);
@@ -131,14 +169,46 @@
       errorMsg = m.onboardErrPassphraseEmpty;
       return;
     }
+
+    let nextRelayUrl: string | undefined;
+    let nextAllowLoopback: boolean | undefined;
+    if (switchRelayOpen) {
+      if (unlockMode === "local_quickstart") {
+        nextRelayUrl = DEFAULT_LOCAL_RELAY_URL;
+        nextAllowLoopback = true;
+      } else {
+        if (!unlockRelayUrl.trim()) {
+          errorMsg = m.onboardErrRelayRequired;
+          return;
+        }
+        nextRelayUrl = unlockRelayUrl.trim();
+        nextAllowLoopback = unlockAllowLoopback;
+      }
+    }
+
     busy = true;
     try {
-      await onUnlockAndStart(passphrase);
+      await onUnlockAndStart(passphrase, nextRelayUrl, nextAllowLoopback);
       clearSecrets();
     } catch (err) {
       errorMsg = err instanceof Error ? err.message : String(err);
     } finally {
       busy = false;
+    }
+  }
+
+  async function submitManualConnect(e: SubmitEvent) {
+    e.preventDefault();
+    if (!onConnectManual) return;
+    manualError = null;
+    manualBusy = true;
+    try {
+      await onConnectManual(manualUrl, manualToken);
+      clearSecrets();
+    } catch (err) {
+      manualError = err instanceof Error ? err.message : String(err);
+    } finally {
+      manualBusy = false;
     }
   }
 </script>
@@ -147,7 +217,7 @@
   <header class="onboard-top">
     <div class="brand">
       <span class="brand-mark">
-        <Icon name="brand" size={14} />
+        <img src={logoUrl} alt="A2A-Link" class="brand-logo" />
       </span>
       <span class="brand-name ts-title">A2A-Link</span>
     </div>
@@ -156,18 +226,9 @@
       <button
         type="button"
         class="btn btn-sm btn-ghost"
-        onclick={() => {
-          clearSecrets();
-          onTryDemo();
-        }}
-      >
-        {m.onboardTryDemo}
-      </button>
-      <button
-        type="button"
-        class="btn btn-sm btn-ghost"
         onclick={onToggleTheme}
         title={theme === "light" ? m.themeDark : m.themeLight}
+        aria-label={theme === "light" ? m.themeDark : m.themeLight}
       >
         <Icon name={theme === "light" ? "moon" : "sun"} size={13} />
       </button>
@@ -205,11 +266,49 @@
           <dd class="mono">
             {bootstrap.configured_org_id || "-"} / {bootstrap.configured_principal_id || "-"}
           </dd>
-          <dt>{m.onboardUnlockRelayLabel}</dt>
-          <dd class="mono">{bootstrap.configured_relay_url || "ws://127.0.0.1:9000"}</dd>
+          <dt>{m.onboardUnlockModeLabel}</dt>
+          <dd class="relay-fact-val">
+            <span class="mode-pill">
+              {savedRelayMode === "local_quickstart"
+                ? m.relayModeLocalTitle
+                : m.relayModeCrossTitle}
+            </span>
+            <span class="mono relay-url-muted">
+              {bootstrap.configured_relay_url || DEFAULT_LOCAL_RELAY_URL}
+            </span>
+          </dd>
         </dl>
 
         <form class="stack-form" onsubmit={(e) => void submitUnlock(e)}>
+          <div class="unlock-relay-bar">
+            <button
+              type="button"
+              class="switch-link"
+              aria-expanded={switchRelayOpen}
+              onclick={() => (switchRelayOpen = !switchRelayOpen)}
+            >
+              <span>{switchRelayOpen ? m.onboardUnlockHideRelay : m.onboardUnlockSwitchRelay}</span>
+              <span class={["chev", switchRelayOpen && "open"]}>
+                <Icon name="chevron" size={12} />
+              </span>
+            </button>
+          </div>
+
+          {#if switchRelayOpen}
+            <RelayModeSelector
+              mode={unlockMode}
+              relayUrl={unlockRelayUrl}
+              allowLoopback={unlockAllowLoopback}
+              activeMode={savedRelayMode}
+              disabled={busy}
+              ariaLabel={m.onboardUnlockModeLabel}
+              {m}
+              onModeChange={(next) => (unlockMode = next)}
+              onRelayUrlChange={(next) => (unlockRelayUrl = next)}
+              onAllowLoopbackChange={(next) => (unlockAllowLoopback = next)}
+            />
+          {/if}
+
           <label class="field-col">
             <span>{m.onboardPassphraseLabel}</span>
             <input
@@ -227,7 +326,11 @@
           {/if}
 
           <div class="form-actions">
-            <button type="submit" class="ts-button full-btn" disabled={busy || !bootstrap.sidecars_ready}>
+            <button
+              type="submit"
+              class="ts-button full-btn"
+              disabled={busy || !bootstrap.sidecars_ready}
+            >
               {busy ? m.onboardUnlocking : m.onboardUnlockBtn}
             </button>
           </div>
@@ -296,53 +399,18 @@
           </form>
         {:else}
           <form class="stack-form" onsubmit={(e) => void submitSetup(e)}>
-            <div class="mode-cards" role="radiogroup" aria-label={m.onboardStep2Tag}>
-              <button
-                type="button"
-                role="radio"
-                aria-checked={startupMode === "local_quickstart"}
-                class={["mode-card", startupMode === "local_quickstart" && "selected"]}
-                onclick={() => (startupMode = "local_quickstart")}
-              >
-                <div class="mode-card-head">
-                  <strong>{m.onboardModeQuickTitle}</strong>
-                  <span class="rec-tag">{m.onboardModeQuickBadge}</span>
-                </div>
-                <p>{m.onboardModeQuickDesc}</p>
-              </button>
-
-              <button
-                type="button"
-                role="radio"
-                aria-checked={startupMode === "cross_device"}
-                class={["mode-card", startupMode === "cross_device" && "selected"]}
-                onclick={() => (startupMode = "cross_device")}
-              >
-                <div class="mode-card-head">
-                  <strong>{m.onboardModeCrossTitle}</strong>
-                </div>
-                <p>{m.onboardModeCrossDesc}</p>
-              </button>
-            </div>
-
-            {#if startupMode === "cross_device"}
-              <div class="cross-box">
-                <label class="field-col">
-                  <span>{m.onboardRelayLabel}</span>
-                  <input
-                    bind:value={relayUrl}
-                    class="field mono"
-                    placeholder={m.onboardRelayPlaceholder}
-                    disabled={busy}
-                  />
-                </label>
-
-                <label class="check-row">
-                  <input type="checkbox" bind:checked={allowLoopback} disabled={busy} />
-                  <span>{m.onboardLoopbackAllow}</span>
-                </label>
-              </div>
-            {/if}
+            <RelayModeSelector
+              mode={startupMode}
+              {relayUrl}
+              {allowLoopback}
+              showRecommended={true}
+              disabled={busy}
+              ariaLabel={m.onboardStep2Tag}
+              {m}
+              onModeChange={(next) => (startupMode = next)}
+              onRelayUrlChange={(next) => (relayUrl = next)}
+              onAllowLoopbackChange={(next) => (allowLoopback = next)}
+            />
 
             {#if errorMsg}
               <div class="err-box" role="alert">{errorMsg}</div>
@@ -371,6 +439,70 @@
           </form>
         {/if}
       {/if}
+
+      {#if onConnectManual || onProbeLocal}
+        <div class="manual-foot">
+          <button
+            type="button"
+            class="switch-link"
+            aria-expanded={manualOpen}
+            onclick={() => (manualOpen = !manualOpen)}
+          >
+            <span>{m.onboardManualToggle}</span>
+            <span class={["chev", manualOpen && "open"]}>
+              <Icon name="chevron" size={12} />
+            </span>
+          </button>
+
+          {#if manualOpen}
+            <form class="manual-box" onsubmit={(e) => void submitManualConnect(e)}>
+              <div class="two-cols">
+                <label class="field-col">
+                  <span>{m.settingsUrlLabel}</span>
+                  <input
+                    bind:value={manualUrl}
+                    class="field mono"
+                    placeholder="http://127.0.0.1:41234"
+                    disabled={manualBusy}
+                  />
+                </label>
+                <label class="field-col">
+                  <span>{m.settingsTokenLabel}</span>
+                  <input
+                    type="password"
+                    autocomplete="off"
+                    bind:value={manualToken}
+                    class="field mono"
+                    placeholder={m.settingsTokenPlaceholder}
+                    disabled={manualBusy}
+                  />
+                </label>
+              </div>
+              {#if manualError}
+                <div class="err-box" role="alert">{manualError}</div>
+              {/if}
+              <div class="manual-actions">
+                {#if onProbeLocal}
+                  <button
+                    type="button"
+                    class="btn btn-sm btn-secondary"
+                    disabled={manualBusy}
+                    onclick={() => void onProbeLocal?.()}
+                  >
+                    <Icon name="refresh" size={12} />
+                    <span>{m.settingsProbeBtn}</span>
+                  </button>
+                {/if}
+                {#if onConnectManual}
+                  <button type="submit" class="btn btn-sm btn-primary" disabled={manualBusy}>
+                    {manualBusy ? m.settingsConnecting : m.settingsConnectBtn}
+                  </button>
+                {/if}
+              </div>
+            </form>
+          {/if}
+        </div>
+      {/if}
     </div>
   </main>
 </div>
@@ -389,8 +521,8 @@
     display: flex;
     align-items: center;
     justify-content: space-between;
-    height: 48px;
-    padding: 0 20px;
+    height: 50px;
+    padding: 0 22px;
     border-bottom: 1px solid var(--line);
     background: var(--rail);
   }
@@ -398,21 +530,34 @@
   .brand {
     display: inline-flex;
     align-items: center;
-    gap: 9px;
+    gap: 10px;
   }
 
   .brand-mark {
-    width: 24px;
-    height: 24px;
-    border-radius: 6px;
-    background: var(--ink);
-    color: var(--bg);
+    width: 28px;
+    height: 28px;
+    border-radius: 7px;
+    background: var(--surface);
+    box-shadow: 0 0 0 1px var(--line);
     display: grid;
     place-items: center;
+    flex: none;
+  }
+
+  .brand-logo {
+    width: 20px;
+    height: 20px;
+    object-fit: contain;
+    display: block;
+  }
+
+  :global([data-theme="dark"]) .brand-logo {
+    filter: invert(1);
   }
 
   .brand-name {
-    font-size: 13.5px;
+    font-size: 14px;
+    color: var(--ink);
   }
 
   .top-actions {
@@ -470,6 +615,56 @@
     padding: 12px 0;
   }
 
+  .relay-fact-val {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+
+  .mode-pill {
+    display: inline-flex;
+    align-items: center;
+    padding: 1px 7px;
+    border-radius: 999px;
+    background: var(--rail);
+    color: var(--ink);
+    font-size: 11px;
+    font-weight: 550;
+  }
+
+  .relay-url-muted {
+    font-size: 11.5px;
+    color: var(--muted);
+  }
+
+  .unlock-relay-bar {
+    display: flex;
+    justify-content: flex-end;
+  }
+
+  .switch-link {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    font-size: 12px;
+    color: var(--muted);
+    transition: color 140ms var(--ease-out);
+  }
+
+  .switch-link:hover {
+    color: var(--ink);
+  }
+
+  .chev {
+    display: inline-flex;
+    transition: transform 150ms var(--ease-out);
+  }
+
+  .chev.open {
+    transform: rotate(180deg);
+  }
+
   .stack-form {
     display: flex;
     flex-direction: column;
@@ -498,72 +693,6 @@
     color: var(--muted);
     font-size: 11.5px;
     line-height: 1.5;
-  }
-
-  .mode-cards {
-    display: flex;
-    flex-direction: column;
-    gap: 10px;
-  }
-
-  .mode-card {
-    text-align: left;
-    padding: 13px 14px;
-    border-radius: var(--radius-md);
-    background: var(--surface-subtle);
-    box-shadow: inset 0 0 0 1px var(--line-strong);
-    transition: background-color 140ms var(--ease-out), box-shadow 140ms var(--ease-out);
-  }
-
-  .mode-card:hover {
-    background: var(--hover);
-  }
-
-  .mode-card.selected {
-    background: var(--selected-neutral);
-    box-shadow: inset 0 0 0 1.5px var(--ink);
-  }
-
-  .mode-card-head {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 8px;
-    font-size: 13px;
-    color: var(--ink);
-  }
-
-  .rec-tag {
-    padding: 2px 7px;
-    border-radius: 999px;
-    background: var(--ok-soft);
-    color: var(--ok);
-    font-size: 11px;
-    font-weight: 560;
-  }
-
-  .mode-card p {
-    margin: 5px 0 0;
-    font-size: 12px;
-    color: var(--muted);
-    line-height: 1.45;
-  }
-
-  .cross-box {
-    padding: 12px;
-    border-radius: var(--radius-md);
-    background: var(--surface-subtle);
-    display: flex;
-    flex-direction: column;
-    gap: 10px;
-  }
-
-  .check-row {
-    display: inline-flex;
-    align-items: center;
-    gap: 7px;
-    font-size: 12px;
-    color: var(--ink-2);
   }
 
   .err-box,
@@ -605,6 +734,31 @@
 
   .flex-1 {
     flex: 1;
+  }
+
+  .manual-foot {
+    border-top: 1px solid var(--line);
+    padding-top: 12px;
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+  }
+
+  .manual-box {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    padding: 12px;
+    border-radius: var(--radius-md);
+    background: var(--surface-subtle);
+    box-shadow: inset 0 0 0 1px var(--line);
+  }
+
+  .manual-actions {
+    display: flex;
+    align-items: center;
+    justify-content: flex-end;
+    gap: 8px;
   }
 
   @media (max-width: 560px) {

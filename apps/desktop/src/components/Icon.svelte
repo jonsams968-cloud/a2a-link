@@ -1,6 +1,5 @@
 <script lang="ts">
   export type IconName =
-    | "brand"
     | "approvals"
     | "audit"
     | "devices"
@@ -37,10 +36,7 @@
   aria-hidden="true"
   style="flex: none; display: block;"
 >
-  {#if name === "brand"}
-    <path d="M2.5 11.5L6.2 4.5h3.6l3.7 7" />
-    <path d="M4.6 8.8h6.8" />
-  {:else if name === "approvals"}
+  {#if name === "approvals"}
     <path d="M8 2L13 4.2V8c0 3-2.1 5.1-5 6-2.9-.9-5-3-5-6V4.2L8 2z" />
     <path d="M5.8 8.2l1.5 1.5 3-3.2" />
   {:else if name === "audit"}
