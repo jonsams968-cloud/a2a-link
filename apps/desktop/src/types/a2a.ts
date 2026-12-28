@@ -1,5 +1,4 @@
 export type NavSection = "approvals" | "audit" | "devices" | "capabilities" | "settings";
-export type AppMode = "live" | "demo";
 export type AppTheme = "light" | "dark";
 export type AppLocale = "zh-CN" | "en";
 export type SseConnectionState = "connected" | "reconnecting" | "offline" | "unauthorized";
@@ -200,7 +199,6 @@ export interface ControlApiDiscovery {
 
 export interface ConnectionProbeResult {
   connected: boolean;
-  mode: AppMode;
   url?: string;
   discovery?: ControlApiDiscovery;
   status?: NodeStatusResponse;

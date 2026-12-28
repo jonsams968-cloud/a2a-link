@@ -1,11 +1,10 @@
 <script lang="ts">
   import Icon, { type IconName } from "./Icon.svelte";
   import type { Messages } from "../lib/i18n";
-  import type { AppMode, NavSection } from "../types/a2a";
+  import type { NavSection } from "../types/a2a";
 
   interface Props {
     open: boolean;
-    mode: AppMode;
     killActive: boolean;
     m: Messages;
     onClose: () => void;
@@ -15,12 +14,10 @@
     onProbeLocal: () => void;
     onToggleTheme: () => void;
     onToggleLocale: () => void;
-    onSimulate: () => void;
   }
 
   let {
     open,
-    mode,
     killActive,
     m,
     onClose,
@@ -30,7 +27,6 @@
     onProbeLocal,
     onToggleTheme,
     onToggleLocale,
-    onSimulate,
   }: Props = $props();
 
   let query = $state("");
@@ -62,9 +58,6 @@
       { id: "theme", label: m.cmdToggleTheme, icon: "sun", run: onToggleTheme },
       { id: "locale", label: m.cmdToggleLocale, icon: "globe", run: onToggleLocale },
     ];
-    if (mode === "demo") {
-      items.splice(1, 0, { id: "sim", label: m.cmdSimulate, icon: "plus", run: onSimulate });
-    }
     return items;
   });
 

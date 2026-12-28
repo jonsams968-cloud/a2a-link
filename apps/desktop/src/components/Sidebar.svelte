@@ -1,7 +1,9 @@
 <script lang="ts">
+  import logoUrl from "../assets/logo.png";
   import Icon, { type IconName } from "./Icon.svelte";
+  import { formatRelayHost, inferRelayMode } from "../lib/humanize";
   import type { Messages } from "../lib/i18n";
-  import type { AppLocale, AppMode, AppTheme, NavSection } from "../types/a2a";
+  import type { AppLocale, AppTheme, NavSection, SseConnectionState } from "../types/a2a";
 
   interface Props {
     active: NavSection;
@@ -10,7 +12,10 @@
     auditCount: number;
     peerCount: number;
     killActive: boolean;
-    mode: AppMode;
+    connected: boolean;
+    sseState: SseConnectionState;
+    relayUrl?: string;
+    managedRelayRunning?: boolean;
     theme: AppTheme;
     locale: AppLocale;
     nodeLabel: string;
@@ -28,7 +33,10 @@
     auditCount,
     peerCount,
     killActive,
-    mode,
+    connected,
+    sseState,
+    relayUrl,
+    managedRelayRunning = false,
     theme,
     locale,
     nodeLabel,
@@ -50,6 +58,27 @@
     { id: "settings", icon: "settings" },
   ];
 
+  let relayMode = $derived(inferRelayMode(relayUrl, managedRelayRunning));
+
+  let statusTone = $derived.by(() => {
+    if (killActive || sseState === "unauthorized") return "danger" as const;
+    if (!connected) return "muted" as const;
+    if (sseState === "reconnecting") return "warn" as const;
+    return "ok" as const;
+  });
+
+  let statusPrimary = $derived.by(() => {
+    if (killActive) return m.sidebarRelayPaused;
+    if (!connected) return m.sidebarRelayOffline;
+    return relayMode === "local_quickstart" ? m.sidebarRelayLocal : m.sidebarRelayCross;
+  });
+
+  let statusSecondary = $derived.by(() => {
+    const host = formatRelayHost(relayUrl);
+    if (host && host !== "-") return host;
+    return nodeLabel;
+  });
+
   function labelFor(id: NavSection): string {
     switch (id) {
       case "approvals":
@@ -69,17 +98,18 @@
 <aside class={["rail", collapsed && "collapsed"]}>
   <div class="rail-top">
     <div class="brand-row">
-      {#if !collapsed}
-        <div class="brand">
-          <span class="brand-mark">
-            <Icon name="brand" size={13} />
-          </span>
+      <div class="brand">
+        <span class="brand-mark">
+          <img src={logoUrl} alt="A2A-Link" class="brand-logo" />
+        </span>
+        {#if !collapsed}
           <div class="brand-text">
             <span class="brand-name ts-title">A2A-Link</span>
             <span class="brand-sub">{nodeLabel}</span>
           </div>
-        </div>
-      {/if}
+        {/if}
+      </div>
+
       <button
         type="button"
         class="rail-icon-btn"
@@ -103,7 +133,7 @@
           title={collapsed ? labelFor(item.id) : undefined}
           onclick={() => onSelect(item.id)}
         >
-          <Icon name={item.icon} size={15} />
+          <Icon name={item.icon} size={16} />
           {#if !collapsed}
             <span class="nav-label">{labelFor(item.id)}</span>
             {#if item.id === "approvals" && (pendingCount > 0 || killActive)}
@@ -131,7 +161,7 @@
           title={collapsed ? labelFor(item.id) : undefined}
           onclick={() => onSelect(item.id)}
         >
-          <Icon name={item.icon} size={15} />
+          <Icon name={item.icon} size={16} />
           {#if !collapsed}
             <span class="nav-label">{labelFor(item.id)}</span>
             {#if item.id === "devices" && peerCount > 0}
@@ -144,17 +174,32 @@
   </div>
 
   <div class="rail-foot">
-    {#if !collapsed}
-      <div class="foot-mode">
-        <span
-          class={[
-            "dot",
-            killActive ? "dot-danger" : mode === "live" ? "dot-ok" : "dot-muted",
-          ]}
-        ></span>
-        <span class="foot-mode-text">{mode === "live" ? m.appSubtitleLive : m.appSubtitleDemo}</span>
-      </div>
-    {/if}
+    <button
+      type="button"
+      class={["foot-status-card", collapsed && "compact"]}
+      onclick={() => onSelect("settings")}
+      title={collapsed ? `${statusPrimary} · ${statusSecondary}` : m.sidebarRelayClickHint}
+      aria-label={`${statusPrimary} · ${statusSecondary}`}
+    >
+      <span
+        class={[
+          "dot",
+          statusTone === "ok" && "dot-ok",
+          statusTone === "danger" && "dot-danger",
+          statusTone === "warn" && "dot-warn",
+          statusTone === "muted" && "dot-muted",
+        ]}
+      ></span>
+      {#if !collapsed}
+        <div class="foot-status-copy">
+          <span class="foot-status-main">{statusPrimary}</span>
+          <span class="foot-status-sub mono">{statusSecondary}</span>
+        </div>
+        <span class="foot-status-arrow" aria-hidden="true">
+          <Icon name="chevron" size={12} />
+        </span>
+      {/if}
+    </button>
 
     <div class={["foot-controls", collapsed && "stacked"]}>
       <button
@@ -194,13 +239,13 @@
     justify-content: space-between;
     background: var(--rail);
     border-right: 1px solid var(--line);
-    padding: 10px 9px;
+    padding: 12px 10px 10px;
     min-width: 0;
     overflow: hidden;
   }
 
   .rail.collapsed {
-    padding: 10px 7px;
+    padding: 12px 8px 10px;
   }
 
   .brand-row {
@@ -208,40 +253,57 @@
     align-items: center;
     justify-content: space-between;
     gap: 8px;
-    padding: 2px 4px 12px;
+    padding: 2px 2px 13px;
+    margin-bottom: 10px;
+    border-bottom: 1px solid var(--line-soft);
   }
 
   .rail.collapsed .brand-row {
+    flex-direction: column;
+    align-items: center;
     justify-content: center;
+    gap: 8px;
     padding: 2px 0 12px;
   }
 
   .brand {
     display: flex;
     align-items: center;
-    gap: 9px;
+    gap: 10px;
     min-width: 0;
   }
 
   .brand-mark {
-    width: 24px;
-    height: 24px;
-    border-radius: 6px;
-    background: var(--ink);
-    color: var(--bg);
+    width: 28px;
+    height: 28px;
+    border-radius: 7px;
+    background: var(--surface);
+    box-shadow: 0 0 0 1px var(--line);
     display: grid;
     place-items: center;
     flex: none;
   }
 
+  .brand-logo {
+    width: 20px;
+    height: 20px;
+    object-fit: contain;
+    display: block;
+  }
+
+  :global([data-theme="dark"]) .brand-logo {
+    filter: invert(1);
+  }
+
   .brand-text {
     display: flex;
     flex-direction: column;
+    gap: 1px;
     min-width: 0;
   }
 
   .brand-name {
-    font-size: 13px;
+    font-size: 13.5px;
     line-height: 1.2;
     color: var(--ink);
     white-space: nowrap;
@@ -265,6 +327,7 @@
     display: grid;
     place-items: center;
     color: var(--muted);
+    flex: none;
     transition: background-color 140ms var(--ease-out), color 140ms var(--ease-out);
   }
   .rail-icon-btn:hover {
@@ -275,18 +338,19 @@
   .nav-group {
     display: flex;
     flex-direction: column;
-    gap: 2px;
+    gap: 3px;
   }
 
   .group-label {
     font-size: 11px;
-    font-weight: 500;
+    font-weight: 520;
+    letter-spacing: 0.02em;
     color: var(--faint);
-    padding: 4px 8px 4px;
+    padding: 4px 10px 4px;
   }
 
   .group-gap {
-    padding-top: 16px;
+    padding-top: 15px;
   }
 
   .rail-sep {
@@ -299,15 +363,16 @@
     position: relative;
     display: flex;
     align-items: center;
-    gap: 9px;
-    height: 31px;
-    padding: 0 8px;
-    border-radius: var(--radius-md);
+    gap: 10px;
+    height: 34px;
+    padding: 0 10px;
+    border-radius: 8px;
     color: var(--ink-2);
     font-size: 13px;
     font-weight: 470;
     text-align: left;
-    transition: background-color 130ms var(--ease-out), color 130ms var(--ease-out);
+    transition: background-color 130ms var(--ease-out), color 130ms var(--ease-out),
+      box-shadow 130ms var(--ease-out);
   }
 
   .rail.collapsed .nav-item {
@@ -325,6 +390,17 @@
     color: var(--ink);
     font-weight: 560;
     box-shadow: var(--shadow-active-nav);
+  }
+
+  .nav-item.active::before {
+    content: "";
+    position: absolute;
+    left: 0;
+    top: 7px;
+    bottom: 7px;
+    width: 2.5px;
+    border-radius: 0 2px 2px 0;
+    background: var(--ink);
   }
 
   .nav-label {
@@ -353,8 +429,8 @@
 
   .collapsed-dot {
     position: absolute;
-    top: 6px;
-    right: 8px;
+    top: 7px;
+    right: 9px;
     width: 6px;
     height: 6px;
     border-radius: 50%;
@@ -369,19 +445,64 @@
     gap: 8px;
   }
 
-  .foot-mode {
+  .foot-status-card {
     display: flex;
     align-items: center;
-    gap: 7px;
-    padding: 0 8px;
-    font-size: 11.5px;
-    color: var(--muted);
+    gap: 9px;
+    width: 100%;
+    padding: 8px 10px;
+    border-radius: 8px;
+    background: var(--surface);
+    box-shadow: 0 0 0 1px var(--line);
+    text-align: left;
+    transition: background-color 130ms var(--ease-out), box-shadow 130ms var(--ease-out);
   }
 
-  .foot-mode-text {
+  .foot-status-card:hover {
+    background: var(--hover);
+    box-shadow: 0 0 0 1px var(--line-strong);
+  }
+
+  .foot-status-card.compact {
+    justify-content: center;
+    padding: 0;
+    height: 32px;
+    width: 34px;
+    margin: 0 auto;
+  }
+
+  .foot-status-copy {
+    display: flex;
+    flex-direction: column;
+    min-width: 0;
+    flex: 1;
+    gap: 1px;
+  }
+
+  .foot-status-main {
+    font-size: 12px;
+    font-weight: 540;
+    color: var(--ink);
+    line-height: 1.25;
     white-space: nowrap;
     overflow: hidden;
     text-overflow: ellipsis;
+  }
+
+  .foot-status-sub {
+    font-size: 10.5px;
+    color: var(--muted);
+    line-height: 1.25;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .foot-status-arrow {
+    display: inline-flex;
+    color: var(--faint);
+    transform: rotate(-90deg);
+    flex: none;
   }
 
   .foot-controls {
@@ -392,6 +513,7 @@
 
   .foot-controls.stacked {
     grid-template-columns: 1fr;
+    justify-items: center;
   }
 
   .foot-btn {
@@ -399,11 +521,17 @@
     align-items: center;
     justify-content: center;
     gap: 6px;
-    height: 28px;
+    height: 29px;
+    width: 100%;
     border-radius: var(--radius-md);
     font-size: 12px;
     color: var(--muted);
     transition: background-color 130ms var(--ease-out), color 130ms var(--ease-out);
+  }
+
+  .foot-controls.stacked .foot-btn {
+    width: 34px;
+    height: 30px;
   }
 
   .foot-btn:hover {

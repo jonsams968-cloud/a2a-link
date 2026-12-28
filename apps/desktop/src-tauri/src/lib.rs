@@ -32,6 +32,7 @@ enum TrayVisualStatus {
     Normal,
     Pending(usize),
     Paused,
+    Stopped,
 }
 
 struct DesktopState {
@@ -67,7 +68,6 @@ impl Default for DesktopState {
 #[derive(Debug, Serialize)]
 struct ConnectionProbeResult {
     connected: bool,
-    mode: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     url: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -99,22 +99,31 @@ fn show_main_window<R: Runtime>(app: &AppHandle<R>) {
     }
 }
 
-fn apply_tray_visual(state: &DesktopState, status: TrayVisualStatus, mode_label: &str) {
-    let (icon_bytes, tooltip, kill_label) = match status {
+fn apply_tray_visual(state: &DesktopState, status: TrayVisualStatus) {
+    let (icon_bytes, tooltip, kill_label, kill_enabled) = match status {
         TrayVisualStatus::Paused => (
             TRAY_ICON_PAUSED,
-            format!("A2A-Link ({mode_label}) · 已暂停 (PAUSED)"),
+            "A2A-Link · 已暂停 (PAUSED)".to_owned(),
             "恢复连接",
+            true,
         ),
         TrayVisualStatus::Pending(count) if count > 0 => (
             TRAY_ICON_PENDING,
-            format!("A2A-Link ({mode_label}) · 待审批 {count} 项"),
+            format!("A2A-Link · 待审批 {count} 项"),
             "暂停节点",
+            true,
+        ),
+        TrayVisualStatus::Stopped => (
+            TRAY_ICON_NORMAL,
+            "A2A-Link · 节点未启动".to_owned(),
+            "暂停节点",
+            false,
         ),
         _ => (
             TRAY_ICON_NORMAL,
-            format!("A2A-Link ({mode_label}) · 运行正常"),
+            "A2A-Link · 运行正常".to_owned(),
             "暂停节点",
+            true,
         ),
     };
 
@@ -134,6 +143,7 @@ fn apply_tray_visual(state: &DesktopState, status: TrayVisualStatus, mode_label:
     if let Ok(guard) = state.tray_kill_item.lock() {
         if let Some(ref item) = *guard {
             let _ = item.set_text(kill_label);
+            let _ = item.set_enabled(kill_enabled);
         }
     }
 }
@@ -157,7 +167,7 @@ fn sync_tray_from_status_payload(state: &DesktopState, status: &Value) {
     } else {
         TrayVisualStatus::Normal
     };
-    apply_tray_visual(state, visual, "本机节点");
+    apply_tray_visual(state, visual);
 }
 
 fn notify_new_approvals(app: &AppHandle<Wry>, state: &DesktopState, pending: &[Value]) {
@@ -269,7 +279,7 @@ fn start_sse_stream(app: AppHandle<Wry>, state: Arc<DesktopState>, client: Contr
                                 } else {
                                     TrayVisualStatus::Normal
                                 };
-                                apply_tray_visual(&state_ref, visual, "本机节点");
+                                apply_tray_visual(&state_ref, visual);
                             }
                             let _ = app_ref.emit("a2a://sse-approval", payload);
                         }
@@ -312,7 +322,6 @@ async fn connect_discovered_local_node(
             *state.discovery.write().await = None;
             return Ok(ConnectionProbeResult {
                 connected: false,
-                mode: "demo".to_owned(),
                 url: None,
                 discovery: None,
                 status: None,
@@ -334,7 +343,6 @@ async fn connect_discovered_local_node(
             start_sse_stream(app.clone(), Arc::clone(state), client);
             Ok(ConnectionProbeResult {
                 connected: true,
-                mode: "live".to_owned(),
                 url: Some(discovered.url.as_str().to_owned()),
                 discovery: Some(discovered.meta),
                 status: Some(status),
@@ -347,7 +355,6 @@ async fn connect_discovered_local_node(
             *state.discovery.write().await = Some(discovered.meta.clone());
             Ok(ConnectionProbeResult {
                 connected: false,
-                mode: "demo".to_owned(),
                 url: Some(discovered.url.as_str().to_owned()),
                 discovery: Some(discovered.meta),
                 status: None,
@@ -566,7 +573,7 @@ async fn stop_managed_node(state: State<'_, Arc<DesktopState>>) -> Result<(), St
     })
     .await
     .map_err(|e| format!("停止节点任务异常: {e}"))?;
-    apply_tray_visual(&state, TrayVisualStatus::Normal, "离线演示");
+    apply_tray_visual(&state, TrayVisualStatus::Stopped);
     Ok(())
 }
 
@@ -593,7 +600,6 @@ async fn connect_manual(
 
     Ok(ConnectionProbeResult {
         connected: true,
-        mode: "live".to_owned(),
         url: Some(validated_url.as_str().to_owned()),
         discovery: None,
         status: Some(status),
@@ -606,7 +612,7 @@ async fn disconnect_node(state: State<'_, Arc<DesktopState>>) -> Result<(), Stri
     stop_sse_stream(&state);
     state.max_audit_seq.store(0, Ordering::SeqCst);
     *state.client.write().await = None;
-    apply_tray_visual(&state, TrayVisualStatus::Normal, "离线演示");
+    apply_tray_visual(&state, TrayVisualStatus::Stopped);
     Ok(())
 }
 
@@ -628,7 +634,7 @@ async fn control_kill(
         .kill_switch(reason.as_deref())
         .await
         .map_err(map_control_err)?;
-    apply_tray_visual(&state, TrayVisualStatus::Paused, "本机节点");
+    apply_tray_visual(&state, TrayVisualStatus::Paused);
     Ok(res)
 }
 
@@ -636,7 +642,7 @@ async fn control_kill(
 async fn control_resume(state: State<'_, Arc<DesktopState>>) -> Result<Value, String> {
     let client = current_client(&state).await?;
     let res = client.resume_node().await.map_err(map_control_err)?;
-    apply_tray_visual(&state, TrayVisualStatus::Normal, "本机节点");
+    apply_tray_visual(&state, TrayVisualStatus::Normal);
     Ok(res)
 }
 
@@ -771,24 +777,21 @@ async fn control_audit(
 
 #[tauri::command]
 async fn set_tray_state(
-    mode: String,
+    connected: bool,
     pending_count: usize,
     kill_active: bool,
     state: State<'_, Arc<DesktopState>>,
 ) -> Result<(), String> {
-    let visual = if kill_active {
+    let visual = if !connected {
+        TrayVisualStatus::Stopped
+    } else if kill_active {
         TrayVisualStatus::Paused
     } else if pending_count > 0 {
         TrayVisualStatus::Pending(pending_count)
     } else {
         TrayVisualStatus::Normal
     };
-    let label = if mode == "live" {
-        "本机节点"
-    } else {
-        "离线演示"
-    };
-    apply_tray_visual(&state, visual, label);
+    apply_tray_visual(&state, visual);
     Ok(())
 }
 
@@ -868,7 +871,7 @@ fn setup_tray(app: &AppHandle<Wry>, state: &Arc<DesktopState>) -> tauri::Result<
         true,
         None::<&str>,
     )?;
-    let kill_item = MenuItem::with_id(app, MENU_KILL_TOGGLE_ID, "暂停节点", true, None::<&str>)?;
+    let kill_item = MenuItem::with_id(app, MENU_KILL_TOGGLE_ID, "暂停节点", false, None::<&str>)?;
     let sep = PredefinedMenuItem::separator(app)?;
     let quit_item = MenuItem::with_id(app, MENU_QUIT_ID, "退出 A2A-Link", true, None::<&str>)?;
 
@@ -878,7 +881,7 @@ fn setup_tray(app: &AppHandle<Wry>, state: &Arc<DesktopState>) -> tauri::Result<
     let state_for_menu = Arc::clone(state);
     let tray = TrayIconBuilder::with_id("a2a-link-tray")
         .icon(icon)
-        .tooltip("A2A-Link · 桌面控制台")
+        .tooltip("A2A-Link · 节点未启动")
         .menu(&menu)
         .show_menu_on_left_click(false)
         .on_menu_event(move |app, event| match event.id.as_ref() {
@@ -904,7 +907,7 @@ fn setup_tray(app: &AppHandle<Wry>, state: &Arc<DesktopState>) -> tauri::Result<
                             } else {
                                 TrayVisualStatus::Paused
                             };
-                            apply_tray_visual(&state_bg, visual, "本机节点");
+                            apply_tray_visual(&state_bg, visual);
                             let _ = app_bg.emit("a2a://refresh-requested", json!({}));
                         }
                     }

@@ -1,4 +1,4 @@
-import type { AppLocale, AuditEventRow, PendingApproval, TrustedPeer } from "../types/a2a";
+import type { AppLocale, AuditEventRow, PendingApproval, StartupMode, TrustedPeer } from "../types/a2a";
 
 export interface HumanAuditSummary {
   title: string;
@@ -76,6 +76,44 @@ export function formatNodeDisplayName(
   if (cleanPrincipal) return cleanPrincipal;
   if (orgId) return orgId.replace(/^org:/, "");
   return locale === "en" ? "Local node" : "本机节点";
+}
+
+export const DEFAULT_LOCAL_RELAY_URL = "ws://127.0.0.1:9000";
+
+export function isLoopbackRelayUrl(raw: string | undefined): boolean {
+  if (!raw) return false;
+  try {
+    const parsed = new URL(raw.trim());
+    if (parsed.protocol !== "ws:") return false;
+    const host = parsed.hostname.toLowerCase();
+    return host === "127.0.0.1" || host === "[::1]" || host === "::1" || host === "localhost";
+  } catch {
+    return false;
+  }
+}
+
+export function inferRelayMode(
+  relayUrl: string | undefined,
+  managedRelayRunning = false,
+): StartupMode {
+  const trimmed = relayUrl?.trim();
+  if (!trimmed || trimmed === DEFAULT_LOCAL_RELAY_URL) {
+    return "local_quickstart";
+  }
+  if (managedRelayRunning && isLoopbackRelayUrl(trimmed)) {
+    return "local_quickstart";
+  }
+  return "cross_device";
+}
+
+export function formatRelayHost(relayUrl: string | undefined): string {
+  if (!relayUrl?.trim()) return "-";
+  try {
+    const parsed = new URL(relayUrl.trim());
+    return parsed.host || relayUrl.trim();
+  } catch {
+    return relayUrl.trim();
+  }
 }
 
 export function formatPeerDisplayName(peer: TrustedPeer, locale: AppLocale): string {
