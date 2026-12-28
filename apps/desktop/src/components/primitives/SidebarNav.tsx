@@ -93,7 +93,9 @@ export function SidebarNav({
             type="button"
             onClick={onOpenCommandPalette}
             title="快速指令 (Ctrl/Cmd + K)"
-            className="flex h-8 w-full items-center justify-between rounded-control bg-field px-2.5 text-[12px] text-ink-3 shadow-hairline transition-colors hover:bg-hover hover:text-ink-2"
+            className={`flex h-8 w-full items-center rounded-control bg-field px-2.5 text-[12px] text-ink-3 shadow-hairline transition-colors hover:bg-hover hover:text-ink-2 ${
+              collapsed ? "justify-center" : "justify-between"
+            }`}
           >
             <span className="flex items-center gap-2 min-w-0">
               <Command className="size-3.5 shrink-0" />
@@ -132,11 +134,15 @@ export function SidebarNav({
                     className="absolute inset-0 rounded-control bg-surface shadow-btn"
                   />
                 )}
-                <span className="relative z-10 flex items-center gap-2.5 min-w-0 flex-1">
+                <span
+                  className={`relative z-10 flex items-center gap-2.5 min-w-0 flex-1 ${
+                    collapsed ? "justify-center" : ""
+                  }`}
+                >
                   <Icon className={`size-4 shrink-0 ${isActive ? "text-accent-ink" : ""}`} />
                   {!collapsed && <span className="truncate">{item.label}</span>}
                 </span>
-                {showBadge && (
+                {showBadge && !collapsed && (
                   <span
                     className={`relative z-10 shrink-0 rounded-full px-1.5 py-0.5 font-mono text-[10.5px] font-semibold leading-none tabular-nums ${
                       killActive
@@ -146,6 +152,14 @@ export function SidebarNav({
                   >
                     {killActive ? "停" : pendingCount}
                   </span>
+                )}
+                {showBadge && collapsed && (
+                  <span
+                    aria-hidden
+                    className={`absolute top-1.5 right-1.5 z-20 size-2 rounded-full ring-2 ring-canvas ${
+                      killActive ? "bg-red" : "bg-orange"
+                    }`}
+                  />
                 )}
               </button>
             );
@@ -171,7 +185,11 @@ export function SidebarNav({
               className="absolute inset-0 rounded-control bg-surface shadow-btn"
             />
           )}
-          <span className="relative z-10 flex items-center gap-2.5 min-w-0 flex-1">
+          <span
+            className={`relative z-10 flex items-center gap-2.5 min-w-0 flex-1 ${
+              collapsed ? "justify-center" : ""
+            }`}
+          >
             <ScrollText className={`size-4 shrink-0 ${active === "audit" ? "text-accent-ink" : ""}`} />
             {!collapsed && <span className="truncate">审计与设置</span>}
           </span>
@@ -181,7 +199,9 @@ export function SidebarNav({
           type="button"
           onClick={onToggleTheme}
           title={theme === "dark" ? "切换浅色主题" : "切换深空暗色"}
-          className="flex h-8 w-full items-center gap-2.5 rounded-control px-2.5 text-[12px] text-ink-3 transition-colors hover:bg-hover hover:text-ink-2"
+          className={`flex h-8 w-full items-center gap-2.5 rounded-control px-2.5 text-[12px] text-ink-3 transition-colors hover:bg-hover hover:text-ink-2 ${
+            collapsed ? "justify-center" : ""
+          }`}
         >
           {theme === "dark" ? (
             <Sun className="size-3.5 shrink-0" />

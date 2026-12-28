@@ -199,7 +199,7 @@ export function ApprovalCard({
         >
           {resolution === "expired"
             ? "已超时"
-            : `0:${String(Math.max(0, remainingSec)).padStart(2, "0")}`}
+            : `${Math.floor(Math.max(0, remainingSec) / 60)}:${String(Math.max(0, remainingSec) % 60).padStart(2, "0")}`}
         </span>
       </div>
 

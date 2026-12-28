@@ -21,6 +21,7 @@ import type {
 } from "../../types/a2a";
 import { formatRelativeTime, humanizeAuditRow } from "../../lib/humanize";
 import { Button } from "../primitives/Button";
+import { ToggleSwitch } from "../primitives/ToggleSwitch";
 
 interface AuditSettingsViewProps {
   tab: AuditSettingsTab;
@@ -199,9 +200,11 @@ export function AuditSettingsView({
                 暂无匹配的签名审计记录。
               </div>
             ) : (
-              filteredRows.map((row) => {
+              filteredRows.map((row, idx) => {
                 const human = humanizeAuditRow(row);
                 const expanded = expandedSeq === row.sequence;
+                const isFirst = idx === 0;
+                const isLast = idx === filteredRows.length - 1;
                 const badgeClass =
                   human.tone === "ok"
                     ? "bg-green-tint text-green"
@@ -220,12 +223,24 @@ export function AuditSettingsView({
                       type="button"
                       onClick={() => setExpandedSeq(expanded ? null : row.sequence)}
                       aria-expanded={expanded}
-                      className="flex w-full items-center gap-3 px-4 py-2.5 text-left transition-colors hover:bg-hover"
+                      className="flex w-full items-stretch gap-3 px-4 text-left transition-colors hover:bg-hover"
                     >
-                      {/* Timeline rail dot */}
-                      <div className="relative flex w-4 shrink-0 justify-center">
+                      {/* Timeline rail connector + semantic dot */}
+                      <div className="relative flex w-4 shrink-0 items-center justify-center">
+                        {!isFirst && (
+                          <span
+                            aria-hidden
+                            className="absolute top-0 bottom-1/2 left-1/2 w-px -translate-x-1/2 bg-line"
+                          />
+                        )}
+                        {(!isLast || expanded) && (
+                          <span
+                            aria-hidden
+                            className="absolute top-1/2 bottom-0 left-1/2 w-px -translate-x-1/2 bg-line"
+                          />
+                        )}
                         <span
-                          className={`size-2 rounded-full ${
+                          className={`relative z-10 size-2 rounded-full ring-2 ring-surface ${
                             human.tone === "ok"
                               ? "bg-green"
                               : human.tone === "danger"
@@ -237,7 +252,7 @@ export function AuditSettingsView({
                         />
                       </div>
 
-                      <div className="min-w-0 flex-1">
+                      <div className="min-w-0 flex-1 py-2.5">
                         <div className="flex items-center gap-2">
                           <span className="truncate text-[13px] font-medium text-ink">
                             {human.title}
@@ -248,7 +263,7 @@ export function AuditSettingsView({
                         </div>
                       </div>
 
-                      <div className="flex shrink-0 items-center gap-2.5">
+                      <div className="flex shrink-0 items-center gap-2.5 py-2.5">
                         <span className={`rounded-chip px-2 py-0.5 text-[11px] font-medium ${badgeClass}`}>
                           {human.outcomeLabel}
                         </span>
@@ -338,11 +353,10 @@ export function AuditSettingsView({
                     保持后台待命监听跨节点审批请求并弹出系统通知
                   </div>
                 </div>
-                <input
-                  type="checkbox"
+                <ToggleSwitch
                   checked={minimizeToTray}
-                  onChange={(e) => void onToggleMinimizeToTray(e.target.checked)}
-                  className="size-4 accent-accent"
+                  label="关闭窗口时最小化到系统托盘"
+                  onChange={(next) => void onToggleMinimizeToTray(next)}
                 />
               </div>
 
@@ -353,11 +367,10 @@ export function AuditSettingsView({
                     登录桌面环境后自动驻留系统托盘
                   </div>
                 </div>
-                <input
-                  type="checkbox"
+                <ToggleSwitch
                   checked={autostart}
-                  onChange={(e) => void onToggleAutostart(e.target.checked)}
-                  className="size-4 accent-accent"
+                  label="开机自动启动"
+                  onChange={(next) => void onToggleAutostart(next)}
                 />
               </div>
             </div>

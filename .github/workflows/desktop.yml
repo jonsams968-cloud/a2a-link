@@ -141,10 +141,9 @@ jobs:
       - name: Report bundle sizes
         shell: bash
         run: |
-          shopt -s globstar nullglob
-          for f in apps/desktop/src-tauri/target/release/bundle/**/*.{msi,exe,dmg,AppImage,deb}; do
-            ls -lh "$f"
-          done
+          find apps/desktop/src-tauri/target/release/bundle -maxdepth 2 -type f \
+            \( -name '*.msi' -o -name '*.exe' -o -name '*.dmg' -o -name '*.AppImage' -o -name '*.deb' \) \
+            -exec ls -lh {} +
 
       - name: Upload installer artifacts
         uses: actions/upload-artifact@v7

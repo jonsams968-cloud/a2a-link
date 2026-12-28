@@ -6,6 +6,7 @@ import type {
   SurfacesResponse,
 } from "../../types/a2a";
 import { Button } from "../primitives/Button";
+import { ToggleSwitch } from "../primitives/ToggleSwitch";
 
 interface CapabilitiesViewProps {
   agents: AgentsResponse;
@@ -13,38 +14,6 @@ interface CapabilitiesViewProps {
   compute: ComputeResponse;
   onSaveAgents: (selectedIds: string[], defaultAgent: string, workdir: string) => Promise<void>;
   onSaveSurfaces: (roots: string[], maxOutputBytes?: number, timeoutMs?: number) => Promise<void>;
-}
-
-function ToggleSwitch({
-  checked,
-  disabled,
-  label,
-  onChange,
-}: {
-  checked: boolean;
-  disabled?: boolean;
-  label: string;
-  onChange: (next: boolean) => void;
-}) {
-  return (
-    <button
-      type="button"
-      role="switch"
-      aria-checked={checked}
-      aria-label={label}
-      disabled={disabled}
-      onClick={() => onChange(!checked)}
-      className={`relative inline-flex h-5 w-9 shrink-0 items-center rounded-full transition-colors duration-150 disabled:opacity-40 ${
-        checked ? "bg-accent" : "bg-hover-2 shadow-hairline"
-      }`}
-    >
-      <span
-        className={`inline-block size-3.5 rounded-full bg-white shadow transition-transform duration-150 ${
-          checked ? "translate-x-[18px]" : "translate-x-[3px]"
-        }`}
-      />
-    </button>
-  );
 }
 
 export function CapabilitiesView({
