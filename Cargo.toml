@@ -13,6 +13,10 @@ members = [
     "crates/a2a-surface-worker",
     "crates/a2a-conformance",
 ]
+exclude = [
+    "apps/desktop/src-tauri",
+    "apps/desktop/src-tauri/crates/a2a-desktop-core",
+]
 
 [workspace.package]
 version = "0.4.0"

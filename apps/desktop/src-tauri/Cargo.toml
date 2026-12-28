@@ -1,0 +1,36 @@
+[workspace]
+members = ["crates/a2a-desktop-core"]
+resolver = "2"
+
+[package]
+name = "a2a-link-desktop"
+version = "0.5.0"
+description = "A2A-Link independent lightweight desktop console"
+authors = ["A2A-Link Contributors"]
+license = "MIT OR Apache-2.0"
+edition = "2021"
+rust-version = "1.92"
+
+[lib]
+name = "a2a_link_desktop_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2.8.1", features = [] }
+
+[dependencies]
+a2a-desktop-core = { path = "crates/a2a-desktop-core" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tauri = { version = "2.13.1", features = ["tray-icon", "image-png"] }
+tauri-plugin-autostart = "2.7.0"
+tauri-plugin-notification = "2.8.1"
+tauri-plugin-single-instance = "2.5.5"
+tokio = { version = "1", features = ["macros", "rt", "sync", "time"] }
+
+[profile.release]
+panic = "abort"
+codegen-units = 1
+lto = true
+opt-level = "s"
+strip = true

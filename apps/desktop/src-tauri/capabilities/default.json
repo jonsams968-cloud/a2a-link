@@ -1,0 +1,9 @@
+{
+  "$schema": "https://schema.tauri.app/config/2/capability.schema.json",
+  "identifier": "default",
+  "description": "Minimal least-privilege capability for the A2A-Link desktop console window",
+  "windows": ["main"],
+  "permissions": [
+    "core:default"
+  ]
+}
