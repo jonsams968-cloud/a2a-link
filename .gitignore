@@ -6,4 +6,5 @@ node_modules/
 sdk/typescript/dist/
 apps/desktop/dist/
 apps/desktop/**/target/
+apps/desktop/src-tauri/binaries/
 *.tsbuildinfo

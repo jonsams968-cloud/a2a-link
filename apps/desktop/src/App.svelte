@@ -7,6 +7,7 @@
   import DevicesWorkspace from "./components/DevicesWorkspace.svelte";
   import CapabilitiesWorkspace from "./components/CapabilitiesWorkspace.svelte";
   import SettingsWorkspace from "./components/SettingsWorkspace.svelte";
+  import OnboardingView from "./components/OnboardingView.svelte";
   import CommandPalette from "./components/CommandPalette.svelte";
   import {
     acceptPairing,
@@ -24,7 +25,9 @@
     fetchStatus,
     fetchSurfaces,
     getAutostartEnabled,
+    getBootstrapStatus,
     getMinimizeToTray,
+    isTauriRuntime,
     notifyNativeApproval,
     probeLocalNode,
     resumeNode,
@@ -33,9 +36,12 @@
     selectAgents,
     setAutostartEnabled,
     setMinimizeToTray,
+    setupAndStartNode,
+    stopManagedNode,
     subscribeDesktopEvents,
     syncTrayState,
     syncWindowTheme,
+    unlockAndStartNode,
     updateSurfaces,
   } from "./lib/api";
   import { createDemoApproval, createInitialDemoStore, type DemoStore } from "./lib/demoData";
@@ -48,6 +54,7 @@
     AppTheme,
     AuditEventRow,
     AuditResponse,
+    BootstrapStatus,
     ComputeResponse,
     ControlApiDiscovery,
     NavSection,
@@ -55,6 +62,7 @@
     PairingRecord,
     PendingApproval,
     SseConnectionState,
+    StartupMode,
     SurfacesResponse,
     TrustedPeer,
   } from "./types/a2a";
@@ -72,6 +80,9 @@
 
   let nodeUrl = $state<string | undefined>(undefined);
   let discovery = $state<ControlApiDiscovery | undefined>(undefined);
+  let bootstrap = $state<BootstrapStatus | null>(null);
+  let bootstrapLoaded = $state(!isTauriRuntime());
+  let demoBypassed = $state(false);
   let autostart = $state(false);
   let minimizeToTray = $state(true);
 
@@ -90,6 +101,13 @@
   let toastTimer: number | null = null;
 
   let m = $derived(getMessages(locale));
+  let showOnboarding = $derived(
+    isTauriRuntime() &&
+      bootstrap !== null &&
+      bootstrap.stage !== "live" &&
+      !demoBypassed &&
+      mode !== "live",
+  );
   let activeStatus = $derived(mode === "live" && liveStatus ? liveStatus : demoStore.status);
   let activeApprovals = $derived(mode === "live" ? liveApprovals : demoStore.approvals);
   let activePeers = $derived(mode === "live" ? livePeers : demoStore.peers);
@@ -214,6 +232,10 @@
     liveAudit = auditResp;
   }
 
+  async function refreshBootstrap() {
+    bootstrap = await getBootstrapStatus().catch(() => null);
+  }
+
   async function runProbe(explicit = false): Promise<boolean> {
     try {
       const res = await probeLocalNode();
@@ -221,13 +243,16 @@
       nodeUrl = res.url;
       if (res.connected && res.status) {
         mode = "live";
+        demoBypassed = false;
         liveStatus = res.status;
         await refreshLive();
+        await refreshBootstrap();
         showToast(m.toastConnected);
         return true;
       }
       mode = "demo";
       sseState = "offline";
+      await refreshBootstrap();
       if (explicit) {
         showToast(m.toastProbeFailed, true);
       }
@@ -235,6 +260,7 @@
     } catch (err) {
       mode = "demo";
       sseState = "offline";
+      await refreshBootstrap();
       if (explicit) {
         showToast(err instanceof Error ? err.message : m.toastProbeFailed, true);
       }
@@ -243,7 +269,9 @@
   }
 
   onMount(() => {
-    void runProbe(false);
+    void runProbe(false).finally(() => {
+      bootstrapLoaded = true;
+    });
     void getAutostartEnabled().then((v) => (autostart = v));
     void getMinimizeToTray().then((v) => (minimizeToTray = v));
 
@@ -326,13 +354,18 @@
       try {
         await disconnectNode();
         mode = "demo";
+        demoBypassed = true;
         sseState = "offline";
+        await refreshBootstrap();
         showToast(m.toastDemoSwitched);
       } catch (err) {
         showToast(err instanceof Error ? err.message : "Failed", true);
       }
     } else {
-      await runProbe(true);
+      const ok = await runProbe(true);
+      if (!ok && isTauriRuntime() && bootstrap && bootstrap.stage !== "live") {
+        demoBypassed = false;
+      }
     }
   }
 
@@ -340,10 +373,102 @@
     const res = await connectManual(url, token);
     if (res.connected && res.status) {
       mode = "live";
+      demoBypassed = false;
       nodeUrl = res.url;
       liveStatus = res.status;
       await refreshLive();
+      await refreshBootstrap();
       showToast(m.toastConnected);
+    }
+  }
+
+  async function handleSetupAndStart(params: {
+    org: string;
+    principal: string;
+    mode: StartupMode;
+    relayUrl?: string;
+    allowInsecureLoopback: boolean;
+    passphrase: string;
+  }) {
+    try {
+      const res = await setupAndStartNode(params);
+      if (res.connected && res.status) {
+        mode = "live";
+        demoBypassed = false;
+        nodeUrl = res.url;
+        discovery = res.discovery;
+        liveStatus = res.status;
+        await refreshLive();
+        await refreshBootstrap();
+        if (params.mode === "cross_device") {
+          section = "devices";
+        }
+        showToast(m.toastConnected);
+      }
+    } catch (err) {
+      await refreshBootstrap();
+      throw err;
+    }
+  }
+
+  async function handleUnlockAndStart(
+    passphrase: string,
+    relayUrl?: string,
+    allowLoopback?: boolean,
+  ) {
+    try {
+      const res = await unlockAndStartNode({
+        passphrase,
+        relayUrl,
+        allowInsecureLoopback: allowLoopback,
+      });
+      if (res.connected && res.status) {
+        mode = "live";
+        demoBypassed = false;
+        nodeUrl = res.url;
+        discovery = res.discovery;
+        liveStatus = res.status;
+        await refreshLive();
+        await refreshBootstrap();
+        showToast(m.toastConnected);
+      }
+    } catch (err) {
+      await refreshBootstrap();
+      if (mode === "live" && !bootstrap?.managed_running) {
+        const probe = await probeLocalNode().catch(() => null);
+        if (!probe?.connected) {
+          mode = "demo";
+          sseState = "offline";
+          nodeUrl = undefined;
+          discovery = undefined;
+        }
+      }
+      throw err;
+    }
+  }
+
+  async function handleStopManagedNode() {
+    try {
+      await stopManagedNode();
+      mode = "demo";
+      demoBypassed = true;
+      sseState = "offline";
+      nodeUrl = undefined;
+      discovery = undefined;
+      await refreshBootstrap();
+      showToast(m.toastDemoSwitched);
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : "Failed", true);
+    }
+  }
+
+  async function handleCopyText(text: string): Promise<boolean> {
+    try {
+      await navigator.clipboard.writeText(text);
+      return true;
+    } catch {
+      showToast(m.toastClipboardError, true);
+      return false;
     }
   }
 
@@ -617,6 +742,21 @@
 
 <svelte:window onkeydown={onGlobalKeydown} />
 
+{#if isTauriRuntime() && !bootstrapLoaded}
+  <div class="boot-blank"></div>
+{:else if showOnboarding && bootstrap}
+  <OnboardingView
+    {bootstrap}
+    {theme}
+    {locale}
+    {m}
+    onTryDemo={() => (demoBypassed = true)}
+    onToggleTheme={() => applyTheme(theme === "light" ? "dark" : "light")}
+    onToggleLocale={() => applyLocale(locale === "zh-CN" ? "en" : "zh-CN")}
+    onSetupAndStart={handleSetupAndStart}
+    onUnlockAndStart={(secret) => handleUnlockAndStart(secret)}
+  />
+{:else}
 <div class={["app-shell", sidebarCollapsed && "collapsed"]}>
   <Sidebar
     active={section}
@@ -715,11 +855,15 @@
         {locale}
         {nodeUrl}
         {discovery}
+        {bootstrap}
         {autostart}
         {minimizeToTray}
         {m}
         onSwitchMode={handleSwitchMode}
         onConnectManual={handleConnectManual}
+        onStopManagedNode={handleStopManagedNode}
+        onUnlockOrRestartNode={handleUnlockAndStart}
+        onCopyText={handleCopyText}
         onSetTheme={applyTheme}
         onSetLocale={applyLocale}
         onToggleMinimizeToTray={handleToggleMinimizeToTray}
@@ -746,6 +890,7 @@
   onToggleLocale={() => applyLocale(locale === "zh-CN" ? "en" : "zh-CN")}
   onSimulate={handleSimulateApproval}
 />
+{/if}
 
 {#if toast}
   <div class={["toast", toast.isError && "error"]} role="status" aria-live="polite">
@@ -761,6 +906,12 @@
     min-width: 0;
     min-height: 0;
     overflow: hidden;
+  }
+
+  .boot-blank {
+    height: 100vh;
+    width: 100vw;
+    background: var(--bg);
   }
 
   .toast {

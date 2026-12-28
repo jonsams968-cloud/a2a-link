@@ -381,21 +381,21 @@ async function loadStatus() {
   setBadge($("pill-relay"), `Relay: ${relayState}`, relayTone);
   setBadge(
     $("pill-kill"),
-    ks.active ? "急停中 (PAUSED)" : "运行中 (ACTIVE)",
+    ks.active ? "已暂停 (PAUSED)" : "运行中 (ACTIVE)",
     ks.active ? "is-danger" : "is-ok"
   );
 
   $("kill-switch-card").classList.toggle("is-paused", Boolean(ks.active));
   setBadge(
     $("kill-badge"),
-    ks.active ? "已急停 / PAUSED" : "正常放行 / ACTIVE",
+    ks.active ? "已暂停 / PAUSED" : "正常放行 / ACTIVE",
     ks.active ? "is-danger" : "is-ok"
   );
   $("btn-kill").disabled = Boolean(ks.active);
   $("btn-resume").disabled = !ks.active;
   $("kill-meta").textContent = ks.active
     ? `原因: ${ks.reason || "手动触发"} · 更新于 ${ks.updated_at || "-"}`
-    : `上次变更: ${ks.updated_at || "未触发过急停"}`;
+    : `上次变更: ${ks.updated_at || "未触发过暂停"}`;
 
   renderKv($("kv-identity"), [
     ["Org ID", node.org_id],
@@ -439,7 +439,7 @@ async function engageKillSwitch() {
   const reason = $("kill-reason").value.trim();
   const payload = reason ? { reason } : {};
   const res = await apiFetch("/api/v1/control/kill", { method: "POST", body: payload });
-  showToast(`已急停，清理活跃会话 ${res.invalidated_sessions ?? 0} 个`);
+  showToast(`已暂停节点，清理活跃会话 ${res.invalidated_sessions ?? 0} 个`);
   await loadStatus();
 }
 

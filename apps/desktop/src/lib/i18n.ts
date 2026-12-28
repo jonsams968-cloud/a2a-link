@@ -171,6 +171,61 @@ export interface Messages {
   settingsAutostartRow: string;
   settingsAutostartHint: string;
   settingsDiagnosticsToggle: string;
+  settingsManagedSection: string;
+  settingsManagedRunning: string;
+  settingsManagedExternal: string;
+  settingsManagedExternalHint: string;
+  settingsManagedStopped: string;
+  settingsStopNodeBtn: string;
+  settingsRelayInputLabel: string;
+  settingsLoopbackAllowLabel: string;
+  settingsRestartPassphraseLabel: string;
+  settingsRestartPassphrasePlaceholder: string;
+  settingsRestartApplyBtn: string;
+  settingsRestarting: string;
+  settingsMcpSection: string;
+  settingsMcpHelp: string;
+  settingsMcpPathLabel: string;
+  settingsMcpCopyBtn: string;
+  settingsMcpCopied: string;
+
+  // Onboarding & Unlock
+  onboardTryDemo: string;
+  onboardStep1Tag: string;
+  onboardStep2Tag: string;
+  onboardTitleSetup: string;
+  onboardSubtitleSetup: string;
+  onboardOrgLabel: string;
+  onboardPrincipalLabel: string;
+  onboardPassphraseLabel: string;
+  onboardPassphrasePlaceholder: string;
+  onboardPassphraseConfirmLabel: string;
+  onboardPassphraseConfirmPlaceholder: string;
+  onboardPassphraseHint: string;
+  onboardNextBtn: string;
+  onboardBackBtn: string;
+  onboardModeQuickTitle: string;
+  onboardModeQuickDesc: string;
+  onboardModeQuickBadge: string;
+  onboardModeCrossTitle: string;
+  onboardModeCrossDesc: string;
+  onboardRelayLabel: string;
+  onboardRelayPlaceholder: string;
+  onboardLoopbackAllow: string;
+  onboardStartBtn: string;
+  onboardStarting: string;
+  onboardUnlockTitle: string;
+  onboardUnlockSubtitle: string;
+  onboardUnlockNodeLabel: string;
+  onboardUnlockRelayLabel: string;
+  onboardUnlockBtn: string;
+  onboardUnlocking: string;
+  onboardErrPassphraseShort: string;
+  onboardErrPassphraseMismatch: string;
+  onboardErrPassphraseEmpty: string;
+  onboardErrInvalidId: string;
+  onboardErrRelayRequired: string;
+  onboardErrSidecarMissing: string;
 
   // Command palette
   cmdPlaceholder: string;
@@ -221,12 +276,12 @@ const ZH: Messages = {
   searchPlaceholder: "搜索或指令",
   statusRunning: "运行正常",
   statusReconnecting: "重连中",
-  statusPaused: "已急停",
+  statusPaused: "已暂停",
   statusUnauthorized: "令牌失效",
   statusSample: "演示数据",
-  killSwitchEngage: "紧急急停",
+  killSwitchEngage: "暂停节点",
   killSwitchResume: "恢复连接",
-  killSwitchBannerTitle: "已开启紧急急停，远端调用全部阻断",
+  killSwitchBannerTitle: "节点已暂停，远端调用已全部阻断",
   killSwitchBannerDetail: "中继连接已暂停，活跃远端会话已清空。",
   themeLight: "浅色",
   themeDark: "深色",
@@ -362,6 +417,60 @@ const ZH: Messages = {
   settingsAutostartRow: "开机自动启动",
   settingsAutostartHint: "登录系统后自动驻留托盘",
   settingsDiagnosticsToggle: "节点标识与诊断信息",
+  settingsManagedSection: "托管节点与中继控制",
+  settingsManagedRunning: "当前由桌面端后台托管运行中",
+  settingsManagedExternal: "已接入外部运行的本机节点（不会干预其进程）",
+  settingsManagedExternalHint: "如需由桌面端托管启动或切换中继，请先停止当前外部运行的 a2a-node 进程。",
+  settingsManagedStopped: "本机节点未在后台运行",
+  settingsStopNodeBtn: "停止托管节点",
+  settingsRelayInputLabel: "Relay 中继地址",
+  settingsLoopbackAllowLabel: "允许本地回环 ws:// 调试连接",
+  settingsRestartPassphraseLabel: "输入密钥口令以应用并重启",
+  settingsRestartPassphrasePlaceholder: "输入本机密钥口令（仅内存传递，不落盘）",
+  settingsRestartApplyBtn: "启动 / 重启并应用",
+  settingsRestarting: "正在启动节点…",
+  settingsMcpSection: "宿主 AI 工具接入（a2a-mcp）",
+  settingsMcpHelp: "复制下方 JSON 片段至 Claude Code、Codex、Cursor 或 Antigravity 的 MCP 配置中，并替换为你的本机口令即可直连。",
+  settingsMcpPathLabel: "内置 a2a-mcp 路径",
+  settingsMcpCopyBtn: "一键复制 MCP 配置",
+  settingsMcpCopied: "已复制配置",
+
+  onboardTryDemo: "先体验离线演示",
+  onboardStep1Tag: "步骤 1 / 2 · 本机身份与密钥口令",
+  onboardStep2Tag: "步骤 2 / 2 · 选择启动模式",
+  onboardTitleSetup: "欢迎使用 A2A-Link",
+  onboardSubtitleSetup: "无需终端配置，两步完成加密节点初始化并连接安全网络。",
+  onboardOrgLabel: "设备 / 组织标识（Org ID）",
+  onboardPrincipalLabel: "负责人标识（Principal）",
+  onboardPassphraseLabel: "设置本机密钥口令",
+  onboardPassphrasePlaceholder: "至少 8 位字符，用于加密本地私钥",
+  onboardPassphraseConfirmLabel: "确认密钥口令",
+  onboardPassphraseConfirmPlaceholder: "再次输入密钥口令",
+  onboardPassphraseHint: "安全红线：口令仅在内存中清零传递至节点进程，绝不写入任何配置文件、日志或前端存储。",
+  onboardNextBtn: "下一步：选择启动模式",
+  onboardBackBtn: "返回上一步",
+  onboardModeQuickTitle: "本机快速体验",
+  onboardModeQuickDesc: "自动拉起内置本机中继（127.0.0.1:9000）与安全节点，并自动探测本机已安装的 CLI AI 助手。",
+  onboardModeQuickBadge: "推荐",
+  onboardModeCrossTitle: "跨设备互联",
+  onboardModeCrossDesc: "连接中继服务器（wss://...），初始化后直接进入「已信设备」生成或扫码配对码。",
+  onboardRelayLabel: "中继服务器地址",
+  onboardRelayPlaceholder: "wss://relay.example.com",
+  onboardLoopbackAllow: "本地测试：允许 ws://127.0.0.1 回环地址",
+  onboardStartBtn: "初始化并启动节点",
+  onboardStarting: "正在初始化并启动节点…",
+  onboardUnlockTitle: "解锁并启动本机节点",
+  onboardUnlockSubtitle: "检测到本机已完成密钥初始化，输入口令即可后台拉起托管节点。",
+  onboardUnlockNodeLabel: "本机节点",
+  onboardUnlockRelayLabel: "默认中继",
+  onboardUnlockBtn: "解锁并启动本机节点",
+  onboardUnlocking: "正在解锁并启动…",
+  onboardErrPassphraseShort: "密钥口令长度至少需要 8 位字符",
+  onboardErrPassphraseMismatch: "两次输入的密钥口令不一致",
+  onboardErrPassphraseEmpty: "请输入本机密钥口令",
+  onboardErrInvalidId: "标识格式无效：请使用 1-64 位字母、数字、点、下划线或连字符（不能包含 ..）",
+  onboardErrRelayRequired: "请填写有效的 wss:// 中继服务器地址",
+  onboardErrSidecarMissing: "未检测到内置节点 Sidecar 组件，请确认安装包完整或通过「节点设置」手动连接",
 
   cmdPlaceholder: "输入页面名称或操作指令…",
   cmdEmpty: "没有匹配的指令",
@@ -381,7 +490,7 @@ const ZH: Messages = {
   toastDemoSwitched: "已切换至离线演示数据",
   toastApproved: "已签发单次执行许可",
   toastDenied: "已拒绝该请求",
-  toastKillEngaged: "已开启紧急急停并断开远端会话",
+  toastKillEngaged: "已暂停节点并断开远端会话",
   toastKillResumed: "已恢复节点连接",
   toastSimulated: "已新增一条模拟审批请求",
   toastPeerRevoked: "已撤销设备信任",
@@ -551,6 +660,60 @@ const EN: Messages = {
   settingsAutostartRow: "Launch at login",
   settingsAutostartHint: "Start minimized to the system tray when you sign in",
   settingsDiagnosticsToggle: "Node identity & diagnostics",
+  settingsManagedSection: "Managed node & relay",
+  settingsManagedRunning: "Managed in background by this desktop instance",
+  settingsManagedExternal: "Connected to an externally launched local node",
+  settingsManagedExternalHint: "Stop the external a2a-node process first if you want the desktop app to manage or switch relays.",
+  settingsManagedStopped: "Local node is not running",
+  settingsStopNodeBtn: "Stop managed node",
+  settingsRelayInputLabel: "Relay server URL",
+  settingsLoopbackAllowLabel: "Allow insecure loopback ws:// for local testing",
+  settingsRestartPassphraseLabel: "Keystore passphrase to start / apply",
+  settingsRestartPassphrasePlaceholder: "Enter local passphrase (memory-only, never stored)",
+  settingsRestartApplyBtn: "Start / restart & apply",
+  settingsRestarting: "Starting node…",
+  settingsMcpSection: "Host AI tool integration (a2a-mcp)",
+  settingsMcpHelp: "Copy this JSON snippet into Claude Code, Codex, Cursor, or Antigravity MCP settings and fill in your local passphrase.",
+  settingsMcpPathLabel: "Bundled a2a-mcp path",
+  settingsMcpCopyBtn: "Copy MCP config",
+  settingsMcpCopied: "Copied",
+
+  onboardTryDemo: "Try offline sample",
+  onboardStep1Tag: "Step 1 of 2 · Identity & passphrase",
+  onboardStep2Tag: "Step 2 of 2 · Launch mode",
+  onboardTitleSetup: "Welcome to A2A-Link",
+  onboardSubtitleSetup: "Zero-terminal setup: initialize your encrypted local node in two steps.",
+  onboardOrgLabel: "Device / Organization ID",
+  onboardPrincipalLabel: "Principal ID",
+  onboardPassphraseLabel: "Create local keystore passphrase",
+  onboardPassphrasePlaceholder: "At least 8 characters to encrypt local keys",
+  onboardPassphraseConfirmLabel: "Confirm passphrase",
+  onboardPassphraseConfirmPlaceholder: "Re-enter passphrase",
+  onboardPassphraseHint: "Security guarantee: passphrases are held only in zeroized memory and passed via environment variable—never written to disk, logs, or frontend storage.",
+  onboardNextBtn: "Next: choose launch mode",
+  onboardBackBtn: "Back",
+  onboardModeQuickTitle: "Local Quickstart",
+  onboardModeQuickDesc: "Automatically starts the bundled local relay (127.0.0.1:9000) and node, and discovers installed local CLI agents.",
+  onboardModeQuickBadge: "Recommended",
+  onboardModeCrossTitle: "Cross-Device Connect",
+  onboardModeCrossDesc: "Connect to a wss:// relay server, then jump directly to Trusted devices to pair machines.",
+  onboardRelayLabel: "Relay server URL",
+  onboardRelayPlaceholder: "wss://relay.example.com",
+  onboardLoopbackAllow: "Local testing: allow ws://127.0.0.1 loopback relay",
+  onboardStartBtn: "Initialize & start node",
+  onboardStarting: "Initializing & starting node…",
+  onboardUnlockTitle: "Unlock & start local node",
+  onboardUnlockSubtitle: "An encrypted keystore already exists on this machine. Enter your passphrase to launch the background node.",
+  onboardUnlockNodeLabel: "Local node",
+  onboardUnlockRelayLabel: "Configured relay",
+  onboardUnlockBtn: "Unlock & start node",
+  onboardUnlocking: "Unlocking & starting…",
+  onboardErrPassphraseShort: "Passphrase must be at least 8 characters",
+  onboardErrPassphraseMismatch: "Passphrases do not match",
+  onboardErrPassphraseEmpty: "Please enter your keystore passphrase",
+  onboardErrInvalidId: "Invalid ID format: use 1-64 chars of [A-Za-z0-9._-] without ..",
+  onboardErrRelayRequired: "Please enter a valid wss:// relay URL",
+  onboardErrSidecarMissing: "Bundled sidecar binaries were not found in this installation directory",
 
   cmdPlaceholder: "Jump to a view or run an action…",
   cmdEmpty: "No matching commands",

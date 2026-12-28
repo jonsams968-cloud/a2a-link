@@ -55,7 +55,7 @@
 
     <main id="app-main" hidden>
       <nav class="tabs" role="tablist" aria-label="控制台面板">
-        <button type="button" class="tab is-active" role="tab" aria-selected="true" data-tab="overview">① 节点状态与急停</button>
+        <button type="button" class="tab is-active" role="tab" aria-selected="true" data-tab="overview">① 节点状态与暂停</button>
         <button type="button" class="tab" role="tab" aria-selected="false" data-tab="peers">② 设备配对与信任</button>
         <button type="button" class="tab" role="tab" aria-selected="false" data-tab="surfaces">③ 本机能力暴露</button>
         <button type="button" class="tab" role="tab" aria-selected="false" data-tab="audit">④ 实时审计时间线</button>
@@ -65,14 +65,14 @@
         <div class="card kill-card" id="kill-switch-card">
           <div class="card-head">
             <div>
-              <h2>紧急急停开关（Kill Switch）</h2>
+              <h2>节点暂停控制（Pause）</h2>
               <p class="muted">立即断开 Relay 连接、清空活跃会话并拒绝所有远端请求；可随时恢复。</p>
             </div>
             <span class="badge" id="kill-badge">--</span>
           </div>
           <div class="kill-controls">
-            <input id="kill-reason" type="text" maxlength="120" placeholder="可选：急停原因说明（将写入签名审计链）">
-            <button type="button" class="btn btn-danger" id="btn-kill">一键暂停 / 紧急断开</button>
+            <input id="kill-reason" type="text" maxlength="120" placeholder="可选：暂停原因说明（将写入签名审计链）">
+            <button type="button" class="btn btn-danger" id="btn-kill">暂停节点</button>
             <button type="button" class="btn btn-success" id="btn-resume">恢复节点连接</button>
           </div>
           <div class="meta-line muted" id="kill-meta"></div>
@@ -307,7 +307,7 @@
               <option value="all">全部事件</option>
               <option value="approval">人工审批闸门 (approval.*)</option>
               <option value="policy">调用与策略决策</option>
-              <option value="control">控制面与急停</option>
+              <option value="control">控制面与暂停</option>
               <option value="pairing">配对与吊销</option>
             </select>
             <input id="audit-filter-text" type="search" placeholder="按 Org / 事件名 / Task ID 过滤">

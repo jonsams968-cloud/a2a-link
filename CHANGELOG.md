@@ -3,6 +3,16 @@
 All notable changes to **A2A-Link** are documented in this file.
 The frozen protocol core `spec/v0.2.1/` remains strictly untouched across releases.
 
+## [0.5.1] - 2026-12-28
+
+### Added
+- **Bundled Native Desktop Sidecars (`a2a-node`, `a2a-surface-worker`, `a2a-mcp`)**: Configured Tauri v2 `bundle.externalBin` in `apps/desktop/src-tauri/tauri.conf.json` and updated `.github/workflows/desktop.yml` (`linux-x64`, `windows-x64`, `macos-arm64`) to build and stage all three native binaries with zero `PATH` dependency. `a2a-node serve` now accepts `--surface-worker <path>` without requiring `--surface-root` at startup (validating fail-closed), enabling live folder mounting from the desktop UI.
+- **Zero-CLI First-Run Onboarding & Managed Node Lifecycle**: Added `node_manager` in `a2a-desktop-core` and `OnboardingView` in `apps/desktop` supporting seamless 3-state detection (live external node auto-attach, 2-step first-run setup with memory-only `Zeroize` passphrase injected exclusively via `A2A_KEY_PASSPHRASE` env var + Local Quickstart or Cross-Device `wss://` mode, and one-click unlock for initialized nodes). Added managed child process tracking and cleanup on stop/tray exit, plus Settings controls for managed node stop/restart, relay URL switching, and one-click copyable `a2a-mcp` host JSON configuration.
+
+### Changed
+- **Unified Pause Copy**: Replaced legacy `紧急急停 / 急停` terminology across the desktop UI, Rust tray menu (`暂停节点` / `恢复连接` / `已暂停 (PAUSED)`), and embedded web console (`crates/a2a-node/src/ui/`) with friendlier `暂停 / 已暂停` copy while preserving underlying `/api/v1/control/kill` and `control.kill_switch_*` compatibility.
+- **Version Alignment (`0.5.1`)**: Bumped Rust workspace crates, `apps/desktop`, `@a2a-link/sdk`, and bilingual documentation to `0.5.1` while keeping `spec/v0.2.1/` strictly untouched.
+
 ## [0.5.0] - 2026-12-28
 
 ### Added

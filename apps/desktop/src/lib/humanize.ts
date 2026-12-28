@@ -59,8 +59,8 @@ const KNOWN_ERROR_REASONS: Record<string, { zh: string; en: string }> = {
     en: "Source device was removed from trusted peers",
   },
   KILL_SWITCH_ACTIVE: {
-    zh: "节点正处于紧急急停状态",
-    en: "Node is currently paused by emergency stop",
+    zh: "节点正处于暂停状态",
+    en: "Node is currently paused",
   },
 };
 
@@ -189,8 +189,8 @@ export function humanizeAuditRow(row: AuditEventRow, locale: AppLocale): HumanAu
     "approval.disconnected": "来源设备断开，终止请求",
     "approval.queue_full": "审批队列已满，拒收新请求",
     "approval.peer_revoked": "设备信任已撤销，终止请求",
-    "control.kill_switch_engaged": "开启紧急急停",
-    "control.kill_switch.engaged": "开启紧急急停",
+    "control.kill_switch_engaged": "暂停节点",
+    "control.kill_switch.engaged": "暂停节点",
     "control.kill_switch_resumed": "恢复节点连接",
     "control.kill_switch.resumed": "恢复节点连接",
     "control.agents_updated": "更新本机 AI 助手策略",
@@ -217,8 +217,8 @@ export function humanizeAuditRow(row: AuditEventRow, locale: AppLocale): HumanAu
     "approval.disconnected": "Caller disconnected; request cancelled",
     "approval.queue_full": "Approval queue full; request rejected",
     "approval.peer_revoked": "Caller trust revoked; request stopped",
-    "control.kill_switch_engaged": "Emergency pause enabled",
-    "control.kill_switch.engaged": "Emergency pause enabled",
+    "control.kill_switch_engaged": "Node paused",
+    "control.kill_switch.engaged": "Node paused",
     "control.kill_switch_resumed": "Node connection resumed",
     "control.kill_switch.resumed": "Node connection resumed",
     "control.agents_updated": "Updated local AI agent policy",
@@ -278,7 +278,7 @@ export function humanizeAuditRow(row: AuditEventRow, locale: AppLocale): HumanAu
     outcomeLabel = name.includes("kill")
       ? locale === "en"
         ? "Paused"
-        : "已急停"
+        : "已暂停"
       : locale === "en"
         ? "Blocked"
         : "已拦截";

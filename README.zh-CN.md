@@ -1,7 +1,7 @@
 # A2A-Link
 
 [![CI](https://github.com/jonsams968-cloud/a2a-link/actions/workflows/ci.yml/badge.svg)](https://github.com/jonsams968-cloud/a2a-link/actions/workflows/ci.yml)
-[![Release](https://img.shields.io/badge/release-v0.5.0-blue.svg)](https://github.com/jonsams968-cloud/a2a-link/releases/tag/v0.5.0)
+[![Release](https://img.shields.io/badge/release-v0.5.1-blue.svg)](https://github.com/jonsams968-cloud/a2a-link/releases/tag/v0.5.1)
 [![License: MITNC-1.0](https://img.shields.io/badge/License-MITNC--1.0-red.svg)](LICENSE)
 
 [English](README.md) | **简体中文**
@@ -17,31 +17,31 @@
 - **独立极简沙箱二进制 `a2a-surface-worker`**：`a2a-node serve --surface-root <dir>` 自动派生 12 字段签名 `SurfaceDescriptor`（`a2a-surface/v0.1`），支持 `claimed` / `attested` 证明分级与 CLI `--data-scope` / `--attestation-file` / `--attestation-key`，并将文件 `list`/`read` 隔离在零网络、零数据库、零密钥库的独立二进制 `a2a-surface-worker` 内执行（`env_clear()`、根目录 `canonicalize` 防穿越/符号链接/FIFO 逃逸、Linux `RLIMIT_AS`/`RLIMIT_CPU`/`RLIMIT_NOFILE` 硬配额、输出字节与超时强杀）。
 - **Orca 式本机 Agent 自动探测与白名单执行（BYOS）**：`a2a-node agents discover` 自动探测本机已装 CLI Agent（`codex`、`agy`、`gemini`、`opencode`、`claude` 及 `custom` 自定义命令）；`agents select` 手动勾选并绑定受控 `--workdir`；`serve --agent` 放行远端受信任节点发起 `{"op":"ask","prompt":"..."}`，直接 `Command::new` 执行（严禁 shell 拼接）、剥离 `A2A_*` 敏感环境变量并强制超时与输出上限。
 - **加密密钥库与公钥连续性 Pin**：私钥以 scrypt + ChaCha20-Poly1305 + AAD 原子密文落盘于 `keys/keystore.json`（`0600`），通过环境变量 `$A2A_KEY_PASSPHRASE` / `--passphrase-env` 解锁，支持 `keys migrate`、`keys rotate`、`peers/<org>.pin` 固定与 `KeyRotation` 链校验。
-- **一键初始化配对与本机回环控制 API**：`a2a-node setup` 交互/非交互引导、`a2a-node pair create|accept|list|revoke` 短时效签名一次性配对码、`a2a-node peer revoke` 一键断连撤销，以及仅监听 `127.0.0.1`/`::1` 的安全控制 API（`0600` 256-bit Bearer 令牌写入 `control-api.json`、严格 `Host`/`Origin` 防重绑定与防 CSRF、Kill Switch 急停及 SSE 审计流 `/api/v1/audit/stream`）。
+- **一键初始化配对与本机回环控制 API**：`a2a-node setup` 交互/非交互引导、`a2a-node pair create|accept|list|revoke` 短时效签名一次性配对码、`a2a-node peer revoke` 一键断连撤销，以及仅监听 `127.0.0.1`/`::1` 的安全控制 API（`0600` 256-bit Bearer 令牌写入 `control-api.json`、严格 `Host`/`Origin` 防重绑定与防 CSRF、一键暂停与恢复及 SSE 审计流 `/api/v1/audit/stream`）。
 - **零依赖内嵌本地控制台（`a2a-node ui`）与独立 Tauri v2 桌面工作台（`apps/desktop`）**：
-  - `a2a-node ui` / `serve --ui`：静态资源直接 `include_str!` 编译进 `a2a-node`（零 Electron/Node 运行时、严格 CSP `default-src 'self'`），打开浏览器即可管理节点急停、SVG 二维码配对、本机能力与实时审计流。
-  - `apps/desktop`：基于 **Rust Tauri v2 + Svelte 5 + TypeScript** 打造的轻量三栏桌面工作台，覆盖 **审批队列**（`Y`/`N` 快捷键、倒计时进度条、折叠原始载荷）、**安全审计**、**已信设备**（二维码配对弹窗）、**本机能力** 与 **节点设置**；支持简体中文 / English 实时切换、浅色/深色主题同步原生窗口标题栏、系统托盘状态常驻与 OS 原生审批通知，并提供「离线演示模式 / 本机节点自动探测」双模无缝体验。
+  - `a2a-node ui` / `serve --ui`：静态资源直接 `include_str!` 编译进 `a2a-node`（零 Electron/Node 运行时、严格 CSP `default-src 'self'`），打开浏览器即可管理节点暂停、SVG 二维码配对、本机能力与实时审计流。
+  - `apps/desktop`：基于 **Rust Tauri v2 + Svelte 5 + TypeScript** 打造的轻量三栏桌面工作台，安装包已内置 `a2a-node`、`a2a-surface-worker` 与 `a2a-mcp` Sidecar（**下载即装、零命令行开箱即联**），提供首次 2 步引导（内存 `Zeroize` 口令 + 本机快速体验 / 跨设备 `wss://` 互联）、已初始化解锁启动、托管子进程优雅清理与 `a2a-mcp` 宿主配置一键复制；覆盖 **审批队列**（`Y`/`N` 快捷键、倒计时进度条、折叠原始载荷）、**安全审计**、**已信设备**（二维码配对弹窗）、**本机能力** 与 **节点设置**，支持简体中文 / English 实时切换、浅色/深色主题与系统托盘审批通知。
 - **可控本地算力/GPU 执行面与单次密码学人工审批闸门**：通过 `a2a-node compute` 在 `<state-dir>/compute-surface.json` 显式登记白名单 CPU/GPU/NPU 任务模板（严禁任意 shell 执行，强制类型化参数白名单、绑定工作目录、剥离 `A2A_*` 环境变量与超时/输出配额）；跨节点触发高敏算力或 B/C 操作须经单次密码学绑定票据 `ApprovalTicket`（`x-a2a-link.approval_ticket/v1`，绑定 JCS `request_hash` + 128-bit 一次性 `nonce` + ≤60s TTL，超时/断连严格 fail-closed），支持在 `a2a-node ui`、桌面客户端或 `serve --interactive-approval` 实时放行或拒绝。
-- **跨设备 `a2a-mcp` 网关 & 零依赖 TypeScript SDK**：内置暖态 `PersistentSessionClient` 连接池的 stdio MCP 网关 `a2a-mcp`（默认锁定 `--state-dir` 与 `--relay`，支持跨设备 `a2a_find(include_peers)` 与 `list`/`read`/`ask`），以及基于 Node 22+ 原生能力的 `@a2a-link/sdk` `0.5.0`。
+- **跨设备 `a2a-mcp` 网关 & 零依赖 TypeScript SDK**：内置暖态 `PersistentSessionClient` 连接池的 stdio MCP 网关 `a2a-mcp`（默认锁定 `--state-dir` 与 `--relay`，支持跨设备 `a2a_find(include_peers)` 与 `list`/`read`/`ask`），以及基于 Node 22+ 原生能力的 `@a2a-link/sdk` `0.5.1`。
 
 ## 安装与 3 分钟快速体验
 
 ### 1. 下载桌面客户端安装包或 5 平台预编译 CLI（推荐）
 
-从 [GitHub Releases (`v0.5.0`)](https://github.com/jonsams968-cloud/a2a-link/releases/tag/v0.5.0) 下载：
+从 [GitHub Releases (`v0.5.1`)](https://github.com/jonsams968-cloud/a2a-link/releases/tag/v0.5.1) 下载：
 
-- **独立桌面客户端安装程序（Rust Tauri v2 + Svelte 5，附 `SHA256SUMS-desktop.txt`）**：
-  - **Windows (`x64`)**：`A2A-Link_0.5.0_x64_en-US.msi` / `A2A-Link_0.5.0_x64-setup.exe`
-  - **macOS (`arm64`)**：`A2A-Link_0.5.0_aarch64.dmg`
-  - **Linux (`x64`)**：`A2A-Link_0.5.0_amd64.AppImage` / `A2A-Link_0.5.0_amd64.deb`
-  - 安装打开即可直接体验内置 **离线演示模式**（支持模拟审批、二维码配对与审计追踪）；启动本机 `a2a-node ui` 或 `serve --control-listen 127.0.0.1:0` 后，桌面端会自动探测 `$A2A_STATE_DIR/control-api.json`（默认 `~/.a2a-link/control-api.json`）切换为真实运行态。
+- **独立桌面客户端安装程序（Rust Tauri v2 + Svelte 5，已内嵌 `a2a-node` + `a2a-surface-worker` + `a2a-mcp` Sidecar，附 `SHA256SUMS-desktop.txt`）**：
+  - **Windows (`x64`)**：`A2A-Link_0.5.1_x64_en-US.msi` / `A2A-Link_0.5.1_x64-setup.exe`
+  - **macOS (`arm64`)**：`A2A-Link_0.5.1_aarch64.dmg`
+  - **Linux (`x64`)**：`A2A-Link_0.5.1_amd64.AppImage` / `A2A-Link_0.5.1_amd64.deb`
+  - **全程零命令行开箱即联**：下载单个桌面安装包即可直接完成首次 2 步引导（设置本地密钥口令 + 选择「本机快速体验」或「跨设备互联」），后台自动拉起内置节点并切换为真实 `live` 运行态；顶部亦保留轻量「先体验离线演示」入口，或自动静默接入已在运行的本机 `a2a-node`。
 - **5 平台预编译 CLI 归档（`linux-x86_64`、`linux-aarch64`、`windows-x86_64`、`macos-arm64`、`macos-x86_64`，附 `SHA256SUMS.txt`）**：每个压缩包均随附 `a2a-node`、`a2a-mcp`、`a2a-surface-worker`（Windows 为 `.exe`）、`README.md` 与 `LICENSE`：
 
 ```bash
-tar -xzf a2a-link-v0.5.0-linux-x86_64.tar.gz
-export PATH="$PWD/a2a-link-v0.5.0-linux-x86_64:$PATH"
-a2a-node --version             # a2a-node 0.5.0 (protocol 0.2.1)
-a2a-surface-worker --version   # a2a-surface-worker 0.5.0
+tar -xzf a2a-link-v0.5.1-linux-x86_64.tar.gz
+export PATH="$PWD/a2a-link-v0.5.1-linux-x86_64:$PATH"
+a2a-node --version             # a2a-node 0.5.1 (protocol 0.2.1)
+a2a-surface-worker --version   # a2a-surface-worker 0.5.1
 ```
 
 或在 Linux / macOS / Windows 上直接原生源码构建（无需额外交叉环境变量）：
@@ -270,7 +270,7 @@ printf '%s\n' \
       --relay wss://relay.example.com
 ```
 
-- **TypeScript SDK（`sdk/typescript`）**：`@a2a-link/sdk` `0.5.0` 基于 Node 22+ 原生 `node:crypto` 与 `WebSocket`，零第三方运行时依赖，21/21 测试通过；`npm pack --dry-run` 严格包含编译产物、完整 `.d.ts` 类型声明、`README.md` 与 `LICENSE`（符合 `MITNC-1.0` §1），详见 [`sdk/typescript/README.md`](sdk/typescript/README.md)。
+- **TypeScript SDK（`sdk/typescript`）**：`@a2a-link/sdk` `0.5.1` 基于 Node 22+ 原生 `node:crypto` 与 `WebSocket`，零第三方运行时依赖，21/21 测试通过；`npm pack --dry-run` 严格包含编译产物、完整 `.d.ts` 类型声明、`README.md` 与 `LICENSE`（符合 `MITNC-1.0` §1），详见 [`sdk/typescript/README.md`](sdk/typescript/README.md)。
 
 ## 本地开发与全量验证（Development & Verification）
 

@@ -4,7 +4,7 @@ version = 4
 
 [[package]]
 name = "a2a-desktop-core"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "futures-util",
  "reqwest 0.12.28",
@@ -18,7 +18,7 @@ dependencies = [
 
 [[package]]
 name = "a2a-link-desktop"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "a2a-desktop-core",
  "serde",
