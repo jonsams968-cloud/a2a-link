@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag name (must start with v, e.g. v0.4.0)"
+        description: "Release tag name (must start with v, e.g. v0.5.0)"
         required: true
         type: string
 
@@ -218,11 +218,27 @@ jobs:
             echo "Release tag must start with 'v' (got '$TAG')" >&2
             exit 1
           fi
-          if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" dist/* --clobber
-          else
-            gh release create "$TAG" dist/* \
-              --target "$TARGET_SHA" \
-              --title "A2A-Link $TAG" \
-              --generate-notes
+          shopt -s nullglob
+          assets=(dist/*)
+          if [ ${#assets[@]} -eq 0 ]; then
+            echo "No release assets found in dist/" >&2
+            exit 1
           fi
+          for attempt in 1 2 3 4; do
+            if gh release view "$TAG" >/dev/null 2>&1; then
+              if gh release upload "$TAG" "${assets[@]}" --clobber; then
+                exit 0
+              fi
+            else
+              if gh release create "$TAG" "${assets[@]}" \
+                --target "$TARGET_SHA" \
+                --title "A2A-Link $TAG" \
+                --generate-notes; then
+                exit 0
+              fi
+            fi
+            echo "Release publish attempt $attempt encountered concurrent update or transient error; retrying in 5s..."
+            sleep 5
+          done
+          echo "Failed to publish release assets for $TAG after 4 attempts" >&2
+          exit 1

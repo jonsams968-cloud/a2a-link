@@ -1,7 +1,7 @@
 # A2A-Link
 
 [![CI](https://github.com/jonsams968-cloud/a2a-link/actions/workflows/ci.yml/badge.svg)](https://github.com/jonsams968-cloud/a2a-link/actions/workflows/ci.yml)
-[![Release](https://img.shields.io/badge/release-v0.4.0-blue.svg)](https://github.com/jonsams968-cloud/a2a-link/releases/tag/v0.4.0)
+[![Release](https://img.shields.io/badge/release-v0.5.0-blue.svg)](https://github.com/jonsams968-cloud/a2a-link/releases/tag/v0.5.0)
 [![License: MITNC-1.0](https://img.shields.io/badge/License-MITNC--1.0-red.svg)](LICENSE)
 
 [English](README.md) | **简体中文**
@@ -17,19 +17,31 @@
 - **独立极简沙箱二进制 `a2a-surface-worker`**：`a2a-node serve --surface-root <dir>` 自动派生 12 字段签名 `SurfaceDescriptor`（`a2a-surface/v0.1`），支持 `claimed` / `attested` 证明分级与 CLI `--data-scope` / `--attestation-file` / `--attestation-key`，并将文件 `list`/`read` 隔离在零网络、零数据库、零密钥库的独立二进制 `a2a-surface-worker` 内执行（`env_clear()`、根目录 `canonicalize` 防穿越/符号链接/FIFO 逃逸、Linux `RLIMIT_AS`/`RLIMIT_CPU`/`RLIMIT_NOFILE` 硬配额、输出字节与超时强杀）。
 - **Orca 式本机 Agent 自动探测与白名单执行（BYOS）**：`a2a-node agents discover` 自动探测本机已装 CLI Agent（`codex`、`agy`、`gemini`、`opencode`、`claude` 及 `custom` 自定义命令）；`agents select` 手动勾选并绑定受控 `--workdir`；`serve --agent` 放行远端受信任节点发起 `{"op":"ask","prompt":"..."}`，直接 `Command::new` 执行（严禁 shell 拼接）、剥离 `A2A_*` 敏感环境变量并强制超时与输出上限。
 - **加密密钥库与公钥连续性 Pin**：私钥以 scrypt + ChaCha20-Poly1305 + AAD 原子密文落盘于 `keys/keystore.json`（`0600`），通过环境变量 `$A2A_KEY_PASSPHRASE` / `--passphrase-env` 解锁，支持 `keys migrate`、`keys rotate`、`peers/<org>.pin` 固定与 `KeyRotation` 链校验。
-- **跨设备 `a2a-mcp` 网关 & 零依赖 TypeScript SDK**：内置暖态 `PersistentSessionClient` 连接池的 stdio MCP 网关 `a2a-mcp`（默认锁定 `--state-dir` 与 `--relay`，支持跨设备 `a2a_find(include_peers)` 与 `list`/`read`/`ask`），以及基于 Node 22+ 原生能力的 `@a2a-link/sdk` `0.4.0`。
+- **一键初始化配对与本机回环控制 API**：`a2a-node setup` 交互/非交互引导、`a2a-node pair create|accept|list|revoke` 短时效签名一次性配对码、`a2a-node peer revoke` 一键断连撤销，以及仅监听 `127.0.0.1`/`::1` 的安全控制 API（`0600` 256-bit Bearer 令牌写入 `control-api.json`、严格 `Host`/`Origin` 防重绑定与防 CSRF、Kill Switch 急停及 SSE 审计流 `/api/v1/audit/stream`）。
+- **零依赖内嵌本地控制台（`a2a-node ui`）与独立 Tauri v2 桌面工作台（`apps/desktop`）**：
+  - `a2a-node ui` / `serve --ui`：静态资源直接 `include_str!` 编译进 `a2a-node`（零 Electron/Node 运行时、严格 CSP `default-src 'self'`），打开浏览器即可管理节点急停、SVG 二维码配对、本机能力与实时审计流。
+  - `apps/desktop`：基于 **Rust Tauri v2 + Svelte 5 + TypeScript** 打造的轻量三栏桌面工作台，覆盖 **审批队列**（`Y`/`N` 快捷键、倒计时进度条、折叠原始载荷）、**安全审计**、**已信设备**（二维码配对弹窗）、**本机能力** 与 **节点设置**；支持简体中文 / English 实时切换、浅色/深色主题同步原生窗口标题栏、系统托盘状态常驻与 OS 原生审批通知，并提供「离线演示模式 / 本机节点自动探测」双模无缝体验。
+- **可控本地算力/GPU 执行面与单次密码学人工审批闸门**：通过 `a2a-node compute` 在 `<state-dir>/compute-surface.json` 显式登记白名单 CPU/GPU/NPU 任务模板（严禁任意 shell 执行，强制类型化参数白名单、绑定工作目录、剥离 `A2A_*` 环境变量与超时/输出配额）；跨节点触发高敏算力或 B/C 操作须经单次密码学绑定票据 `ApprovalTicket`（`x-a2a-link.approval_ticket/v1`，绑定 JCS `request_hash` + 128-bit 一次性 `nonce` + ≤60s TTL，超时/断连严格 fail-closed），支持在 `a2a-node ui`、桌面客户端或 `serve --interactive-approval` 实时放行或拒绝。
+- **跨设备 `a2a-mcp` 网关 & 零依赖 TypeScript SDK**：内置暖态 `PersistentSessionClient` 连接池的 stdio MCP 网关 `a2a-mcp`（默认锁定 `--state-dir` 与 `--relay`，支持跨设备 `a2a_find(include_peers)` 与 `list`/`read`/`ask`），以及基于 Node 22+ 原生能力的 `@a2a-link/sdk` `0.5.0`。
 
 ## 安装与 3 分钟快速体验
 
-### 1. 下载 5 平台预编译 Release 二进制（推荐）
+### 1. 下载桌面客户端安装包或 5 平台预编译 CLI（推荐）
 
-从 [GitHub Releases (`v0.4.0`)](https://github.com/jonsams968-cloud/a2a-link/releases/tag/v0.4.0) 下载对应平台归档（覆盖 `linux-x86_64`、`linux-aarch64`、`windows-x86_64`、`macos-arm64`、`macos-x86_64`，附 `SHA256SUMS.txt`），每个压缩包均随附 `a2a-node`、`a2a-mcp`、`a2a-surface-worker`（Windows 为 `.exe`）、`README.md` 与 `LICENSE`：
+从 [GitHub Releases (`v0.5.0`)](https://github.com/jonsams968-cloud/a2a-link/releases/tag/v0.5.0) 下载：
+
+- **独立桌面客户端安装程序（Rust Tauri v2 + Svelte 5，附 `SHA256SUMS-desktop.txt`）**：
+  - **Windows (`x64`)**：`A2A-Link_0.5.0_x64_en-US.msi` / `A2A-Link_0.5.0_x64-setup.exe`
+  - **macOS (`arm64`)**：`A2A-Link_0.5.0_aarch64.dmg`
+  - **Linux (`x64`)**：`A2A-Link_0.5.0_amd64.AppImage` / `A2A-Link_0.5.0_amd64.deb`
+  - 安装打开即可直接体验内置 **离线演示模式**（支持模拟审批、二维码配对与审计追踪）；启动本机 `a2a-node ui` 或 `serve --control-listen 127.0.0.1:0` 后，桌面端会自动探测 `$A2A_STATE_DIR/control-api.json`（默认 `~/.a2a-link/control-api.json`）切换为真实运行态。
+- **5 平台预编译 CLI 归档（`linux-x86_64`、`linux-aarch64`、`windows-x86_64`、`macos-arm64`、`macos-x86_64`，附 `SHA256SUMS.txt`）**：每个压缩包均随附 `a2a-node`、`a2a-mcp`、`a2a-surface-worker`（Windows 为 `.exe`）、`README.md` 与 `LICENSE`：
 
 ```bash
-tar -xzf a2a-link-v0.4.0-linux-x86_64.tar.gz
-export PATH="$PWD/a2a-link-v0.4.0-linux-x86_64:$PATH"
-a2a-node --version             # a2a-node 0.4.0 (protocol 0.2.1)
-a2a-surface-worker --version   # a2a-surface-worker 0.4.0
+tar -xzf a2a-link-v0.5.0-linux-x86_64.tar.gz
+export PATH="$PWD/a2a-link-v0.5.0-linux-x86_64:$PATH"
+a2a-node --version             # a2a-node 0.5.0 (protocol 0.2.1)
+a2a-surface-worker --version   # a2a-surface-worker 0.5.0
 ```
 
 或在 Linux / macOS / Windows 上直接原生源码构建（无需额外交叉环境变量）：
@@ -174,6 +186,66 @@ a2a-node --state-dir /tmp/org-a call --proxy auto \
 
 针对 `attested:` / `high_sensitivity:` scope，服务端可通过 `--data-scope attested:surface.read --attestation-key <verified_by>:<key_id>=<hex-or-file>` 登记第三方验签公钥，调用端通过 `--data-scope` 与 `--attestation-file <path>`（支持 `grade`、`verified_by`、`key_id`、`signing_key_env` / `signing_key_hex`）附带外部证明；缺失或自签冒充一律 fail-closed 拒绝。
 
+### 一键向导配对、内嵌 Web 控制台、桌面工作台、算力面与审批闸门（`v0.5`）
+
+1. **一键引导初始化与一次性配对码（`setup` / `pair` / `peer revoke`）**：
+
+```bash
+export A2A_KEY_PASSPHRASE='choose-a-strong-local-passphrase'
+
+# 交互式向导或非交互初始化（完成身份生成、探测本机 Agent 与共享目录配置）
+a2a-node --state-dir /tmp/org-b setup \
+  --org org-b --principal bob --harness harness-b \
+  --relay ws://127.0.0.1:9000 --with-local-oracle \
+  --surface-root /tmp/org-b-surface --agent auto --agent-workdir /tmp/org-b-surface \
+  --allow-insecure-loopback --non-interactive
+
+# Org B 生成短时效签名一次性配对码，Org A 一行导入建信
+a2a-node --state-dir /tmp/org-b pair create --ttl 5m --relay ws://127.0.0.1:9000 --allow-insecure-loopback
+a2a-node --state-dir /tmp/org-a pair accept "<pairing-code>" --allow-insecure-loopback
+a2a-node --state-dir /tmp/org-a pair list
+a2a-node --state-dir /tmp/org-a peer revoke org-b   # 一键撤销对端信任并失效活跃会话
+```
+
+2. **内嵌零依赖本地 Web 控制台（`a2a-node ui`）与独立桌面客户端（`apps/desktop`）**：
+
+```bash
+# 启动独立内嵌本地 Web 控制台（仅监听 127.0.0.1，严格 CSP，生成 0600 control-api.json）
+a2a-node --state-dir /tmp/org-b ui
+# 或在 serve 主进程中同端口托管控制 API 与 Web UI（桌面客户端自动探测接入）：
+a2a-node --state-dir /tmp/org-b serve \
+  --relay ws://127.0.0.1:9000 --with-local-oracle \
+  --surface-root /tmp/org-b-surface --agent selected --compute \
+  --ui --allow-insecure-loopback
+```
+
+- **浏览器端（`a2a-node ui`）**：免 Node/Electron 即可使用「① 节点状态与急停、② 设备配对与 SVG 二维码、③ 本机能力暴露（Agent / 只读目录 / 算力模板）、④ 实时审计时间线」与顶部实时审批条；无桌面浏览器时加 `--no-open` 并从 `<state-dir>/control-api.json` 读取 `token` 登录。
+- **独立桌面客户端（`apps/desktop`，Rust Tauri v2 + Svelte 5 + TypeScript）**：轻量化三栏工作台，包含 **审批队列**（`Y`/`N` 快捷键、60fps 倒计时进度条、折叠技术载荷）、**安全审计**、**已信设备**（一键生成/扫码/导入配对码）、**本机能力** 与 **节点设置**；支持浅色/深色主题同步原生窗口标题栏、简体中文/English 切换、系统托盘状态常驻与 OS 原生通知，未启动本机节点时自动进入离线演示模式。
+
+3. **可控算力/GPU 执行面与跨节点人工审批闸门（`compute` + `--interactive-approval`）**：
+
+```bash
+# 显式注册受控算力任务模板（固定可执行文件绝对路径 + 类型化参数白名单 + 绑定工作目录）
+a2a-node --state-dir /tmp/org-b compute register \
+  --id gpu-infer --executable /usr/local/bin/run-infer \
+  --workdir /tmp/org-b-surface --device gpu --device-label "RTX-4090" \
+  --approval-policy require_approval \
+  --arg "--model" --arg "{model}" --param "model:enum:small,medium" \
+  --timeout-ms 60000 --max-output-bytes 65536
+a2a-node --state-dir /tmp/org-b compute list
+
+# 启动服务并开启算力执行面与人工审批闸门（UI 弹窗或终端 --interactive-approval）
+a2a-node --state-dir /tmp/org-b serve \
+  --relay ws://127.0.0.1:9000 --with-local-oracle \
+  --compute --ui --interactive-approval --approval-timeout-ms 60000 --allow-insecure-loopback
+
+# 远端查询受控算力目录（触发 run_job 时将挂起等待本机人工签发单次 ApprovalTicket，超时即 fail-closed）
+a2a-node --state-dir /tmp/org-a call \
+  --relay ws://127.0.0.1:9000 --session --allow-insecure-loopback \
+  --capability cap-org-b-harness-b --operation resource.read --resource a2a://org-b.local \
+  --params '{"op":"list_jobs"}'
+```
+
 ### 一键容器联调（relay + oracle + Org B 面网关）
 
 ```bash
@@ -198,7 +270,7 @@ printf '%s\n' \
       --relay wss://relay.example.com
 ```
 
-- **TypeScript SDK（`sdk/typescript`）**：`@a2a-link/sdk` `0.4.0` 基于 Node 22+ 原生 `node:crypto` 与 `WebSocket`，零第三方运行时依赖，21/21 测试通过；`npm pack --dry-run` 严格包含编译产物、完整 `.d.ts` 类型声明、`README.md` 与 `LICENSE`（符合 `MITNC-1.0` §1），详见 [`sdk/typescript/README.md`](sdk/typescript/README.md)。
+- **TypeScript SDK（`sdk/typescript`）**：`@a2a-link/sdk` `0.5.0` 基于 Node 22+ 原生 `node:crypto` 与 `WebSocket`，零第三方运行时依赖，21/21 测试通过；`npm pack --dry-run` 严格包含编译产物、完整 `.d.ts` 类型声明、`README.md` 与 `LICENSE`（符合 `MITNC-1.0` §1），详见 [`sdk/typescript/README.md`](sdk/typescript/README.md)。
 
 ## 本地开发与全量验证（Development & Verification）
 
@@ -206,7 +278,7 @@ printf '%s\n' \
 aarch64-musl 交叉构建配置已移至 `.cargo/config.musl.toml`，运行 `scripts/bootstrap-aarch64.sh` 后仅在显式交叉构建时复制为 `.cargo/config.toml`。
 
 ```bash
-# 全量七门禁（222/222 测试通过：201 Rust + 21 TypeScript）
+# 核心仓七门禁复验
 python3 spec/v0.2.1/a2a-v0.2-verify.py
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets --locked -- -D warnings
@@ -215,6 +287,12 @@ cargo run -p a2a-node --locked -- --self-check
 docker compose config --quiet
 (cd sdk/typescript && npm ci && npm run typecheck && npm test && npm pack --dry-run)
 
+# 独立桌面客户端门禁（apps/desktop，已从根 Cargo workspace exclude）
+(cd apps/desktop && npm ci && npm run typecheck && npm test && npm run build)
+cargo fmt --manifest-path apps/desktop/src-tauri/Cargo.toml --all -- --check
+cargo clippy --manifest-path apps/desktop/src-tauri/Cargo.toml -p a2a-desktop-core --all-targets --locked -- -D warnings
+cargo test --manifest-path apps/desktop/src-tauri/Cargo.toml -p a2a-desktop-core --locked
+
 # 复测真实主路径（NodeServer + 加密 keystore + 在线 Oracle + 连接池会话 AEAD）Release 基准
 # （实测 370.3 req/s，较冷启动短连接提升 76.3×）
 cargo run --release --locked -p a2a-node --example hotpath_bench
@@ -222,6 +300,8 @@ cargo run --release --locked -p a2a-node --example hotpath_bench
 # 复测传输层微基准（最高 17.5×）
 ./scripts/bench-wave2a.sh
 ```
+
+推送 `v*` tag 时，`.github/workflows/release.yml` 与 `.github/workflows/desktop.yml` 会自动合流上传至同一个 GitHub Release（5 平台 CLI 归档 + `spec-v0.2.1` + `SHA256SUMS.txt` + Windows `.msi`/`.exe`、macOS `.dmg`、Linux `.AppImage`/`.deb` + `SHA256SUMS-desktop.txt`）。
 
 更多工程文档请查阅：[`CHANGELOG.md`](CHANGELOG.md)、[`README.md`](README.md)、[`ROADMAP.md`](ROADMAP.md)、[`docs/CONFORMANCE_MATRIX.md`](docs/CONFORMANCE_MATRIX.md)、[`docs/ONBOARDING.md`](docs/ONBOARDING.md)、[`docs/INCIDENT_RESPONSE.md`](docs/INCIDENT_RESPONSE.md)。
 

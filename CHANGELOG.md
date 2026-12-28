@@ -3,6 +3,16 @@
 All notable changes to **A2A-Link** are documented in this file.
 The frozen protocol core `spec/v0.2.1/` remains strictly untouched across releases.
 
+## [0.5.0] - 2026-12-28
+
+### Added
+- **Zero-Friction Setup, One-Time Pairing & Loopback Control API (`v0.5-1A`)**: Added `a2a-node setup` (interactive and `--non-interactive` wizard), time-bounded signed one-time pairing codes (`a2a-node pair create|accept|list|revoke`), `a2a-node peer revoke`, and a loopback-only (`127.0.0.1`/`::1`) HTTP Control API (`a2a-node control` / `serve --control-listen`) secured with `0600` 256-bit Bearer tokens (`control-api.json`), strict `Host`/`Origin` checks, Kill Switch, and SSE `/api/v1/audit/stream`.
+- **Pluggable Controllable Compute / GPU Execution Surface (`v0.5-1B`)**: Added `crates/a2a-runtime/src/surfaces/compute.rs` (`ComputeSurfaceExecutor`, `<state-dir>/compute-surface.json` `a2a-compute-surface/v1`), `a2a-node compute list|register|remove`, and `serve --compute [--compute-job <id[,id...]>]` supporting allowlisted CPU/GPU/NPU/auto job templates with typed parameter validation, bound working directories, `A2A_*` env scrubbing, and hard timeout/output caps (zero shell execution).
+- **Zero-Dependency Embedded Local Web Console (`v0.5-2`)**: Embedded static HTML/CSS/JS assets directly into `a2a-node` (`crates/a2a-node/src/ui/`, strict CSP `default-src 'self'`, zero Node/Electron runtime) launched via `a2a-node ui` or `a2a-node serve --ui`, providing Overview & Kill Switch, Peers & SVG-QR Pairing, Local Agents/Surfaces/Compute management, and Live Audit Timeline.
+- **Cryptographic Single-Use Human Approval Gate (`v0.5-3`)**: Added `ApprovalTicket` (`x-a2a-link.approval_ticket/v1`) binding canonical JCS `request_hash`, 128-bit single-use `nonce`, and short `expires_at` (≤60s) with persistent replay protection (`approval-consumed-nonces.jsonl`), strict fail-closed timeouts/queue caps, real-time `a2a-node ui` / desktop approval banners, and CLI fallback (`serve --interactive-approval`).
+- **Standalone Desktop Workbench (`apps/desktop`)**: Built a lightweight cross-platform desktop client on **Rust Tauri v2 + Svelte 5 + TypeScript** (`a2a-desktop-core`, excluded from the core Cargo workspace), featuring a 3-pane workbench (Approvals with `Y`/`N` shortcuts, Audit log, Trusted devices with QR pairing modal, Capabilities, and Settings), bilingual English/简体中文 switching, Light/Dark theme synced with the native window titlebar, system tray & OS notifications, offline Sample mode + live local `a2a-node` auto-discovery, and 3-platform CI installers (`.msi`/`.exe`, `.dmg`, `.AppImage`/`.deb`).
+- **Unified `0.5.0` Release & Workflow Hardening (`v0.5-4`)**: Aligned workspace crates, `@a2a-link/sdk`, and `apps/desktop` to `0.5.0`, updated bilingual documentation, and hardened `.github/workflows/release.yml` and `.github/workflows/desktop.yml` against concurrent `gh release create` races when publishing `v*` tags.
+
 ## [0.4.0] - 2026-12-27
 
 ### Added
