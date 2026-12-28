@@ -167,6 +167,7 @@ const MAX_PENDING_CHALLENGES_PER_PEER: usize = 128;
 const REVOCATION_CHALLENGE_TTL_SECS: i64 = 30;
 const MAX_INBAND_PROOF_TTL_SECS: i64 = 60;
 const MAX_INBAND_PROOF_CLOCK_SKEW_SECS: i64 = 5;
+const MAX_INBAND_CHALLENGE_LEN: usize = 512;
 
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -1738,6 +1739,7 @@ impl NodeClient {
             || prompt.issuer_org_id != self.state.config.org_id
             || prompt.subject_id != self.state.config.principal_id
             || prompt.challenge.trim().is_empty()
+            || prompt.challenge.len() > MAX_INBAND_CHALLENGE_LEN
         {
             return Err(L0Error::Protocol(ErrorCode::IdRevocationStateStale));
         }
@@ -1746,8 +1748,10 @@ impl NodeClient {
         if revocation_epoch == 0 {
             return Err(L0Error::Protocol(ErrorCode::IdRevocationStateStale));
         }
-        let issued_at = offset(now, -2)?;
-        let expires_at = offset(now, 58)?;
+        // Keep the proof's total validity window strictly <= 60s while giving
+        // cross-device callers +15s / -44s clock-skew tolerance against peers.
+        let issued_at = offset(now, -15)?;
+        let expires_at = offset(now, 45)?;
         let mut proof = RevocationProof {
             record_type: "RevocationProof".into(),
             proof_id: format!("proof-inband-{}", unique_suffix(now)),
@@ -1928,7 +1932,7 @@ impl NodeClient {
                 let caller_proof =
                     self.sign_inband_revocation_proof(&prompt, &retry_now, caller_epoch)?;
                 let retry_prepared = self.prepare_remote_call_with_options(
-                    peer_org,
+                    Some(prepared.peer_org_id.as_str()),
                     capability,
                     operation,
                     resource,
@@ -2267,7 +2271,7 @@ impl PersistentSessionClient {
                     self.client
                         .sign_inband_revocation_proof(&prompt, &retry_now, caller_epoch)?;
                 let retry_prepared = self.client.prepare_session_call_with_options(
-                    peer_org,
+                    Some(prepared.peer_org_id.as_str()),
                     capability,
                     operation,
                     resource,
@@ -4535,6 +4539,15 @@ mod tests {
         assert!(client_a
             .sign_inband_revocation_proof(&wrong_sub_prompt, &now, 1)
             .is_err());
+        let oversized_challenge_prompt = RevocationChallengePrompt {
+            challenge: "x".repeat(MAX_INBAND_CHALLENGE_LEN + 1),
+            issuer_org_id: "org-a".into(),
+            subject_id: "alice".into(),
+            ..wrong_org_prompt.clone()
+        };
+        assert!(client_a
+            .sign_inband_revocation_proof(&oversized_challenge_prompt, &now, 1)
+            .is_err());
 
         // 1. Happy path HPKE 1-RTT challenge-response.
         let req1 = client_a
@@ -4581,6 +4594,51 @@ mod tests {
         let resp2 = server.handle_wire(&req2.envelope_wire, &now).await;
         let summary = client_a.complete_remote_call(&req2, &resp2, &now).unwrap();
         assert_eq!(summary.receipt.task_state, TaskState::Succeeded);
+
+        // 1b. Cross-device clock skew (+10s caller ahead of server) still passes within <= 60s span.
+        let skew_req = client_a
+            .prepare_remote_call(
+                Some("org-b"),
+                "cap-org-b-harness-b",
+                "resource.read",
+                "a2a://org-b.local",
+                "{}",
+                &now,
+            )
+            .unwrap();
+        let skew_resp = server.handle_wire(&skew_req.envelope_wire, &now).await;
+        let skew_prompt = match client_a
+            .complete_remote_call_step(&skew_req, &skew_resp, &now)
+            .unwrap()
+        {
+            RemoteCallOutcome::RevocationChallenge(p) => p,
+            RemoteCallOutcome::Completed(_) => panic!("expected revocation challenge"),
+        };
+        let caller_fast_now = offset(&now, 10).unwrap();
+        let skew_proof = client_a
+            .sign_inband_revocation_proof(&skew_prompt, &caller_fast_now, 1)
+            .unwrap();
+        let skew_retry = client_a
+            .prepare_remote_call_with_options(
+                Some("org-b"),
+                "cap-org-b-harness-b",
+                "resource.read",
+                "a2a://org-b.local",
+                "{}",
+                &caller_fast_now,
+                1,
+                1,
+                None,
+                None,
+                None,
+                Some(skew_proof),
+            )
+            .unwrap();
+        let skew_retry_resp = server.handle_wire(&skew_retry.envelope_wire, &now).await;
+        let skew_summary = client_a
+            .complete_remote_call(&skew_retry, &skew_retry_resp, &caller_fast_now)
+            .unwrap();
+        assert_eq!(skew_summary.receipt.task_state, TaskState::Succeeded);
 
         // 2. Replay consumed challenge -> IdRevocationStateStale.
         let req_replay = client_a
