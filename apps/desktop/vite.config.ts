@@ -1,29 +1,17 @@
-import { defineConfig } from "vite";
-import react from "@vitejs/plugin-react";
-import tailwindcss from "@tailwindcss/vite";
-
-const host = process.env.TAURI_DEV_HOST;
+import { defineConfig } from "vitest/config";
+import { svelte } from "@sveltejs/vite-plugin-svelte";
+import { svelteTesting } from "@testing-library/svelte/vite";
 
 export default defineConfig({
-  plugins: [react(), tailwindcss()],
+  plugins: [svelte(), svelteTesting()],
   clearScreen: false,
   server: {
     port: 1420,
     strictPort: true,
-    host: host || false,
-    hmr: host
-      ? {
-          protocol: "ws",
-          host,
-          port: 1421,
-        }
-      : undefined,
-    watch: {
-      ignored: ["**/src-tauri/**"],
-    },
+    host: "127.0.0.1",
   },
   build: {
-    target: ["es2022", "chrome105", "safari15"],
+    target: ["es2021", "chrome105", "safari15"],
     minify: "esbuild",
     sourcemap: false,
   },

@@ -2,6 +2,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import type {
   AgentsResponse,
+  AppTheme,
   AuditEventRow,
   AuditResponse,
   ComputeResponse,
@@ -22,7 +23,7 @@ export async function probeLocalNode(): Promise<ConnectionProbeResult> {
     return {
       connected: false,
       mode: "demo",
-      error: "浏览器预览模式：未检测到 Tauri 运行时，已切换至离线演示模式",
+      error: "preview",
     };
   }
   return invoke<ConnectionProbeResult>("probe_local_node");
@@ -30,7 +31,7 @@ export async function probeLocalNode(): Promise<ConnectionProbeResult> {
 
 export async function connectManual(url: string, token: string): Promise<ConnectionProbeResult> {
   if (!isTauriRuntime()) {
-    throw new Error("手动连接本地节点仅在桌面端运行时可用");
+    throw new Error("Manual connection requires the desktop application.");
   }
   return invoke<ConnectionProbeResult>("connect_manual", { url, token });
 }
@@ -129,6 +130,11 @@ export async function syncTrayState(
 ): Promise<void> {
   if (!isTauriRuntime()) return;
   await invoke("set_tray_state", { mode, pendingCount, killActive }).catch(() => {});
+}
+
+export async function syncWindowTheme(theme: AppTheme): Promise<void> {
+  if (!isTauriRuntime()) return;
+  await invoke("set_window_theme", { theme }).catch(() => {});
 }
 
 export async function notifyNativeApproval(
