@@ -1,6 +1,5 @@
 import type {
   AgentsResponse,
-  AuditEventRow,
   AuditResponse,
   ComputeResponse,
   NodeStatusResponse,
@@ -21,160 +20,100 @@ export interface DemoStore {
   audit: AuditResponse;
 }
 
-function isoAgo(secondsAgo: number): string {
-  return new Date(Date.now() - secondsAgo * 1000).toISOString();
+function isoOffset(msDelta: number): string {
+  return new Date(Date.now() + msDelta).toISOString();
 }
 
-export function createDemoApproval(seq = 1): PendingApproval {
-  const ttlMs = 55_000;
+export function createDemoApproval(seq: number): PendingApproval {
+  const templates = [
+    {
+      job_id: "local-whisper-transcribe",
+      caller_org_id: "org:macbook-studio",
+      caller_principal_id: "studio-macbook",
+      caller_harness_id: "claude-code",
+      device: "gpu:0",
+      device_label: "NVIDIA RTX 4090",
+      params_summary: {
+        input_clip: "meeting-sync-04.wav",
+        model: "whisper-large-v3",
+        language: "zh",
+      },
+    },
+    {
+      job_id: "local-subtitle-extract",
+      caller_org_id: "org:linux-builder",
+      caller_principal_id: "build-linux",
+      caller_harness_id: "codex-cli",
+      device: "gpu:0",
+      device_label: "NVIDIA RTX 4090",
+      params_summary: {
+        input_video: "product-walkthrough.mp4",
+        language: "zh",
+        format: "srt",
+      },
+    },
+    {
+      job_id: "local-ocr-batch",
+      caller_org_id: "org:macbook-studio",
+      caller_principal_id: "studio-macbook",
+      caller_harness_id: "claude-code",
+      device: "cpu",
+      device_label: "Local CPU Worker",
+      params_summary: {
+        source_dir: "invoices-q4",
+        batch_size: 16,
+        language: "zh",
+      },
+    },
+  ];
+  const tpl = templates[(seq - 1) % templates.length];
+  // 5-minute TTL in sample mode so users can inspect comfortably without premature expiry
+  const ttlMs = 300_000;
   return {
-    approval_id: `apr_demo_${Date.now().toString(36)}_${seq}`,
+    approval_id: `apr_sample_${String(seq).padStart(3, "0")}`,
     operation: "compute.run_job",
-    job_id: seq % 2 === 1 ? "local-whisper-transcribe" : "cuda-vlm-caption",
-    caller_org_id: "org:macbook-studio",
-    caller_principal_id: "alice",
-    caller_harness_id: "claude-code",
-    caller_instance_id: "inst-mbp-9f2a",
-    device: "gpu:0",
-    device_label: "NVIDIA RTX 4090 · 本机算力面",
-    request_hash: `sha256:9f84c2e1b7a0...${seq}e4b`,
-    params_summary:
-      seq % 2 === 1
-        ? {
-            input_clip: "meeting-sync-04.wav",
-            model: "whisper-large-v3",
-            language: "zh",
-            max_duration_s: 180,
-          }
-        : {
-            image_batch: "storyboard-frame-12.png",
-            model: "qwen2-vl-7b-q4",
-            max_tokens: 512,
-          },
-    expires_at: new Date(Date.now() + ttlMs).toISOString(),
+    job_id: tpl.job_id,
+    caller_org_id: tpl.caller_org_id,
+    caller_principal_id: tpl.caller_principal_id,
+    caller_harness_id: tpl.caller_harness_id,
+    caller_instance_id: `inst-studio-${seq}`,
+    device: tpl.device,
+    device_label: tpl.device_label,
+    request_hash: `sha256:9f4c2b8e110d7a${seq}53e4a92c1b07f442a8e61`,
+    params_summary: tpl.params_summary,
+    expires_at: isoOffset(ttlMs),
     remaining_ms: ttlMs,
     total_ttl_ms: ttlMs,
   };
 }
 
 export function createInitialDemoStore(): DemoStore {
-  const initialApproval = createDemoApproval(1);
-
-  const auditEvents: AuditEventRow[] = [
-    {
-      sequence: 108,
-      event: {
-        event_name: "approval.requested",
-        occurred_at: isoAgo(8),
-        actor: {
-          org_id: "org:macbook-studio",
-          principal_id: "alice",
-          harness_id: "claude-code",
-          instance_id: "inst-mbp-9f2a",
-        },
-        task_id: "task_9941_whisper",
-        trace_id: "tr_88a12f0c",
-        event_hash: "sha256:7d3b9e82c10a9442a7f08e12b6511c290a7b3f1e5a8c9d01",
-      },
-    },
-    {
-      sequence: 107,
-      event: {
-        event_name: "cap.invoke.succeeded",
-        occurred_at: isoAgo(195),
-        actor: {
-          org_id: "org:macbook-studio",
-          principal_id: "alice",
-          harness_id: "claude-code",
-        },
-        task_id: "task_9938_read",
-        trace_id: "tr_88a11c40",
-        event_hash: "sha256:3c91a442d81f62b00f8e1a9d4129b7a2c88e0115f4d21e88",
-      },
-      receipt: {
-        task_state: "succeeded",
-      },
-    },
-    {
-      sequence: 106,
-      event: {
-        event_name: "approval.granted",
-        occurred_at: isoAgo(640),
-        actor: {
-          org_id: "org:ipad-field",
-          principal_id: "dick",
-          harness_id: "cursor",
-        },
-        task_id: "task_9929_vlm",
-        trace_id: "tr_88a0e911",
-        event_hash: "sha256:b5e01829c3a74901e2b8f77d01a34e1190c82b1d7f44a002",
-      },
-      receipt: {
-        task_state: "succeeded",
-      },
-    },
-    {
-      sequence: 105,
-      event: {
-        event_name: "cap.invoke.denied",
-        occurred_at: isoAgo(1820),
-        actor: {
-          org_id: "org:macbook-studio",
-          principal_id: "alice",
-          harness_id: "claude-code",
-        },
-        task_id: "task_9914_blocked",
-        trace_id: "tr_88a0a102",
-        event_hash: "sha256:1a09f773c22b84119d01a7e2c33f9045a11c88b2e4410d99",
-      },
-      receipt: {
-        task_state: "failed",
-        error_code: "PATH_OUTSIDE_SURFACE_ROOT",
-      },
-    },
-    {
-      sequence: 104,
-      event: {
-        event_name: "peer.pairing.accepted",
-        occurred_at: isoAgo(5400),
-        actor: {
-          org_id: "org:ipad-field",
-          principal_id: "dick",
-          harness_id: "cursor",
-        },
-        trace_id: "tr_88a02100",
-        event_hash: "sha256:6f22c910a8e1772b90c1a33d55e88012b7c44109f2a31b04",
-      },
-    },
-  ];
-
   return {
     status: {
       node: {
         org_id: "org:workstation-local",
-        principal_id: "dick",
+        principal_id: "workstation-local",
         harness_id: "a2a-desktop",
-        network_id: "net:a2a-mainnet-v05",
-        org_key_id: "ed25519:k9x2m7",
-        org_key_fingerprint: "SHA256:qL8v+4xM9zR2kN7wT1pP5cE8bV3dY6hJ0uK4sA9nQ2c",
+        network_id: "net:local-mesh",
+        org_key_id: "ed25519:a9c31f",
+        org_key_fingerprint: "SHA256:4e9c7a12f8b031d6c5e1a9b7208f1c4d",
         cards_count: 3,
       },
       relay: {
         configured: true,
         state: "connected",
-        relay_url: "wss://relay.a2a-link.local/v02",
+        relay_url: "wss://relay.a2a-link.local",
         reconnect_attempts: 0,
-        updated_at: isoAgo(15),
+        updated_at: isoOffset(-35_000),
       },
       oracle: {
         configured: true,
         with_local_oracle: true,
-        local_oracle_url: "http://127.0.0.1:41900",
-        endpoints: ["http://127.0.0.1:41900"],
+        local_oracle_url: "http://127.0.0.1:8788",
+        endpoints: ["http://127.0.0.1:8788"],
       },
       kill_switch: {
         active: false,
-        updated_at: isoAgo(7200),
       },
       sessions: {
         active_server_sessions: 2,
@@ -183,56 +122,53 @@ export function createInitialDemoStore(): DemoStore {
         peers: 2,
         selected_agents: 2,
         surface_roots: 2,
-        compute_jobs: 2,
-        pending_approvals: 1,
+        compute_jobs: 3,
+        pending_approvals: 2,
       },
     },
-    approvals: [initialApproval],
+    approvals: [createDemoApproval(1), createDemoApproval(2)],
     peers: [
       {
         org_id: "org:macbook-studio",
-        principal_id: "alice",
+        principal_id: "studio-macbook",
         harness_id: "claude-code",
-        network_id: "net:a2a-mainnet-v05",
-        key_fingerprint: "SHA256:mK4tR9xP2vB7nQ1wE6yU8iO0pA3sD5fG7hJ9kL2zX4c",
-        cards_count: 2,
+        instance_id: "inst-macbook-01",
+        org_key_id: "ed25519:7a1b2c",
+        network_id: "net:local-mesh",
+        key_fingerprint: "SHA256:88f12c9b4d0e71a23f9a1c4b22801e5a",
+        cards_count: 3,
         online: true,
         surface_descriptor: { mode: "read_only" },
-        agent_surface: { selected_agents: ["claude-code", "codex"] },
+        agent_surface: { selected_agents: ["claude", "codex"] },
         compute_surface: { jobs: [{ id: "local-whisper-transcribe" }] },
       },
       {
-        org_id: "org:ipad-field",
-        principal_id: "dick",
-        harness_id: "cursor",
-        network_id: "net:a2a-mainnet-v05",
-        key_fingerprint: "SHA256:nZ8bV3cX6zA1sD4fG7hJ0kL2mN5pQ8rT1wY4uI7oP9a",
-        cards_count: 1,
-        online: false,
+        org_id: "org:linux-builder",
+        principal_id: "build-linux",
+        harness_id: "codex-cli",
+        instance_id: "inst-linux-02",
+        org_key_id: "ed25519:3f9e0a",
+        network_id: "net:local-mesh",
+        key_fingerprint: "SHA256:1b4a6c2e9f083d1a5e7c9b04821a7d3f",
+        cards_count: 2,
+        online: true,
         surface_descriptor: { mode: "read_only" },
+        compute_surface: { jobs: [{ id: "local-subtitle-extract" }] },
       },
     ],
-    pairings: [
-      {
-        pairing_id: "pair_demo_8f2a",
-        kind: "offer",
-        status: "accepted",
-        expires_at: isoAgo(5200),
-        peer_org_id: "org:ipad-field",
-      },
-    ],
+    pairings: [],
     agents: {
-      allowed_workdir: "/workspace/a2a-shared-sandbox",
+      allowed_workdir: "/workspace/a2a-link",
       default_agent: "claude",
       agents: [
         {
           id: "claude",
-          display_name: "Claude Code CLI",
+          display_name: "Claude Code",
           installed: true,
           selected: true,
           default: true,
           readiness: "ready",
-          version: "1.0.48",
+          version: "1.0.32",
         },
         {
           id: "codex",
@@ -250,19 +186,19 @@ export function createInitialDemoStore(): DemoStore {
           selected: false,
           default: false,
           readiness: "ready",
-          version: "0.9.2",
+          version: "0.9.1",
         },
       ],
     },
     surfaces: {
-      surface_roots: ["/Users/dick/Projects/drama-scripts", "/Users/dick/SharedAssets/public"],
+      surface_roots: ["/workspace/a2a-link/docs", "/workspace/a2a-link/spec"],
       max_output_bytes: 262144,
       timeout_ms: 15000,
       worker_available: true,
       surface_descriptor: {
-        descriptor_id: "desc_ro_9941",
-        mode: "read_only_sandbox",
-        expires_at: new Date(Date.now() + 86_400_000).toISOString(),
+        descriptor_id: "surf_sample_01",
+        mode: "read_only",
+        expires_at: isoOffset(3_600_000),
       },
     },
     compute: {
@@ -272,39 +208,153 @@ export function createInitialDemoStore(): DemoStore {
         {
           id: "local-whisper-transcribe",
           device: "gpu:0",
-          device_label: "RTX 4090 (24GB)",
-          approval_policy: "require_human_approval",
+          device_label: "NVIDIA RTX 4090",
+          approval_policy: "require_approval",
           ready: true,
-          timeout_ms: 120000,
-          max_output_bytes: 131072,
+          timeout_ms: 120_000,
+          max_output_bytes: 524_288,
+          description: "Whisper Large v3 离线音频转写模板",
           params: [
-            { name: "input_clip", param_type: "filename", required: true },
-            { name: "model", param_type: "enum", required: false },
+            { name: "input_clip", param_type: "string", required: true },
+            { name: "model", param_type: "string", required: false },
             { name: "language", param_type: "string", required: false },
           ],
-          description: "本地音频转写（仅限受控音频目录与固定参数白名单）",
         },
         {
-          id: "cuda-vlm-caption",
+          id: "local-subtitle-extract",
           device: "gpu:0",
-          device_label: "RTX 4090 (24GB)",
+          device_label: "NVIDIA RTX 4090",
+          approval_policy: "require_approval",
+          ready: true,
+          timeout_ms: 90_000,
+          max_output_bytes: 262_144,
+          description: "从本地视频文件提取时间轴字幕",
+          params: [
+            { name: "input_video", param_type: "string", required: true },
+            { name: "format", param_type: "string", required: false },
+          ],
+        },
+        {
+          id: "local-embedding-index",
+          device: "cpu",
+          device_label: "Local CPU Worker",
           approval_policy: "read_only_controlled",
           ready: true,
-          timeout_ms: 45000,
-          max_output_bytes: 65536,
-          params: [
-            { name: "image_batch", param_type: "filename", required: true },
-            { name: "max_tokens", param_type: "integer", required: false },
-          ],
-          description: "本地多模态分镜帧打标（只读受控推理模板）",
+          timeout_ms: 45_000,
+          max_output_bytes: 131_072,
+          description: "只读受控向量检索索引查询",
+          params: [{ name: "source_dir", param_type: "string", required: true }],
         },
       ],
     },
     audit: {
       verified: true,
-      total_events: auditEvents.length,
-      last_event_hash: auditEvents[0].event.event_hash,
-      events: auditEvents,
+      total_events: 7,
+      last_event_hash: "sha256:7d3f1a9c0e4b28a1f6c92d8e44b107a2",
+      events: [
+        {
+          sequence: 107,
+          event: {
+            event_name: "approval.requested",
+            occurred_at: isoOffset(-90_000),
+            actor: {
+              org_id: "org:macbook-studio",
+              principal_id: "studio-macbook",
+              harness_id: "claude-code",
+            },
+            task_id: "task_107",
+            trace_id: "tr_88c1a2",
+            event_hash: "sha256:7d3f1a9c0e4b28a1f6c92d8e44b107a2",
+          },
+        },
+        {
+          sequence: 106,
+          event: {
+            event_name: "cap.invoke.succeeded",
+            occurred_at: isoOffset(-320_000),
+            actor: {
+              org_id: "org:macbook-studio",
+              principal_id: "studio-macbook",
+              harness_id: "claude-code",
+            },
+            task_id: "task_106",
+            trace_id: "tr_88c0f9",
+            event_hash: "sha256:5b1e9d40c2a73e8b12f4a8c09d32e10a",
+          },
+          receipt: { task_state: "succeeded" },
+        },
+        {
+          sequence: 105,
+          event: {
+            event_name: "approval.ticket_issued",
+            occurred_at: isoOffset(-740_000),
+            actor: {
+              org_id: "org:linux-builder",
+              principal_id: "build-linux",
+              harness_id: "codex-cli",
+            },
+            task_id: "task_105",
+            trace_id: "tr_88bf10",
+            event_hash: "sha256:3a9c2e81f0d45b2c91a8e7d634f2c1b0",
+          },
+          receipt: { task_state: "succeeded" },
+        },
+        {
+          sequence: 104,
+          event: {
+            event_name: "cap.invoke.denied",
+            occurred_at: isoOffset(-1_920_000),
+            actor: {
+              org_id: "org:macbook-studio",
+              principal_id: "studio-macbook",
+              harness_id: "claude-code",
+            },
+            task_id: "task_104",
+            trace_id: "tr_88bd42",
+            event_hash: "sha256:2f8b0c41e9a17d6c35f2b4a809c7e21d",
+          },
+          receipt: { task_state: "failed", error_code: "PATH_OUTSIDE_SURFACE_ROOT" },
+        },
+        {
+          sequence: 103,
+          event: {
+            event_name: "control.surfaces_updated",
+            occurred_at: isoOffset(-2_700_000),
+            actor: {
+              org_id: "org:workstation-local",
+              principal_id: "workstation-local",
+              harness_id: "a2a-desktop",
+            },
+            event_hash: "sha256:9c4d1f72a3e80b5f19c2d6e481a0b7c3",
+          },
+        },
+        {
+          sequence: 102,
+          event: {
+            event_name: "peer.paired",
+            occurred_at: isoOffset(-3_900_000),
+            actor: {
+              org_id: "org:linux-builder",
+              principal_id: "build-linux",
+              harness_id: "codex-cli",
+            },
+            event_hash: "sha256:1e6a8b53d2c94f7a08e1b3c572d9f4a1",
+          },
+        },
+        {
+          sequence: 101,
+          event: {
+            event_name: "control.agents_updated",
+            occurred_at: isoOffset(-5_400_000),
+            actor: {
+              org_id: "org:workstation-local",
+              principal_id: "workstation-local",
+              harness_id: "a2a-desktop",
+            },
+            event_hash: "sha256:6a2f9e14c8b73d0a51e4f8c290b6a3d5",
+          },
+        },
+      ],
     },
   };
 }

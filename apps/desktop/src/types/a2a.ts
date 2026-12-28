@@ -1,7 +1,7 @@
-export type NavSection = "approvals" | "devices" | "capabilities" | "audit";
-export type AuditSettingsTab = "trace" | "settings";
+export type NavSection = "approvals" | "audit" | "devices" | "capabilities" | "settings";
 export type AppMode = "live" | "demo";
-export type AppTheme = "dark" | "light";
+export type AppTheme = "light" | "dark";
+export type AppLocale = "zh-CN" | "en";
 export type SseConnectionState = "connected" | "reconnecting" | "offline" | "unauthorized";
 
 export interface NodeSummary {

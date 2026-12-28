@@ -12,7 +12,7 @@ use std::sync::{Arc, Mutex};
 use tauri::image::Image;
 use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
-use tauri::{AppHandle, Emitter, Manager, Runtime, State, WindowEvent, Wry};
+use tauri::{AppHandle, Emitter, Manager, Runtime, State, Theme, WindowEvent, Wry};
 use tauri_plugin_autostart::{MacosLauncher, ManagerExt as AutostartManagerExt};
 use tauri_plugin_notification::NotificationExt;
 use tokio::sync::{watch, RwLock};
@@ -603,6 +603,19 @@ async fn notify_approval(
 }
 
 #[tauri::command]
+async fn set_window_theme(app: AppHandle<Wry>, theme: String) -> Result<(), String> {
+    if let Some(window) = app.get_webview_window("main") {
+        let target = if theme.eq_ignore_ascii_case("dark") {
+            Some(Theme::Dark)
+        } else {
+            Some(Theme::Light)
+        };
+        let _ = window.set_theme(target);
+    }
+    Ok(())
+}
+
+#[tauri::command]
 async fn get_minimize_to_tray(state: State<'_, Arc<DesktopState>>) -> Result<bool, String> {
     Ok(state.minimize_to_tray.load(Ordering::SeqCst))
 }
@@ -761,6 +774,7 @@ pub fn run() {
             control_decide_approval,
             control_audit,
             set_tray_state,
+            set_window_theme,
             notify_approval,
             get_minimize_to_tray,
             set_minimize_to_tray,
