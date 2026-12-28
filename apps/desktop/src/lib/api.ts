@@ -64,6 +64,7 @@ export async function unlockAndStartNode(params: {
   passphrase: string;
   relayUrl?: string;
   allowInsecureLoopback?: boolean;
+  relayMode?: StartupMode;
 }): Promise<ConnectionProbeResult> {
   if (!isTauriRuntime()) {
     throw new Error("Unlocking local node requires the desktop application.");
@@ -73,6 +74,7 @@ export async function unlockAndStartNode(params: {
     relayUrl: params.relayUrl?.trim() || null,
     allowInsecureLoopback:
       params.allowInsecureLoopback === undefined ? null : params.allowInsecureLoopback,
+    relayMode: params.relayMode ?? null,
   });
 }
 

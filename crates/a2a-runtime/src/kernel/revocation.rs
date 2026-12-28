@@ -210,6 +210,7 @@ impl HttpRevocationOracle {
 pub struct RevocationOracleRouter {
     default: Option<HttpRevocationOracle>,
     routes: BTreeMap<String, HttpRevocationOracle>,
+    inband_caller_proof_enabled: bool,
 }
 
 impl RevocationOracleRouter {
@@ -217,6 +218,7 @@ impl RevocationOracleRouter {
         Self {
             default: Some(oracle),
             routes: BTreeMap::new(),
+            inband_caller_proof_enabled: false,
         }
     }
 
@@ -232,7 +234,11 @@ impl RevocationOracleRouter {
                 "online revocation oracle is required (pass --revocation-oracle <https-url> or <org>=<https-url>)".into(),
             ));
         }
-        Ok(Self { default, routes })
+        Ok(Self {
+            default,
+            routes,
+            inband_caller_proof_enabled: false,
+        })
     }
 
     /// Parse one or more `--revocation-oracle` specifications (either `<url>`
@@ -313,6 +319,18 @@ impl RevocationOracleRouter {
                     "no revocation oracle configured for org `{issuer_org_id}` and no default oracle URL set"
                 ))
             })
+    }
+
+    pub fn has_route_for(&self, issuer_org_id: &str) -> bool {
+        self.routes.contains_key(issuer_org_id) || self.default.is_some()
+    }
+
+    pub fn set_inband_caller_proof_enabled(&mut self, enabled: bool) {
+        self.inband_caller_proof_enabled = enabled;
+    }
+
+    pub fn is_inband_caller_proof_enabled(&self) -> bool {
+        self.inband_caller_proof_enabled
     }
 
     pub fn default_endpoint(&self) -> Option<&str> {

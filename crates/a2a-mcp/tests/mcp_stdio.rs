@@ -666,7 +666,7 @@ fn main() {
                             let _ = tx.send(());
                         }
                     }),
-                    Arc::new(move |wire| {
+                    Arc::new(move |wire: Vec<u8>| {
                         let shared = Arc::clone(&shared);
                         Box::pin(async move {
                             let req_now = time::OffsetDateTime::now_utc()
@@ -1164,7 +1164,7 @@ fn stdio_mcp_keeps_bc_and_ungated_require_approval_compute_fail_closed() {
                             let _ = tx.send(());
                         }
                     }),
-                    Arc::new(move |wire| {
+                    Arc::new(move |wire: Vec<u8>| {
                         let server = Arc::clone(&server);
                         Box::pin(async move {
                             let req_now = time::OffsetDateTime::now_utc()
@@ -1219,4 +1219,273 @@ fn stdio_mcp_keeps_bc_and_ungated_require_approval_compute_fail_closed() {
     relay_task.abort();
     oracle_task.abort();
     let _ = std::fs::remove_dir_all(&workdir);
+}
+
+#[test]
+fn mcp_a2a_call_succeeds_with_local_oracle_inband_revocation() {
+    use a2a_protocol::{ErrorCode, SurfaceMode};
+    use a2a_runtime::{
+        BoundReferenceOracle, NodeServer, OracleClientConfig, OracleIssuer, ReferenceOracle,
+        ReferenceOracleConfig, RevocationOracleRouter, SurfaceConfig, SurfaceDescriptorSpec,
+        SurfaceExecutionRequest, SurfaceExecutor, SurfaceKind,
+    };
+    use a2a_transport::{
+        bind_blind_relay, ClientConfig, OutboundRelayTransport, ProviderTransport,
+    };
+    use std::collections::BTreeMap;
+    use std::sync::Arc;
+
+    struct InbandReadOnlySurface {
+        root: PathBuf,
+    }
+
+    #[async_trait::async_trait]
+    impl SurfaceExecutor for InbandReadOnlySurface {
+        fn kind(&self) -> SurfaceKind {
+            SurfaceKind::ReadOnlyData
+        }
+
+        fn descriptor_spec(&self) -> Option<SurfaceDescriptorSpec> {
+            Some(SurfaceDescriptorSpec {
+                mode: SurfaceMode::ReadOnlyData,
+                max_output_bytes: 4096,
+                timeout_ms: 500,
+            })
+        }
+
+        fn supports_request(&self, parameters: &Value) -> bool {
+            matches!(
+                parameters.get("op").and_then(Value::as_str),
+                Some("list" | "read")
+            )
+        }
+
+        async fn execute_surface(
+            &self,
+            request: &SurfaceExecutionRequest<'_>,
+        ) -> Result<Value, ErrorCode> {
+            let op = request
+                .parameters
+                .get("op")
+                .and_then(Value::as_str)
+                .ok_or(ErrorCode::PolicyDenied)?;
+            let rel = request
+                .parameters
+                .get("path")
+                .and_then(Value::as_str)
+                .unwrap_or(".");
+            if rel.contains("..") || Path::new(rel).is_absolute() {
+                return Err(ErrorCode::PolicyDenied);
+            }
+            let target = if rel == "." {
+                self.root.clone()
+            } else {
+                self.root.join(rel)
+            };
+            match op {
+                "list" => {
+                    let mut names = Vec::new();
+                    for entry in std::fs::read_dir(&target).map_err(|_| ErrorCode::PolicyDenied)? {
+                        let entry = entry.map_err(|_| ErrorCode::PolicyDenied)?;
+                        names.push(json!({
+                            "name": entry.file_name().to_string_lossy(),
+                        }));
+                    }
+                    Ok(json!({ "operation": "list", "entries": names }))
+                }
+                "read" => {
+                    let content =
+                        std::fs::read_to_string(&target).map_err(|_| ErrorCode::PolicyDenied)?;
+                    Ok(json!({ "operation": "read", "content": content }))
+                }
+                _ => Err(ErrorCode::PolicyDenied),
+            }
+        }
+    }
+
+    let dir_a = state_dir_for("inband-a", "org-a", "alice", "harness-a");
+    let dir_b = state_dir_for("inband-b", "org-b", "bob", "harness-b");
+    let surface_root = std::env::temp_dir().join(format!(
+        "a2a-mcp-inband-surface-{}-{}",
+        std::process::id(),
+        COUNTER.fetch_add(1, Ordering::SeqCst)
+    ));
+    let _ = std::fs::remove_dir_all(&surface_root);
+    std::fs::create_dir_all(&surface_root).unwrap();
+    std::fs::write(surface_root.join("note.txt"), "inband-mcp-ok\n").unwrap();
+
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+
+    let issuer_b = OracleIssuer::from_state_dir(&dir_b).unwrap();
+    let (ws_url, oracle_task, relay_task, serve_task) = rt.block_on(async {
+        // Local ReferenceOracle hosts ONLY org-b (simulating `serve --with-local-oracle`),
+        // with NO external oracle route for org-a.
+        let oracle = ReferenceOracle::new(ReferenceOracleConfig {
+            listen: "127.0.0.1:0".into(),
+            network_id: None,
+            issuers: vec![issuer_b],
+            proof_ttl_seconds: 60,
+            admin_token: None,
+            allow_non_loopback: false,
+        })
+        .unwrap();
+        let bound_oracle: BoundReferenceOracle = oracle.bind("127.0.0.1:0").await.unwrap();
+        let local_url = bound_oracle.query_url();
+        let oracle_task = tokio::spawn(async move {
+            let _ = bound_oracle.run().await;
+        });
+
+        let relay = bind_blind_relay("127.0.0.1:0").await.unwrap();
+        let ws_url = format!("ws://{}", relay.local_addr());
+        let relay_task = tokio::spawn(async move {
+            let _ = relay.run().await;
+        });
+
+        let local_client = a2a_runtime::HttpRevocationOracle::with_config(
+            &local_url,
+            a2a_runtime::DEFAULT_NETWORK_ID,
+            OracleClientConfig {
+                allow_insecure_loopback: true,
+                ..OracleClientConfig::default()
+            },
+        )
+        .unwrap();
+        let mut routes = BTreeMap::new();
+        routes.insert("org-b".to_string(), local_client);
+        let mut router = RevocationOracleRouter::from_parts(None, routes).unwrap();
+        router.set_inband_caller_proof_enabled(true);
+
+        let worker_name = if cfg!(windows) {
+            "a2a-surface-worker.exe"
+        } else {
+            "a2a-surface-worker"
+        };
+        let sibling_worker = Path::new(bin()).parent().unwrap().join(worker_name);
+        let server = if sibling_worker.is_file() {
+            NodeServer::load_with_router(
+                &dir_b,
+                router,
+                Some(SurfaceConfig::new(
+                    surface_root.clone(),
+                    4096,
+                    std::time::Duration::from_millis(500),
+                    sibling_worker,
+                )),
+                None,
+            )
+            .unwrap()
+        } else {
+            NodeServer::load_with_executors(
+                &dir_b,
+                router,
+                vec![Arc::new(InbandReadOnlySurface {
+                    root: surface_root.clone(),
+                })],
+            )
+            .unwrap()
+        };
+
+        let shared = Arc::new(server);
+        let transport = OutboundRelayTransport::new(
+            &ws_url,
+            shared.org_id(),
+            shared.relay_key_id(),
+            shared.relay_signing_key(),
+            ClientConfig {
+                allow_insecure_loopback: true,
+            },
+        );
+        let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+        let serve_task = tokio::spawn(async move {
+            let mut tx = Some(tx);
+            let _ = transport
+                .serve(
+                    None,
+                    Box::new(move || {
+                        if let Some(tx) = tx.take() {
+                            let _ = tx.send(());
+                        }
+                    }),
+                    Arc::new(move |wire: Vec<u8>| {
+                        let shared = Arc::clone(&shared);
+                        Box::pin(async move {
+                            let req_now = time::OffsetDateTime::now_utc()
+                                .format(&time::format_description::well_known::Rfc3339)
+                                .unwrap();
+                            shared.handle_wire(&wire, &req_now).await
+                        })
+                    }),
+                )
+                .await;
+        });
+        rx.await.unwrap();
+        (ws_url, oracle_task, relay_task, serve_task)
+    });
+
+    let export_now = time::OffsetDateTime::now_utc()
+        .format(&time::format_description::well_known::Rfc3339)
+        .unwrap();
+    let peer_a = a2a_runtime::export_peer(&dir_a, &export_now).unwrap();
+    let peer_b = a2a_runtime::export_peer(&dir_b, &export_now).unwrap();
+    a2a_runtime::import_peer(&dir_a, &peer_b).unwrap();
+    a2a_runtime::import_peer(&dir_b, &peer_a).unwrap();
+
+    let responses = exchange_with_args(
+        &dir_a,
+        &["--relay", &ws_url, "--allow-insecure-loopback"],
+        &[
+            json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": { "protocolVersion": "2024-11-05", "capabilities": {} }
+            }),
+            tool_call(
+                "a2a_call",
+                json!({
+                    "peer": "org-b",
+                    "capability": "cap-org-b-harness-b",
+                    "operation": "resource.read",
+                    "resource": "a2a://org-b.local",
+                    "params": {"op": "list", "path": "."}
+                }),
+            ),
+            tool_call(
+                "a2a_call",
+                json!({
+                    "peer": "org-b",
+                    "capability": "cap-org-b-harness-b",
+                    "operation": "resource.read",
+                    "resource": "a2a://org-b.local",
+                    "params": {"op": "read", "path": "note.txt"}
+                }),
+            ),
+        ],
+    );
+
+    assert_eq!(
+        responses[1]["result"]["isError"], false,
+        "{:?}",
+        responses[1]
+    );
+    let list_json: Value = serde_json::from_str(text_of(&responses[1])).unwrap();
+    assert_eq!(list_json["receipt"]["task_state"], "succeeded");
+    assert_eq!(
+        responses[2]["result"]["isError"], false,
+        "{:?}",
+        responses[2]
+    );
+    let read_json: Value = serde_json::from_str(text_of(&responses[2])).unwrap();
+    assert_eq!(read_json["result"]["data"]["content"], "inband-mcp-ok\n");
+
+    serve_task.abort();
+    relay_task.abort();
+    oracle_task.abort();
+    let _ = std::fs::remove_dir_all(&surface_root);
+    let _ = std::fs::remove_dir_all(&dir_a);
+    let _ = std::fs::remove_dir_all(&dir_b);
 }

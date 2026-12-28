@@ -506,6 +506,7 @@ async fn unlock_and_start_node(
     passphrase: SecretPassphrase,
     relay_url: Option<String>,
     allow_insecure_loopback: Option<bool>,
+    relay_mode: Option<StartupMode>,
     app: AppHandle<Wry>,
     state: State<'_, Arc<DesktopState>>,
 ) -> Result<ConnectionProbeResult, String> {
@@ -521,7 +522,7 @@ async fn unlock_and_start_node(
         let override_ref = relay_url
             .as_deref()
             .map(|r| (r, allow_insecure_loopback.unwrap_or(false)));
-        sup.unlock_and_start(&state_dir, &sidecars, &passphrase, override_ref)
+        sup.unlock_and_start_with_mode(&state_dir, &sidecars, &passphrase, override_ref, relay_mode)
     })
     .await
     .map_err(|e| format!("后台解锁任务异常: {e}"))?;

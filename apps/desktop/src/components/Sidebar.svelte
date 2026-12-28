@@ -3,7 +3,7 @@
   import Icon, { type IconName } from "./Icon.svelte";
   import { formatRelayHost, inferRelayMode } from "../lib/humanize";
   import type { Messages } from "../lib/i18n";
-  import type { AppLocale, AppTheme, NavSection, SseConnectionState } from "../types/a2a";
+  import type { AppLocale, AppTheme, NavSection, SseConnectionState, StartupMode } from "../types/a2a";
 
   interface Props {
     active: NavSection;
@@ -16,6 +16,7 @@
     sseState: SseConnectionState;
     relayUrl?: string;
     managedRelayRunning?: boolean;
+    configuredRelayMode?: StartupMode;
     theme: AppTheme;
     locale: AppLocale;
     nodeLabel: string;
@@ -37,6 +38,7 @@
     sseState,
     relayUrl,
     managedRelayRunning = false,
+    configuredRelayMode,
     theme,
     locale,
     nodeLabel,
@@ -58,7 +60,7 @@
     { id: "settings", icon: "settings" },
   ];
 
-  let relayMode = $derived(inferRelayMode(relayUrl, managedRelayRunning));
+  let relayMode = $derived(inferRelayMode(relayUrl, managedRelayRunning, configuredRelayMode));
 
   let statusTone = $derived.by(() => {
     if (killActive || sseState === "unauthorized") return "danger" as const;

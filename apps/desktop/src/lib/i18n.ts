@@ -10,7 +10,6 @@ export function commandShortcutLabel(): string {
 }
 
 export interface Messages {
-  appSubtitleLive: string;
   sidebarRelayLocal: string;
   sidebarRelayCross: string;
   sidebarRelayPaused: string;
@@ -49,7 +48,6 @@ export interface Messages {
   approvalsPendingSuffix: string;
   approvalsEmptyTitle: string;
   approvalsEmptyBody: string;
-  approvalsClearExpired: string;
   approvalsRecentHeading: string;
   approvalsViewAllAudit: string;
   colTime: string;
@@ -70,7 +68,6 @@ export interface Messages {
   fieldTarget: string;
   fieldTemplate: string;
   fieldParams: string;
-  fieldExpiry: string;
   techPayloadToggle: string;
   selectItemPrompt: string;
 
@@ -184,8 +181,6 @@ export interface Messages {
   settingsManagedStopped: string;
   settingsStopNodeBtn: string;
   settingsCurrentRelayLabel: string;
-  settingsRelayInputLabel: string;
-  settingsLoopbackAllowLabel: string;
   settingsRestartPassphraseLabel: string;
   settingsRestartPassphrasePlaceholder: string;
   settingsRestartApplyBtn: string;
@@ -221,20 +216,13 @@ export interface Messages {
   onboardPassphraseHint: string;
   onboardNextBtn: string;
   onboardBackBtn: string;
-  onboardModeQuickTitle: string;
-  onboardModeQuickDesc: string;
-  onboardModeQuickBadge: string;
-  onboardModeCrossTitle: string;
-  onboardModeCrossDesc: string;
   onboardRelayLabel: string;
   onboardRelayPlaceholder: string;
-  onboardLoopbackAllow: string;
   onboardStartBtn: string;
   onboardStarting: string;
   onboardUnlockTitle: string;
   onboardUnlockSubtitle: string;
   onboardUnlockNodeLabel: string;
-  onboardUnlockRelayLabel: string;
   onboardUnlockModeLabel: string;
   onboardUnlockSwitchRelay: string;
   onboardUnlockHideRelay: string;
@@ -281,7 +269,6 @@ export interface Messages {
 }
 
 const ZH: Messages = {
-  appSubtitleLive: "本机安全节点",
   sidebarRelayLocal: "本机中继",
   sidebarRelayCross: "跨设备中继",
   sidebarRelayPaused: "节点已暂停",
@@ -318,7 +305,6 @@ const ZH: Messages = {
   approvalsPendingSuffix: "项待处理",
   approvalsEmptyTitle: "当前没有待审批请求",
   approvalsEmptyBody: "跨设备调用本机算力或高敏能力时，请求会出现在这里等待单次确认。",
-  approvalsClearExpired: "清除超时项",
   approvalsRecentHeading: "最近记录",
   approvalsViewAllAudit: "查看全部审计",
   colTime: "时间",
@@ -339,7 +325,6 @@ const ZH: Messages = {
   fieldTarget: "执行环境",
   fieldTemplate: "任务模板",
   fieldParams: "调用参数",
-  fieldExpiry: "有效状态",
   techPayloadToggle: "原始参数与摘要",
   selectItemPrompt: "在左侧选择一条记录查看详情。",
 
@@ -449,8 +434,6 @@ const ZH: Messages = {
   settingsManagedStopped: "本机节点未在后台运行",
   settingsStopNodeBtn: "停止托管节点",
   settingsCurrentRelayLabel: "当前中继地址",
-  settingsRelayInputLabel: "Relay 中继地址",
-  settingsLoopbackAllowLabel: "允许本地回环 ws:// 调试连接",
   settingsRestartPassphraseLabel: "输入密钥口令以应用并重启",
   settingsRestartPassphrasePlaceholder: "输入本机密钥口令（仅内存传递，不落盘）",
   settingsRestartApplyBtn: "应用并重启节点",
@@ -484,20 +467,13 @@ const ZH: Messages = {
   onboardPassphraseHint: "安全红线：口令仅在内存中清零传递至节点进程，绝不写入任何配置文件、日志或前端存储。",
   onboardNextBtn: "下一步：选择启动模式",
   onboardBackBtn: "返回上一步",
-  onboardModeQuickTitle: "本机快速体验",
-  onboardModeQuickDesc: "自动拉起内置本机中继（127.0.0.1:9000）与安全节点，并自动探测本机已安装的 CLI AI 助手。",
-  onboardModeQuickBadge: "推荐",
-  onboardModeCrossTitle: "跨设备互联",
-  onboardModeCrossDesc: "连接中继服务器（wss://...），初始化后直接进入「已信设备」生成或扫码配对码。",
   onboardRelayLabel: "中继服务器地址",
   onboardRelayPlaceholder: "wss://relay.example.com",
-  onboardLoopbackAllow: "本地测试：允许 ws://127.0.0.1 回环地址",
   onboardStartBtn: "初始化并启动节点",
   onboardStarting: "正在初始化并启动节点…",
   onboardUnlockTitle: "解锁并启动本机节点",
   onboardUnlockSubtitle: "检测到本机已完成密钥初始化，输入口令即可后台拉起托管节点。",
   onboardUnlockNodeLabel: "本机节点",
-  onboardUnlockRelayLabel: "已配置中继",
   onboardUnlockModeLabel: "中继模式",
   onboardUnlockSwitchRelay: "切换中继模式",
   onboardUnlockHideRelay: "收起中继切换",
@@ -542,7 +518,6 @@ const ZH: Messages = {
 };
 
 const EN: Messages = {
-  appSubtitleLive: "Local security node",
   sidebarRelayLocal: "Local relay",
   sidebarRelayCross: "Cross-device relay",
   sidebarRelayPaused: "Node paused",
@@ -579,7 +554,6 @@ const EN: Messages = {
   approvalsPendingSuffix: "pending",
   approvalsEmptyTitle: "No requests waiting",
   approvalsEmptyBody: "Remote compute tasks and guarded actions appear here for single-use confirmation.",
-  approvalsClearExpired: "Clear expired",
   approvalsRecentHeading: "Recent activity",
   approvalsViewAllAudit: "Open audit log",
   colTime: "Time",
@@ -600,7 +574,6 @@ const EN: Messages = {
   fieldTarget: "Target runner",
   fieldTemplate: "Task template",
   fieldParams: "Parameters",
-  fieldExpiry: "Validity",
   techPayloadToggle: "Raw payload & digest",
   selectItemPrompt: "Select an item on the left to inspect its details.",
 
@@ -710,8 +683,6 @@ const EN: Messages = {
   settingsManagedStopped: "Local node is not running",
   settingsStopNodeBtn: "Stop managed node",
   settingsCurrentRelayLabel: "Active relay URL",
-  settingsRelayInputLabel: "Relay server URL",
-  settingsLoopbackAllowLabel: "Allow insecure loopback ws:// for local testing",
   settingsRestartPassphraseLabel: "Keystore passphrase to start / apply",
   settingsRestartPassphrasePlaceholder: "Enter local passphrase (memory-only, never stored)",
   settingsRestartApplyBtn: "Apply & restart node",
@@ -745,20 +716,13 @@ const EN: Messages = {
   onboardPassphraseHint: "Security guarantee: passphrases are held only in zeroized memory and passed via environment variable—never written to disk, logs, or frontend storage.",
   onboardNextBtn: "Next: choose launch mode",
   onboardBackBtn: "Back",
-  onboardModeQuickTitle: "Local Quickstart",
-  onboardModeQuickDesc: "Automatically starts the bundled local relay (127.0.0.1:9000) and node, and discovers installed local CLI agents.",
-  onboardModeQuickBadge: "Recommended",
-  onboardModeCrossTitle: "Cross-Device Connect",
-  onboardModeCrossDesc: "Connect to a wss:// relay server, then jump directly to Trusted devices to pair machines.",
   onboardRelayLabel: "Relay server URL",
   onboardRelayPlaceholder: "wss://relay.example.com",
-  onboardLoopbackAllow: "Local testing: allow ws://127.0.0.1 loopback relay",
   onboardStartBtn: "Initialize & start node",
   onboardStarting: "Initializing & starting node…",
   onboardUnlockTitle: "Unlock & start local node",
   onboardUnlockSubtitle: "An encrypted keystore already exists on this machine. Enter your passphrase to launch the background node.",
   onboardUnlockNodeLabel: "Local node",
-  onboardUnlockRelayLabel: "Configured relay",
   onboardUnlockModeLabel: "Relay mode",
   onboardUnlockSwitchRelay: "Switch relay mode",
   onboardUnlockHideRelay: "Hide relay options",

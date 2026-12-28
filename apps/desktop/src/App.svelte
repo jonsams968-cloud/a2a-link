@@ -335,6 +335,7 @@
     passphrase: string,
     relayUrl?: string,
     allowLoopback?: boolean,
+    relayMode?: StartupMode,
   ) {
     const wasRunning = Boolean(liveStatus);
     try {
@@ -342,6 +343,7 @@
         passphrase,
         relayUrl,
         allowInsecureLoopback: allowLoopback,
+        relayMode,
       });
       if (res.connected && res.status) {
         nodeUrl = res.url;
@@ -553,6 +555,7 @@
       {sseState}
       relayUrl={liveStatus.relay.relay_url || bootstrap?.configured_relay_url}
       managedRelayRunning={Boolean(bootstrap?.managed_relay_running)}
+      configuredRelayMode={bootstrap?.configured_relay_mode}
       {theme}
       {locale}
       {nodeLabel}

@@ -3,6 +3,24 @@
 All notable changes to **A2A-Link** are documented in this file.
 The frozen protocol core `spec/v0.2.1/` remains strictly untouched across releases.
 
+## [0.5.3] - 2026-12-28
+
+### Added
+- **In-Band Challenge-Response Revocation Proof (`--with-local-oracle` Cross-Org Relay Fix)**: Resolved `IdRevocationStateStale` when two NAT-ed nodes pair over a blind `wss://` relay without external HTTPS revocation oracles:
+  - Added optional `caller_revocation_proof` on `RemoteRequestPayload` (`#[serde(default, skip_serializing_if = "Option::is_none")]`) and `revocation_challenge` responses on both `SessionCallResponse` (`a2a-session-aead-v1`) and single-packet HPKE envelopes, preserving 100% wire compatibility with existing `v0.5.2` blind relays.
+  - Added bounded (`512` global / `128` per-peer, `30s` TTL) `PendingRevocationChallengeTable` in `NodeServer` bound to `(caller_org_id, subject_principal_id)` with atomic single-use consumption, `<= 60s` proof TTL enforcement, and full `authorize_concurrent` + `spec/v0.2.1` `verify_revocation_proof` verification while keeping `resource_org` `Organization` and `Capability` checks strictly on the local `ReferenceOracle`.
+  - Preserved strict precedence and fail-closed boundaries: explicit external `--revocation-oracle` routes (per-org or default) always take exclusive priority and cannot be bypassed by in-band proofs; omitting `--with-local-oracle` continues to fail closed with `IdRevocationStateStale`.
+  - Wired automatic 1-RTT challenge-response handling (max 1 retry, verifying `issuer_org_id == self.org_id` and `subject_id == self.principal_id`) across `NodeClient`, `PersistentSessionClient`, `a2a-node call`, `a2a-node client`, and `a2a-mcp`.
+  - Linked `NodeServer::invalidate_peer` (`peer revoke`) and `NodeServer::set_kill_switch(true)` to immediately purge all `pending_revocation_challenges`.
+  - Added unit tests (`l0_net`), positive & red-team E2E tests (`crates/a2a-node/tests/relay_e2e.rs`), and `a2a-mcp` E2E coverage (`crates/a2a-mcp/tests/mcp_stdio.rs`).
+
+### Fixed
+- **Desktop P2 Cleanup (`apps/desktop`)**:
+  - Removed 12 unused legacy translation keys from `apps/desktop/src/lib/i18n.ts` and verified complete ZH/EN key alignment.
+  - Added `min-width: 0;` to `.search-trigger` under `@media (max-width: 1020px)` in `apps/desktop/src/components/Topbar.svelte` so the search trigger shrinks cleanly on narrow windows.
+  - Persisted `relay_mode` in `node-profile.json` / `BootstrapStatus` (`configured_relay_mode`) and updated `inferRelayMode` in `apps/desktop/src/lib/humanize.ts` so a Local Quickstart node that fell back from `:9000` to an ephemeral loopback port stays recognized as `local_quickstart` after stopping, without misclassifying explicit `cross_device` loopback debug configurations.
+- **Version Alignment (`0.5.3`)**: Bumped Rust workspace crates, `apps/desktop`, `@a2a-link/sdk`, and bilingual documentation to `0.5.3` while keeping `spec/v0.2.1/` strictly untouched.
+
 ## [0.5.2] - 2026-12-28
 
 ### Added

@@ -223,6 +223,7 @@
   @media (max-width: 1020px) {
     .search-trigger {
       width: auto;
+      min-width: 0;
     }
     .search-trigger span {
       display: none;

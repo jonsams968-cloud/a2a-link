@@ -8,18 +8,17 @@ use a2a_protocol::{
     SPEC_PACKAGE_VERSION,
 };
 use a2a_runtime::{
-    accept_pairing_code, audit, call, complete_remote_call, create_pairing_offer,
-    default_state_dir, export_peer, find_with_peers, import_peer, init, inspect_compute_jobs,
-    list_pairings, list_peers, load_agent_surface_config, load_compute_surface_config,
-    load_local_node_summary, load_node_profile, load_stored_keys, migrate_legacy_keys,
-    parse_ttl_seconds, prepare_remote_call_with_proof, record_local_audit_event,
-    resolve_surface_worker_program, revoke_pairing, revoke_peer, rotate_keystore_passphrase,
-    save_agent_surface_config, save_compute_surface_config, save_node_profile,
-    validate_controlled_workdir, validate_surface_root, write_restricted_state_file,
-    AgentProbeResult, AgentSurfaceConfig, AgentSurfaceRuntime, ApprovalAuditSink,
-    ApprovalDecisionKind, ApprovalExecutionPrecheck, ApprovalTicketStore, ComputeApprovalGate,
-    ComputeApprovalPolicy, ComputeDevice, ComputeJobAdminView, ComputeJobSpec, ComputeParamSpec,
-    ComputeParamType, ComputeSurfaceExecutor, CustomAgentSpec, CustomPromptMode,
+    accept_pairing_code, audit, call, create_pairing_offer, default_state_dir, export_peer,
+    find_with_peers, import_peer, init, inspect_compute_jobs, list_pairings, list_peers,
+    load_agent_surface_config, load_compute_surface_config, load_local_node_summary,
+    load_node_profile, load_stored_keys, migrate_legacy_keys, parse_ttl_seconds,
+    record_local_audit_event, resolve_surface_worker_program, revoke_pairing, revoke_peer,
+    rotate_keystore_passphrase, save_agent_surface_config, save_compute_surface_config,
+    save_node_profile, validate_controlled_workdir, validate_surface_root,
+    write_restricted_state_file, AgentProbeResult, AgentSurfaceConfig, AgentSurfaceRuntime,
+    ApprovalAuditSink, ApprovalDecisionKind, ApprovalExecutionPrecheck, ApprovalTicketStore,
+    ComputeApprovalGate, ComputeApprovalPolicy, ComputeDevice, ComputeJobAdminView, ComputeJobSpec,
+    ComputeParamSpec, ComputeParamType, ComputeSurfaceExecutor, CustomAgentSpec, CustomPromptMode,
     HttpRevocationOracle, HumanApprovalGate, HumanApprovalGateConfig, L0CardFormat, L0Error,
     LocalAgentRegistry, NodeClient, NodeServer, OracleClientConfig, OracleIssuer, PairingEndpoints,
     PeerBundle, PersistentSessionClient, ProbeContext, ReferenceOracle, ReferenceOracleConfig,
@@ -30,8 +29,7 @@ use a2a_runtime::{
     MAX_APPROVAL_TTL_SECONDS, MAX_PENDING_APPROVALS_LIMIT, PASSPHRASE_ENV_SELECTOR,
 };
 use a2a_transport::{
-    bind_blind_relay_with_pins, send_envelope_with_config, validate_gateway_url, ClientConfig,
-    OutboundRelayTransport,
+    bind_blind_relay_with_pins, validate_gateway_url, ClientConfig, OutboundRelayTransport,
 };
 use ed25519_dalek::{SigningKey, VerifyingKey};
 use serde_json::json;
@@ -377,8 +375,10 @@ fn run() -> Result<(), (u8, String)> {
                         .map_err(|error| (1, error.to_string()))?
                     );
                 } else {
-                    let prepared = prepare_remote_call_with_proof(
-                        &state_dir,
+                    let node_client = NodeClient::load(&state_dir).map_err(to_exit)?;
+                    let remote = futures_block(node_client.call_remote_with_proof(
+                        relay_url,
+                        config,
                         peer_org,
                         capability,
                         operation,
@@ -390,31 +390,19 @@ fn run() -> Result<(), (u8, String)> {
                         data_scope,
                         proof_grade,
                         attestation_signer,
-                    )
-                    .map_err(to_exit)?;
-                    let response_wire = futures_block(send_envelope_with_config(
-                        relay_url,
-                        prepared.envelope_wire.clone(),
-                        config,
                     ))
-                    .map_err(|error| (1, format!("relay transport error: {error}")))?;
-                    let reply_now = OffsetDateTime::now_utc()
-                        .format(&Rfc3339)
-                        .map_err(|_| (1, "failed to read clock".to_string()))?;
-                    let summary =
-                        complete_remote_call(&state_dir, &prepared, &response_wire, &reply_now)
-                            .map_err(to_exit)?;
+                    .map_err(to_exit)?;
                     println!(
                         "{}",
                         serde_json::to_string_pretty(&json!({
                             "relay": relay_url,
-                            "peer_org_id": prepared.peer_org_id,
-                            "capability": summary.capability_id,
-                            "operation": summary.operation,
-                            "resource": summary.resource,
-                            "task_id": summary.task_id,
-                            "receipt": summary.receipt,
-                            "result": summary.result,
+                            "peer_org_id": remote.peer_org_id,
+                            "capability": remote.call.capability_id,
+                            "operation": remote.call.operation,
+                            "resource": remote.call.resource,
+                            "task_id": remote.call.task_id,
+                            "receipt": remote.call.receipt,
+                            "result": remote.call.result,
                         }))
                         .map_err(|error| (1, error.to_string()))?
                     );
@@ -1130,7 +1118,7 @@ fn run() -> Result<(), (u8, String)> {
                             .map_err(to_exit)?;
                         router
                     };
-                    let _ = &mut router;
+                    router.set_inband_caller_proof_enabled(true);
 
                     oracle_task = Some(tokio::spawn(async move {
                         let _ = bound.run().await;

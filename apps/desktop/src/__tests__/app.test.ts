@@ -8,6 +8,7 @@ import type {
   NodeStatusResponse,
   PairingRecord,
   PendingApproval,
+  StartupMode,
   SurfacesResponse,
   TrustedPeer,
 } from "../types/a2a";
@@ -84,8 +85,11 @@ vi.mock("@tauri-apps/api/core", () => ({
         if (mockTauri.unlockError) {
           throw new Error(mockTauri.unlockError);
         }
-        const payload = args as { relayUrl?: string | null };
+        const payload = args as { relayUrl?: string | null; relayMode?: StartupMode | null };
         const nextRelay = payload?.relayUrl || "ws://127.0.0.1:9000";
+        const nextMode: StartupMode =
+          payload?.relayMode ??
+          (nextRelay.startsWith("ws://127.0.0.1") ? "local_quickstart" : "cross_device");
         if (mockTauri.status) {
           mockTauri.status = {
             ...mockTauri.status,
@@ -97,8 +101,9 @@ vi.mock("@tauri-apps/api/core", () => ({
             ...mockTauri.bootstrap,
             stage: "live",
             managed_running: true,
-            managed_relay_running: nextRelay.startsWith("ws://127.0.0.1"),
+            managed_relay_running: nextMode === "local_quickstart" && nextRelay.startsWith("ws://127.0.0.1"),
             configured_relay_url: nextRelay,
+            configured_relay_mode: nextMode,
           };
         }
         return { connected: true, url: "http://127.0.0.1:41234", status: mockTauri.status };
@@ -273,12 +278,20 @@ describe("Bilingual audit, countdown & relay helpers", () => {
 
     expect(inferRelayMode("ws://127.0.0.1:9000", true)).toBe("local_quickstart");
     expect(inferRelayMode("ws://127.0.0.1:41222", true)).toBe("local_quickstart");
+    expect(inferRelayMode("ws://127.0.0.1:41222", false, "local_quickstart")).toBe("local_quickstart");
+    expect(inferRelayMode("ws://127.0.0.1:9443", false, "cross_device")).toBe("cross_device");
+    expect(inferRelayMode("ws://127.0.0.1:9000", false, "cross_device")).toBe("cross_device");
+    expect(inferRelayMode("wss://relay.example.com", false, "local_quickstart")).toBe("cross_device");
     expect(inferRelayMode("wss://relay.example.com", false)).toBe("cross_device");
     expect(formatRelayHost("wss://relay.example.com:8443")).toBe("relay.example.com:8443");
+
+    const zhKeys = Object.keys(getMessages("zh-CN")).sort();
+    const enKeys = Object.keys(getMessages("en")).sort();
+    expect(zhKeys).toEqual(enKeys);
   });
 });
 
-describe("A2A-Link Desktop v0.5.2 Lifecycle & Master-Detail Workspace", () => {
+describe("A2A-Link Desktop v0.5.3 Lifecycle & Master-Detail Workspace", () => {
   it("shows clean connection state in non-Tauri browser preview with zero fake approvals", async () => {
     render(App);
 
@@ -364,6 +377,7 @@ describe("A2A-Link Desktop v0.5.2 Lifecycle & Master-Detail Workspace", () => {
           passphrase: "node-pass-052",
           relayUrl: "wss://relay.v052.example",
           allowInsecureLoopback: false,
+          relayMode: "cross_device",
         },
       });
     });
@@ -461,8 +475,63 @@ describe("A2A-Link Desktop v0.5.2 Lifecycle & Master-Detail Workspace", () => {
       "unlock-pass-456",
       "wss://remote.example.com",
       false,
+      "cross_device",
     );
     expect(unlockPass.value).toBe("");
+  });
+
+  it("preserves local_quickstart vs cross_device loopback mode on unlock view after node stop", async () => {
+    const onSetupAndStart = vi.fn().mockResolvedValue(undefined);
+    const onUnlockAndStart = vi.fn().mockResolvedValue(undefined);
+
+    const { unmount } = render(OnboardingView, {
+      props: {
+        bootstrap: makeBootstrap({
+          stage: "needs_unlock",
+          initialized: true,
+          managed_running: false,
+          managed_relay_running: false,
+          configured_relay_url: "ws://127.0.0.1:41222",
+          configured_relay_mode: "local_quickstart",
+          allow_insecure_loopback: true,
+        }),
+        theme: "light",
+        locale: "zh-CN",
+        m: getMessages("zh-CN"),
+        onToggleTheme: () => {},
+        onToggleLocale: () => {},
+        onSetupAndStart,
+        onUnlockAndStart,
+      },
+    });
+
+    expect(screen.getByText("本机快速中继")).toBeInTheDocument();
+    expect(screen.getByText("ws://127.0.0.1:41222")).toBeInTheDocument();
+    unmount();
+
+    render(OnboardingView, {
+      props: {
+        bootstrap: makeBootstrap({
+          stage: "needs_unlock",
+          initialized: true,
+          managed_running: false,
+          managed_relay_running: false,
+          configured_relay_url: "ws://127.0.0.1:9443",
+          configured_relay_mode: "cross_device",
+          allow_insecure_loopback: true,
+        }),
+        theme: "light",
+        locale: "zh-CN",
+        m: getMessages("zh-CN"),
+        onToggleTheme: () => {},
+        onToggleLocale: () => {},
+        onSetupAndStart,
+        onUnlockAndStart,
+      },
+    });
+
+    expect(screen.getByText("跨设备公网中继")).toBeInTheDocument();
+    expect(screen.getByText("ws://127.0.0.1:9443")).toBeInTheDocument();
   });
 
   it("blocks managed restart on external live node and renders copyable a2a-mcp config in Settings", async () => {

@@ -26,6 +26,7 @@
       passphrase: string,
       relayUrl?: string,
       allowInsecureLoopback?: boolean,
+      relayMode?: StartupMode,
     ) => Promise<void>;
     onConnectManual?: (url: string, token: string) => Promise<void>;
     onProbeLocal?: () => Promise<boolean>;
@@ -69,7 +70,11 @@
   let errorMsg = $state<string | null>(null);
 
   let savedRelayMode = $derived(
-    inferRelayMode(bootstrap.configured_relay_url, bootstrap.managed_relay_running),
+    inferRelayMode(
+      bootstrap.configured_relay_url,
+      bootstrap.managed_relay_running,
+      bootstrap.configured_relay_mode,
+    ),
   );
 
   $effect(() => {
@@ -172,7 +177,9 @@
 
     let nextRelayUrl: string | undefined;
     let nextAllowLoopback: boolean | undefined;
+    let nextRelayMode: StartupMode | undefined;
     if (switchRelayOpen) {
+      nextRelayMode = unlockMode;
       if (unlockMode === "local_quickstart") {
         nextRelayUrl = DEFAULT_LOCAL_RELAY_URL;
         nextAllowLoopback = true;
@@ -188,7 +195,7 @@
 
     busy = true;
     try {
-      await onUnlockAndStart(passphrase, nextRelayUrl, nextAllowLoopback);
+      await onUnlockAndStart(passphrase, nextRelayUrl, nextAllowLoopback, nextRelayMode);
       clearSecrets();
     } catch (err) {
       errorMsg = err instanceof Error ? err.message : String(err);
