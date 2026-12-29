@@ -3,6 +3,18 @@
 All notable changes to **A2A-Link** are documented in this file.
 The frozen protocol core `spec/v0.2.1/` remains strictly untouched across releases.
 
+## [0.6.0] - 2026-12-29
+
+### Changed
+- **Desktop Spatial Architecture Redesign (`apps/desktop`)**:
+  - Replaced the legacy 5-page sidebar + rigid right inspector layout (`Sidebar.svelte`, `Topbar.svelte`, `ApprovalsWorkspace.svelte`, `DevicesWorkspace.svelte`, `CapabilitiesWorkspace.svelte`, `SettingsWorkspace.svelte`, and `.workspace-split`) with an open, spacious desktop security instrument centered around a single-row `54px` balanced floating top bar (`TopNav.svelte`) with a 3-segment spring-sliding pill switcher (**Overview** / **Access** / **Audit**, keyboard shortcuts `1`/`2`/`3`), node identity + relay tooltip, `⌘K` command trigger, 360° inertial refresh, Settings drawer button, and compact Pause/Resume control.
+  - Introduced a unified portal-mounted frosted-glass slide-over sheet (`DetailSheet.svelte`, `20px` blur + `140%` saturation, `16px` radius, `240ms --ease-out-quart`, Esc/backdrop dismiss) reused across audit inspection (`AuditDetailContent.svelte`), trusted device & compute template inspection, and the layered Settings drawer (`SettingsSheet.svelte`, with instant Light/Dark and Chinese/English switching at the top and raw MCP JSON / manual control-plane forms folded by default).
+  - Rebuilt **Overview** (`OverviewWorkspace.svelte`) with a light paper-ink architectural end-to-end SVG topology strip (trusted peers ── encrypted relay with subtle flow pulse & SSE event sweep ── local node, plus inline paused state & resume action), in-place high-priority approval focus morph card (multi-approval switcher, `2px` countdown rail, `Y`/`N` shortcuts, collapsible technical payload), and a minimal 2-column workbench combining recent plain-language audit activity (click to slide out detail sheet) with live-reloading local AI agent quick switches and shared folder chips.
+  - Unified **Access** (`AccessWorkspace.svelte`) into a single spacious flow combining trusted devices & frosted QR pairing modal with local capability boundaries (local AI agents with inline workdir/default-agent draft bar, multi-root read-only folders with alias tooltips and collapsible quota/timeout settings, and clickable compute templates).
+  - Expanded **Audit** (`AuditWorkspace.svelte`) to a full-width `960px` canvas with a single-row tamper-evident chain badge + search + spring-sliding category filter bar, SSE arrival hairline highlight, and slide-over detail sheet.
+  - Added direction-aware view transitions (`180ms` ±`10px` horizontal shift with `backwards` fill-mode), upgraded Fluid Switch (`13px -> 17px` thumb stretch), harmonized `OnboardingView.svelte` and `CommandPalette.svelte` to `v0.6.0` `16px` geometry, and cleaned all obsolete i18n keys (`100%` ZH/EN parity, zero dead keys).
+- **Version Alignment (`0.6.0`)**: Bumped Rust workspace crates, `apps/desktop`, `@a2a-link/sdk`, and bilingual documentation to `0.6.0` while keeping `spec/v0.2.1/` strictly untouched.
+
 ## [0.5.5] - 2026-12-29
 
 ### Changed

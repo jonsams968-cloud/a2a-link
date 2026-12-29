@@ -1,5 +1,4 @@
-/* A2A-Link Desktop Design System
- * Grounded in Leonxlnx/taste-skill (inspector draw, Instrument Sans, Product Window craft)
+/* A2A-Link Desktop Design System (v0.6.0 Spatial Paper & Ink)
  * Keep OFL.txt alongside assets/fonts/InstrumentSans.woff2.
  */
 
@@ -18,6 +17,7 @@
 
   /* Typography scale & intermediate weights */
   --text-title: 18px;
+  --text-section: 14px;
   --text-body: 13px;
   --text-sub: 12px;
   --text-meta: 11.5px;
@@ -37,16 +37,18 @@
   --space-4: 16px;
   --space-5: 20px;
   --space-6: 24px;
+  --space-7: 28px;
+  --space-8: 32px;
 
-  /* 5-step Paper & Ink surface ladder (OKLCH-calibrated light theme) */
+  /* 5-step Paper & Ink surface ladder (95% achromatic precision) */
   --bg: #fafaf8;
-  --rail: #f3f3f0;
+  --rail: #f2f2ee;
   --surface: #ffffff;
   --surface-subtle: #f5f5f2;
-  --hover: #ecece8;
+  --hover: #ecece7;
   --selected: color-mix(in oklab, #d9383a 5.5%, #ffffff);
   --selected-neutral: color-mix(in oklab, #18191c 4.5%, #ffffff);
-  --inset-specular: inset 0 1px 0 rgba(255, 255, 255, 0.65);
+  --inset-specular: inset 0 1px 0 rgba(255, 255, 255, 0.72);
 
   /* Ink at four calibrated strengths */
   --ink: #18191c;
@@ -55,18 +57,18 @@
   --faint: #989ea8;
 
   /* Hairlines derived from ink opacity, never opaque #ddd */
-  --line: color-mix(in oklab, #18191c 9%, transparent);
-  --line-strong: color-mix(in oklab, #18191c 17%, transparent);
-  --line-soft: color-mix(in oklab, #18191c 5.5%, transparent);
+  --line: color-mix(in oklab, #18191c 8.5%, transparent);
+  --line-strong: color-mix(in oklab, #18191c 16%, transparent);
+  --line-soft: color-mix(in oklab, #18191c 5%, transparent);
 
-  /* Single focal colour (signal crimson) + restrained operational green (1-5% budget) */
+  /* Restrained semantic signals (1-5% budget) */
   --accent: #d9383a;
-  --accent-soft: color-mix(in oklab, #d9383a 9%, #ffffff);
-  --accent-line: color-mix(in oklab, #d9383a 28%, transparent);
+  --accent-soft: color-mix(in oklab, #d9383a 8.5%, #ffffff);
+  --accent-line: color-mix(in oklab, #d9383a 26%, transparent);
   --ok: #1f8a5b;
-  --ok-soft: color-mix(in oklab, #1f8a5b 10%, #ffffff);
+  --ok-soft: color-mix(in oklab, #1f8a5b 9.5%, #ffffff);
   --warn: #b4690e;
-  --warn-soft: color-mix(in oklab, #b4690e 10%, #ffffff);
+  --warn-soft: color-mix(in oklab, #b4690e 9.5%, #ffffff);
 
   /* Primary solid button (ink on paper) */
   --btn-solid-bg: #18191c;
@@ -86,22 +88,31 @@
   --tooltip-kbd-bg: rgba(255, 255, 255, 0.14);
   --tooltip-shadow: 0 4px 12px rgba(20, 24, 32, 0.16);
 
-  /* Tight subtle elevation */
-  --shadow-active-nav: 0 0 0 1px var(--line), 0 1px 2px rgba(20, 24, 32, 0.05);
+  /* Frosted slide-over DetailSheet & floating chrome */
+  --nav-bg: rgba(250, 250, 248, 0.86);
+  --sheet-bg: rgba(255, 255, 255, 0.86);
+  --sheet-border: color-mix(in oklab, #18191c 11%, transparent);
+  --sheet-backdrop: rgba(18, 20, 26, 0.18);
+  --sheet-shadow: 0 0 0 1px var(--sheet-border), 0 20px 56px rgba(15, 20, 30, 0.14),
+    0 2px 8px rgba(15, 20, 30, 0.04);
+
+  /* Calibrated subtle elevation */
+  --shadow-card: 0 0 0 1px var(--line), 0 1px 3px rgba(20, 24, 32, 0.035);
+  --shadow-active-nav: 0 0 0 1px var(--line), 0 1px 2px rgba(20, 24, 32, 0.06);
   --shadow-control: 0 0 0 1px var(--line-strong), 0 1px 1.5px rgba(20, 24, 32, 0.04);
-  --shadow-modal: 0 0 0 1px rgba(20, 24, 32, 0.12), 0 16px 48px rgba(15, 20, 30, 0.18);
+  --shadow-modal: 0 0 0 1px rgba(20, 24, 32, 0.11), 0 18px 50px rgba(15, 20, 30, 0.16);
   --focus-border: color-mix(in oklab, #18191c 34%, transparent);
   --focus-ring: rgba(24, 25, 28, 0.08);
 
-  --radius-sm: 5px;
-  --radius-md: 7px;
-  --radius-lg: 10px;
+  --radius-sm: 6px;
+  --radius-md: 8px;
+  --radius-lg: 12px;
+  --radius-xl: 16px;
 
-  /* Non-linear critical-damping motion curves (140ms-260ms) */
+  /* Non-linear critical-damping motion curves */
   --ease-out-quart: cubic-bezier(0.16, 1, 0.3, 1);
   --ease-out-quint: cubic-bezier(0.23, 1, 0.32, 1);
   --ease-spring-snappy: cubic-bezier(0.22, 1.12, 0.36, 1);
-  --ease-out: var(--ease-out-quint);
 
   color-scheme: light;
 }
@@ -109,7 +120,7 @@
 :root[data-theme="dark"] {
   /* 5-step quiet graphite surface ladder */
   --bg: #101114;
-  --rail: #14161a;
+  --rail: #16181e;
   --surface: #181a20;
   --surface-subtle: #1e2128;
   --hover: #242832;
@@ -149,9 +160,19 @@
   --tooltip-kbd-bg: rgba(255, 255, 255, 0.1);
   --tooltip-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.06), 0 8px 20px rgba(0, 0, 0, 0.48);
 
-  --shadow-active-nav: 0 0 0 1px var(--line-strong), 0 1px 2px rgba(0, 0, 0, 0.32);
+  --nav-bg: rgba(16, 17, 20, 0.86);
+  --sheet-bg: rgba(24, 26, 32, 0.84);
+  --sheet-border: rgba(255, 255, 255, 0.12);
+  --sheet-backdrop: rgba(6, 7, 10, 0.44);
+  --sheet-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.06), 0 0 0 1px var(--sheet-border),
+    0 24px 64px rgba(0, 0, 0, 0.56);
+
+  --shadow-card: var(--inset-specular), 0 0 0 1px var(--line), 0 2px 8px rgba(0, 0, 0, 0.24);
+  --shadow-active-nav: inset 0 1px 0 rgba(255, 255, 255, 0.06), 0 0 0 1px var(--line-strong),
+    0 1px 3px rgba(0, 0, 0, 0.36);
   --shadow-control: 0 0 0 1px var(--line-strong), 0 1px 2px rgba(0, 0, 0, 0.25);
-  --shadow-modal: inset 0 1px 0 rgba(255, 255, 255, 0.05), 0 0 0 1px rgba(255, 255, 255, 0.14), 0 24px 64px rgba(0, 0, 0, 0.6);
+  --shadow-modal: inset 0 1px 0 rgba(255, 255, 255, 0.05), 0 0 0 1px rgba(255, 255, 255, 0.14),
+    0 24px 64px rgba(0, 0, 0, 0.6);
   --focus-border: rgba(255, 255, 255, 0.28);
   --focus-ring: rgba(255, 255, 255, 0.09);
 
@@ -232,6 +253,18 @@ select:focus-visible {
   outline: none;
 }
 
+.sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  white-space: nowrap;
+  border: 0;
+}
+
 .mono {
   font-family: var(--font-mono);
 }
@@ -247,7 +280,7 @@ select:focus-visible {
   line-height: var(--leading-title);
 }
 
-/* Shared button system inspired by taste-skill .ts-button */
+/* Shared button system */
 .btn {
   position: relative;
   display: inline-flex;
@@ -270,13 +303,13 @@ select:focus-visible {
 }
 
 .btn-sm {
-  height: 26px;
+  height: 27px;
   padding: 0 10px;
   font-size: var(--text-sub);
 }
 
 .btn-lg {
-  height: 34px;
+  height: 36px;
   padding: 0 var(--space-4);
   font-size: var(--text-body);
 }
@@ -330,7 +363,7 @@ select:focus-visible {
   align-items: center;
   justify-content: center;
   gap: var(--space-2);
-  min-height: 34px;
+  min-height: 36px;
   padding: 0 var(--space-4);
   border-radius: var(--radius-md);
   font-size: var(--text-body);
@@ -369,7 +402,7 @@ kbd {
   box-shadow: 0 0 0 1px color-mix(in oklab, currentColor 28%, transparent);
 }
 
-/* Status dot + inline indicator (zero pill confetti) */
+/* Status dot */
 .dot {
   display: inline-block;
   width: 7px;
@@ -419,7 +452,7 @@ textarea.field {
   resize: vertical;
 }
 
-/* Toggle switch with tactile thumb stretch + critical-damping snap */
+/* Fluid Switch: 13px -> 17px thumb stretch on press + critical-damping snap */
 .switch {
   position: relative;
   display: inline-flex;
@@ -437,7 +470,7 @@ textarea.field {
 .switch-thumb {
   width: 13px;
   height: 13px;
-  border-radius: 50%;
+  border-radius: 999px;
   background: var(--surface);
   transform: translateX(3px);
   transition: transform 200ms var(--ease-spring-snappy), width 140ms var(--ease-out-quint);
@@ -447,10 +480,10 @@ textarea.field {
   transform: translateX(18px);
 }
 .switch:not(:disabled):active .switch-thumb {
-  width: 16px;
+  width: 17px;
 }
 .switch[aria-checked="true"]:not(:disabled):active .switch-thumb {
-  transform: translateX(15px);
+  transform: translateX(14px);
 }
 
 /* Unified smooth accordion (grid-template-rows 0fr -> 1fr) */
@@ -490,71 +523,19 @@ textarea.field {
   background: var(--faint);
 }
 
-/* Shared workspace shell grid */
+/* Open spatial shell (no persistent sidebar, no rigid right inspector wall) */
 .app-shell {
-  display: grid;
-  grid-template-columns: 224px minmax(0, 1fr);
-  grid-template-rows: 46px minmax(0, 1fr);
+  display: flex;
+  flex-direction: column;
   height: 100vh;
   width: 100vw;
   overflow: hidden;
   background: var(--bg);
-  transition: grid-template-columns 180ms var(--ease-out);
-}
-
-.app-shell.collapsed {
-  grid-template-columns: 60px minmax(0, 1fr);
-}
-
-/* Master + Inspector 2-column workspace inside main slot */
-.workspace-split {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr) 336px;
-  height: 100%;
-  min-height: 0;
-  overflow: hidden;
-}
-
-.workspace-main {
-  display: flex;
-  flex-direction: column;
-  min-width: 0;
-  min-height: 0;
-  overflow-y: auto;
-  background: var(--bg);
-}
-
-.workspace-inspector {
-  display: flex;
-  flex-direction: column;
-  min-width: 0;
-  min-height: 0;
-  overflow-y: auto;
-  background: var(--surface);
-  border-left: 1px solid var(--line);
-  box-shadow: var(--inset-specular);
-}
-
-.inspector-body {
-  padding: var(--space-5);
-  display: flex;
-  flex-direction: column;
-  gap: var(--space-4);
-  flex: 1;
-}
-
-.inspector-footer {
-  padding: var(--space-3) var(--space-5);
-  border-top: 1px solid var(--line);
-  background: var(--surface);
-  display: flex;
-  flex-direction: column;
-  gap: var(--space-2);
 }
 
 .facts-grid {
   display: grid;
-  grid-template-columns: 84px minmax(0, 1fr);
+  grid-template-columns: 88px minmax(0, 1fr);
   gap: var(--space-2) var(--space-3);
   margin: 0;
   padding: var(--space-3) 0;
@@ -604,18 +585,6 @@ textarea.field {
 
 .code-block .dim {
   color: var(--code-muted);
-}
-
-@media (max-width: 820px) {
-  .workspace-split {
-    grid-template-columns: minmax(0, 1fr);
-    grid-template-rows: minmax(220px, 1fr) auto;
-  }
-  .workspace-inspector {
-    border-left: 0;
-    border-top: 1px solid var(--line);
-    max-height: 48vh;
-  }
 }
 
 @media (prefers-reduced-motion: reduce) {

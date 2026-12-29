@@ -10,32 +10,26 @@ export function commandShortcutLabel(): string {
 }
 
 export interface Messages {
-  sidebarRelayLocal: string;
-  sidebarRelayCross: string;
-  sidebarRelayPaused: string;
-  sidebarRelayOffline: string;
-  sidebarRelayClickHint: string;
-  navGroupPrimary: string;
-  navGroupNode: string;
-  navApprovals: string;
+  // Top floating navigation
+  navAriaLabel: string;
+  navOverview: string;
+  navAccess: string;
   navAudit: string;
-  navDevices: string;
-  navCapabilities: string;
-  navSettings: string;
-  searchPlaceholder: string;
-  statusRunning: string;
+  statusOnline: string;
   statusReconnecting: string;
   statusPaused: string;
   statusUnauthorized: string;
   statusOffline: string;
+  relayLabelLocal: string;
+  relayLabelCross: string;
   killSwitchEngage: string;
   killSwitchResume: string;
-  killSwitchBannerTitle: string;
-  killSwitchBannerDetail: string;
   themeLight: string;
   themeDark: string;
   langSwitchLabel: string;
   refreshTitle: string;
+  settingsTitle: string;
+  sheetClose: string;
 
   // Browser preview / disconnected state
   previewTitle: string;
@@ -43,23 +37,20 @@ export interface Messages {
   previewRetryBtn: string;
   previewManualToggle: string;
 
-  // Approvals workspace
-  approvalsHeading: string;
-  approvalsPendingSuffix: string;
-  approvalsEmptyTitle: string;
-  approvalsEmptyBody: string;
-  approvalsProtectionActive: string;
-  approvalsTelemetryPeers: string;
-  approvalsTelemetryCaps: string;
-  approvalsTelemetryAudit: string;
-  approvalsTelemetryAuditBroken: string;
-  colTime: string;
-  colStatus: string;
-  colRequest: string;
-  colSource: string;
-  colRemaining: string;
-  colEvent: string;
-  colDevice: string;
+  // Overview workspace (topology + approval morph + activity + quick caps)
+  overviewHeading: string;
+  topoRemoteTitle: string;
+  topoRemoteEmpty: string;
+  topoRemoteCountSuffix: string;
+  topoChannelLocal: string;
+  topoChannelCross: string;
+  topoChannelPaused: string;
+  topoLocalCapsPrefix: string;
+  topoLocalCapsSuffix: string;
+  topoPausedNotice: string;
+  approvalFocusTitle: string;
+  approvalWaitingLabel: string;
+  approvalTimedOutLabel: string;
   approvalAllowOnce: string;
   approvalDeny: string;
   approvalSigning: string;
@@ -71,10 +62,17 @@ export interface Messages {
   fieldTarget: string;
   fieldParams: string;
   techPayloadToggle: string;
-  selectItemPrompt: string;
+  overviewRecentTitle: string;
+  overviewRecentEmpty: string;
+  overviewViewAllAudit: string;
+  overviewQuickCapsTitle: string;
+  overviewQuickCapsEmpty: string;
+  overviewManageAccess: string;
+  overviewFoldersSummary: string;
 
-  // Audit workspace
+  // Audit workspace & detail sheet
   auditHeading: string;
+  auditDetailTitle: string;
   auditVerified: string;
   auditBroken: string;
   auditTotalUnit: string;
@@ -92,8 +90,10 @@ export interface Messages {
   auditFieldReason: string;
   auditTechDetailsToggle: string;
 
-  // Devices workspace
-  devicesHeading: string;
+  // Access workspace (Trusted devices + Local capabilities)
+  accessHeading: string;
+  accessDevicesTitle: string;
+  accessDevicesSubtitle: string;
   devicesPairButton: string;
   devicesEmptyTitle: string;
   devicesEmptyBody: string;
@@ -105,6 +105,8 @@ export interface Messages {
   devicesStateOnline: string;
   devicesStateOffline: string;
   devicesStateTrusted: string;
+  deviceDetailTitle: string;
+  deviceFieldId: string;
   pairModalTitle: string;
   pairTabCreate: string;
   pairTabAccept: string;
@@ -123,18 +125,16 @@ export interface Messages {
   pairLoopbackOption: string;
   pairClose: string;
 
-  // Capabilities workspace
-  capHeading: string;
+  accessCapsTitle: string;
+  accessCapsSubtitle: string;
   capGroupAgents: string;
   capGroupFolders: string;
   capGroupCompute: string;
   capPolicyApproval: string;
   capPolicyReadOnly: string;
   capDefaultTag: string;
-  capAgentReady: string;
-  capAgentUnverified: string;
-  capAgentMissing: string;
   capAgentUnavailable: string;
+  capAgentMissing: string;
   capAgentUnavailableHint: string;
   capFoldersMultiHint: string;
   capNoAgents: string;
@@ -142,11 +142,13 @@ export interface Messages {
   capNoCompute: string;
   capWorkdirLabel: string;
   capWorkdirPlaceholder: string;
+  capDefaultAgentLabel: string;
   capApplyChanges: string;
   capResetDraft: string;
   capAddFolderPlaceholder: string;
   capAddFolderBtn: string;
   capRemoveFolder: string;
+  capQuotaAdvancedToggle: string;
   capMaxBytesLabel: string;
   capTimeoutLabel: string;
   capWorkerReady: string;
@@ -154,12 +156,14 @@ export interface Messages {
   capComputeMounted: string;
   capComputeRegistered: string;
   capComputeEmpty: string;
+  capComputeDetailTitle: string;
+  capComputeStatusLabel: string;
   capParamWhitelist: string;
   capQuotaSummary: string;
   capDraftUnsaved: string;
   capSaving: string;
 
-  // Settings workspace
+  // Settings drawer
   settingsHeading: string;
   settingsModeSection: string;
   settingsModeHelp: string;
@@ -171,9 +175,7 @@ export interface Messages {
   settingsTokenPlaceholder: string;
   settingsAppearanceSection: string;
   settingsThemeRow: string;
-  settingsThemeHint: string;
   settingsLocaleRow: string;
-  settingsLocaleHint: string;
   settingsDesktopSection: string;
   settingsTrayRow: string;
   settingsTrayHint: string;
@@ -205,11 +207,10 @@ export interface Messages {
   tooltipKillEngage: string;
   tooltipKillResume: string;
   tooltipSearch: string;
+  tooltipSettings: string;
   tooltipAuditVerified: string;
   tooltipAuditBroken: string;
   tooltipFolderAlias: string;
-  tooltipSidebarCollapse: string;
-  tooltipSidebarExpand: string;
 
   // Relay 2-choice selector
   relayModeLocalTitle: string;
@@ -256,13 +257,13 @@ export interface Messages {
   onboardErrSidecarMissing: string;
 
   // Command palette
+  cmdDialogLabel: string;
   cmdPlaceholder: string;
   cmdEmpty: string;
-  cmdNavApprovals: string;
+  cmdNavOverview: string;
+  cmdNavAccess: string;
   cmdNavAudit: string;
-  cmdNavDevices: string;
-  cmdNavCapabilities: string;
-  cmdNavSettings: string;
+  cmdOpenSettings: string;
   cmdPairDevice: string;
   cmdProbeNode: string;
   cmdToggleTheme: string;
@@ -288,97 +289,99 @@ export interface Messages {
 }
 
 const ZH: Messages = {
-  sidebarRelayLocal: "本机中继",
-  sidebarRelayCross: "跨设备中继",
-  sidebarRelayPaused: "节点已暂停",
-  sidebarRelayOffline: "节点未连接",
-  sidebarRelayClickHint: "点击前往节点设置切换中继",
-  navGroupPrimary: "日常处理",
-  navGroupNode: "节点管理",
-  navApprovals: "审批队列",
-  navAudit: "安全审计",
-  navDevices: "已信设备",
-  navCapabilities: "本机能力",
-  navSettings: "节点设置",
-  searchPlaceholder: "搜索或指令",
-  statusRunning: "运行正常",
+  navAriaLabel: "主导航",
+  navOverview: "总览",
+  navAccess: "权限",
+  navAudit: "审计",
+  statusOnline: "在线",
   statusReconnecting: "重连中",
   statusPaused: "已暂停",
   statusUnauthorized: "令牌失效",
-  statusOffline: "未连接",
-  killSwitchEngage: "暂停节点",
-  killSwitchResume: "恢复连接",
-  killSwitchBannerTitle: "节点已暂停，远端调用已全部阻断",
-  killSwitchBannerDetail: "中继连接已暂停，活跃远端会话已清空。",
+  statusOffline: "离线",
+  relayLabelLocal: "本机中继",
+  relayLabelCross: "跨设备中继",
+  killSwitchEngage: "暂停",
+  killSwitchResume: "恢复",
   themeLight: "浅色",
   themeDark: "深色",
   langSwitchLabel: "EN",
   refreshTitle: "刷新数据",
+  settingsTitle: "节点设置",
+  sheetClose: "关闭抽屉",
 
   previewTitle: "请在桌面端启动或手动连接控制面",
-  previewBody: "当前未接入运行中的本机安全节点。请在 A2A-Link 桌面端中初始化或解锁节点，或输入本地控制地址与令牌手动接入。",
+  previewBody:
+    "当前未接入运行中的本机安全节点。请在 A2A-Link 桌面端中初始化或解锁节点，或输入本地控制地址与令牌手动接入。",
   previewRetryBtn: "探测本机节点",
   previewManualToggle: "手动连接外部控制面",
 
-  approvalsHeading: "审批队列",
-  approvalsPendingSuffix: "项待处理",
-  approvalsEmptyTitle: "当前没有待确认请求",
-  approvalsEmptyBody: "节点保护已开启。当远端设备请求调用本机 AI 助手或受控算力时，会在这里等待你的单次确认。",
-  approvalsProtectionActive: "节点保护已开启",
-  approvalsTelemetryPeers: "已信任设备",
-  approvalsTelemetryCaps: "已开启能力",
-  approvalsTelemetryAudit: "已校验审计",
-  approvalsTelemetryAuditBroken: "审计链异常",
-  colTime: "时间",
-  colStatus: "状态",
-  colRequest: "请求内容",
-  colSource: "来源设备",
-  colRemaining: "剩余时间",
-  colEvent: "事件说明",
-  colDevice: "来源",
-  approvalAllowOnce: "允许本次执行",
-  approvalDeny: "拒绝请求",
+  overviewHeading: "总览",
+  topoRemoteTitle: "远端信任节点",
+  topoRemoteEmpty: "尚未配对设备",
+  topoRemoteCountSuffix: "台已配对",
+  topoChannelLocal: "本机直连通道",
+  topoChannelCross: "加密中继通道",
+  topoChannelPaused: "通道已暂停",
+  topoLocalCapsPrefix: "已开放",
+  topoLocalCapsSuffix: "项能力",
+  topoPausedNotice: "节点已暂停，所有远端调用已阻断",
+  approvalFocusTitle: "待确认请求",
+  approvalWaitingLabel: "等待单次确认",
+  approvalTimedOutLabel: "已超时自动阻断",
+  approvalAllowOnce: "允许本次",
+  approvalDeny: "拒绝",
   approvalSigning: "正在签名确认…",
   approvalExpiredNote: "该请求已超出确认时限，系统已自动阻断，不会执行任何操作。",
   approvalDismissExpired: "移除记录",
   approvalScopeNotice: "批准仅对本次参数生效，执行后立即作废。",
-  approvalShortcutsHint: "快捷键 Y 允许 · N 拒绝",
+  approvalShortcutsHint: "Y 允许 · N 拒绝",
   fieldCaller: "来源设备",
   fieldTarget: "执行环境",
-  fieldParams: "涉及资源与参数",
-  techPayloadToggle: "查看技术详情（开发者）",
-  selectItemPrompt: "在左侧选择一条记录查看详情。",
+  fieldParams: "目标与参数",
+  techPayloadToggle: "查看技术载荷（开发者）",
+  overviewRecentTitle: "最近动态",
+  overviewRecentEmpty: "暂无安全审计动态，节点正安静护航中。",
+  overviewViewAllAudit: "查看全部",
+  overviewQuickCapsTitle: "本机能力速览",
+  overviewQuickCapsEmpty: "尚未检测到本地 AI 助手或共享目录。",
+  overviewManageAccess: "管理全部权限 / 配对设备",
+  overviewFoldersSummary: "只读共享目录",
 
   auditHeading: "安全审计",
-  auditVerified: "签名链完整",
-  auditBroken: "签名链异常",
-  auditTotalUnit: "条记录",
-  auditSearchPlaceholder: "筛选事件、设备或编号",
+  auditDetailTitle: "审计详单",
+  auditVerified: "防篡改哈希链已校验",
+  auditBroken: "审计哈希链异常",
+  auditTotalUnit: "条事件",
+  auditSearchPlaceholder: "搜索事件、设备或编号",
   auditFilterAll: "全部",
   auditFilterApproval: "审批",
-  auditFilterPolicy: "能力",
+  auditFilterPolicy: "策略",
   auditFilterPairing: "配对",
   auditFilterControl: "控制",
-  auditReverify: "重新验签",
+  auditReverify: "重新校验",
   auditEmpty: "没有符合条件的审计记录。",
   auditFieldTime: "发生时间",
-  auditFieldActor: "来源主体",
+  auditFieldActor: "来源设备",
   auditFieldResult: "执行结果",
-  auditFieldReason: "拦截原因",
-  auditTechDetailsToggle: "查看技术详情（开发者）",
+  auditFieldReason: "阻断原因",
+  auditTechDetailsToggle: "查看开发者原始字段",
 
-  devicesHeading: "已信设备",
+  accessHeading: "权限",
+  accessDevicesTitle: "信任设备与配对",
+  accessDevicesSubtitle: "管理允许连接本机的对端设备，随时签发一次性配对码或撤销信任。",
   devicesPairButton: "配对新设备",
   devicesEmptyTitle: "尚未配对其他设备",
-  devicesEmptyBody: "点击右上角「配对新设备」生成一次性二维码，完成双端建信。",
+  devicesEmptyBody: "点击「配对新设备」生成一次性二维码或粘贴对端码，完成双端加密建信。",
   devicesRevoke: "撤销信任",
-  devicesPendingPairings: "待确认配对码",
+  devicesPendingPairings: "待生效配对邀请",
   devicesVoidPairing: "作废",
   devicesAuthorizedCaps: "授权能力",
-  devicesTechIds: "设备标识与公钥指纹",
+  devicesTechIds: "技术指纹与标识",
   devicesStateOnline: "在线",
   devicesStateOffline: "离线",
   devicesStateTrusted: "已信任",
+  deviceDetailTitle: "设备详单",
+  deviceFieldId: "设备标识",
   pairModalTitle: "配对新设备",
   pairTabCreate: "生成配对码",
   pairTabAccept: "输入对端码",
@@ -397,29 +400,30 @@ const ZH: Messages = {
   pairLoopbackOption: "本地调试：允许本机回环地址配对",
   pairClose: "关闭",
 
-  capHeading: "本机能力",
-  capGroupAgents: "本机 AI 助手",
-  capGroupFolders: "只读共享目录",
-  capGroupCompute: "受控算力模板",
+  accessCapsTitle: "本机能力边界",
+  accessCapsSubtitle: "精细控制远端可调用的 AI 助手、只读共享文件夹与受控计算模板，保存即热重载生效。",
+  capGroupAgents: "本地 AI 助手",
+  capGroupFolders: "只读共享文件夹",
+  capGroupCompute: "受控计算模板",
   capPolicyApproval: "需单次审批",
   capPolicyReadOnly: "仅只读",
   capDefaultTag: "默认",
-  capAgentReady: "已就绪",
-  capAgentUnverified: "已安装（未验证）",
-  capAgentMissing: "未安装",
   capAgentUnavailable: "暂不可用",
+  capAgentMissing: "未安装",
   capAgentUnavailableHint: "当前包装脚本或运行环境暂不兼容，无法开启开关",
-  capFoldersMultiHint: "已共享多个目录时，远端将按目录名称隔离访问，无法跨目录读取。",
+  capFoldersMultiHint: "已共享多个目录时，远端将按目录别名隔离访问，无法跨目录读取。",
   capNoAgents: "未检测到已安装的命令行 AI 助手。",
-  capNoFolders: "尚未添加只读共享目录。",
-  capNoCompute: "尚未注册受控算力模板。",
+  capNoFolders: "尚未添加只读共享文件夹。",
+  capNoCompute: "尚未注册受控计算模板。",
   capWorkdirLabel: "允许的工作目录",
   capWorkdirPlaceholder: "输入允许访问的工作目录绝对路径",
+  capDefaultAgentLabel: "默认 AI 助手",
   capApplyChanges: "保存更改",
-  capResetDraft: "还原",
-  capAddFolderPlaceholder: "输入要共享的只读目录绝对路径",
+  capResetDraft: "重置",
+  capAddFolderPlaceholder: "输入要共享的只读文件夹绝对路径",
   capAddFolderBtn: "添加目录",
   capRemoveFolder: "移除",
+  capQuotaAdvancedToggle: "配额与超时高级设置",
   capMaxBytesLabel: "单次输出上限（字节）",
   capTimeoutLabel: "执行超时（毫秒）",
   capWorkerReady: "隔离进程就绪",
@@ -427,13 +431,15 @@ const ZH: Messages = {
   capComputeMounted: "已挂载",
   capComputeRegistered: "已注册",
   capComputeEmpty: "未配置",
-  capParamWhitelist: "参数白名单",
+  capComputeDetailTitle: "计算模板详单",
+  capComputeStatusLabel: "运行状态",
+  capParamWhitelist: "参数白名单 Schema",
   capQuotaSummary: "资源配额",
-  capDraftUnsaved: "有未保存修改",
+  capDraftUnsaved: "有未保存更改",
   capSaving: "正在保存…",
 
   settingsHeading: "节点设置",
-  settingsModeSection: "控制面连接与探测",
+  settingsModeSection: "手动连接控制面",
   settingsModeHelp: "仅允许连接本机回环地址（127.0.0.1），控制令牌仅保存在本机内存中。",
   settingsProbeBtn: "自动探测节点",
   settingsConnectBtn: "连接",
@@ -441,46 +447,43 @@ const ZH: Messages = {
   settingsUrlLabel: "本地控制地址",
   settingsTokenLabel: "控制令牌",
   settingsTokenPlaceholder: "粘贴 control-api.json 中的令牌",
-  settingsAppearanceSection: "语言与外观",
+  settingsAppearanceSection: "外观与语言",
   settingsThemeRow: "界面外观",
-  settingsThemeHint: "同步切换窗口标题栏与工作区明暗配色",
   settingsLocaleRow: "界面语言",
-  settingsLocaleHint: "切换简体中文或英文界面文案",
   settingsDesktopSection: "桌面行为",
   settingsTrayRow: "关闭窗口时最小化到托盘",
   settingsTrayHint: "在后台保持监听，收到新审批请求时弹出系统通知",
   settingsAutostartRow: "开机自动启动",
   settingsAutostartHint: "登录系统后自动驻留托盘",
   settingsDiagnosticsToggle: "节点标识与诊断信息",
-  settingsManagedSection: "托管节点与中继控制",
+  settingsManagedSection: "节点启停与中继切换",
   settingsManagedRunning: "当前由桌面端后台托管运行中",
   settingsManagedExternal: "已接入外部运行的本机节点（不会干预其进程）",
   settingsManagedExternalHint: "如需由桌面端托管启动或切换中继，请先停止当前外部运行的 a2a-node 进程。",
   settingsManagedStopped: "本机节点未在后台运行",
   settingsStopNodeBtn: "停止托管节点",
-  settingsCurrentRelayLabel: "当前中继地址",
+  settingsCurrentRelayLabel: "当前中继",
   settingsRestartPassphraseLabel: "输入密钥口令以应用并重启",
   settingsRestartPassphrasePlaceholder: "输入本机密钥口令（仅内存传递，不落盘）",
   settingsRestartApplyBtn: "应用并重启节点",
   settingsUnlockStartBtn: "解锁并启动节点",
   settingsRestarting: "正在启动节点…",
   settingsMcpSection: "宿主 AI 工具接入（a2a-mcp）",
-  settingsMcpHelp: "复制下方 JSON 片段至 Claude Code、Codex、Cursor 或 Antigravity 的 MCP 配置中，并替换为你的本机口令即可直连。",
+  settingsMcpHelp: "一键复制下方配置至 Claude Code、Codex、Cursor 或 Antigravity 的 MCP 设置中并填入本机口令。",
   settingsMcpPathLabel: "内置 a2a-mcp 路径",
   settingsMcpCopyBtn: "一键复制 MCP 配置",
   settingsMcpCopied: "已复制配置",
-  settingsMcpShowConfig: "查看配置 JSON",
-  settingsMcpHideConfig: "收起配置 JSON",
-  settingsAdvancedConnToggle: "高级连接设置（开发者）",
+  settingsMcpShowConfig: "查看原始 MCP JSON",
+  settingsMcpHideConfig: "收起原始 MCP JSON",
+  settingsAdvancedConnToggle: "手动控制面连接（开发者）",
 
-  tooltipKillEngage: "立即阻断所有远端调用，本地密钥与配置保留，随时可恢复",
-  tooltipKillResume: "恢复中继连接并重新允许受信任设备发起调用",
-  tooltipSearch: "打开命令面板快速跳转页面或执行常用操作",
-  tooltipAuditVerified: "每条记录经 SHA-256 链式签名，篡改可即时检出",
-  tooltipAuditBroken: "检测到审计签名链校验异常，请排查日志完整性",
-  tooltipFolderAlias: "远端仅可通过该目录别名隔离访问，无法跨目录读取",
-  tooltipSidebarCollapse: "收起侧栏",
-  tooltipSidebarExpand: "展开侧栏",
+  tooltipKillEngage: "立即暂停节点并断开所有远端会话；本地密钥与配置保留，随时可恢复",
+  tooltipKillResume: "恢复中继连接并重新允许信任设备发起调用",
+  tooltipSearch: "打开快捷命令面板",
+  tooltipSettings: "打开节点设置抽屉",
+  tooltipAuditVerified: "每条审计事件均经 SHA-256 哈希链防篡改签名校验，任何修改都会立即检出",
+  tooltipAuditBroken: "检测到审计哈希链校验异常，请排查本地日志完整性",
+  tooltipFolderAlias: "远端仅能通过此目录别名在独立沙箱中只读访问，无法跨目录越权",
 
   relayModeLocalTitle: "本机快速中继",
   relayModeLocalDesc: "自动使用内嵌本地中继（ws://127.0.0.1:9000，默认自动启用回环），无需手动填写地址。",
@@ -524,13 +527,13 @@ const ZH: Messages = {
   onboardErrRelayRequired: "请填写有效的 wss:// 中继服务器地址",
   onboardErrSidecarMissing: "未检测到内置节点 Sidecar 组件，请确认安装包完整或通过下方手动连接外部控制面",
 
-  cmdPlaceholder: "输入页面名称或操作指令…",
+  cmdDialogLabel: "快捷命令面板",
+  cmdPlaceholder: "输入视图名称或操作指令…",
   cmdEmpty: "没有匹配的指令",
-  cmdNavApprovals: "打开审批队列",
-  cmdNavAudit: "打开安全审计",
-  cmdNavDevices: "打开已信设备",
-  cmdNavCapabilities: "打开本机能力",
-  cmdNavSettings: "打开节点设置",
+  cmdNavOverview: "前往总览",
+  cmdNavAccess: "前往权限（设备与能力）",
+  cmdNavAudit: "前往安全审计",
+  cmdOpenSettings: "打开节点设置抽屉",
   cmdPairDevice: "配对新设备",
   cmdProbeNode: "重新探测本机节点",
   cmdToggleTheme: "切换浅色 / 深色外观",
@@ -545,107 +548,109 @@ const ZH: Messages = {
   toastKillEngaged: "已暂停节点并断开远端会话",
   toastKillResumed: "已恢复节点连接",
   toastPeerRevoked: "已撤销设备信任",
-  toastPairingVoided: "已作废配对码",
+  toastPairingVoided: "已作废配对邀请",
   toastAgentsSaved: "已保存 AI 助手策略",
   toastFoldersSaved: "已保存只读目录与配额",
-  toastAuditReverified: "签名链复核通过",
-  toastAuditBroken: "审计签名链校验异常",
+  toastAuditReverified: "审计哈希链校验通过",
+  toastAuditBroken: "审计哈希链校验异常",
   toastTokenExpired: "控制令牌已失效，请重新探测或输入新令牌",
   toastClipboardError: "无法写入剪贴板，请手动选中复制",
 };
 
 const EN: Messages = {
-  sidebarRelayLocal: "Local relay",
-  sidebarRelayCross: "Cross-device relay",
-  sidebarRelayPaused: "Node paused",
-  sidebarRelayOffline: "Node offline",
-  sidebarRelayClickHint: "Click to configure relay in Settings",
-  navGroupPrimary: "Workspace",
-  navGroupNode: "Node",
-  navApprovals: "Approvals",
-  navAudit: "Audit log",
-  navDevices: "Trusted devices",
-  navCapabilities: "Capabilities",
-  navSettings: "Settings",
-  searchPlaceholder: "Search or command",
-  statusRunning: "Running",
+  navAriaLabel: "Primary navigation",
+  navOverview: "Overview",
+  navAccess: "Access",
+  navAudit: "Audit",
+  statusOnline: "Online",
   statusReconnecting: "Reconnecting",
   statusPaused: "Paused",
   statusUnauthorized: "Token expired",
   statusOffline: "Offline",
-  killSwitchEngage: "Pause node",
-  killSwitchResume: "Resume node",
-  killSwitchBannerTitle: "Node paused. All remote calls are blocked.",
-  killSwitchBannerDetail: "Relay connection is suspended and active remote sessions were closed.",
+  relayLabelLocal: "Local relay",
+  relayLabelCross: "Cross-device relay",
+  killSwitchEngage: "Pause",
+  killSwitchResume: "Resume",
   themeLight: "Light",
   themeDark: "Dark",
   langSwitchLabel: "中文",
   refreshTitle: "Refresh",
+  settingsTitle: "Node settings",
+  sheetClose: "Close panel",
 
   previewTitle: "Launch in desktop app or connect manually",
-  previewBody: "No running local node is attached. Start or unlock the managed node in the A2A-Link desktop app, or connect manually to an external local control plane.",
+  previewBody:
+    "No running local node is attached. Start or unlock the managed node in the A2A-Link desktop app, or connect manually to an external local control plane.",
   previewRetryBtn: "Detect local node",
   previewManualToggle: "Connect manually to external control plane",
 
-  approvalsHeading: "Approvals",
-  approvalsPendingSuffix: "pending",
-  approvalsEmptyTitle: "No requests waiting",
-  approvalsEmptyBody: "Node protection is active. Remote requests to run local AI agents or guarded compute tasks will appear here for single-use confirmation.",
-  approvalsProtectionActive: "Node protection active",
-  approvalsTelemetryPeers: "trusted devices",
-  approvalsTelemetryCaps: "enabled capabilities",
-  approvalsTelemetryAudit: "verified audit entries",
-  approvalsTelemetryAuditBroken: "audit chain alert",
-  colTime: "Time",
-  colStatus: "State",
-  colRequest: "Request",
-  colSource: "Device",
-  colRemaining: "Expires",
-  colEvent: "Event",
-  colDevice: "Source",
+  overviewHeading: "Overview",
+  topoRemoteTitle: "Trusted peers",
+  topoRemoteEmpty: "No paired devices",
+  topoRemoteCountSuffix: "paired",
+  topoChannelLocal: "Local direct channel",
+  topoChannelCross: "Encrypted relay",
+  topoChannelPaused: "Channel paused",
+  topoLocalCapsPrefix: "",
+  topoLocalCapsSuffix: "capabilities enabled",
+  topoPausedNotice: "Node is paused; all remote calls are blocked.",
+  approvalFocusTitle: "Pending approval",
+  approvalWaitingLabel: "Waiting for confirmation",
+  approvalTimedOutLabel: "Blocked · timed out",
   approvalAllowOnce: "Allow once",
-  approvalDeny: "Deny request",
+  approvalDeny: "Deny",
   approvalSigning: "Signing decision…",
   approvalExpiredNote: "This request timed out and was blocked automatically.",
   approvalDismissExpired: "Remove entry",
   approvalScopeNotice: "Approval applies only to these exact parameters and expires after one run.",
-  approvalShortcutsHint: "Press Y to allow, N to deny",
+  approvalShortcutsHint: "Y allow · N deny",
   fieldCaller: "Source device",
   fieldTarget: "Target runner",
-  fieldParams: "Resources & parameters",
-  techPayloadToggle: "Technical details (developer)",
-  selectItemPrompt: "Select an item on the left to inspect its details.",
+  fieldParams: "Target & parameters",
+  techPayloadToggle: "Technical payload (developer)",
+  overviewRecentTitle: "Recent activity",
+  overviewRecentEmpty: "No audit events yet. Your local node is guarding quietly.",
+  overviewViewAllAudit: "View all",
+  overviewQuickCapsTitle: "Local capabilities",
+  overviewQuickCapsEmpty: "No local AI agents or shared folders configured yet.",
+  overviewManageAccess: "Manage access & pairing",
+  overviewFoldersSummary: "Read-only folders",
 
   auditHeading: "Audit log",
-  auditVerified: "Chain verified",
-  auditBroken: "Verification failed",
-  auditTotalUnit: "entries",
-  auditSearchPlaceholder: "Filter events, devices, or IDs",
+  auditDetailTitle: "Audit detail",
+  auditVerified: "Tamper-evident chain verified",
+  auditBroken: "Audit chain alert",
+  auditTotalUnit: "events",
+  auditSearchPlaceholder: "Search events, devices, or IDs",
   auditFilterAll: "All",
   auditFilterApproval: "Approvals",
-  auditFilterPolicy: "Capabilities",
+  auditFilterPolicy: "Policy",
   auditFilterPairing: "Pairing",
-  auditFilterControl: "Controls",
+  auditFilterControl: "Control",
   auditReverify: "Verify chain",
   auditEmpty: "No audit entries match the current filter.",
   auditFieldTime: "Timestamp",
-  auditFieldActor: "Source",
+  auditFieldActor: "Source device",
   auditFieldResult: "Outcome",
   auditFieldReason: "Block reason",
-  auditTechDetailsToggle: "Technical details (developer)",
+  auditTechDetailsToggle: "Developer raw fields",
 
-  devicesHeading: "Trusted devices",
+  accessHeading: "Access",
+  accessDevicesTitle: "Trusted devices & pairing",
+  accessDevicesSubtitle: "Control which remote devices can reach this node, issue one-time pairing codes, or revoke trust anytime.",
   devicesPairButton: "Pair device",
   devicesEmptyTitle: "No paired devices yet",
-  devicesEmptyBody: "Generate a one-time pairing code to establish signed trust with another machine.",
+  devicesEmptyBody: "Generate a one-time pairing code or paste a peer code to establish signed trust.",
   devicesRevoke: "Revoke trust",
-  devicesPendingPairings: "Pending pairing codes",
+  devicesPendingPairings: "Pending pairing invitations",
   devicesVoidPairing: "Revoke",
-  devicesAuthorizedCaps: "Shared scope",
+  devicesAuthorizedCaps: "Authorized scope",
   devicesTechIds: "Identity & key fingerprint",
   devicesStateOnline: "Online",
   devicesStateOffline: "Offline",
   devicesStateTrusted: "Trusted",
+  deviceDetailTitle: "Device detail",
+  deviceFieldId: "Device ID",
   pairModalTitle: "Pair new device",
   pairTabCreate: "Create code",
   pairTabAccept: "Enter code",
@@ -664,29 +669,30 @@ const EN: Messages = {
   pairLoopbackOption: "Local testing: allow loopback relay address",
   pairClose: "Close",
 
-  capHeading: "Capabilities",
+  accessCapsTitle: "Local capability boundaries",
+  accessCapsSubtitle: "Choose which local AI agents, read-only folders, and compute templates are exposed. Changes hot-reload immediately.",
   capGroupAgents: "Local AI agents",
   capGroupFolders: "Read-only folders",
   capGroupCompute: "Compute templates",
   capPolicyApproval: "Requires approval",
   capPolicyReadOnly: "Read-only",
   capDefaultTag: "Default",
-  capAgentReady: "Ready",
-  capAgentUnverified: "Installed (unverified)",
-  capAgentMissing: "Not installed",
   capAgentUnavailable: "Unavailable",
+  capAgentMissing: "Not installed",
   capAgentUnavailableHint: "Wrapper script or runtime is not compatible yet",
-  capFoldersMultiHint: "When multiple folders are shared, remote callers access each folder by name in an isolated sandbox.",
+  capFoldersMultiHint: "When multiple folders are shared, remote callers access each folder by its isolated alias without cross-folder traversal.",
   capNoAgents: "No local CLI agents detected.",
   capNoFolders: "No read-only folders shared yet.",
   capNoCompute: "No compute templates registered.",
   capWorkdirLabel: "Allowed working directory",
   capWorkdirPlaceholder: "Absolute path to working directory",
+  capDefaultAgentLabel: "Default AI agent",
   capApplyChanges: "Save changes",
   capResetDraft: "Reset",
   capAddFolderPlaceholder: "Absolute path to share read-only",
   capAddFolderBtn: "Add folder",
   capRemoveFolder: "Remove",
+  capQuotaAdvancedToggle: "Quota & timeout settings",
   capMaxBytesLabel: "Max output (bytes)",
   capTimeoutLabel: "Timeout (ms)",
   capWorkerReady: "Worker ready",
@@ -694,13 +700,15 @@ const EN: Messages = {
   capComputeMounted: "Mounted",
   capComputeRegistered: "Registered",
   capComputeEmpty: "Unconfigured",
-  capParamWhitelist: "Allowed parameters",
+  capComputeDetailTitle: "Compute template",
+  capComputeStatusLabel: "Status",
+  capParamWhitelist: "Parameter schema",
   capQuotaSummary: "Resource limits",
   capDraftUnsaved: "Unsaved changes",
   capSaving: "Saving…",
 
-  settingsHeading: "Settings",
-  settingsModeSection: "Control plane connection",
+  settingsHeading: "Node settings",
+  settingsModeSection: "Manual control plane",
   settingsModeHelp: "Connections are restricted to loopback addresses (127.0.0.1). Tokens stay in memory.",
   settingsProbeBtn: "Detect local node",
   settingsConnectBtn: "Connect",
@@ -708,11 +716,9 @@ const EN: Messages = {
   settingsUrlLabel: "Control URL",
   settingsTokenLabel: "Control token",
   settingsTokenPlaceholder: "Paste bearer token from control-api.json",
-  settingsAppearanceSection: "Language & appearance",
+  settingsAppearanceSection: "Appearance & language",
   settingsThemeRow: "Theme",
-  settingsThemeHint: "Updates both the workspace palette and native window frame",
-  settingsLocaleRow: "Interface language",
-  settingsLocaleHint: "Switch between Simplified Chinese and English",
+  settingsLocaleRow: "Language",
   settingsDesktopSection: "Desktop behavior",
   settingsTrayRow: "Minimize to tray on close",
   settingsTrayHint: "Stay in the background and show native alerts for new requests",
@@ -725,8 +731,8 @@ const EN: Messages = {
   settingsManagedExternalHint: "Stop the external a2a-node process first if you want the desktop app to manage or switch relays.",
   settingsManagedStopped: "Local node is not running",
   settingsStopNodeBtn: "Stop managed node",
-  settingsCurrentRelayLabel: "Active relay URL",
-  settingsRestartPassphraseLabel: "Keystore passphrase to start / apply",
+  settingsCurrentRelayLabel: "Active relay",
+  settingsRestartPassphraseLabel: "Keystore passphrase to apply & restart",
   settingsRestartPassphrasePlaceholder: "Enter local passphrase (memory-only, never stored)",
   settingsRestartApplyBtn: "Apply & restart node",
   settingsUnlockStartBtn: "Unlock & start node",
@@ -736,18 +742,17 @@ const EN: Messages = {
   settingsMcpPathLabel: "Bundled a2a-mcp path",
   settingsMcpCopyBtn: "Copy MCP config",
   settingsMcpCopied: "Copied",
-  settingsMcpShowConfig: "Show config JSON",
-  settingsMcpHideConfig: "Hide config JSON",
-  settingsAdvancedConnToggle: "Advanced connection settings (developer)",
+  settingsMcpShowConfig: "Show raw MCP JSON",
+  settingsMcpHideConfig: "Hide raw MCP JSON",
+  settingsAdvancedConnToggle: "Manual control-plane connection (developer)",
 
-  tooltipKillEngage: "Immediately blocks all remote calls. Local keys and settings stay intact and can be resumed anytime.",
+  tooltipKillEngage: "Pause node and disconnect all active remote sessions. Local keys and settings stay intact.",
   tooltipKillResume: "Resume relay connection and allow trusted devices to connect again.",
-  tooltipSearch: "Open command palette to jump to a view or run actions.",
-  tooltipAuditVerified: "Each entry is SHA-256 hash-chained; any tampering is detected immediately.",
-  tooltipAuditBroken: "Audit hash chain verification failed; inspect log integrity.",
+  tooltipSearch: "Open command palette",
+  tooltipSettings: "Open node settings drawer",
+  tooltipAuditVerified: "Every audit entry is SHA-256 hash-chained; tampering is detected immediately.",
+  tooltipAuditBroken: "Audit hash chain verification failed; inspect local log integrity.",
   tooltipFolderAlias: "Remote callers access this folder via its isolated alias without cross-folder traversal.",
-  tooltipSidebarCollapse: "Collapse sidebar",
-  tooltipSidebarExpand: "Expand sidebar",
 
   relayModeLocalTitle: "Local Quickstart Relay",
   relayModeLocalDesc: "Automatically uses the bundled local relay (ws://127.0.0.1:9000 with loopback enabled)—no manual URL needed.",
@@ -791,13 +796,13 @@ const EN: Messages = {
   onboardErrRelayRequired: "Please enter a valid wss:// relay URL",
   onboardErrSidecarMissing: "Bundled sidecar binaries were not found in this installation directory",
 
+  cmdDialogLabel: "Command palette",
   cmdPlaceholder: "Jump to a view or run an action…",
   cmdEmpty: "No matching commands",
-  cmdNavApprovals: "Open Approvals",
-  cmdNavAudit: "Open Audit log",
-  cmdNavDevices: "Open Trusted devices",
-  cmdNavCapabilities: "Open Capabilities",
-  cmdNavSettings: "Open Settings",
+  cmdNavOverview: "Go to Overview",
+  cmdNavAccess: "Go to Access (Devices & Capabilities)",
+  cmdNavAudit: "Go to Audit log",
+  cmdOpenSettings: "Open Node settings",
   cmdPairDevice: "Pair a new device",
   cmdProbeNode: "Detect local node",
   cmdToggleTheme: "Toggle light / dark theme",
@@ -812,7 +817,7 @@ const EN: Messages = {
   toastKillEngaged: "Node paused and remote sessions closed",
   toastKillResumed: "Node connection resumed",
   toastPeerRevoked: "Device trust revoked",
-  toastPairingVoided: "Pairing code revoked",
+  toastPairingVoided: "Pairing invitation revoked",
   toastAgentsSaved: "Agent access policy saved",
   toastFoldersSaved: "Read-only folders and limits saved",
   toastAuditReverified: "Audit chain verified",

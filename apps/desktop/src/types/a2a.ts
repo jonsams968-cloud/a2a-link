@@ -1,4 +1,4 @@
-export type NavSection = "approvals" | "audit" | "devices" | "capabilities" | "settings";
+export type NavSection = "overview" | "access" | "audit";
 export type AppTheme = "light" | "dark";
 export type AppLocale = "zh-CN" | "en";
 export type SseConnectionState = "connected" | "reconnecting" | "offline" | "unauthorized";

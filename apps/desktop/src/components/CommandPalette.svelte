@@ -1,5 +1,6 @@
 <script lang="ts">
   import Icon, { type IconName } from "./Icon.svelte";
+  import { portal } from "../lib/portal";
   import type { Messages } from "../lib/i18n";
   import type { NavSection } from "../types/a2a";
 
@@ -9,6 +10,7 @@
     m: Messages;
     onClose: () => void;
     onNavigate: (section: NavSection) => void;
+    onOpenSettings: () => void;
     onOpenPair: () => void;
     onToggleKill: () => void;
     onProbeLocal: () => void;
@@ -22,6 +24,7 @@
     m,
     onClose,
     onNavigate,
+    onOpenSettings,
     onOpenPair,
     onToggleKill,
     onProbeLocal,
@@ -37,29 +40,69 @@
     id: string;
     label: string;
     icon: IconName;
+    kbd?: string;
     run: () => void;
   }
 
-  let allActions = $derived.by<ActionItem[]>(() => {
-    const items: ActionItem[] = [
-      { id: "nav-approvals", label: m.cmdNavApprovals, icon: "approvals", run: () => onNavigate("approvals") },
-      { id: "nav-audit", label: m.cmdNavAudit, icon: "audit", run: () => onNavigate("audit") },
-      { id: "nav-devices", label: m.cmdNavDevices, icon: "devices", run: () => onNavigate("devices") },
-      { id: "pair", label: m.cmdPairDevice, icon: "plus", run: onOpenPair },
-      { id: "nav-cap", label: m.cmdNavCapabilities, icon: "capabilities", run: () => onNavigate("capabilities") },
-      { id: "nav-settings", label: m.cmdNavSettings, icon: "settings", run: () => onNavigate("settings") },
-      {
-        id: "kill",
-        label: killActive ? m.killSwitchResume : m.killSwitchEngage,
-        icon: killActive ? "play" : "pause",
-        run: onToggleKill,
-      },
-      { id: "probe", label: m.cmdProbeNode, icon: "refresh", run: onProbeLocal },
-      { id: "theme", label: m.cmdToggleTheme, icon: "sun", run: onToggleTheme },
-      { id: "locale", label: m.cmdToggleLocale, icon: "globe", run: onToggleLocale },
-    ];
-    return items;
-  });
+  let allActions = $derived.by<ActionItem[]>(() => [
+    {
+      id: "nav-overview",
+      label: m.cmdNavOverview,
+      icon: "overview",
+      kbd: "1",
+      run: () => onNavigate("overview"),
+    },
+    {
+      id: "nav-access",
+      label: m.cmdNavAccess,
+      icon: "access",
+      kbd: "2",
+      run: () => onNavigate("access"),
+    },
+    {
+      id: "nav-audit",
+      label: m.cmdNavAudit,
+      icon: "audit",
+      kbd: "3",
+      run: () => onNavigate("audit"),
+    },
+    {
+      id: "open-settings",
+      label: m.cmdOpenSettings,
+      icon: "settings",
+      run: onOpenSettings,
+    },
+    {
+      id: "pair",
+      label: m.cmdPairDevice,
+      icon: "plus",
+      run: onOpenPair,
+    },
+    {
+      id: "kill",
+      label: killActive ? m.killSwitchResume : m.killSwitchEngage,
+      icon: killActive ? "play" : "pause",
+      run: onToggleKill,
+    },
+    {
+      id: "probe",
+      label: m.cmdProbeNode,
+      icon: "refresh",
+      run: onProbeLocal,
+    },
+    {
+      id: "theme",
+      label: m.cmdToggleTheme,
+      icon: "sun",
+      run: onToggleTheme,
+    },
+    {
+      id: "locale",
+      label: m.cmdToggleLocale,
+      icon: "globe",
+      run: onToggleLocale,
+    },
+  ]);
 
   let filtered = $derived.by(() => {
     const q = query.trim().toLowerCase();
@@ -104,6 +147,7 @@
 
 {#if open}
   <div
+    {@attach portal}
     class="backdrop"
     role="presentation"
     onclick={(e) => {
@@ -114,7 +158,7 @@
       class="palette"
       role="dialog"
       aria-modal="true"
-      aria-label={m.searchPlaceholder}
+      aria-label={m.cmdDialogLabel}
       tabindex="-1"
     >
       <div class="input-row">
@@ -142,7 +186,10 @@
               }}
             >
               <Icon name={item.icon} size={14} />
-              <span>{item.label}</span>
+              <span class="row-label">{item.label}</span>
+              {#if item.kbd}
+                <kbd>{item.kbd}</kbd>
+              {/if}
             </button>
           {/each}
         {/if}
@@ -155,31 +202,32 @@
   .backdrop {
     position: fixed;
     inset: 0;
-    z-index: 60;
+    z-index: 65;
     display: flex;
     align-items: flex-start;
     justify-content: center;
     padding: 13vh var(--space-4) 0;
-    background: rgba(15, 18, 24, 0.36);
-    backdrop-filter: blur(8px);
-    animation: backdrop-fade 160ms var(--ease-out-quart) both;
+    background: var(--sheet-backdrop);
+    backdrop-filter: blur(10px);
+    -webkit-backdrop-filter: blur(10px);
+    animation: backdrop-fade 160ms var(--ease-out-quart) backwards;
   }
 
   .palette {
     width: 100%;
     max-width: 460px;
-    border-radius: var(--radius-lg);
+    border-radius: var(--radius-xl);
     background: var(--surface);
     box-shadow: var(--shadow-modal);
     overflow: hidden;
-    animation: palette-enter 220ms var(--ease-out-quart) both;
+    animation: palette-enter 220ms var(--ease-out-quart) backwards;
   }
 
   .input-row {
     display: flex;
     align-items: center;
     gap: 10px;
-    padding: 10px var(--space-3);
+    padding: 11px var(--space-3);
     border-bottom: 1px solid var(--line);
     color: var(--muted);
     transition: border-color 140ms var(--ease-out-quint), box-shadow 140ms var(--ease-out-quint),
@@ -210,7 +258,7 @@
   }
 
   .list {
-    max-height: 290px;
+    max-height: 320px;
     overflow-y: auto;
     padding: 6px;
     display: flex;
@@ -231,6 +279,11 @@
     font-weight: var(--weight-medium);
     text-align: left;
     transition: background-color 120ms var(--ease-out-quint), color 120ms var(--ease-out-quint);
+  }
+
+  .row-label {
+    flex: 1;
+    min-width: 0;
   }
 
   .row.selected,

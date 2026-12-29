@@ -535,10 +535,12 @@
     display: flex;
     align-items: center;
     justify-content: space-between;
-    height: 50px;
+    height: 54px;
     padding: 0 22px;
     border-bottom: 1px solid var(--line);
-    background: var(--rail);
+    background: var(--nav-bg);
+    backdrop-filter: blur(14px) saturate(130%);
+    -webkit-backdrop-filter: blur(14px) saturate(130%);
   }
 
   .brand {
@@ -550,17 +552,17 @@
   .brand-mark {
     width: 28px;
     height: 28px;
-    border-radius: 7px;
+    border-radius: var(--radius-md);
     background: var(--surface);
-    box-shadow: 0 0 0 1px var(--line);
+    box-shadow: var(--shadow-card);
     display: grid;
     place-items: center;
     flex: none;
   }
 
   .brand-logo {
-    width: 20px;
-    height: 20px;
+    width: 19px;
+    height: 19px;
     object-fit: contain;
     display: block;
   }
@@ -593,7 +595,7 @@
     width: 100%;
     max-width: 520px;
     padding: var(--space-6);
-    border-radius: var(--radius-lg);
+    border-radius: var(--radius-xl);
     background: var(--surface);
     box-shadow: var(--shadow-modal);
     display: flex;

@@ -1,9 +1,9 @@
 <script lang="ts">
   export type IconName =
-    | "approvals"
+    | "overview"
+    | "access"
     | "audit"
     | "devices"
-    | "capabilities"
     | "settings"
     | "search"
     | "refresh"
@@ -14,9 +14,11 @@
     | "check"
     | "x"
     | "chevron"
+    | "arrow-right"
+    | "folder"
+    | "cpu"
     | "sun"
     | "moon"
-    | "sidebar"
     | "qr"
     | "trash"
     | "globe";
@@ -36,18 +38,18 @@
   aria-hidden="true"
   style="flex: none; display: block;"
 >
-  {#if name === "approvals"}
+  {#if name === "overview"}
     <path d="M8 2L13 4.2V8c0 3-2.1 5.1-5 6-2.9-.9-5-3-5-6V4.2L8 2z" />
     <path d="M5.8 8.2l1.5 1.5 3-3.2" />
+  {:else if name === "access"}
+    <circle cx="5.8" cy="8" r="2.6" />
+    <path d="M8.4 8h5.2M11.6 8v2.2M13.6 8v1.6" />
   {:else if name === "audit"}
     <path d="M3 4h10M3 8h10M3 12h6.5" />
     <circle cx="12.2" cy="11.8" r="1.4" />
   {:else if name === "devices"}
     <rect x="2" y="3" width="12" height="8" rx="1.5" />
     <path d="M5.5 13.2h5" />
-  {:else if name === "capabilities"}
-    <rect x="4.5" y="4.5" width="7" height="7" rx="1.2" />
-    <path d="M6.5 2v2.5M9.5 2v2.5M6.5 11.5V14M9.5 11.5V14M2 6.5h2.5M2 9.5h2.5M11.5 6.5H14M11.5 9.5H14" />
   {:else if name === "settings"}
     <circle cx="8" cy="8" r="2.2" />
     <path d="M8 2.2v1.6M8 12.2v1.6M2.2 8h1.6M12.2 8h1.6M3.9 3.9l1.1 1.1M11 11l1.1 1.1M12.1 3.9L11 5M5 11l-1.1 1.1" />
@@ -73,14 +75,18 @@
     <path d="M4 4l8 8M12 4l-8 8" />
   {:else if name === "chevron"}
     <path d="M4.5 6.2L8 9.8l3.5-3.6" />
+  {:else if name === "arrow-right"}
+    <path d="M3.5 8h9M9 4.5L12.5 8 9 11.5" />
+  {:else if name === "folder"}
+    <path d="M2.2 4.5A1.2 1.2 0 0 1 3.4 3.3h2.9l1.4 1.5h4.9a1.2 1.2 0 0 1 1.2 1.2v5.6a1.2 1.2 0 0 1-1.2 1.2H3.4a1.2 1.2 0 0 1-1.2-1.2V4.5z" />
+  {:else if name === "cpu"}
+    <rect x="4.2" y="4.2" width="7.6" height="7.6" rx="1.3" />
+    <path d="M6.3 2v2.2M9.7 2v2.2M6.3 11.8V14M9.7 11.8V14M2 6.3h2.2M2 9.7h2.2M11.8 6.3H14M11.8 9.7H14" />
   {:else if name === "sun"}
     <circle cx="8" cy="8" r="2.7" />
     <path d="M8 1.8v1.4M8 12.8v1.4M1.8 8h1.4M12.8 8h1.4M3.6 3.6l1 1M11.4 11.4l1 1M12.4 3.6l-1 1M4.6 11.4l-1 1" />
   {:else if name === "moon"}
     <path d="M12.8 9.6A5.2 5.2 0 1 1 6.4 3.2a4.1 4.1 0 0 0 6.4 6.4z" />
-  {:else if name === "sidebar"}
-    <rect x="2" y="2.5" width="12" height="11" rx="1.6" />
-    <path d="M6 2.5v11" />
   {:else if name === "qr"}
     <rect x="2.5" y="2.5" width="4" height="4" rx="0.6" />
     <rect x="9.5" y="2.5" width="4" height="4" rx="0.6" />
