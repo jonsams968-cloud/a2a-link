@@ -699,6 +699,7 @@
               onDecide={handleDecideApproval}
               onDismissExpired={handleDismissExpired}
               onResumeNode={handleToggleKill}
+              onReloadAudit={handleReloadAudit}
               onSaveAgents={handleSaveAgents}
               onRevokePeer={handleRevokePeer}
               onOpenPairModal={() => (pairModalOpen = true)}

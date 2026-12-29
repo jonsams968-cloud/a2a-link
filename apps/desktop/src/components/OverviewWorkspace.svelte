@@ -1,10 +1,25 @@
 <script lang="ts">
   import AuditDetailContent from "./AuditDetailContent.svelte";
   import Collapsible from "./Collapsible.svelte";
+  import ComputeDetailContent from "./ComputeDetailContent.svelte";
   import DetailSheet from "./DetailSheet.svelte";
   import Icon from "./Icon.svelte";
+  import OverviewCard from "./OverviewCard.svelte";
   import PeerDetailContent from "./PeerDetailContent.svelte";
   import Tooltip from "./Tooltip.svelte";
+  import {
+    OVERVIEW_CARD_REGISTRY,
+    getCardDefinition,
+    loadCardLayout,
+    moveVisibleCard,
+    reorderCard,
+    resetCardLayout,
+    saveCardLayout,
+    toggleCardSpan,
+    toggleCardVisible,
+    type OverviewCardId,
+    type OverviewCardLayoutItem,
+  } from "../lib/cards";
   import {
     formatApprovalView,
     formatClockTime,
@@ -21,6 +36,7 @@
     AppLocale,
     AuditEventRow,
     AuditResponse,
+    ComputeJobSummary,
     ComputeResponse,
     NodeStatusResponse,
     PendingApproval,
@@ -52,6 +68,7 @@
     onDecide: (approvalId: string, decision: "allow_once" | "deny") => Promise<void>;
     onDismissExpired: (approvalId: string) => void;
     onResumeNode: () => Promise<void>;
+    onReloadAudit?: () => Promise<void>;
     onSaveAgents: (selectedIds: string[], defaultAgent: string, workdir: string) => Promise<void>;
     onRevokePeer: (orgId: string) => Promise<void>;
     onOpenPairModal: () => void;
@@ -81,6 +98,7 @@
     onDecide,
     onDismissExpired,
     onResumeNode,
+    onReloadAudit,
     onSaveAgents,
     onRevokePeer,
     onOpenPairModal,
@@ -98,13 +116,21 @@
   let nowMs = $state(Date.now());
   let selectedAuditSeq = $state<number | null>(null);
   let selectedPeerOrgId = $state<string | null>(null);
+  let selectedComputeJobId = $state<string | null>(null);
   let togglingAgentId = $state<string | null>(null);
+  let verifyingAudit = $state(false);
 
   // Multi-device topology & Fleet Matrix state
   let hoveredTrackId = $state<string | null>(null);
   let fleetOpen = $state(false);
   let fleetQuery = $state("");
   let fleetFilter = $state<"all" | "online">("all");
+
+  // Modular Spatial Card Deck state (persisted to localStorage)
+  let cardLayout = $state<OverviewCardLayoutItem[]>(loadCardLayout());
+  let deckEditing = $state(false);
+  let draggingCardId = $state<OverviewCardId | null>(null);
+  let dragOverCardId = $state<OverviewCardId | null>(null);
 
   let killActive = $derived(status.kill_switch.active);
   let relayMode = $derived(inferRelayMode(relayUrl, managedRelayRunning, configuredRelayMode));
@@ -123,6 +149,7 @@
 
   let hasCluster = $derived(sortedPeers.length >= 5);
   let visiblePeers = $derived(hasCluster ? sortedPeers.slice(0, 3) : sortedPeers);
+  let visiblePeerIds = $derived(new Set(visiblePeers.map((p) => p.org_id)));
   let clusterOverflowCount = $derived(hasCluster ? sortedPeers.length - 3 : 0);
 
   let trackCount = $derived(
@@ -224,6 +251,126 @@
     });
   });
 
+  // Visible modular cards in user-defined order
+  let visibleCards = $derived(cardLayout.filter((item) => item.visible));
+
+  let visibleCardMap = $derived(
+    new Map<OverviewCardId, boolean>(cardLayout.map((item) => [item.id, item.visible])),
+  );
+
+  let libraryEntries = $derived(
+    OVERVIEW_CARD_REGISTRY.map((def) => ({
+      def,
+      isVisible: visibleCardMap.get(def.id) ?? def.defaultVisible,
+    })),
+  );
+
+  let visibleCardEntries = $derived(
+    visibleCards.map((item) => ({
+      item,
+      def: getCardDefinition(item.id),
+    })),
+  );
+
+  // Real-data audit tone distribution for the 3px architectural micro-bar in activity-pulse
+  let auditStats = $derived.by(() => {
+    let ok = 0;
+    let blocked = 0;
+    let control = 0;
+    for (const row of audit.events) {
+      const h = humanizeAuditRow(row, locale);
+      if (h.tone === "ok") ok += 1;
+      else if (h.tone === "danger") blocked += 1;
+      else control += 1;
+    }
+    const total = ok + blocked + control;
+    return {
+      ok,
+      blocked,
+      control,
+      total,
+      okPct: total > 0 ? (ok / total) * 100 : 0,
+      blockedPct: total > 0 ? (blocked / total) * 100 : 0,
+      controlPct: total > 0 ? (control / total) * 100 : 0,
+    };
+  });
+
+  let onlinePeersCount = $derived(peers.filter((p) => p.online === true).length);
+  let selectedAgentsCount = $derived(agents.agents.filter((a) => a.selected).length);
+
+  function commitLayout(next: OverviewCardLayoutItem[]) {
+    cardLayout = next;
+    saveCardLayout(next);
+  }
+
+  function handleToggleCardVisible(id: OverviewCardId) {
+    commitLayout(toggleCardVisible(cardLayout, id));
+  }
+
+  function handleToggleCardSpan(id: OverviewCardId) {
+    commitLayout(toggleCardSpan(cardLayout, id));
+  }
+
+  function handleMoveCard(id: OverviewCardId, delta: -1 | 1) {
+    commitLayout(moveVisibleCard(cardLayout, id, delta));
+  }
+
+  function handleResetDeck() {
+    cardLayout = resetCardLayout();
+  }
+
+  function handleCardDragStart(id: OverviewCardId, e: DragEvent) {
+    if (!deckEditing) return;
+    draggingCardId = id;
+    if (e.dataTransfer) {
+      e.dataTransfer.effectAllowed = "move";
+      e.dataTransfer.setData("text/plain", id);
+    }
+  }
+
+  function handleCardDragOver(id: OverviewCardId, e: DragEvent) {
+    if (!deckEditing || !draggingCardId || draggingCardId === id) return;
+    e.preventDefault();
+    if (e.dataTransfer) {
+      e.dataTransfer.dropEffect = "move";
+    }
+    dragOverCardId = id;
+  }
+
+  function handleCardDragLeave(id: OverviewCardId) {
+    if (dragOverCardId === id) {
+      dragOverCardId = null;
+    }
+  }
+
+  function handleCardDrop(targetId: OverviewCardId, e: DragEvent) {
+    if (!deckEditing) return;
+    e.preventDefault();
+    const rawSource = draggingCardId ?? (e.dataTransfer?.getData("text/plain") as OverviewCardId | "");
+    if (rawSource && rawSource !== targetId) {
+      commitLayout(reorderCard(cardLayout, rawSource as OverviewCardId, targetId));
+    }
+    draggingCardId = null;
+    dragOverCardId = null;
+  }
+
+  function handleCardDragEnd() {
+    draggingCardId = null;
+    dragOverCardId = null;
+  }
+
+  function highlightPeerInTopology(orgId: string | null) {
+    if (!orgId) {
+      hoveredTrackId = null;
+      return;
+    }
+    if (visiblePeerIds.has(orgId)) {
+      hoveredTrackId = orgId;
+    } else if (hasCluster) {
+      hoveredTrackId = "__cluster__";
+    }
+  }
+
   // Reset fleet expansion when dropping below 5 peers
   $effect(() => {
     if (!hasCluster) {
@@ -320,6 +467,12 @@
       : peers.find((p) => p.org_id === selectedPeerOrgId) ?? null,
   );
 
+  let activeComputeJob = $derived<ComputeJobSummary | null>(
+    selectedComputeJobId === null
+      ? null
+      : compute.jobs.find((j) => j.id === selectedComputeJobId) ?? null,
+  );
+
   let quickAgentRows = $derived(
     agents.agents.map((agent) => {
       const unavailable = !agent.installed && agent.readiness === "unavailable";
@@ -346,12 +499,20 @@
 
   function openPeerSheet(orgId: string) {
     selectedAuditSeq = null;
+    selectedComputeJobId = null;
     selectedPeerOrgId = orgId;
   }
 
   function openAuditSheet(seq: number) {
     selectedPeerOrgId = null;
+    selectedComputeJobId = null;
     selectedAuditSeq = seq;
+  }
+
+  function openComputeSheet(jobId: string) {
+    selectedPeerOrgId = null;
+    selectedAuditSeq = null;
+    selectedComputeJobId = jobId;
   }
 
   async function handleRevokeCurrentPeer() {
@@ -359,6 +520,16 @@
     const targetOrg = activePeer.org_id;
     await onRevokePeer(targetOrg);
     selectedPeerOrgId = null;
+  }
+
+  async function handleReverifyAudit() {
+    if (!onReloadAudit || verifyingAudit) return;
+    verifyingAudit = true;
+    try {
+      await onReloadAudit();
+    } finally {
+      verifyingAudit = false;
+    }
   }
 
   async function handleSubmitApproval(decision: "allow_once" | "deny") {
@@ -392,11 +563,27 @@
     }
   }
 
+  function cardBadge(id: OverviewCardId): string | number | undefined {
+    switch (id) {
+      case "agents-deck":
+        return selectedAgentsCount;
+      case "activity-pulse":
+        return audit.total_events > 0 ? audit.total_events : undefined;
+      case "boundary-bay":
+        return surfaces.surface_roots.length + compute.jobs.length;
+      case "peers-dock":
+        return peers.length;
+      case "node-telemetry":
+        return audit.verified ? "OK" : "!";
+    }
+  }
+
   function onWindowKeydown(e: KeyboardEvent) {
     if (
       shortcutsDisabled ||
       activeAuditRow !== null ||
       activePeer !== null ||
+      activeComputeJob !== null ||
       !selectedApproval ||
       selectedApprovalExpired ||
       submittingId
@@ -693,7 +880,7 @@
                   class={["fleet-pill", fleetFilter === "online" && "active"]}
                   onclick={() => (fleetFilter = "online")}
                 >
-                  {m.topoFleetFilterOnline} ({sortedPeers.filter((p) => p.online === true).length})
+                  {m.topoFleetFilterOnline} ({onlinePeersCount})
                 </button>
               </div>
             </div>
@@ -921,189 +1108,457 @@ ${JSON.stringify(selectedApproval.params_summary || {}, null, 2)}`}</pre>
       </article>
     {/if}
 
-    <!-- Lower Symmetrical Equal-Height Dual-Card Bento Cockpit -->
-    <div class="bento-grid">
-      <!-- Left Card (1.15fr): Local Capabilities Deck -->
-      <section
-        class="bento-card sheen-surface"
-        {@attach pointerSurface}
-        aria-label={m.overviewQuickCapsTitle}
-        data-testid="bento-capabilities-card"
-      >
-        <header class="bento-head">
-          <div class="bento-head-left">
-            <h2 class="bento-title">{m.overviewQuickCapsTitle}</h2>
-            <span class="bento-count nums">{enabledCapCount}</span>
-            {#if togglingAgentId}
-              <span class="saving-inline">{m.capSaving}</span>
-            {/if}
-          </div>
+    <!-- Lower Zone: Modular Spatial Card Deck (12-column dense container) -->
+    <section class="deck-zone" aria-label={m.deckSectionTitle} data-testid="overview-card-deck">
+      <div class="deck-bar">
+        <div class="deck-bar-left">
+          <span class="deck-bar-title">{m.deckSectionTitle}</span>
+          <span class="deck-bar-count nums">
+            {visibleCards.length} / {OVERVIEW_CARD_REGISTRY.length}
+          </span>
+          {#if togglingAgentId}
+            <span class="saving-inline">{m.capSaving}</span>
+          {/if}
+        </div>
 
-          <button type="button" class="col-link" onclick={onOpenAccess}>
-            <span>{m.overviewManageAccess}</span>
-            <span class="link-arrow" aria-hidden="true">
-              <Icon name="arrow-right" size={12} />
-            </span>
-          </button>
-        </header>
-
-        <div class="bento-body">
-          {#if quickAgentRows.length === 0}
-            <div class="bento-empty">
-              <p>{m.overviewQuickCapsEmpty}</p>
-            </div>
+        <div class="deck-bar-actions">
+          {#if deckEditing}
+            <button
+              type="button"
+              class="btn btn-sm btn-ghost"
+              data-testid="deck-reset-btn"
+              onclick={handleResetDeck}
+            >
+              <Icon name="refresh" size={12} />
+              <span>{m.deckResetBtn}</span>
+            </button>
+            <button
+              type="button"
+              class="btn btn-sm btn-primary"
+              data-testid="deck-done-btn"
+              onclick={() => {
+                deckEditing = false;
+                draggingCardId = null;
+                dragOverCardId = null;
+              }}
+            >
+              <Icon name="check" size={12} />
+              <span>{m.deckDoneBtn}</span>
+            </button>
           {:else}
-            <div class="agent-deck">
-              {#each quickAgentRows as entry (entry.agent.id)}
-                <div class="agent-tile">
-                  <div class="agent-tile-info">
-                    <span
-                      class={[
-                        "dot",
-                        entry.agent.selected
-                          ? "dot-ok"
-                          : entry.unavailable
-                            ? "dot-warn"
-                            : "dot-muted",
-                      ]}
-                    ></span>
-                    <span class="agent-tile-name truncate">
-                      {entry.agent.display_name || entry.agent.id}
+            <button
+              type="button"
+              class="btn btn-sm btn-ghost deck-customize-btn"
+              data-testid="deck-customize-btn"
+              onclick={() => (deckEditing = true)}
+            >
+              <Icon name="layout" size={12} />
+              <span>{m.deckCustomizeBtn}</span>
+            </button>
+          {/if}
+        </div>
+      </div>
+
+      <!-- Inline Card Library Tray when customizing -->
+      <Collapsible open={deckEditing}>
+        <div class="card-library" data-testid="deck-library">
+          <p class="library-hint">{m.deckLibraryHint}</p>
+          <div class="library-chips">
+            {#each libraryEntries as entry (entry.def.id)}
+              <button
+                type="button"
+                class={["library-chip", entry.isVisible && "active"]}
+                aria-pressed={entry.isVisible}
+                data-testid={`library-toggle-${entry.def.id}`}
+                onclick={() => handleToggleCardVisible(entry.def.id)}
+              >
+                <span class="library-chip-icon" aria-hidden="true">
+                  <Icon name={entry.isVisible ? "check" : "plus"} size={12} />
+                </span>
+                <span class="library-chip-copy">
+                  <span class="library-chip-title">{m[entry.def.titleKey]}</span>
+                  <span class="library-chip-desc">{m[entry.def.descKey]}</span>
+                </span>
+              </button>
+            {/each}
+          </div>
+        </div>
+      </Collapsible>
+
+      <!-- 12-Column Responsive Dense Card Container -->
+      {#if visibleCards.length === 0}
+        <div class="deck-empty-box" data-testid="deck-empty">
+          <p>{m.deckEmptyState}</p>
+          <button type="button" class="btn btn-sm btn-secondary" onclick={handleResetDeck}>
+            <Icon name="refresh" size={12} />
+            <span>{m.deckResetBtn}</span>
+          </button>
+        </div>
+      {:else}
+        <div class="card-deck-grid" data-testid="card-deck-grid">
+          {#each visibleCardEntries as entry, idx (entry.item.id)}
+            <OverviewCard
+              cardId={entry.item.id}
+              title={m[entry.def.titleKey]}
+              icon={entry.def.icon}
+              badge={cardBadge(entry.item.id)}
+              span={entry.item.span}
+              editing={deckEditing}
+              canMovePrev={idx > 0}
+              canMoveNext={idx < visibleCardEntries.length - 1}
+              isDragging={draggingCardId === entry.item.id}
+              isDragOver={dragOverCardId === entry.item.id}
+              {m}
+              onToggleSpan={() => handleToggleCardSpan(entry.item.id)}
+              onHide={() => handleToggleCardVisible(entry.item.id)}
+              onMovePrev={() => handleMoveCard(entry.item.id, -1)}
+              onMoveNext={() => handleMoveCard(entry.item.id, 1)}
+              onDragStart={(e) => handleCardDragStart(entry.item.id, e)}
+              onDragOver={(e) => handleCardDragOver(entry.item.id, e)}
+              onDragLeave={() => handleCardDragLeave(entry.item.id)}
+              onDrop={(e) => handleCardDrop(entry.item.id, e)}
+              onDragEnd={handleCardDragEnd}
+            >
+              {#snippet headerAction()}
+                {#if entry.item.id === "agents-deck"}
+                  <button type="button" class="col-link" onclick={onOpenAccess}>
+                    <span>{m.cardAgentsAction}</span>
+                    <span class="link-arrow" aria-hidden="true">
+                      <Icon name="arrow-right" size={12} />
                     </span>
-                    {#if agents.default_agent === entry.agent.id && entry.agent.selected}
-                      <span class="micro-tag">{m.capDefaultTag}</span>
-                    {/if}
-                    {#if entry.unavailable}
-                      <span class="micro-tag warn">{m.capAgentUnavailable}</span>
-                    {:else if !entry.agent.installed}
-                      <span class="micro-tag">{m.capAgentMissing}</span>
+                  </button>
+                {:else if entry.item.id === "activity-pulse"}
+                  <button type="button" class="col-link" onclick={onOpenAudit}>
+                    <span>{m.cardPulseAction}</span>
+                    <span class="link-arrow" aria-hidden="true">
+                      <Icon name="arrow-right" size={12} />
+                    </span>
+                  </button>
+                {:else if entry.item.id === "boundary-bay"}
+                  <button type="button" class="col-link" onclick={onOpenAccess}>
+                    <span>{m.cardBoundaryAction}</span>
+                    <span class="link-arrow" aria-hidden="true">
+                      <Icon name="arrow-right" size={12} />
+                    </span>
+                  </button>
+                {:else if entry.item.id === "peers-dock"}
+                  <button type="button" class="col-link" onclick={onOpenPairModal}>
+                    <Icon name="plus" size={12} />
+                    <span>{m.cardPeersPairShort}</span>
+                  </button>
+                {:else if entry.item.id === "node-telemetry"}
+                  <button
+                    type="button"
+                    class="col-link"
+                    disabled={verifyingAudit || !onReloadAudit}
+                    onclick={() => void handleReverifyAudit()}
+                  >
+                    <Icon name="refresh" size={12} />
+                    <span>{m.auditReverify}</span>
+                  </button>
+                {/if}
+              {/snippet}
+
+              <!-- Card 1: Local AI Agents Control Deck (tactile tiles + Fluid Switch) -->
+              {#if entry.item.id === "agents-deck"}
+                {#if quickAgentRows.length === 0}
+                  <div class="card-empty">
+                    <p>{m.overviewQuickCapsEmpty}</p>
+                  </div>
+                {:else}
+                  <div class={["agent-tile-grid", entry.item.span === "wide" && "wide"]}>
+                    {#each quickAgentRows as agentRow (agentRow.agent.id)}
+                      <div class={["agent-tile", agentRow.unavailable && "muted"]}>
+                        <div class="agent-tile-top">
+                          <div class="agent-tile-title-row">
+                            <span
+                              class={[
+                                "dot",
+                                agentRow.agent.selected
+                                  ? "dot-ok"
+                                  : agentRow.unavailable
+                                    ? "dot-warn"
+                                    : "dot-muted",
+                              ]}
+                            ></span>
+                            <span class="agent-tile-name truncate">
+                              {agentRow.agent.display_name || agentRow.agent.id}
+                            </span>
+                          </div>
+
+                          <Tooltip
+                            text={agentRow.unavailable ? m.capAgentUnavailableHint : ""}
+                            placement="left"
+                            disabled={!agentRow.unavailable}
+                          >
+                            <button
+                              type="button"
+                              role="switch"
+                              aria-checked={agentRow.agent.selected}
+                              aria-label={agentRow.agent.display_name || agentRow.agent.id}
+                              disabled={agentRow.toggleDisabled}
+                              class="switch"
+                              onclick={() =>
+                                void handleQuickToggleAgent(
+                                  agentRow.agent.id,
+                                  !agentRow.agent.selected,
+                                )}
+                            >
+                              <span class="switch-thumb"></span>
+                            </button>
+                          </Tooltip>
+                        </div>
+
+                        <div class="agent-tile-meta">
+                          {#if agentRow.agent.version}
+                            <span class="meta-mono mono">v{agentRow.agent.version}</span>
+                          {/if}
+                          {#if agents.default_agent === agentRow.agent.id && agentRow.agent.selected}
+                            <span class="micro-tag">{m.capDefaultTag}</span>
+                          {/if}
+                          {#if agentRow.unavailable}
+                            <span class="micro-tag warn">{m.capAgentUnavailable}</span>
+                          {:else if !agentRow.agent.installed}
+                            <span class="micro-tag">{m.capAgentMissing}</span>
+                          {/if}
+                        </div>
+                      </div>
+                    {/each}
+                  </div>
+                {/if}
+
+              <!-- Card 2: Live Security Pulse (3px ratio bar + 1px hairline timeline) -->
+              {:else if entry.item.id === "activity-pulse"}
+                {#if auditStats.total > 0}
+                  <div class="pulse-ratio-wrap">
+                    <div class="pulse-ratio-bar" aria-hidden="true">
+                      {#if auditStats.okPct > 0}
+                        <span class="ratio-seg ok" style="width: {auditStats.okPct}%"></span>
+                      {/if}
+                      {#if auditStats.blockedPct > 0}
+                        <span class="ratio-seg danger" style="width: {auditStats.blockedPct}%"></span>
+                      {/if}
+                      {#if auditStats.controlPct > 0}
+                        <span class="ratio-seg neutral" style="width: {auditStats.controlPct}%"></span>
+                      {/if}
+                    </div>
+                    <div class="pulse-ratio-legend nums">
+                      <span><i class="dot dot-ok"></i>{m.cardPulseAllowedLabel} {auditStats.ok}</span>
+                      <span><i class="dot dot-danger"></i>{m.cardPulseBlockedLabel} {auditStats.blocked}</span>
+                      <span><i class="dot dot-muted"></i>{m.cardPulseControlLabel} {auditStats.control}</span>
+                    </div>
+                  </div>
+                {/if}
+
+                {#if recentAudit.length === 0}
+                  <div class="card-empty">
+                    <p>{m.overviewRecentEmpty}</p>
+                  </div>
+                {:else}
+                  <div class="pulse-timeline">
+                    {#each recentAudit as auditItem (auditItem.row.sequence)}
+                      <button
+                        type="button"
+                        class={["pulse-row", auditItem.row.isNew && "row-sse-new"]}
+                        onclick={() => openAuditSheet(auditItem.row.sequence)}
+                      >
+                        <span class="pulse-rail-cell" aria-hidden="true">
+                          <span class={["dot", "pulse-dot", dotToneClass(auditItem.h.tone)]}></span>
+                        </span>
+                        <span class="pulse-copy">
+                          <span class="pulse-title truncate">{auditItem.h.title}</span>
+                          <span class="pulse-source truncate">{auditItem.h.sourceName}</span>
+                        </span>
+                        <span class="pulse-trailing">
+                          <span class="pulse-time mono nums">
+                            {formatClockTime(auditItem.row.event.occurred_at)}
+                          </span>
+                          <span class="pulse-arrow" aria-hidden="true">
+                            <Icon name="arrow-right" size={12} />
+                          </span>
+                        </span>
+                      </button>
+                    {/each}
+                  </div>
+                {/if}
+
+              <!-- Card 3: Shared Boundaries & Controlled Compute (dual-bay exposure card) -->
+              {:else if entry.item.id === "boundary-bay"}
+                <div class="boundary-stack">
+                  <!-- Upper Bay: Read-only folders chip dock -->
+                  <div class="boundary-bay-sec">
+                    <div class="bay-head">
+                      <span class="bay-label">
+                        <Icon name="folder" size={12} />
+                        <span>{m.overviewFoldersSummary}</span>
+                      </span>
+                      <span class="bay-status">
+                        <span class={["dot", surfaces.worker_available ? "dot-ok" : "dot-muted"]}></span>
+                        <span>{surfaces.worker_available ? m.capWorkerReady : m.capWorkerMissing}</span>
+                      </span>
+                    </div>
+
+                    {#if surfaces.surface_roots.length === 0}
+                      <button type="button" class="bay-empty-btn" onclick={onOpenAccess}>
+                        {m.overviewNoFoldersShort}
+                      </button>
+                    {:else}
+                      <div class="folder-chip-dock">
+                        {#each surfaces.surface_roots.slice(0, 4) as root (root)}
+                          <Tooltip text={root} placement="top">
+                            <button type="button" class="folder-chip" onclick={onOpenAccess}>
+                              {folderBasename(root)}
+                            </button>
+                          </Tooltip>
+                        {/each}
+                        {#if surfaces.surface_roots.length > 4}
+                          <button type="button" class="folder-chip nums" onclick={onOpenAccess}>
+                            +{surfaces.surface_roots.length - 4}
+                          </button>
+                        {/if}
+                      </div>
                     {/if}
                   </div>
 
-                  <Tooltip
-                    text={entry.unavailable ? m.capAgentUnavailableHint : ""}
-                    placement="left"
-                    disabled={!entry.unavailable}
-                  >
-                    <button
-                      type="button"
-                      role="switch"
-                      aria-checked={entry.agent.selected}
-                      aria-label={entry.agent.display_name || entry.agent.id}
-                      disabled={entry.toggleDisabled}
-                      class="switch"
-                      onclick={() =>
-                        void handleQuickToggleAgent(entry.agent.id, !entry.agent.selected)}
-                    >
-                      <span class="switch-thumb"></span>
-                    </button>
-                  </Tooltip>
+                  <!-- Lower Bay: Registered compute templates capsules -->
+                  <div class="boundary-bay-sec lower">
+                    <div class="bay-head">
+                      <span class="bay-label">
+                        <Icon name="cpu" size={12} />
+                        <span>{m.cardBoundaryComputeTitle}</span>
+                      </span>
+                      <span class="bay-status nums">
+                        {compute.active_on_node
+                          ? m.capComputeMounted
+                          : compute.configured
+                            ? m.capComputeRegistered
+                            : m.capComputeEmpty}
+                      </span>
+                    </div>
+
+                    {#if compute.jobs.length === 0}
+                      <button type="button" class="bay-empty-btn" onclick={onOpenAccess}>
+                        {m.capNoCompute}
+                      </button>
+                    {:else}
+                      <div class="compute-capsule-list">
+                        {#each compute.jobs as job (job.id)}
+                          <button
+                            type="button"
+                            class="compute-capsule"
+                            onclick={() => openComputeSheet(job.id)}
+                          >
+                            <span class="compute-capsule-main">
+                              <span class="compute-id mono truncate">{job.id}</span>
+                              <span class="compute-dev truncate">{job.device_label || job.device}</span>
+                            </span>
+                            <span class="compute-capsule-arrow" aria-hidden="true">
+                              <Icon name="arrow-right" size={11} />
+                            </span>
+                          </button>
+                        {/each}
+                      </div>
+                    {/if}
+                  </div>
                 </div>
-              {/each}
-            </div>
-          {/if}
-        </div>
 
-        <!-- Bottom Capability Dock: Shared Folders & Compute Templates -->
-        <footer class="cap-dock">
-          <div class="dock-folders">
-            <button
-              type="button"
-              class="dock-link-label"
-              onclick={onOpenAccess}
-              aria-label={m.overviewFoldersSummary}
-            >
-              <Icon name="folder" size={13} />
-              <span>{m.overviewFoldersSummary}</span>
-            </button>
-
-            <div class="dock-chips">
-              {#if surfaces.surface_roots.length === 0}
-                <button type="button" class="dock-muted-pill" onclick={onOpenAccess}>
-                  {m.overviewNoFoldersShort}
-                </button>
-              {:else}
-                {#each surfaces.surface_roots.slice(0, 3) as root (root)}
-                  <Tooltip text={root} placement="top">
-                    <button type="button" class="dock-chip" onclick={onOpenAccess}>
-                      {folderBasename(root)}
+              <!-- Card 4: Trusted Devices Dock (hover synced with top Bézier topology) -->
+              {:else if entry.item.id === "peers-dock"}
+                {#if sortedPeers.length === 0}
+                  <div class="card-empty">
+                    <button type="button" class="peers-empty-cta" onclick={onOpenPairModal}>
+                      <Icon name="plus" size={13} />
+                      <span>{m.topoRemoteEmpty} · {m.topoEmptyHint}</span>
                     </button>
-                  </Tooltip>
-                {/each}
-                {#if surfaces.surface_roots.length > 3}
-                  <button type="button" class="dock-chip nums" onclick={onOpenAccess}>
-                    +{surfaces.surface_roots.length - 3}
-                  </button>
+                  </div>
+                {:else}
+                  <div class={["peers-badge-grid", entry.item.span === "wide" && "wide"]}>
+                    {#each sortedPeers.slice(0, entry.item.span === "wide" ? 8 : 6) as peer (peer.org_id)}
+                      <button
+                        type="button"
+                        class={[
+                          "peer-badge-card",
+                          hoveredTrackId === peer.org_id && "active-link",
+                        ]}
+                        data-testid={`peer-dock-item-${peer.org_id}`}
+                        onmouseenter={() => highlightPeerInTopology(peer.org_id)}
+                        onmouseleave={() => highlightPeerInTopology(null)}
+                        onfocusin={() => highlightPeerInTopology(peer.org_id)}
+                        onfocusout={() => highlightPeerInTopology(null)}
+                        onclick={() => openPeerSheet(peer.org_id)}
+                      >
+                        <span
+                          class={[
+                            "dot",
+                            peer.online === true ? "dot-ok peer-dot-live" : "dot-muted",
+                          ]}
+                        ></span>
+                        <span class="peer-badge-copy">
+                          <span class="peer-badge-name truncate">
+                            {formatPeerDisplayName(peer, locale)}
+                          </span>
+                          <span class="peer-badge-meta nums">{peerCapMeta(peer)}</span>
+                        </span>
+                        <span class="peer-badge-arrow" aria-hidden="true">
+                          <Icon name="arrow-right" size={11} />
+                        </span>
+                      </button>
+                    {/each}
+                  </div>
                 {/if}
+
+              <!-- Card 5: Tamper-Evident Audit Chain & Node Telemetry (library opt-in card) -->
+              {:else if entry.item.id === "node-telemetry"}
+                <div class={["telemetry-layout", entry.item.span === "wide" && "wide"]}>
+                  <div class="telemetry-hero">
+                    <div class="telemetry-hero-label">
+                      <span class={["dot", audit.verified ? "dot-ok" : "dot-danger"]}></span>
+                      <span>{m.cardTelemetryChainLabel}</span>
+                    </div>
+                    <div class="telemetry-hero-value nums">
+                      <strong>{audit.total_events}</strong>
+                      <span>{m.auditTotalUnit}</span>
+                    </div>
+                    <div class={["telemetry-chain-note", !audit.verified && "text-danger"]}>
+                      {audit.verified ? m.auditVerified : m.auditBroken}
+                    </div>
+                  </div>
+
+                  <div class="telemetry-facts">
+                    <div class="telemetry-fact-row">
+                      <span class="tf-label">{m.cardTelemetryRelayLabel}</span>
+                      <span class="tf-val truncate">
+                        {channelLabel}{#if relayHost && relayHost !== "-"} · <code class="mono">{relayHost}</code>{/if}
+                      </span>
+                    </div>
+                    <div class="telemetry-fact-row">
+                      <span class="tf-label">{m.cardTelemetrySessionsLabel}</span>
+                      <span class="tf-val mono nums">{status.sessions.active_server_sessions}</span>
+                    </div>
+
+                    <div class="telemetry-action-row">
+                      <button
+                        type="button"
+                        class={[
+                          "btn",
+                          "btn-sm",
+                          killActive ? "btn-danger-solid" : "btn-danger-outline",
+                        ]}
+                        disabled={busyKill}
+                        onclick={() => void onResumeNode()}
+                      >
+                        <Icon name={killActive ? "play" : "pause"} size={11} />
+                        <span>{killActive ? m.killSwitchResume : m.killSwitchEngage}</span>
+                      </button>
+                    </div>
+                  </div>
+                </div>
               {/if}
-            </div>
-          </div>
-
-          <button type="button" class="dock-compute-pill" onclick={onOpenAccess}>
-            <Icon name="cpu" size={12} />
-            <span>{m.overviewComputeDockLabel}</span>
-            <span class="dock-compute-count nums">
-              {compute.jobs.length > 0 ? compute.jobs.length : m.overviewComputeNoneShort}
-            </span>
-          </button>
-        </footer>
-      </section>
-
-      <!-- Right Card (1fr): Live Security Pulse -->
-      <section
-        class="bento-card sheen-surface"
-        {@attach pointerSurface}
-        aria-label={m.overviewRecentTitle}
-        data-testid="bento-pulse-card"
-      >
-        <header class="bento-head">
-          <div class="bento-head-left">
-            <h2 class="bento-title">{m.overviewRecentTitle}</h2>
-          </div>
-
-          <button type="button" class="col-link" onclick={onOpenAudit}>
-            <span>{m.overviewViewAllAudit}</span>
-            <span class="link-arrow" aria-hidden="true">
-              <Icon name="arrow-right" size={12} />
-            </span>
-          </button>
-        </header>
-
-        <div class="bento-body">
-          {#if recentAudit.length === 0}
-            <div class="bento-empty">
-              <p>{m.overviewRecentEmpty}</p>
-            </div>
-          {:else}
-            <div class="pulse-timeline">
-              {#each recentAudit as entry (entry.row.sequence)}
-                <button
-                  type="button"
-                  class={["pulse-row", entry.row.isNew && "row-sse-new"]}
-                  onclick={() => openAuditSheet(entry.row.sequence)}
-                >
-                  <span class="pulse-rail-cell" aria-hidden="true">
-                    <span class={["dot", "pulse-dot", dotToneClass(entry.h.tone)]}></span>
-                  </span>
-                  <span class="pulse-copy">
-                    <span class="pulse-title truncate">{entry.h.title}</span>
-                    <span class="pulse-source truncate">{entry.h.sourceName}</span>
-                  </span>
-                  <span class="pulse-trailing">
-                    <span class="pulse-time mono nums">
-                      {formatClockTime(entry.row.event.occurred_at)}
-                    </span>
-                    <span class="pulse-arrow" aria-hidden="true">
-                      <Icon name="arrow-right" size={12} />
-                    </span>
-                  </span>
-                </button>
-              {/each}
-            </div>
-          {/if}
+            </OverviewCard>
+          {/each}
         </div>
-      </section>
-    </div>
+      {/if}
+    </section>
   </section>
 </div>
 
@@ -1143,6 +1598,18 @@ ${JSON.stringify(selectedApproval.params_summary || {}, null, 2)}`}</pre>
   {/snippet}
 </DetailSheet>
 
+<!-- Compute Template Detail Slide-Over (from boundary-bay card) -->
+<DetailSheet
+  open={activeComputeJob !== null}
+  title={m.capComputeDetailTitle}
+  closeLabel={m.sheetClose}
+  onClose={() => (selectedComputeJobId = null)}
+>
+  {#if activeComputeJob}
+    <ComputeDetailContent job={activeComputeJob} {m} />
+  {/if}
+</DetailSheet>
+
 <style>
   .canvas-scroll {
     height: 100%;
@@ -1151,9 +1618,9 @@ ${JSON.stringify(selectedApproval.params_summary || {}, null, 2)}`}</pre>
   }
 
   .overview-canvas {
-    max-width: 860px;
+    max-width: 920px;
     margin: 0 auto;
-    padding: 28px 28px 36px;
+    padding: 28px 28px 40px;
     display: flex;
     flex-direction: column;
     gap: 20px;
@@ -1206,7 +1673,7 @@ ${JSON.stringify(selectedApproval.params_summary || {}, null, 2)}`}</pre>
   .topo-stage {
     position: relative;
     display: grid;
-    grid-template-columns: minmax(192px, 224px) minmax(180px, 1fr) minmax(176px, 210px);
+    grid-template-columns: minmax(196px, 232px) minmax(180px, 1fr) minmax(180px, 218px);
     align-items: center;
     padding: 18px 20px;
     overflow: hidden;
@@ -2004,68 +2471,157 @@ ${JSON.stringify(selectedApproval.params_summary || {}, null, 2)}`}</pre>
     gap: 10px;
   }
 
-  /* ── Lower Symmetrical Equal-Height Dual-Card Bento Cockpit ── */
-  .bento-grid {
-    display: grid;
-    grid-template-columns: minmax(0, 1.15fr) minmax(0, 1fr);
-    gap: 20px;
-    align-items: stretch;
-  }
-
-  .bento-card {
-    border-radius: var(--radius-xl);
-    background: var(--surface);
-    box-shadow: var(--shadow-card);
-    overflow: hidden;
+  /* ── Modular Spatial Card Deck (12-column dense container) ── */
+  .deck-zone {
     display: flex;
     flex-direction: column;
-    min-width: 0;
+    gap: 12px;
   }
 
-  .bento-head {
+  .deck-bar {
     display: flex;
     align-items: center;
     justify-content: space-between;
-    gap: var(--space-2);
-    height: 46px;
-    padding: 0 18px;
-    border-bottom: 1px solid var(--line-soft);
-    flex: none;
+    gap: var(--space-3);
+    padding: 0 2px;
   }
 
-  .bento-head-left {
+  .deck-bar-left {
     display: inline-flex;
     align-items: center;
-    gap: 7px;
+    gap: 8px;
     min-width: 0;
   }
 
-  .bento-title {
-    margin: 0;
-    font-size: var(--text-section);
+  .deck-bar-title {
+    font-size: var(--text-sub);
     font-weight: var(--weight-title);
-    line-height: 1;
-    color: var(--ink);
-    white-space: nowrap;
+    color: var(--ink-2);
+    letter-spacing: -0.01em;
   }
 
-  .bento-count {
-    display: inline-flex;
-    align-items: center;
-    justify-content: center;
-    min-width: 20px;
-    height: 18px;
-    padding: 0 6px;
-    border-radius: 999px;
-    background: var(--rail);
-    font-size: 11px;
-    font-weight: var(--weight-medium);
-    color: var(--muted);
+  .deck-bar-count {
+    font-size: var(--text-meta);
+    color: var(--faint);
   }
 
   .saving-inline {
     font-size: var(--text-meta);
     color: var(--muted);
+  }
+
+  .deck-bar-actions {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+  }
+
+  .deck-customize-btn {
+    color: var(--muted);
+  }
+
+  .card-library {
+    padding: 12px 14px;
+    border-radius: var(--radius-lg);
+    background: var(--surface-subtle);
+    box-shadow: inset 0 0 0 1px var(--line);
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+  }
+
+  .library-hint {
+    margin: 0;
+    font-size: var(--text-meta);
+    color: var(--muted);
+  }
+
+  .library-chips {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(230px, 1fr));
+    gap: 8px;
+  }
+
+  .library-chip {
+    display: flex;
+    align-items: center;
+    gap: 9px;
+    padding: 9px 11px;
+    border-radius: var(--radius-md);
+    background: var(--surface);
+    box-shadow: inset 0 0 0 1px var(--line);
+    text-align: left;
+    transition: background-color 140ms var(--ease-out-quint), box-shadow 140ms var(--ease-out-quint);
+  }
+
+  .library-chip:hover {
+    background: var(--hover);
+  }
+
+  .library-chip.active {
+    background: var(--selected-neutral);
+    box-shadow: inset 0 0 0 1px var(--ink);
+  }
+
+  .library-chip-icon {
+    width: 20px;
+    height: 20px;
+    border-radius: 6px;
+    background: var(--rail);
+    color: var(--muted);
+    display: grid;
+    place-items: center;
+    flex: none;
+  }
+
+  .library-chip.active .library-chip-icon {
+    background: var(--ink);
+    color: var(--surface);
+  }
+
+  .library-chip-copy {
+    display: flex;
+    flex-direction: column;
+    gap: 1px;
+    min-width: 0;
+  }
+
+  .library-chip-title {
+    font-size: var(--text-sub);
+    font-weight: var(--weight-medium);
+    color: var(--ink);
+  }
+
+  .library-chip-desc {
+    font-size: 11px;
+    color: var(--muted);
+    line-height: 1.35;
+  }
+
+  .deck-empty-box {
+    padding: 28px 20px;
+    border-radius: var(--radius-xl);
+    border: 1px dashed var(--line-strong);
+    background: var(--surface-subtle);
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 12px;
+    text-align: center;
+  }
+
+  .deck-empty-box p {
+    margin: 0;
+    font-size: var(--text-sub);
+    color: var(--muted);
+  }
+
+  .card-deck-grid {
+    display: grid;
+    grid-template-columns: repeat(12, minmax(0, 1fr));
+    gap: 16px;
+    grid-auto-flow: dense;
+    align-items: stretch;
   }
 
   .col-link {
@@ -2098,44 +2654,39 @@ ${JSON.stringify(selectedApproval.params_summary || {}, null, 2)}`}</pre>
     transform: translateX(2px);
   }
 
-  .bento-body {
-    flex: 1;
-    padding: 14px 16px;
-    display: flex;
-    flex-direction: column;
-    min-height: 168px;
-  }
-
-  .bento-empty {
+  .card-empty {
     flex: 1;
     display: flex;
     align-items: center;
     justify-content: center;
     text-align: center;
-    padding: 20px 12px;
+    padding: 18px 10px;
   }
 
-  .bento-empty p {
+  .card-empty p {
     margin: 0;
     font-size: var(--text-sub);
     color: var(--muted);
     line-height: var(--leading-body);
   }
 
-  /* Left Bento: Inset Agent Tiles + Bottom Capability Dock */
-  .agent-deck {
-    display: flex;
-    flex-direction: column;
-    gap: 8px;
+  /* ── Card 1: Local AI Agents Tactile Tile Matrix ── */
+  .agent-tile-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(175px, 1fr));
+    gap: 9px;
+  }
+
+  .agent-tile-grid.wide {
+    grid-template-columns: repeat(auto-fill, minmax(200px, 1fr));
   }
 
   .agent-tile {
     display: flex;
-    align-items: center;
+    flex-direction: column;
     justify-content: space-between;
-    gap: var(--space-3);
-    min-height: 44px;
-    padding: 8px 12px;
+    gap: 8px;
+    padding: 10px 11px;
     border-radius: var(--radius-md);
     background: var(--surface-subtle);
     box-shadow: inset 0 0 0 1px var(--line-soft);
@@ -2147,10 +2698,21 @@ ${JSON.stringify(selectedApproval.params_summary || {}, null, 2)}`}</pre>
     box-shadow: inset 0 0 0 1px var(--line);
   }
 
-  .agent-tile-info {
+  .agent-tile.muted {
+    opacity: 0.78;
+  }
+
+  .agent-tile-top {
     display: flex;
     align-items: center;
+    justify-content: space-between;
     gap: 8px;
+  }
+
+  .agent-tile-title-row {
+    display: flex;
+    align-items: center;
+    gap: 7px;
     min-width: 0;
   }
 
@@ -2159,6 +2721,19 @@ ${JSON.stringify(selectedApproval.params_summary || {}, null, 2)}`}</pre>
     font-weight: var(--weight-medium);
     color: var(--ink);
     min-width: 0;
+  }
+
+  .agent-tile-meta {
+    display: flex;
+    align-items: center;
+    gap: 5px;
+    flex-wrap: wrap;
+    min-height: 18px;
+  }
+
+  .meta-mono {
+    font-size: 11px;
+    color: var(--faint);
   }
 
   .micro-tag {
@@ -2177,105 +2752,58 @@ ${JSON.stringify(selectedApproval.params_summary || {}, null, 2)}`}</pre>
     background: var(--warn-soft);
   }
 
-  .cap-dock {
+  /* ── Card 2: Live Security Pulse (3px ratio bar + 1px timeline) ── */
+  .pulse-ratio-wrap {
     display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 10px;
-    padding: 10px 16px;
-    border-top: 1px solid var(--line);
-    background: var(--surface-subtle);
-    flex-wrap: wrap;
-  }
-
-  .dock-folders {
-    display: flex;
-    align-items: center;
-    gap: 8px;
-    min-width: 0;
-    flex: 1;
-    flex-wrap: wrap;
-  }
-
-  .dock-link-label {
-    display: inline-flex;
-    align-items: center;
+    flex-direction: column;
     gap: 6px;
-    font-size: var(--text-meta);
-    font-weight: var(--weight-medium);
+    margin-bottom: 10px;
+    padding-bottom: 10px;
+    border-bottom: 1px solid var(--line-soft);
+  }
+
+  .pulse-ratio-bar {
+    display: flex;
+    height: 3px;
+    width: 100%;
+    border-radius: 999px;
+    overflow: hidden;
+    background: var(--rail);
+    gap: 1.5px;
+  }
+
+  .ratio-seg {
+    height: 100%;
+    border-radius: 999px;
+    min-width: 4px;
+  }
+
+  .ratio-seg.ok {
+    background: var(--ok);
+  }
+
+  .ratio-seg.danger {
+    background: var(--accent);
+  }
+
+  .ratio-seg.neutral {
+    background: var(--faint);
+  }
+
+  .pulse-ratio-legend {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    font-size: 11px;
     color: var(--muted);
-    white-space: nowrap;
-    transition: color 140ms var(--ease-out-quint);
   }
 
-  .dock-link-label:hover {
-    color: var(--ink);
-  }
-
-  .dock-chips {
-    display: inline-flex;
-    align-items: center;
-    gap: 4px;
-    flex-wrap: wrap;
-  }
-
-  .dock-chip {
-    display: inline-flex;
-    align-items: center;
-    height: 21px;
-    padding: 0 7px;
-    border-radius: var(--radius-sm);
-    background: var(--surface);
-    box-shadow: inset 0 0 0 1px var(--line);
-    font-size: 11px;
-    font-weight: var(--weight-medium);
-    color: var(--ink-2);
-    white-space: nowrap;
-    transition: background-color 140ms var(--ease-out-quint), color 140ms var(--ease-out-quint);
-  }
-
-  .dock-chip:hover {
-    background: var(--hover);
-    color: var(--ink);
-  }
-
-  .dock-muted-pill {
-    font-size: 11px;
-    color: var(--faint);
-    transition: color 140ms var(--ease-out-quint);
-  }
-
-  .dock-muted-pill:hover {
-    color: var(--ink-2);
-  }
-
-  .dock-compute-pill {
+  .pulse-ratio-legend span {
     display: inline-flex;
     align-items: center;
     gap: 5px;
-    height: 23px;
-    padding: 0 8px;
-    border-radius: 999px;
-    background: var(--surface);
-    box-shadow: inset 0 0 0 1px var(--line);
-    font-size: 11px;
-    font-weight: var(--weight-medium);
-    color: var(--ink-2);
-    white-space: nowrap;
-    flex: none;
-    transition: background-color 140ms var(--ease-out-quint), color 140ms var(--ease-out-quint);
   }
 
-  .dock-compute-pill:hover {
-    background: var(--hover);
-    color: var(--ink);
-  }
-
-  .dock-compute-count {
-    color: var(--muted);
-  }
-
-  /* Right Bento: Vertical Hairline Security Pulse Timeline */
   .pulse-timeline {
     position: relative;
     display: flex;
@@ -2300,9 +2828,9 @@ ${JSON.stringify(selectedApproval.params_summary || {}, null, 2)}`}</pre>
     grid-template-columns: 22px minmax(0, 1fr) auto;
     align-items: center;
     gap: 8px;
-    min-height: 42px;
+    min-height: 40px;
     width: 100%;
-    padding: 6px 8px 6px 0;
+    padding: 5px 8px 5px 0;
     border-radius: var(--radius-md);
     text-align: left;
     transition: background-color 140ms var(--ease-out-quint);
@@ -2401,6 +2929,332 @@ ${JSON.stringify(selectedApproval.params_summary || {}, null, 2)}`}</pre>
     transform: translateX(2px);
   }
 
+  /* ── Card 3: Shared Boundaries & Compute Dual-Bay Card ── */
+  .boundary-stack {
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+    flex: 1;
+  }
+
+  .boundary-bay-sec {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+
+  .boundary-bay-sec.lower {
+    padding-top: 12px;
+    border-top: 1px solid var(--line-soft);
+  }
+
+  .bay-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+  }
+
+  .bay-label {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    font-size: var(--text-meta);
+    font-weight: var(--weight-medium);
+    color: var(--ink-2);
+  }
+
+  .bay-status {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    font-size: 11px;
+    color: var(--muted);
+  }
+
+  .folder-chip-dock {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-wrap: wrap;
+  }
+
+  .folder-chip {
+    display: inline-flex;
+    align-items: center;
+    height: 24px;
+    padding: 0 9px;
+    border-radius: var(--radius-sm);
+    background: var(--surface-subtle);
+    box-shadow: inset 0 0 0 1px var(--line);
+    font-size: var(--text-meta);
+    font-weight: var(--weight-medium);
+    color: var(--ink-2);
+    transition: background-color 140ms var(--ease-out-quint), color 140ms var(--ease-out-quint);
+  }
+
+  .folder-chip:hover {
+    background: var(--hover);
+    color: var(--ink);
+  }
+
+  .bay-empty-btn {
+    align-self: flex-start;
+    font-size: var(--text-sub);
+    color: var(--muted);
+    padding: 4px 0;
+    transition: color 140ms var(--ease-out-quint);
+  }
+
+  .bay-empty-btn:hover {
+    color: var(--ink);
+  }
+
+  .compute-capsule-list {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
+
+  .compute-capsule {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 7px 10px;
+    border-radius: var(--radius-md);
+    background: var(--surface-subtle);
+    box-shadow: inset 0 0 0 1px var(--line-soft);
+    text-align: left;
+    transition: background-color 140ms var(--ease-out-quint), box-shadow 140ms var(--ease-out-quint);
+  }
+
+  .compute-capsule:hover {
+    background: var(--hover);
+    box-shadow: inset 0 0 0 1px var(--line);
+  }
+
+  .compute-capsule-main {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    min-width: 0;
+  }
+
+  .compute-id {
+    font-size: var(--text-sub);
+    font-weight: var(--weight-medium);
+    color: var(--ink);
+  }
+
+  .compute-dev {
+    font-size: 11px;
+    color: var(--muted);
+  }
+
+  .compute-capsule-arrow {
+    display: inline-flex;
+    align-items: center;
+    color: var(--faint);
+    transition: transform 160ms var(--ease-out-quint), color 140ms var(--ease-out-quint);
+    flex: none;
+  }
+
+  .compute-capsule:hover .compute-capsule-arrow {
+    color: var(--ink-2);
+    transform: translateX(2px);
+  }
+
+  /* ── Card 4: Trusted Devices Compact Badge Grid ── */
+  .peers-empty-cta {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 8px 14px;
+    border-radius: var(--radius-md);
+    border: 1px dashed var(--line-strong);
+    color: var(--muted);
+    font-size: var(--text-sub);
+    transition: background-color 140ms var(--ease-out-quint), color 140ms var(--ease-out-quint);
+  }
+
+  .peers-empty-cta:hover {
+    background: var(--hover);
+    color: var(--ink);
+  }
+
+  .peers-badge-grid {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 8px;
+  }
+
+  .peers-badge-grid.wide {
+    grid-template-columns: repeat(auto-fill, minmax(195px, 1fr));
+  }
+
+  .peer-badge-card {
+    display: flex;
+    align-items: center;
+    gap: 9px;
+    padding: 9px 10px;
+    border-radius: var(--radius-md);
+    background: var(--surface-subtle);
+    box-shadow: inset 0 0 0 1px var(--line-soft);
+    text-align: left;
+    min-width: 0;
+    transition: background-color 140ms var(--ease-out-quint), box-shadow 140ms var(--ease-out-quint);
+  }
+
+  .peer-badge-card:hover,
+  .peer-badge-card.active-link {
+    background: var(--hover);
+    box-shadow: inset 0 0 0 1px var(--line-strong);
+  }
+
+  .peer-dot-live {
+    animation: peer-dot-breath 3s var(--ease-out-quart) infinite;
+  }
+
+  @keyframes peer-dot-breath {
+    0%,
+    100% {
+      opacity: 1;
+    }
+    50% {
+      opacity: 0.5;
+    }
+  }
+
+  .peer-badge-copy {
+    display: flex;
+    flex-direction: column;
+    gap: 1px;
+    min-width: 0;
+    flex: 1;
+  }
+
+  .peer-badge-name {
+    font-size: var(--text-sub);
+    font-weight: var(--weight-medium);
+    color: var(--ink);
+  }
+
+  .peer-badge-meta {
+    font-size: 11px;
+    color: var(--muted);
+  }
+
+  .peer-badge-arrow {
+    display: inline-flex;
+    align-items: center;
+    color: var(--faint);
+    opacity: 0;
+    transform: translateX(0);
+    transition: opacity 140ms var(--ease-out-quint), transform 160ms var(--ease-out-quint),
+      color 140ms var(--ease-out-quint);
+    flex: none;
+  }
+
+  .peer-badge-card:hover .peer-badge-arrow {
+    opacity: 1;
+    color: var(--ink-2);
+    transform: translateX(2px);
+  }
+
+  /* ── Card 5: Audit Chain & Node Telemetry Instrument ── */
+  .telemetry-layout {
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+    flex: 1;
+  }
+
+  .telemetry-layout.wide {
+    display: grid;
+    grid-template-columns: minmax(180px, 0.9fr) minmax(0, 1.3fr);
+    gap: 18px;
+    align-items: center;
+  }
+
+  .telemetry-hero {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    padding: 12px 14px;
+    border-radius: var(--radius-md);
+    background: var(--surface-subtle);
+    box-shadow: inset 0 0 0 1px var(--line-soft);
+  }
+
+  .telemetry-hero-label {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    font-size: var(--text-meta);
+    color: var(--muted);
+  }
+
+  .telemetry-hero-value {
+    display: flex;
+    align-items: baseline;
+    gap: 6px;
+  }
+
+  .telemetry-hero-value strong {
+    font-size: 28px;
+    font-weight: var(--weight-title);
+    letter-spacing: -0.03em;
+    line-height: 1.1;
+    color: var(--ink);
+  }
+
+  .telemetry-hero-value span {
+    font-size: var(--text-sub);
+    color: var(--muted);
+  }
+
+  .telemetry-chain-note {
+    font-size: 11px;
+    color: var(--ok);
+    font-weight: var(--weight-medium);
+  }
+
+  .telemetry-facts {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    min-width: 0;
+  }
+
+  .telemetry-fact-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    font-size: var(--text-sub);
+    padding-bottom: 6px;
+    border-bottom: 1px solid var(--line-soft);
+  }
+
+  .tf-label {
+    color: var(--muted);
+    flex: none;
+  }
+
+  .tf-val {
+    color: var(--ink);
+    font-weight: var(--weight-medium);
+    min-width: 0;
+    text-align: right;
+  }
+
+  .telemetry-action-row {
+    display: flex;
+    justify-content: flex-end;
+    padding-top: 2px;
+  }
+
   .truncate {
     white-space: nowrap;
     overflow: hidden;
@@ -2425,7 +3279,10 @@ ${JSON.stringify(selectedApproval.params_summary || {}, null, 2)}`}</pre>
     .topo-center-track {
       height: 44px !important;
     }
-    .bento-grid {
+    .peers-badge-grid {
+      grid-template-columns: 1fr;
+    }
+    .telemetry-layout.wide {
       grid-template-columns: 1fr;
     }
   }

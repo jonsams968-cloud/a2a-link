@@ -180,6 +180,11 @@ import OnboardingView from "../components/OnboardingView.svelte";
 import OverviewWorkspace from "../components/OverviewWorkspace.svelte";
 import SettingsSheet from "../components/SettingsSheet.svelte";
 import TopNav from "../components/TopNav.svelte";
+import {
+  OVERVIEW_CARD_REGISTRY,
+  OVERVIEW_CARDS_STORAGE_KEY,
+  sanitizeCardLayout,
+} from "../lib/cards";
 import { getMessages } from "../lib/i18n";
 import { magneticPull, pointerSurface } from "../lib/pointer";
 import { encodeQrSvgData } from "../lib/qr";
@@ -264,6 +269,7 @@ function makeBootstrap(overrides: Partial<BootstrapStatus> = {}): BootstrapStatu
 
 beforeEach(() => {
   delete (window as unknown as Record<string, unknown>).__TAURI_INTERNALS__;
+  window.localStorage.clear();
   document.documentElement.dataset.theme = "light";
   document.documentElement.lang = "zh-CN";
   mockTauri.enabled = false;
@@ -977,10 +983,11 @@ describe("A2A-Link Desktop v0.6.1 Spatial Craft, Scalable Topology & Pointer Mic
     expect(settingsSheetRaw).not.toContain("settingsMcpShowConfig");
   });
 
-  it("scales Overview topology across 0, 1-4, and 5+ devices with direct pairing, peer DetailSheet, Fleet Matrix search/filter, and Bento cockpit", async () => {
+  it("scales Overview topology across 0, 1-4, and 5+ devices with direct pairing, peer DetailSheet, Fleet Matrix search/filter, and cross-card hover linkage", async () => {
     const onOpenPairModal = vi.fn();
     const onRevokePeer = vi.fn().mockResolvedValue(undefined);
     const onSaveAgents = vi.fn().mockResolvedValue(undefined);
+    const onReloadAudit = vi.fn().mockResolvedValue(undefined);
 
     const baseProps = {
       status: makeLiveStatus("wss://relay.example.com"),
@@ -1001,7 +1008,7 @@ describe("A2A-Link Desktop v0.6.1 Spatial Craft, Scalable Topology & Pointer Mic
         default_agent: "codex",
       },
       surfaces: {
-        surface_roots: ["/tmp/docs", "/tmp/Desktop", "/tmp/notes", "/tmp/archive"],
+        surface_roots: ["/tmp/docs", "/tmp/Desktop", "/tmp/notes", "/tmp/archive", "/tmp/media"],
         worker_available: true,
       },
       compute: {
@@ -1011,10 +1018,12 @@ describe("A2A-Link Desktop v0.6.1 Spatial Craft, Scalable Topology & Pointer Mic
           {
             id: "whisper-local",
             device: "cuda:0",
+            device_label: "RTX-4090",
             approval_policy: "require_approval",
             ready: true,
             timeout_ms: 30_000,
             max_output_bytes: 65_536,
+            params: [{ name: "input_clip", param_type: "string", required: true }],
           },
         ],
       },
@@ -1044,6 +1053,7 @@ describe("A2A-Link Desktop v0.6.1 Spatial Craft, Scalable Topology & Pointer Mic
       onDecide: async () => {},
       onDismissExpired: () => {},
       onResumeNode: async () => {},
+      onReloadAudit,
       onSaveAgents,
       onRevokePeer,
       onOpenPairModal,
@@ -1051,8 +1061,8 @@ describe("A2A-Link Desktop v0.6.1 Spatial Craft, Scalable Topology & Pointer Mic
       onOpenAudit: () => {},
     };
 
-    // Tier 0: 0 peers -> dashed placeholder opens pairing directly + Bento dock shows folders & compute
-    const { unmount: unmountZero } = render(OverviewWorkspace, {
+    // Tier 0: 0 peers -> dashed placeholder opens pairing directly + default modular cards render real data
+    const { container: c0, unmount: unmountZero } = render(OverviewWorkspace, {
       props: { ...baseProps, peers: [] },
     });
     const emptyNode = screen.getByTestId("topo-empty-node");
@@ -1060,23 +1070,38 @@ describe("A2A-Link Desktop v0.6.1 Spatial Craft, Scalable Topology & Pointer Mic
     await fireEvent.click(screen.getByTestId("topo-pair-btn"));
     expect(onOpenPairModal).toHaveBeenCalledTimes(2);
 
-    const capCard = screen.getByTestId("bento-capabilities-card");
-    expect(within(capCard).getByText("docs")).toBeInTheDocument();
-    expect(within(capCard).getByText("Desktop")).toBeInTheDocument();
-    expect(within(capCard).getByText("notes")).toBeInTheDocument();
-    expect(within(capCard).getByText("+1")).toBeInTheDocument();
-    expect(within(capCard).getByText("受控算力")).toBeInTheDocument();
+    // Default 4 cards render: agents-deck, activity-pulse, boundary-bay, peers-dock
+    const agentsCard = c0.querySelector('[data-card-id="agents-deck"]') as HTMLElement;
+    const pulseCard = c0.querySelector('[data-card-id="activity-pulse"]') as HTMLElement;
+    const boundaryCard = c0.querySelector('[data-card-id="boundary-bay"]') as HTMLElement;
+    expect(agentsCard).not.toBeNull();
+    expect(pulseCard).not.toBeNull();
+    expect(boundaryCard).not.toBeNull();
+    expect(c0.querySelector('[data-card-id="peers-dock"]')).not.toBeNull();
+    expect(c0.querySelector('[data-card-id="node-telemetry"]')).toBeNull();
 
-    await fireEvent.click(within(capCard).getByRole("switch", { name: "Codex CLI" }));
+    expect(within(boundaryCard).getByText("docs")).toBeInTheDocument();
+    expect(within(boundaryCard).getByText("Desktop")).toBeInTheDocument();
+    expect(within(boundaryCard).getByText("notes")).toBeInTheDocument();
+    expect(within(boundaryCard).getByText("archive")).toBeInTheDocument();
+    expect(within(boundaryCard).getByText("+1")).toBeInTheDocument();
+
+    // Clicking compute template capsule in boundary-bay opens Compute DetailSheet
+    await fireEvent.click(within(boundaryCard).getByRole("button", { name: /whisper-local/ }));
+    expect(await screen.findByRole("dialog", { name: "计算模板详单" })).toBeInTheDocument();
+    await fireEvent.keyDown(window, { key: "Escape" });
+
+    // Agent tile switch hot-reloads
+    await fireEvent.click(within(agentsCard).getByRole("switch", { name: "Codex CLI" }));
     expect(onSaveAgents).toHaveBeenCalledWith([], "", "/tmp/work");
 
-    const pulseCard = screen.getByTestId("bento-pulse-card");
+    // Pulse card opens Audit DetailSheet
     await fireEvent.click(within(pulseCard).getByRole("button", { name: /完成授权能力调用/ }));
     expect(await screen.findByRole("dialog", { name: "审计详单" })).toBeInTheDocument();
     await fireEvent.keyDown(window, { key: "Escape" });
     unmountZero();
 
-    // Tier 1: 3 peers -> 3 independent nodes, hover highlights path & dims siblings, click opens Peer DetailSheet
+    // Tier 1: 3 peers -> 3 independent nodes, hover highlights path & dims siblings, peers-dock hover syncs topology, click opens Peer DetailSheet
     const threePeers: TrustedPeer[] = [
       {
         org_id: "org:mac-1",
@@ -1108,6 +1133,14 @@ describe("A2A-Link Desktop v0.6.1 Spatial Craft, Scalable Topology & Pointer Mic
     expect(topoPaths[0]).toHaveClass("lit-ok");
     expect(topoPaths[1]).toHaveClass("dimmed");
     expect(topoPaths[2]).toHaveClass("dimmed");
+    await fireEvent.mouseLeave(peerNodes[0]);
+
+    // Hovering a peer badge inside peers-dock card also lights up its Bézier path in top topology
+    const dockPeerTwo = screen.getByTestId("peer-dock-item-org:linux-2");
+    await fireEvent.mouseEnter(dockPeerTwo);
+    expect(topoPaths[1]).toHaveClass("lit-ok");
+    expect(topoPaths[0]).toHaveClass("dimmed");
+    await fireEvent.mouseLeave(dockPeerTwo);
 
     await fireEvent.click(peerNodes[1]);
     const peerDialog = await screen.findByRole("dialog", { name: "设备详单" });
@@ -1152,6 +1185,121 @@ describe("A2A-Link Desktop v0.6.1 Spatial Craft, Scalable Topology & Pointer Mic
     await fireEvent.click(within(fleetMatrix).getByRole("button", { name: /Epsilon-Edge/ }));
     const fleetPeerDialog = await screen.findByRole("dialog", { name: "设备详单" });
     expect(within(fleetPeerDialog).getByText("Epsilon-Edge")).toBeInTheDocument();
+  });
+
+  it("supports Modular Spatial Card Deck: 5-card registry, customize visibility/span/reorder/reset, and localStorage persistence with whitelist validation", async () => {
+    expect(OVERVIEW_CARD_REGISTRY).toHaveLength(5);
+
+    // Corrupted / unknown card IDs in localStorage are safely stripped and missing defaults appended
+    const sanitized = sanitizeCardLayout([
+      { id: "unknown-malicious-card", visible: true, span: "wide" },
+      { id: "activity-pulse", visible: true, span: "invalid-span" },
+      { id: "activity-pulse", visible: false, span: "wide" },
+    ]);
+    expect(sanitized.map((c) => c.id)).toEqual([
+      "activity-pulse",
+      "agents-deck",
+      "boundary-bay",
+      "peers-dock",
+      "node-telemetry",
+    ]);
+    expect(sanitized[0].span).toBe("compact");
+
+    const onReloadAudit = vi.fn().mockResolvedValue(undefined);
+    const props = {
+      status: makeLiveStatus("wss://relay.example.com"),
+      nodeLabel: "BIGBOX",
+      approvals: [],
+      approvalSyncedAtMs: Date.now(),
+      peers: [],
+      agents: { agents: [] },
+      surfaces: { surface_roots: ["/tmp/docs"], worker_available: true },
+      compute: { configured: false, active_on_node: false, jobs: [] },
+      audit: { verified: true, total_events: 12, events: [] },
+      auditPulseSeq: 0,
+      sseState: "connected" as const,
+      relayUrl: "wss://relay.example.com",
+      managedRelayRunning: false,
+      configuredRelayMode: "cross_device" as StartupMode,
+      locale: "zh-CN" as const,
+      busyKill: false,
+      shortcutsDisabled: false,
+      m: getMessages("zh-CN"),
+      onDecide: async () => {},
+      onDismissExpired: () => {},
+      onResumeNode: async () => {},
+      onReloadAudit,
+      onSaveAgents: async () => {},
+      onRevokePeer: async () => {},
+      onOpenPairModal: () => {},
+      onOpenAccess: () => {},
+      onOpenAudit: () => {},
+    };
+
+    const { container, unmount } = render(OverviewWorkspace, { props });
+
+    // Default renders 4 visible cards in registry order
+    const getCardIds = (root: HTMLElement) =>
+      Array.from(root.querySelectorAll<HTMLElement>("[data-card-id]")).map(
+        (el) => el.dataset.cardId,
+      );
+    expect(getCardIds(container)).toEqual([
+      "agents-deck",
+      "activity-pulse",
+      "boundary-bay",
+      "peers-dock",
+    ]);
+
+    // Enter customize mode -> add 5th card (node-telemetry)
+    await fireEvent.click(screen.getByTestId("deck-customize-btn"));
+    await fireEvent.click(screen.getByTestId("library-toggle-node-telemetry"));
+    expect(getCardIds(container)).toContain("node-telemetry");
+
+    // Toggle span of node-telemetry from compact (span 6) to wide (span 12)
+    const telemetryCard = container.querySelector('[data-card-id="node-telemetry"]') as HTMLElement;
+    expect(telemetryCard.dataset.cardSpan).toBe("compact");
+    await fireEvent.click(screen.getByRole("button", { name: "切换尺寸 防篡改链与节点仪表" }));
+    expect(telemetryCard.dataset.cardSpan).toBe("wide");
+
+    // Move activity-pulse earlier (swap with agents-deck)
+    await fireEvent.click(screen.getByRole("button", { name: "前移 实时安全脉搏" }));
+    expect(getCardIds(container).slice(0, 2)).toEqual(["activity-pulse", "agents-deck"]);
+
+    // Hide boundary-bay
+    await fireEvent.click(screen.getByRole("button", { name: "隐藏卡片 共享边界与受控算力" }));
+    expect(getCardIds(container)).not.toContain("boundary-bay");
+
+    // Finish editing & verify localStorage persistence across remount
+    await fireEvent.click(screen.getByTestId("deck-done-btn"));
+    expect(window.localStorage.getItem(OVERVIEW_CARDS_STORAGE_KEY)).toBeTruthy();
+    unmount();
+
+    const { container: remounted, unmount: unmount2 } = render(OverviewWorkspace, { props });
+    expect(getCardIds(remounted)).toEqual([
+      "activity-pulse",
+      "agents-deck",
+      "peers-dock",
+      "node-telemetry",
+    ]);
+    const restoredTelemetry = remounted.querySelector(
+      '[data-card-id="node-telemetry"]',
+    ) as HTMLElement;
+    expect(restoredTelemetry.dataset.cardSpan).toBe("wide");
+    expect(within(restoredTelemetry).getByText("12")).toBeInTheDocument();
+    await fireEvent.click(within(restoredTelemetry).getByRole("button", { name: "重新校验" }));
+    expect(onReloadAudit).toHaveBeenCalledTimes(1);
+
+    // One-click reset restores default 4 cards and clears localStorage
+    await fireEvent.click(screen.getByTestId("deck-customize-btn"));
+    await fireEvent.click(screen.getByTestId("deck-reset-btn"));
+    expect(getCardIds(remounted)).toEqual([
+      "agents-deck",
+      "activity-pulse",
+      "boundary-bay",
+      "peers-dock",
+    ]);
+    expect(window.localStorage.getItem(OVERVIEW_CARDS_STORAGE_KEY)).toBeNull();
+    unmount2();
   });
 
   it("enforces exclusive top-most Escape dismissal for stacked overlays and normalizes numeric quotaDirty comparison", async () => {

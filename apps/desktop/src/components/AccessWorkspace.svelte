@@ -1,5 +1,6 @@
 <script lang="ts">
   import Collapsible from "./Collapsible.svelte";
+  import ComputeDetailContent from "./ComputeDetailContent.svelte";
   import DetailSheet from "./DetailSheet.svelte";
   import Icon from "./Icon.svelte";
   import PairingModal from "./PairingModal.svelte";
@@ -69,7 +70,6 @@
     | null;
 
   let activeSheet = $state<ActiveSheet>(null);
-  let showComputeParams = $state(false);
 
   // Capability drafts
   let selectedIds = $state<string[]>([]);
@@ -177,12 +177,6 @@
     const clean = path.replace(/[\\/]+$/, "");
     const parts = clean.split(/[\\/]/);
     return parts[parts.length - 1] || path;
-  }
-
-  function formatQuota(timeout: number, bytes: number): string {
-    const sec = timeout >= 1000 && timeout % 1000 === 0 ? `${timeout / 1000} s` : `${timeout} ms`;
-    const size = bytes >= 1024 && bytes % 1024 === 0 ? `${bytes / 1024} KiB` : `${bytes} B`;
-    return `${sec} · ${size}`;
   }
 
   function revertAgents() {
@@ -589,7 +583,6 @@
               class="list-row clickable"
               onclick={() => {
                 activeSheet = { kind: "compute", jobId: entry.job.id };
-                showComputeParams = false;
               }}
             >
               <div class="row-primary">
@@ -623,43 +616,7 @@
   {#if selectedPeer}
     <PeerDetailContent peer={selectedPeer} {locale} {m} />
   {:else if selectedJob}
-    <div class="sheet-stack">
-      <h3 class="ts-title sheet-main-name mono">{selectedJob.id}</h3>
-      {#if selectedJob.description}
-        <p class="sheet-desc">{selectedJob.description}</p>
-      {/if}
-
-      <dl class="facts-grid">
-        <dt>{m.fieldTarget}</dt>
-        <dd>{selectedJob.device_label || selectedJob.device}</dd>
-        <dt>{m.capQuotaSummary}</dt>
-        <dd class="mono nums">{formatQuota(selectedJob.timeout_ms, selectedJob.max_output_bytes)}</dd>
-        <dt>{m.capComputeStatusLabel}</dt>
-        <dd>{selectedJob.ready ? m.capWorkerReady : m.capWorkerMissing}</dd>
-      </dl>
-
-      <div class="tech-wrap">
-        <button
-          type="button"
-          class="tech-toggle"
-          aria-expanded={showComputeParams}
-          onclick={() => (showComputeParams = !showComputeParams)}
-        >
-          <span>{m.capParamWhitelist}</span>
-          <span class={["chev", showComputeParams && "open"]}>
-            <Icon name="chevron" size={13} />
-          </span>
-        </button>
-
-        <Collapsible open={showComputeParams}>
-          <pre class="code-block" data-selectable="true">{selectedJob.params?.length
-            ? selectedJob.params
-                .map((p) => `${p.name}: ${p.param_type}${p.required ? " (required)" : ""}`)
-                .join("\n")
-            : "-"}</pre>
-        </Collapsible>
-      </div>
-    </div>
+    <ComputeDetailContent job={selectedJob} {m} />
   {/if}
 
   {#snippet footer()}
@@ -1025,12 +982,6 @@
     gap: 6px;
   }
 
-  .tech-wrap {
-    display: flex;
-    flex-direction: column;
-    gap: var(--space-2);
-  }
-
   .tech-toggle {
     display: inline-flex;
     align-items: center;
@@ -1055,24 +1006,6 @@
 
   .chev.open {
     transform: rotate(180deg);
-  }
-
-  .sheet-stack {
-    display: flex;
-    flex-direction: column;
-    gap: var(--space-4);
-  }
-
-  .sheet-main-name {
-    margin: 0;
-    font-size: var(--text-title);
-    color: var(--ink);
-  }
-
-  .sheet-desc {
-    margin: -8px 0 0;
-    font-size: var(--text-sub);
-    color: var(--muted);
   }
 
   .truncate {
