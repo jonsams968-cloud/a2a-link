@@ -207,6 +207,7 @@
     align-self: flex-start;
     font-size: var(--text-meta);
     font-weight: var(--weight-medium);
+    line-height: 1;
     color: var(--muted);
     transition: color 140ms var(--ease-out-quint);
   }
@@ -217,6 +218,7 @@
 
   .chev {
     display: inline-flex;
+    align-items: center;
     transition: transform 200ms var(--ease-out-quart);
   }
 

@@ -1,4 +1,4 @@
-/* A2A-Link Desktop Design System (v0.6.0 Spatial Paper & Ink)
+/* A2A-Link Desktop Design System (v0.6.1 Spatial Paper & Ink)
  * Keep OFL.txt alongside assets/fonts/InstrumentSans.woff2.
  */
 
@@ -104,6 +104,11 @@
   --focus-border: color-mix(in oklab, #18191c 34%, transparent);
   --focus-ring: rgba(24, 25, 28, 0.08);
 
+  /* Restrained Paper & Ink pointer specular sheen & drafting loupe */
+  --sheen-bg: rgba(24, 25, 28, 0.032);
+  --sheen-border: rgba(24, 25, 28, 0.14);
+  --loupe-dot: rgba(24, 25, 28, 0.14);
+
   --radius-sm: 6px;
   --radius-md: 8px;
   --radius-lg: 12px;
@@ -175,6 +180,11 @@
     0 24px 64px rgba(0, 0, 0, 0.6);
   --focus-border: rgba(255, 255, 255, 0.28);
   --focus-ring: rgba(255, 255, 255, 0.09);
+
+  /* Restrained graphite pointer specular sheen & drafting loupe */
+  --sheen-bg: rgba(255, 255, 255, 0.055);
+  --sheen-border: rgba(255, 255, 255, 0.18);
+  --loupe-dot: rgba(255, 255, 255, 0.16);
 
   color-scheme: dark;
 }
@@ -507,7 +517,7 @@ textarea.field {
   transform: translateY(0);
 }
 
-/* Quiet scrollbar */
+/* Quiet 6px scrollbar: soft at rest, crisp on hover */
 ::-webkit-scrollbar {
   width: 6px;
   height: 6px;
@@ -516,11 +526,62 @@ textarea.field {
   background: transparent;
 }
 ::-webkit-scrollbar-thumb {
-  background: var(--line-strong);
+  background: var(--line);
   border-radius: 999px;
 }
 ::-webkit-scrollbar-thumb:hover {
   background: var(--faint);
+}
+
+/* Paper & Ink cursor specular sheen (mounted via use:pointerSurface) */
+.sheen-surface {
+  position: relative;
+}
+.sheen-surface::before,
+.sheen-surface::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  pointer-events: none;
+  opacity: 0;
+  transition: opacity 220ms var(--ease-out-quart);
+}
+.sheen-surface::before {
+  z-index: 2;
+  background: radial-gradient(
+    340px circle at var(--mx, -400px) var(--my, -400px),
+    var(--sheen-bg),
+    transparent 70%
+  );
+}
+.sheen-surface::after {
+  z-index: 2;
+  padding: 1px;
+  background: radial-gradient(
+    240px circle at var(--mx, -400px) var(--my, -400px),
+    var(--sheen-border),
+    transparent 70%
+  );
+  -webkit-mask: linear-gradient(#ffffff 0 0) content-box, linear-gradient(#ffffff 0 0);
+  -webkit-mask-composite: xor;
+  mask: linear-gradient(#ffffff 0 0) content-box, linear-gradient(#ffffff 0 0);
+  mask-composite: exclude;
+}
+.sheen-surface[data-pointer-hover="true"]::before,
+.sheen-surface[data-pointer-hover="true"]::after {
+  opacity: 1;
+}
+
+/* Micro-magnetic topology items (mounted via use:magneticPull) */
+.magnetic-item {
+  transform: translate3d(var(--mag-x, 0px), var(--mag-y, 0px), 0);
+  transition: transform 260ms var(--ease-spring-snappy), background-color 140ms var(--ease-out-quint),
+    box-shadow 140ms var(--ease-out-quint), border-color 140ms var(--ease-out-quint);
+}
+.magnetic-item[data-magnetic-active="true"] {
+  transition: transform 70ms linear, background-color 140ms var(--ease-out-quint),
+    box-shadow 140ms var(--ease-out-quint), border-color 140ms var(--ease-out-quint);
 }
 
 /* Open spatial shell (no persistent sidebar, no rigid right inspector wall) */
@@ -595,5 +656,14 @@ textarea.field {
     animation-iteration-count: 1 !important;
     transition-duration: 0.01ms !important;
     scroll-behavior: auto !important;
+  }
+
+  .sheen-surface::before,
+  .sheen-surface::after {
+    display: none !important;
+  }
+
+  .magnetic-item {
+    transform: none !important;
   }
 }

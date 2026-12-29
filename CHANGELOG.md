@@ -3,6 +3,27 @@
 All notable changes to **A2A-Link** are documented in this file.
 The frozen protocol core `spec/v0.2.1/` remains strictly untouched across releases.
 
+## [0.6.1] - 2026-12-29
+
+### Changed
+- **Desktop Craft Polish, Zero-Jitter Scrollbars & Optical Alignment (`apps/desktop`)**:
+  - Enabled `scrollbar-gutter: stable;` across all scrollable views (`OverviewWorkspace.svelte`, `AccessWorkspace.svelte`, `AuditWorkspace.svelte`, `DetailSheet.svelte`, `OnboardingView.svelte`, `CommandPalette.svelte`, and the Overview Fleet Matrix) with calibrated symmetric `.sheet-body` padding (`20px` left, `14px` right + `6px` stable scrollbar gutter) and quiet `6px` resting scrollbar styling to eliminate horizontal layout jitter on Windows WebView2.
+  - Removed the redundant "Show raw MCP JSON" toggle and collapsible raw JSON block from `SettingsSheet.svelte`, leaving a crisp full-width one-click "Copy MCP config" primary button, deleted the obsolete `settingsMcpShowConfig` / `settingsMcpHideConfig` i18n keys (`100%` ZH/EN parity, zero dead keys), and audited optical vertical alignment across all toggles, chevrons, and horizontal action rows.
+- **Scalable Multi-Device Spatial Bézier Topology Stage (`OverviewWorkspace.svelte`)**:
+  - Upgraded the Overview topology card with a live summary eyebrow (`N trusted devices · M capabilities enabled`) and direct `+ Pair device` quick action (shared `PairingModal.svelte` available directly from Overview without navigating to Access).
+  - Implemented 3 adaptive density tiers: 0 devices (dashed architectural pairing placeholder), 1–4 devices (independent interactive peer nodes with Cubic Bézier SVG fan paths into the central Relay Hub, hover path illumination + sibling dimming to `0.3`, and click-to-open unified `DetailSheet` via `PeerDetailContent.svelte`), and 5–50+ devices (4-track locked stage showing top 3 online-prioritized peers + a multi-strand converging Cluster Node expanding an inline searchable & filterable `Fleet Matrix`).
+- **Modular Spatial Card Deck (`apps/desktop/src/lib/cards.ts`, `OverviewCard.svelte`, `OverviewWorkspace.svelte`)**:
+  - Replaced the fixed lower overview lists with a `920px` 12-column dense modular card container (`grid-auto-flow: dense`, `span 6` compact / `span 12` wide) with a unified `OverviewCard.svelte` shell, inline "Customize cards" edit mode (1-click card visibility library, half/full width toggle, HTML5 Drag & Drop + accessible arrow reorder, layout reset), and whitelist-validated `localStorage` persistence.
+  - Shipped 5 distinct real-data cards: **Local AI agents** (`agents-deck`, tactile tiles + Fluid Switch hot-reload), **Live security pulse** (`activity-pulse`, 3px CSS outcome ratio micro-bar + vertical 1px hairline timeline with SSE arrival highlight), **Shared boundaries & compute** (`boundary-bay`, dual-bay read-only folder chip dock + clickable compute template capsules opening `ComputeDetailContent` `DetailSheet`), **Trusted devices** (`peers-dock`, compact peer badges synchronized on hover with the top Bézier topology paths), and **Audit chain & node telemetry** (`node-telemetry`, registered in the card library for 1-click addition with large `tabular-nums` verified count, re-verify action, relay summary, and pause/resume control).
+- **Restrained Physical Pointer-Responsive Micro-Interactions (`apps/desktop/src/lib/pointer.ts`)**:
+  - Added zero-dependency `requestAnimationFrame`-throttled `pointerSurface` (subtle Paper & Ink specular sheen + hairline border highlight on main cards and a `16px` drafting dot-grid loupe inside the topology stage) and `magneticPull` (`±2.5px` micro-magnetic pull with spring return on topology nodes and Relay Hub), automatically silenced under `@media (prefers-reduced-motion: reduce)`.
+  - Added hover-follow ghost pill in `TopNav.svelte` and `translateX(2px)` directional arrow nudge on clickable rows across Overview, Access, and Audit.
+- **Version Alignment (`0.6.1`)**: Bumped Rust workspace crates, `apps/desktop`, `@a2a-link/sdk`, and bilingual documentation to `0.6.1` while keeping `spec/v0.2.1/` strictly untouched.
+
+### Fixed
+- **Layered Overlay `Escape` Consumption (`apps/desktop/src/lib/escape.ts`)**: Added priority-ordered Escape dispatcher (`CommandPalette` 65 > `PairingModal` 60 > `DetailSheet` 55) so pressing `Escape` closes only the topmost overlay without dismissing underlying drawers.
+- **Numeric Quota Draft Dirty Comparison (`AccessWorkspace.svelte`)**: Fixed `quotaDirty` comparing `<input type="number">` numeric values against strings by normalizing with `String(val ?? "")`.
+
 ## [0.6.0] - 2026-12-29
 
 ### Changed

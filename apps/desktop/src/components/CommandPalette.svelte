@@ -1,5 +1,6 @@
 <script lang="ts">
   import Icon, { type IconName } from "./Icon.svelte";
+  import { registerEscapeHandler } from "../lib/escape";
   import { portal } from "../lib/portal";
   import type { Messages } from "../lib/i18n";
   import type { NavSection } from "../types/a2a";
@@ -124,12 +125,14 @@
     }
   });
 
+  $effect(() => {
+    if (!open) return;
+    return registerEscapeHandler(65, onClose);
+  });
+
   function onKeydown(e: KeyboardEvent) {
     if (!open) return;
-    if (e.key === "Escape") {
-      e.preventDefault();
-      onClose();
-    } else if (e.key === "ArrowDown") {
+    if (e.key === "ArrowDown") {
       e.preventDefault();
       selectedIdx = filtered.length ? (selectedIdx + 1) % filtered.length : 0;
     } else if (e.key === "ArrowUp") {
@@ -260,6 +263,7 @@
   .list {
     max-height: 320px;
     overflow-y: auto;
+    scrollbar-gutter: stable;
     padding: 6px;
     display: flex;
     flex-direction: column;

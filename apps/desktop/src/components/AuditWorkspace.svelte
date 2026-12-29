@@ -201,6 +201,9 @@
               <span class="cell-summary truncate">{entry.h.reasonDetail || entry.h.description}</span>
             </span>
             <span class="cell-source truncate">{entry.h.sourceName}</span>
+            <span class="cell-arrow" aria-hidden="true">
+              <Icon name="arrow-right" size={12} />
+            </span>
           </button>
         {/each}
       {/if}
@@ -223,6 +226,7 @@
   .canvas-scroll {
     height: 100%;
     overflow-y: auto;
+    scrollbar-gutter: stable;
   }
 
   .audit-canvas {
@@ -370,9 +374,9 @@
   .audit-row {
     position: relative;
     display: grid;
-    grid-template-columns: 68px 80px minmax(0, 1fr) minmax(90px, 140px);
+    grid-template-columns: 68px 80px minmax(0, 1fr) minmax(84px, 132px) 16px;
     align-items: center;
-    gap: 14px;
+    gap: 12px;
     min-height: 46px;
     width: 100%;
     padding: 8px 16px;
@@ -387,6 +391,28 @@
 
   .audit-row:hover {
     background: var(--hover);
+  }
+
+  .cell-arrow {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    color: var(--faint);
+    opacity: 0;
+    transform: translateX(0);
+    transition: opacity 140ms var(--ease-out-quint), transform 160ms var(--ease-out-quint),
+      color 140ms var(--ease-out-quint);
+  }
+
+  .audit-row:hover .cell-arrow,
+  .audit-row.selected .cell-arrow,
+  .audit-row.selected-neutral .cell-arrow {
+    opacity: 1;
+    color: var(--muted);
+  }
+
+  .audit-row:hover .cell-arrow {
+    transform: translateX(2px);
   }
 
   .audit-row.selected {

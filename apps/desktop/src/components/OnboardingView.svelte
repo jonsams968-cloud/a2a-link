@@ -6,6 +6,7 @@
   import RelayModeSelector from "./RelayModeSelector.svelte";
   import Tooltip from "./Tooltip.svelte";
   import { DEFAULT_LOCAL_RELAY_URL, inferRelayMode } from "../lib/humanize";
+  import { pointerSurface } from "../lib/pointer";
   import type { Messages } from "../lib/i18n";
   import type { AppLocale, AppTheme, BootstrapStatus, StartupMode } from "../types/a2a";
 
@@ -259,7 +260,7 @@
   </header>
 
   <main class="onboard-stage">
-    <div class="onboard-card">
+    <div class="onboard-card sheen-surface" {@attach pointerSurface}>
       {#if !bootstrap.sidecars_ready}
         <div class="warn-box">
           <strong>{m.onboardErrSidecarMissing}</strong>
@@ -589,6 +590,7 @@
     justify-content: center;
     padding: var(--space-6);
     overflow-y: auto;
+    scrollbar-gutter: stable;
   }
 
   .onboard-card {
@@ -666,6 +668,7 @@
     gap: 5px;
     font-size: var(--text-sub);
     font-weight: var(--weight-medium);
+    line-height: 1;
     color: var(--muted);
     transition: color 140ms var(--ease-out-quint);
   }
@@ -676,6 +679,7 @@
 
   .chev {
     display: inline-flex;
+    align-items: center;
     transition: transform 200ms var(--ease-out-quart);
   }
 

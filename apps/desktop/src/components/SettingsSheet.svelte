@@ -70,7 +70,6 @@
   let manualToken = $state("");
   let connecting = $state(false);
   let connectError = $state<string | null>(null);
-  let showMcpConfig = $state(false);
   let showAdvancedConnect = $state(false);
   let showDiagnostics = $state(false);
 
@@ -324,27 +323,15 @@
       {/if}
 
       <div class="mcp-actions">
-        <button type="button" class="btn btn-primary" onclick={() => void handleCopyMcp()}>
+        <button
+          type="button"
+          class="btn btn-primary mcp-copy-btn"
+          onclick={() => void handleCopyMcp()}
+        >
           <Icon name={mcpCopied ? "check" : "copy"} size={13} />
           <span>{mcpCopied ? m.settingsMcpCopied : m.settingsMcpCopyBtn}</span>
         </button>
-
-        <button
-          type="button"
-          class="diag-toggle"
-          aria-expanded={showMcpConfig}
-          onclick={() => (showMcpConfig = !showMcpConfig)}
-        >
-          <span>{showMcpConfig ? m.settingsMcpHideConfig : m.settingsMcpShowConfig}</span>
-          <span class={["chev", showMcpConfig && "open"]}>
-            <Icon name="chevron" size={13} />
-          </span>
-        </button>
       </div>
-
-      <Collapsible open={showMcpConfig}>
-        <pre class="code-block" data-selectable="true">{bootstrap.mcp_config_json}</pre>
-      </Collapsible>
     </div>
   {/if}
 
@@ -646,7 +633,11 @@
     display: flex;
     align-items: center;
     gap: var(--space-3);
-    flex-wrap: wrap;
+  }
+
+  .mcp-copy-btn {
+    width: 100%;
+    height: 34px;
   }
 
   .adv-connect-inner {
@@ -667,6 +658,7 @@
     gap: 6px;
     font-size: var(--text-sub);
     font-weight: var(--weight-medium);
+    line-height: 1;
     color: var(--muted);
     align-self: flex-start;
     transition: color 140ms var(--ease-out-quint);
@@ -678,6 +670,7 @@
 
   .chev {
     display: inline-flex;
+    align-items: center;
     transition: transform 200ms var(--ease-out-quart);
   }
 

@@ -51,6 +51,8 @@
   let refreshSpinCount = $state(0);
   let navEl = $state<HTMLElement | undefined>();
   let pillStyle = $state("opacity: 0;");
+  let hoverPillStyle = $state("opacity: 0;");
+  let hoveredNavId = $state<NavSection | null>(null);
 
   const navItems: Array<{ id: NavSection; keyHint: string }> = [
     { id: "overview", keyHint: "1" },
@@ -94,12 +96,31 @@
     pillStyle = `opacity: 1; width: ${activeBtn.offsetWidth}px; transform: translateX(${activeBtn.offsetLeft - 3}px);`;
   }
 
+  function updateHoverPill(targetId: NavSection | null) {
+    hoveredNavId = targetId;
+    if (!navEl || !targetId || targetId === active) {
+      hoverPillStyle = "opacity: 0;";
+      return;
+    }
+    const targetBtn = navEl.querySelector<HTMLElement>(`.seg-btn[data-nav="${targetId}"]`);
+    if (!targetBtn || targetBtn.offsetWidth === 0) {
+      hoverPillStyle = "opacity: 0;";
+      return;
+    }
+    hoverPillStyle = `opacity: 1; width: ${targetBtn.offsetWidth}px; transform: translateX(${targetBtn.offsetLeft - 3}px);`;
+  }
+
   $effect(() => {
     void active;
     void m;
     void pendingCount;
     void killActive;
-    queueMicrotask(updatePill);
+    queueMicrotask(() => {
+      updatePill();
+      if (hoveredNavId === active) {
+        hoverPillStyle = "opacity: 0;";
+      }
+    });
   });
 
   onMount(() => {
@@ -153,7 +174,13 @@
   </div>
 
   <!-- Center: 3-segment floating pill navigation -->
-  <nav bind:this={navEl} class="nav-center" aria-label={m.navAriaLabel}>
+  <nav
+    bind:this={navEl}
+    class="nav-center"
+    aria-label={m.navAriaLabel}
+    onmouseleave={() => updateHoverPill(null)}
+  >
+    <span class="seg-hover-pill" style={hoverPillStyle} aria-hidden="true"></span>
     <span class="seg-pill" style={pillStyle} aria-hidden="true"></span>
     {#each navItems as item}
       <button
@@ -161,7 +188,11 @@
         class={["seg-btn", active === item.id && "active"]}
         aria-current={active === item.id ? "page" : undefined}
         data-nav={item.id}
-        onclick={() => onSelect(item.id)}
+        onmouseenter={() => updateHoverPill(item.id)}
+        onclick={() => {
+          updateHoverPill(null);
+          onSelect(item.id);
+        }}
       >
         <span>{labelFor(item.id)}</span>
         {#if item.id === "overview" && (pendingCount > 0 || killActive)}
@@ -364,6 +395,19 @@
     justify-self: center;
   }
 
+  .seg-hover-pill {
+    position: absolute;
+    top: 3px;
+    left: 3px;
+    height: 28px;
+    border-radius: 999px;
+    background: color-mix(in oklab, var(--ink) 5.5%, transparent);
+    pointer-events: none;
+    z-index: 0;
+    transition: transform 200ms var(--ease-out-quart), width 200ms var(--ease-out-quart),
+      opacity 150ms var(--ease-out-quint);
+  }
+
   .seg-pill {
     position: absolute;
     top: 3px;
@@ -373,14 +417,14 @@
     background: var(--surface);
     box-shadow: var(--shadow-active-nav);
     pointer-events: none;
-    z-index: 0;
+    z-index: 1;
     transition: transform 220ms var(--ease-spring-snappy), width 220ms var(--ease-spring-snappy),
       opacity 140ms var(--ease-out-quint);
   }
 
   .seg-btn {
     position: relative;
-    z-index: 1;
+    z-index: 2;
     display: inline-flex;
     align-items: center;
     justify-content: center;

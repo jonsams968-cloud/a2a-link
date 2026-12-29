@@ -37,11 +37,22 @@ export interface Messages {
   previewRetryBtn: string;
   previewManualToggle: string;
 
-  // Overview workspace (topology + approval morph + activity + quick caps)
+  // Overview workspace (scalable topology + approval morph + Bento cockpit)
   overviewHeading: string;
-  topoRemoteTitle: string;
+  topoTrustedDevicesUnit: string;
+  topoTrustedDeviceSingular: string;
+  topoPairQuickBtn: string;
   topoRemoteEmpty: string;
-  topoRemoteCountSuffix: string;
+  topoEmptyHint: string;
+  topoClusterMoreSuffix: string;
+  topoClusterExpand: string;
+  topoClusterCollapse: string;
+  topoNodeCapsUnit: string;
+  topoNodeNoCaps: string;
+  topoFleetSearchPlaceholder: string;
+  topoFleetFilterAll: string;
+  topoFleetFilterOnline: string;
+  topoFleetEmpty: string;
   topoChannelLocal: string;
   topoChannelCross: string;
   topoChannelPaused: string;
@@ -62,13 +73,46 @@ export interface Messages {
   fieldTarget: string;
   fieldParams: string;
   techPayloadToggle: string;
-  overviewRecentTitle: string;
   overviewRecentEmpty: string;
-  overviewViewAllAudit: string;
-  overviewQuickCapsTitle: string;
   overviewQuickCapsEmpty: string;
-  overviewManageAccess: string;
   overviewFoldersSummary: string;
+  overviewNoFoldersShort: string;
+
+  // Modular overview card deck
+  deckSectionTitle: string;
+  deckCustomizeBtn: string;
+  deckDoneBtn: string;
+  deckResetBtn: string;
+  deckLibraryHint: string;
+  deckEditControlsLabel: string;
+  deckMovePrev: string;
+  deckMoveNext: string;
+  deckToggleSpan: string;
+  deckSpanCompact: string;
+  deckSpanWide: string;
+  deckHideCard: string;
+  deckEmptyState: string;
+  cardAgentsTitle: string;
+  cardAgentsDesc: string;
+  cardAgentsAction: string;
+  cardPulseTitle: string;
+  cardPulseDesc: string;
+  cardPulseAction: string;
+  cardPulseAllowedLabel: string;
+  cardPulseBlockedLabel: string;
+  cardPulseControlLabel: string;
+  cardBoundaryTitle: string;
+  cardBoundaryDesc: string;
+  cardBoundaryAction: string;
+  cardBoundaryComputeTitle: string;
+  cardPeersTitle: string;
+  cardPeersDesc: string;
+  cardPeersPairShort: string;
+  cardTelemetryTitle: string;
+  cardTelemetryDesc: string;
+  cardTelemetryChainLabel: string;
+  cardTelemetryRelayLabel: string;
+  cardTelemetrySessionsLabel: string;
 
   // Audit workspace & detail sheet
   auditHeading: string;
@@ -199,8 +243,6 @@ export interface Messages {
   settingsMcpPathLabel: string;
   settingsMcpCopyBtn: string;
   settingsMcpCopied: string;
-  settingsMcpShowConfig: string;
-  settingsMcpHideConfig: string;
   settingsAdvancedConnToggle: string;
 
   // Tooltips
@@ -316,9 +358,20 @@ const ZH: Messages = {
   previewManualToggle: "手动连接外部控制面",
 
   overviewHeading: "总览",
-  topoRemoteTitle: "远端信任节点",
+  topoTrustedDevicesUnit: "台信任设备",
+  topoTrustedDeviceSingular: "台信任设备",
+  topoPairQuickBtn: "配对设备",
   topoRemoteEmpty: "尚未配对设备",
-  topoRemoteCountSuffix: "台已配对",
+  topoEmptyHint: "点击立即配对",
+  topoClusterMoreSuffix: "台其他设备",
+  topoClusterExpand: "展开全部",
+  topoClusterCollapse: "收起阵列",
+  topoNodeCapsUnit: "项授权",
+  topoNodeNoCaps: "已建信",
+  topoFleetSearchPlaceholder: "搜索设备名称或标识…",
+  topoFleetFilterAll: "全部",
+  topoFleetFilterOnline: "在线",
+  topoFleetEmpty: "没有匹配的信任设备",
   topoChannelLocal: "本机直连通道",
   topoChannelCross: "加密中继通道",
   topoChannelPaused: "通道已暂停",
@@ -339,13 +392,45 @@ const ZH: Messages = {
   fieldTarget: "执行环境",
   fieldParams: "目标与参数",
   techPayloadToggle: "查看技术载荷（开发者）",
-  overviewRecentTitle: "最近动态",
   overviewRecentEmpty: "暂无安全审计动态，节点正安静护航中。",
-  overviewViewAllAudit: "查看全部",
-  overviewQuickCapsTitle: "本机能力速览",
-  overviewQuickCapsEmpty: "尚未检测到本地 AI 助手或共享目录。",
-  overviewManageAccess: "管理全部权限 / 配对设备",
+  overviewQuickCapsEmpty: "尚未检测到本地 AI 助手。",
   overviewFoldersSummary: "只读共享目录",
+  overviewNoFoldersShort: "未共享目录",
+
+  deckSectionTitle: "空间卡片",
+  deckCustomizeBtn: "自定义卡片",
+  deckDoneBtn: "完成",
+  deckResetBtn: "恢复默认",
+  deckLibraryHint: "勾选要在首页呈现的卡片；支持拖动卡片或点击箭头调整顺序与尺寸。",
+  deckEditControlsLabel: "卡片编排",
+  deckMovePrev: "前移",
+  deckMoveNext: "后移",
+  deckToggleSpan: "切换尺寸",
+  deckSpanCompact: "半宽",
+  deckSpanWide: "全宽",
+  deckHideCard: "隐藏卡片",
+  deckEmptyState: "当前已隐藏全部卡片，可点击上方「自定义卡片」勾选添加，或一键恢复默认布局。",
+  cardAgentsTitle: "本地 AI 助手控制板",
+  cardAgentsDesc: "触感磁贴开关，即时热重载控制已开放的本地 AI 助手",
+  cardAgentsAction: "管理权限",
+  cardPulseTitle: "实时安全脉搏",
+  cardPulseDesc: "状态占比微条与最近 5 条白话安全动态时间轴",
+  cardPulseAction: "全部审计",
+  cardPulseAllowedLabel: "允许",
+  cardPulseBlockedLabel: "拦截",
+  cardPulseControlLabel: "控制",
+  cardBoundaryTitle: "共享边界与受控算力",
+  cardBoundaryDesc: "只读共享目录芯片坞与受控计算模板暴露面总览",
+  cardBoundaryAction: "配置边界",
+  cardBoundaryComputeTitle: "受控算力模板",
+  cardPeersTitle: "信任设备群像",
+  cardPeersDesc: "紧凑设备徽章格，悬停联动点亮顶部贝塞尔拓扑连线",
+  cardPeersPairShort: "配对",
+  cardTelemetryTitle: "防篡改链与节点仪表",
+  cardTelemetryDesc: "加密审计链校验状态、中继通道模式与急停恢复控制",
+  cardTelemetryChainLabel: "防篡改审计链",
+  cardTelemetryRelayLabel: "中继通道",
+  cardTelemetrySessionsLabel: "活跃会话",
 
   auditHeading: "安全审计",
   auditDetailTitle: "审计详单",
@@ -473,8 +558,6 @@ const ZH: Messages = {
   settingsMcpPathLabel: "内置 a2a-mcp 路径",
   settingsMcpCopyBtn: "一键复制 MCP 配置",
   settingsMcpCopied: "已复制配置",
-  settingsMcpShowConfig: "查看原始 MCP JSON",
-  settingsMcpHideConfig: "收起原始 MCP JSON",
   settingsAdvancedConnToggle: "手动控制面连接（开发者）",
 
   tooltipKillEngage: "立即暂停节点并断开所有远端会话；本地密钥与配置保留，随时可恢复",
@@ -585,9 +668,20 @@ const EN: Messages = {
   previewManualToggle: "Connect manually to external control plane",
 
   overviewHeading: "Overview",
-  topoRemoteTitle: "Trusted peers",
+  topoTrustedDevicesUnit: "trusted devices",
+  topoTrustedDeviceSingular: "trusted device",
+  topoPairQuickBtn: "Pair device",
   topoRemoteEmpty: "No paired devices",
-  topoRemoteCountSuffix: "paired",
+  topoEmptyHint: "Click to pair",
+  topoClusterMoreSuffix: "more devices",
+  topoClusterExpand: "Show all",
+  topoClusterCollapse: "Collapse",
+  topoNodeCapsUnit: "caps",
+  topoNodeNoCaps: "Trusted",
+  topoFleetSearchPlaceholder: "Search device name or ID…",
+  topoFleetFilterAll: "All",
+  topoFleetFilterOnline: "Online",
+  topoFleetEmpty: "No matching trusted devices",
   topoChannelLocal: "Local direct channel",
   topoChannelCross: "Encrypted relay",
   topoChannelPaused: "Channel paused",
@@ -608,13 +702,45 @@ const EN: Messages = {
   fieldTarget: "Target runner",
   fieldParams: "Target & parameters",
   techPayloadToggle: "Technical payload (developer)",
-  overviewRecentTitle: "Recent activity",
   overviewRecentEmpty: "No audit events yet. Your local node is guarding quietly.",
-  overviewViewAllAudit: "View all",
-  overviewQuickCapsTitle: "Local capabilities",
-  overviewQuickCapsEmpty: "No local AI agents or shared folders configured yet.",
-  overviewManageAccess: "Manage access & pairing",
+  overviewQuickCapsEmpty: "No local AI agents detected yet.",
   overviewFoldersSummary: "Read-only folders",
+  overviewNoFoldersShort: "No folders shared",
+
+  deckSectionTitle: "Workspace cards",
+  deckCustomizeBtn: "Customize cards",
+  deckDoneBtn: "Done",
+  deckResetBtn: "Reset layout",
+  deckLibraryHint: "Toggle cards on Overview; drag cards or use arrows to reorder and resize.",
+  deckEditControlsLabel: "Card controls",
+  deckMovePrev: "Move earlier",
+  deckMoveNext: "Move later",
+  deckToggleSpan: "Toggle size",
+  deckSpanCompact: "Half",
+  deckSpanWide: "Full",
+  deckHideCard: "Hide card",
+  deckEmptyState: "All cards are currently hidden. Click Customize cards above or restore the default layout.",
+  cardAgentsTitle: "Local AI agents",
+  cardAgentsDesc: "Tactile tiles with instant hot-reload switches for local CLI agents",
+  cardAgentsAction: "Manage access",
+  cardPulseTitle: "Live security pulse",
+  cardPulseDesc: "Outcome ratio bar and recent 5 plain-language audit events",
+  cardPulseAction: "All audit",
+  cardPulseAllowedLabel: "Allowed",
+  cardPulseBlockedLabel: "Blocked",
+  cardPulseControlLabel: "Control",
+  cardBoundaryTitle: "Shared boundaries & compute",
+  cardBoundaryDesc: "Read-only folder chip dock and registered compute job templates",
+  cardBoundaryAction: "Configure",
+  cardBoundaryComputeTitle: "Compute templates",
+  cardPeersTitle: "Trusted devices",
+  cardPeersDesc: "Compact peer badges linked live to the topology stage above",
+  cardPeersPairShort: "Pair",
+  cardTelemetryTitle: "Audit chain & node telemetry",
+  cardTelemetryDesc: "Tamper-evident chain status, relay channel, and pause control",
+  cardTelemetryChainLabel: "Audit hash chain",
+  cardTelemetryRelayLabel: "Relay channel",
+  cardTelemetrySessionsLabel: "Active sessions",
 
   auditHeading: "Audit log",
   auditDetailTitle: "Audit detail",
@@ -742,8 +868,6 @@ const EN: Messages = {
   settingsMcpPathLabel: "Bundled a2a-mcp path",
   settingsMcpCopyBtn: "Copy MCP config",
   settingsMcpCopied: "Copied",
-  settingsMcpShowConfig: "Show raw MCP JSON",
-  settingsMcpHideConfig: "Hide raw MCP JSON",
   settingsAdvancedConnToggle: "Manual control-plane connection (developer)",
 
   tooltipKillEngage: "Pause node and disconnect all active remote sessions. Local keys and settings stay intact.",

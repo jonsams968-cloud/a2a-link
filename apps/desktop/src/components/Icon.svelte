@@ -15,13 +15,18 @@
     | "x"
     | "chevron"
     | "arrow-right"
+    | "arrow-left"
     | "folder"
     | "cpu"
     | "sun"
     | "moon"
     | "qr"
     | "trash"
-    | "globe";
+    | "globe"
+    | "layout"
+    | "terminal"
+    | "activity"
+    | "layers";
 
   let { name, size = 15 }: { name: IconName; size?: number } = $props();
 </script>
@@ -77,6 +82,8 @@
     <path d="M4.5 6.2L8 9.8l3.5-3.6" />
   {:else if name === "arrow-right"}
     <path d="M3.5 8h9M9 4.5L12.5 8 9 11.5" />
+  {:else if name === "arrow-left"}
+    <path d="M12.5 8h-9M7 4.5L3.5 8 7 11.5" />
   {:else if name === "folder"}
     <path d="M2.2 4.5A1.2 1.2 0 0 1 3.4 3.3h2.9l1.4 1.5h4.9a1.2 1.2 0 0 1 1.2 1.2v5.6a1.2 1.2 0 0 1-1.2 1.2H3.4a1.2 1.2 0 0 1-1.2-1.2V4.5z" />
   {:else if name === "cpu"}
@@ -97,5 +104,18 @@
   {:else if name === "globe"}
     <circle cx="8" cy="8" r="5.5" />
     <path d="M2.6 8h10.8M8 2.5c1.6 1.5 2.4 3.4 2.4 5.5S9.6 12 8 13.5C6.4 12 5.6 10.1 5.6 8S6.4 4 8 2.5z" />
+  {:else if name === "layout"}
+    <rect x="2.2" y="2.2" width="4.8" height="4.8" rx="1" />
+    <rect x="9" y="2.2" width="4.8" height="4.8" rx="1" />
+    <rect x="2.2" y="9" width="4.8" height="4.8" rx="1" />
+    <rect x="9" y="9" width="4.8" height="4.8" rx="1" />
+  {:else if name === "terminal"}
+    <rect x="2" y="3" width="12" height="10" rx="1.6" />
+    <path d="M4.8 6.5L7 8.4l-2.2 1.9M8.5 10.3h2.7" />
+  {:else if name === "activity"}
+    <path d="M2 8.5h2.5l1.6-4.2 3 7.4 1.8-3.2H14" />
+  {:else if name === "layers"}
+    <path d="M8 2.6L13.6 5.6 8 8.6 2.4 5.6 8 2.6z" />
+    <path d="M2.4 8.6L8 11.6l5.6-3M2.4 11.2L8 14.2l5.6-3" />
   {/if}
 </svg>
