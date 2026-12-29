@@ -1,13 +1,10 @@
 <script lang="ts">
-  import Collapsible from "./Collapsible.svelte";
+  import { onMount } from "svelte";
+  import AuditDetailContent from "./AuditDetailContent.svelte";
+  import DetailSheet from "./DetailSheet.svelte";
   import Icon from "./Icon.svelte";
   import Tooltip from "./Tooltip.svelte";
-  import {
-    formatClockTime,
-    formatDateTime,
-    formatRelativeTime,
-    humanizeAuditRow,
-  } from "../lib/humanize";
+  import { formatClockTime, humanizeAuditRow } from "../lib/humanize";
   import type { Messages } from "../lib/i18n";
   import type { AppLocale, AuditEventRow, AuditResponse } from "../types/a2a";
 
@@ -23,7 +20,6 @@
   let filterCategory = $state<"all" | "approval" | "policy" | "pairing" | "control">("all");
   let search = $state("");
   let selectedSeq = $state<number | null>(null);
-  let showTechDetails = $state(false);
   let reloading = $state(false);
   let filterTabsEl = $state<HTMLDivElement | undefined>();
   let pillStyle = $state("opacity: 0;");
@@ -50,24 +46,8 @@
     });
   });
 
-  $effect(() => {
-    if (filtered.length > 0) {
-      if (!selectedSeq || !filtered.some((r) => r.sequence === selectedSeq)) {
-        selectedSeq = filtered[0].sequence;
-        showTechDetails = false;
-      }
-    } else {
-      selectedSeq = null;
-      showTechDetails = false;
-    }
-  });
-
   let selectedRow = $derived<AuditEventRow | null>(
-    filtered.find((r) => r.sequence === selectedSeq) ?? filtered[0] ?? null,
-  );
-
-  let selectedHuman = $derived(
-    selectedRow ? humanizeAuditRow(selectedRow, locale) : null,
+    selectedSeq === null ? null : filtered.find((r) => r.sequence === selectedSeq) ?? null,
   );
 
   let auditRows = $derived(
@@ -94,7 +74,10 @@
     }
   }
 
-  const categories: Array<{ id: "all" | "approval" | "policy" | "pairing" | "control"; label: () => string }> = [
+  const categories: Array<{
+    id: "all" | "approval" | "policy" | "pairing" | "control";
+    label: () => string;
+  }> = [
     { id: "all", label: () => m.auditFilterAll },
     { id: "approval", label: () => m.auditFilterApproval },
     { id: "policy", label: () => m.auditFilterPolicy },
@@ -102,38 +85,57 @@
     { id: "control", label: () => m.auditFilterControl },
   ];
 
+  function updatePill() {
+    if (!filterTabsEl) return;
+    const activeTab = filterTabsEl.querySelector<HTMLElement>(".ftab.active");
+    if (!activeTab || activeTab.offsetWidth === 0) {
+      pillStyle = "opacity: 0;";
+      return;
+    }
+    pillStyle = `opacity: 1; width: ${activeTab.offsetWidth}px; transform: translateX(${activeTab.offsetLeft - 2}px);`;
+  }
+
   $effect(() => {
     void filterCategory;
     void locale;
-    queueMicrotask(() => {
-      if (!filterTabsEl) return;
-      const activeTab = filterTabsEl.querySelector<HTMLElement>(".ftab.active");
-      if (!activeTab || activeTab.offsetWidth === 0) {
-        pillStyle = "opacity: 0;";
-        return;
-      }
-      pillStyle = `opacity: 1; width: ${activeTab.offsetWidth}px; transform: translateX(${activeTab.offsetLeft - 2}px);`;
-    });
+    queueMicrotask(updatePill);
+  });
+
+  onMount(() => {
+    if (typeof window === "undefined") return;
+    const onResize = () => updatePill();
+    window.addEventListener("resize", onResize);
+    let ro: ResizeObserver | undefined;
+    if (typeof ResizeObserver !== "undefined" && filterTabsEl) {
+      ro = new ResizeObserver(() => updatePill());
+      ro.observe(filterTabsEl);
+    }
+    return () => {
+      window.removeEventListener("resize", onResize);
+      ro?.disconnect();
+    };
   });
 </script>
 
-<div class="workspace-split">
-  <section class="workspace-main" aria-label={m.auditHeading}>
-    <div class="audit-header">
-      <div class="audit-title-row">
-        <div class="title-left">
-          <Tooltip
-            text={audit.verified ? m.tooltipAuditVerified : m.tooltipAuditBroken}
-            placement="bottom"
-          >
-            <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
-            <span class={["chain-state", !audit.verified && "broken"]} tabindex="0">
-              <span class={["dot", audit.verified ? "dot-ok" : "dot-danger"]}></span>
-              <span>{audit.verified ? m.auditVerified : m.auditBroken}</span>
-            </span>
-          </Tooltip>
-          <span class="meta-count nums">{audit.total_events} {m.auditTotalUnit}</span>
-        </div>
+<div class="canvas-scroll">
+  <section class="audit-canvas" aria-label={m.auditHeading}>
+    <h1 class="sr-only">{m.auditHeading}</h1>
+
+    <!-- Top Single-Row Control Bar -->
+    <div class="audit-toolbar">
+      <div class="toolbar-left">
+        <Tooltip
+          text={audit.verified ? m.tooltipAuditVerified : m.tooltipAuditBroken}
+          placement="bottom"
+        >
+          <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
+          <span class={["chain-state", !audit.verified && "broken"]} tabindex="0">
+            <span class={["dot", audit.verified ? "dot-ok" : "dot-danger"]}></span>
+            <span>{audit.verified ? m.auditVerified : m.auditBroken}</span>
+            <span class="meta-sep" aria-hidden="true">·</span>
+            <span class="meta-count nums">{audit.total_events} {m.auditTotalUnit}</span>
+          </span>
+        </Tooltip>
 
         <button
           type="button"
@@ -141,12 +143,12 @@
           disabled={reloading}
           onclick={() => void handleReload()}
         >
-          <Icon name="refresh" size={13} />
+          <Icon name="refresh" size={12} />
           <span>{m.auditReverify}</span>
         </button>
       </div>
 
-      <div class="filter-bar">
+      <div class="toolbar-right">
         <div class="search-wrap">
           <Icon name="search" size={13} />
           <input
@@ -173,14 +175,8 @@
       </div>
     </div>
 
-    <div class="table-head audit-cols">
-      <span>{m.colTime}</span>
-      <span>{m.colStatus}</span>
-      <span>{m.colEvent}</span>
-      <span>{m.colDevice}</span>
-    </div>
-
-    <div class="table-body">
+    <!-- Full-Width Immersive Event List -->
+    <div class="audit-list-card">
       {#if auditRows.length === 0}
         <div class="empty-msg">{m.auditEmpty}</div>
       {:else}
@@ -188,122 +184,69 @@
           <button
             type="button"
             class={[
-              "table-row",
-              "audit-cols",
+              "audit-row",
               entry.row.isNew && "row-sse-new",
               entry.isSelected && entry.h.tone === "danger" && "selected",
               entry.isSelected && entry.h.tone !== "danger" && "selected-neutral",
             ]}
-            onclick={() => {
-              selectedSeq = entry.row.sequence;
-              showTechDetails = false;
-            }}
+            onclick={() => (selectedSeq = entry.row.sequence)}
           >
-            <span class="cell-muted mono nums">{formatClockTime(entry.row.event.occurred_at)}</span>
+            <span class="cell-time mono nums">{formatClockTime(entry.row.event.occurred_at)}</span>
             <span class={["cell-status", entry.h.tone === "danger" && "text-danger"]}>
               <span class={["dot", dotToneClass(entry.h.tone)]}></span>
               <span>{entry.h.outcomeLabel}</span>
             </span>
-            <span class="cell-event truncate">{entry.h.title}</span>
-            <span class="cell-muted truncate">{entry.h.sourceName}</span>
+            <span class="cell-main">
+              <span class="cell-event truncate">{entry.h.title}</span>
+              <span class="cell-summary truncate">{entry.h.reasonDetail || entry.h.description}</span>
+            </span>
+            <span class="cell-source truncate">{entry.h.sourceName}</span>
           </button>
         {/each}
       {/if}
     </div>
   </section>
-
-  <!-- Right Evidence Inspector -->
-  <aside class="workspace-inspector" aria-label="Audit details">
-    {#if selectedRow && selectedHuman}
-      <div class="inspector-body">
-        <div class="insp-top">
-          <span
-            class={[
-              "insp-badge",
-              selectedHuman.tone === "ok" && "ok",
-              selectedHuman.tone === "danger" && "danger",
-              selectedHuman.tone === "warn" && "warn",
-            ]}
-          >
-            <span class={["dot", dotToneClass(selectedHuman.tone)]}></span>
-            <span>{selectedHuman.outcomeLabel}</span>
-          </span>
-          <span class="insp-rel">{formatRelativeTime(selectedRow.event.occurred_at, locale)}</span>
-        </div>
-
-        <div class="insp-head">
-          <h2 class="ts-title">{selectedHuman.title}</h2>
-          <p class="insp-desc">{selectedHuman.description}</p>
-        </div>
-
-        {#if selectedHuman.reasonDetail}
-          <div class="reason-callout">
-            <div class="reason-title">{m.auditFieldReason}</div>
-            <p>{selectedHuman.reasonDetail}</p>
-          </div>
-        {/if}
-
-        <dl class="facts-grid">
-          <dt>{m.auditFieldActor}</dt>
-          <dd>{selectedHuman.sourceName}</dd>
-          <dt>{m.auditFieldResult}</dt>
-          <dd class={[selectedHuman.tone === "danger" && "text-danger"]}>
-            {selectedHuman.outcomeLabel}
-          </dd>
-          <dt>{m.auditFieldTime}</dt>
-          <dd class="mono nums">{formatDateTime(selectedRow.event.occurred_at, locale)}</dd>
-        </dl>
-
-        <div class="tech-wrap">
-          <button
-            type="button"
-            class="tech-toggle"
-            aria-expanded={showTechDetails}
-            onclick={() => (showTechDetails = !showTechDetails)}
-          >
-            <span>{m.auditTechDetailsToggle}</span>
-            <span class={["chev", showTechDetails && "open"]}>
-              <Icon name="chevron" size={13} />
-            </span>
-          </button>
-
-          <Collapsible open={showTechDetails}>
-            <pre class="code-block" data-selectable="true"><span class="dim">sequence:</span>   #{selectedRow.sequence}
-<span class="dim">event_name:</span> {selectedRow.event.event_name}
-{#if selectedRow.receipt?.error_code}<span class="hl">error_code: {selectedRow.receipt.error_code}</span>
-{/if}<span class="dim">actor_org:</span>  {selectedRow.event.actor?.org_id || "-"}
-<span class="dim">task_id:</span>    {selectedRow.event.task_id || "-"}
-<span class="dim">trace_id:</span>   {selectedRow.event.trace_id || "-"}
-<span class="dim">digest:</span>     {selectedRow.event.event_hash || "-"}</pre>
-          </Collapsible>
-        </div>
-      </div>
-    {:else}
-      <div class="inspector-body empty-insp">{m.selectItemPrompt}</div>
-    {/if}
-  </aside>
 </div>
 
+<DetailSheet
+  open={selectedRow !== null}
+  title={m.auditDetailTitle}
+  closeLabel={m.sheetClose}
+  onClose={() => (selectedSeq = null)}
+>
+  {#if selectedRow}
+    <AuditDetailContent row={selectedRow} {locale} {m} />
+  {/if}
+</DetailSheet>
+
 <style>
-  .audit-header {
-    padding: var(--space-3) var(--space-4);
-    display: flex;
-    flex-direction: column;
-    gap: 10px;
-    border-bottom: 1px solid var(--line);
+  .canvas-scroll {
+    height: 100%;
+    overflow-y: auto;
   }
 
-  .audit-title-row {
+  .audit-canvas {
+    max-width: 960px;
+    margin: 0 auto;
+    padding: 28px 28px 40px;
+    display: flex;
+    flex-direction: column;
+    gap: 16px;
+  }
+
+  .audit-toolbar {
     display: flex;
     align-items: center;
     justify-content: space-between;
-    gap: var(--space-3);
+    gap: 12px;
+    flex-wrap: wrap;
   }
 
-  .title-left {
+  .toolbar-left,
+  .toolbar-right {
     display: flex;
     align-items: center;
-    gap: var(--space-3);
+    gap: 10px;
     flex-wrap: wrap;
   }
 
@@ -311,7 +254,10 @@
     display: inline-flex;
     align-items: center;
     gap: 6px;
-    border-radius: var(--radius-sm);
+    padding: 4px 10px;
+    border-radius: 999px;
+    background: var(--surface);
+    box-shadow: var(--shadow-card);
     font-size: var(--text-sub);
     font-weight: var(--weight-medium);
     color: var(--ink-2);
@@ -319,20 +265,18 @@
   }
 
   .chain-state.broken {
+    background: var(--accent-soft);
+    box-shadow: 0 0 0 1px var(--accent-line);
     color: var(--accent);
   }
 
-  .meta-count {
-    font-size: var(--text-sub);
+  .meta-sep {
     color: var(--faint);
   }
 
-  .filter-bar {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 10px;
-    flex-wrap: wrap;
+  .meta-count {
+    color: var(--muted);
+    font-weight: var(--weight-regular);
   }
 
   .search-wrap {
@@ -340,7 +284,7 @@
     align-items: center;
     gap: 7px;
     height: 28px;
-    width: 220px;
+    width: 210px;
     padding: 0 9px;
     border-radius: var(--radius-md);
     background: var(--surface);
@@ -404,56 +348,52 @@
     color: var(--muted);
     transition: color 140ms var(--ease-out-quint);
   }
+
   .ftab:hover {
     color: var(--ink);
   }
+
   .ftab.active {
     color: var(--ink);
     font-weight: var(--weight-medium);
   }
 
-  .table-head {
-    display: grid;
-    align-items: center;
-    gap: 0 var(--space-3);
-    height: 30px;
-    padding: 0 var(--space-4);
-    font-size: var(--text-meta);
-    font-weight: var(--weight-medium);
-    color: var(--faint);
-    border-bottom: 1px solid var(--line);
-  }
-
-  .audit-cols {
-    grid-template-columns: 68px 74px minmax(110px, 1.5fr) minmax(80px, 0.9fr);
-  }
-
-  .table-body {
+  .audit-list-card {
+    border-radius: 14px;
+    background: var(--surface);
+    box-shadow: var(--shadow-card);
+    overflow: hidden;
     display: flex;
     flex-direction: column;
   }
 
-  .table-row {
+  .audit-row {
     position: relative;
     display: grid;
+    grid-template-columns: 68px 80px minmax(0, 1fr) minmax(90px, 140px);
     align-items: center;
-    gap: 0 var(--space-3);
-    height: 38px;
+    gap: 14px;
+    min-height: 46px;
     width: 100%;
-    padding: 0 var(--space-4);
+    padding: 8px 16px;
+    border-bottom: 1px solid var(--line-soft);
     text-align: left;
-    font-size: var(--text-body);
     transition: background-color 140ms var(--ease-out-quint);
   }
 
-  .table-row:hover {
+  .audit-row:last-child {
+    border-bottom: 0;
+  }
+
+  .audit-row:hover {
     background: var(--hover);
   }
 
-  .table-row.selected {
+  .audit-row.selected {
     background: var(--selected);
   }
-  .table-row.selected::before {
+
+  .audit-row.selected::before {
     content: "";
     position: absolute;
     left: 0;
@@ -463,10 +403,11 @@
     background: var(--accent);
   }
 
-  .table-row.selected-neutral {
+  .audit-row.selected-neutral {
     background: var(--selected-neutral);
   }
-  .table-row.selected-neutral::before {
+
+  .audit-row.selected-neutral::before {
     content: "";
     position: absolute;
     left: 0;
@@ -476,7 +417,7 @@
     background: var(--ink);
   }
 
-  .table-row.row-sse-new {
+  .audit-row.row-sse-new {
     animation: sse-row-enter 220ms var(--ease-out-quint) backwards,
       sse-hairline-fade 900ms var(--ease-out-quart);
   }
@@ -503,6 +444,11 @@
     }
   }
 
+  .cell-time {
+    font-size: var(--text-meta);
+    color: var(--muted);
+  }
+
   .cell-status {
     display: inline-flex;
     align-items: center;
@@ -512,16 +458,32 @@
     white-space: nowrap;
   }
 
-  .cell-event {
-    color: var(--ink);
-    font-weight: var(--weight-medium);
+  .cell-main {
+    display: flex;
+    align-items: baseline;
+    gap: 10px;
     min-width: 0;
   }
 
-  .cell-muted {
-    color: var(--muted);
+  .cell-event {
+    font-size: var(--text-body);
+    font-weight: var(--weight-medium);
+    color: var(--ink);
+    flex: none;
+    max-width: 48%;
+  }
+
+  .cell-summary {
     font-size: var(--text-sub);
+    color: var(--muted);
     min-width: 0;
+    flex: 1;
+  }
+
+  .cell-source {
+    font-size: var(--text-sub);
+    color: var(--muted);
+    text-align: right;
   }
 
   .truncate {
@@ -535,119 +497,9 @@
   }
 
   .empty-msg {
-    padding: var(--space-6) var(--space-4);
-    color: var(--muted);
-    font-size: var(--text-sub);
-  }
-
-  .insp-top {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 10px;
-  }
-
-  .insp-badge {
-    display: inline-flex;
-    align-items: center;
-    gap: 6px;
-    padding: 3px 9px;
-    border-radius: 999px;
-    background: var(--rail);
-    font-size: var(--text-meta);
-    font-weight: var(--weight-medium);
-    color: var(--ink-2);
-  }
-
-  .insp-badge.ok {
-    background: var(--ok-soft);
-    color: var(--ok);
-  }
-
-  .insp-badge.danger {
-    background: var(--accent-soft);
-    color: var(--accent);
-  }
-
-  .insp-badge.warn {
-    background: var(--warn-soft);
-    color: var(--warn);
-  }
-
-  .insp-rel {
-    font-size: var(--text-sub);
-    color: var(--muted);
-  }
-
-  .insp-head h2 {
-    margin: 0;
-    font-size: var(--text-title);
-    line-height: var(--leading-title);
-    color: var(--ink);
-  }
-
-  .insp-desc {
-    margin: 6px 0 0;
-    font-size: var(--text-sub);
-    color: var(--ink-2);
-    line-height: var(--leading-body);
-  }
-
-  .reason-callout {
-    padding: 10px var(--space-3);
-    border-radius: var(--radius-md);
-    background: var(--accent-soft);
-    box-shadow: inset 2px 0 0 var(--accent);
-  }
-
-  .reason-title {
-    font-size: var(--text-meta);
-    font-weight: 600;
-    color: var(--accent);
-  }
-
-  .reason-callout p {
-    margin: 3px 0 0;
-    font-size: var(--text-sub);
-    color: var(--ink);
-    line-height: var(--leading-sub);
-  }
-
-  .tech-wrap {
-    display: flex;
-    flex-direction: column;
-    gap: var(--space-2);
-  }
-
-  .tech-toggle {
-    display: inline-flex;
-    align-items: center;
-    gap: 5px;
-    font-size: var(--text-sub);
-    font-weight: var(--weight-medium);
-    color: var(--muted);
-    align-self: flex-start;
-    transition: color 140ms var(--ease-out-quint);
-  }
-
-  .tech-toggle:hover {
-    color: var(--ink);
-  }
-
-  .chev {
-    display: inline-flex;
-    transition: transform 200ms var(--ease-out-quart);
-  }
-
-  .chev.open {
-    transform: rotate(180deg);
-  }
-
-  .empty-insp {
-    color: var(--muted);
-    font-size: var(--text-sub);
-    justify-content: center;
-    align-items: center;
+    padding: 28px 18px;
     text-align: center;
+    color: var(--muted);
+    font-size: var(--text-sub);
   }
 </style>

@@ -1,17 +1,15 @@
 <script lang="ts">
   import { onDestroy, onMount } from "svelte";
   import logoUrl from "./assets/logo.png";
-  import Icon from "./components/Icon.svelte";
-  import Sidebar from "./components/Sidebar.svelte";
-  import Topbar from "./components/Topbar.svelte";
-  import ApprovalsWorkspace from "./components/ApprovalsWorkspace.svelte";
+  import AccessWorkspace from "./components/AccessWorkspace.svelte";
   import AuditWorkspace from "./components/AuditWorkspace.svelte";
-  import DevicesWorkspace from "./components/DevicesWorkspace.svelte";
-  import CapabilitiesWorkspace from "./components/CapabilitiesWorkspace.svelte";
-  import SettingsWorkspace from "./components/SettingsWorkspace.svelte";
-  import OnboardingView from "./components/OnboardingView.svelte";
   import CommandPalette from "./components/CommandPalette.svelte";
+  import Icon from "./components/Icon.svelte";
+  import OnboardingView from "./components/OnboardingView.svelte";
+  import OverviewWorkspace from "./components/OverviewWorkspace.svelte";
+  import SettingsSheet from "./components/SettingsSheet.svelte";
   import Tooltip from "./components/Tooltip.svelte";
+  import TopNav from "./components/TopNav.svelte";
   import {
     acceptPairing,
     connectManual,
@@ -69,17 +67,20 @@
   const EMPTY_SURFACES: SurfacesResponse = { surface_roots: [], worker_available: false };
   const EMPTY_COMPUTE: ComputeResponse = { configured: false, active_on_node: false, jobs: [] };
   const EMPTY_AUDIT: AuditResponse = { verified: true, total_events: 0, events: [] };
-
+  const SECTION_INDEX: Record<NavSection, number> = { overview: 0, access: 1, audit: 2 };
   const TOAST_DURATION_MS = 3400;
 
-  let section = $state<NavSection>("approvals");
-  let sidebarCollapsed = $state(false);
+  let section = $state<NavSection>("overview");
+  let navDirection = $state<-1 | 0 | 1>(0);
   let theme = $state<AppTheme>("light");
   let locale = $state<AppLocale>("zh-CN");
   let sseState = $state<SseConnectionState>("offline");
   let commandOpen = $state(false);
+  let settingsOpen = $state(false);
   let pairModalOpen = $state(false);
   let busyKill = $state(false);
+  let auditPulseSeq = $state(0);
+
   let toast = $state<{
     id: number;
     text: string;
@@ -130,6 +131,12 @@
       ? formatNodeDisplayName(liveStatus.node.org_id, liveStatus.node.principal_id, locale)
       : formatNodeDisplayName(bootstrap?.configured_org_id, bootstrap?.configured_principal_id, locale),
   );
+
+  function navigateTo(next: NavSection) {
+    if (next === section) return;
+    navDirection = SECTION_INDEX[next] > SECTION_INDEX[section] ? 1 : -1;
+    section = next;
+  }
 
   function scheduleToastTimer(ms: number) {
     if (toastTimer !== null) {
@@ -215,6 +222,9 @@
     sseState = "offline";
     nodeUrl = undefined;
     discovery = undefined;
+    settingsOpen = false;
+    commandOpen = false;
+    pairModalOpen = false;
   }
 
   async function refreshLive() {
@@ -303,9 +313,13 @@
         liveAudit = {
           ...liveAudit,
           verified: true,
-          total_events: Math.max(liveAudit.total_events + 1, merged[0]?.sequence ?? liveAudit.total_events),
+          total_events: Math.max(
+            liveAudit.total_events + 1,
+            merged[0]?.sequence ?? liveAudit.total_events,
+          ),
           events: merged,
         };
+        auditPulseSeq += 1;
       },
       onSseApproval: (pending) => {
         liveApprovals = pending;
@@ -313,10 +327,16 @@
       },
       onSseError: (payload) => {
         if (liveAudit) liveAudit = { ...liveAudit, verified: false };
-        showToast(payload.error ? `${m.toastAuditBroken}: ${payload.error}` : m.toastAuditBroken, true);
+        showToast(
+          payload.error ? `${m.toastAuditBroken}: ${payload.error}` : m.toastAuditBroken,
+          true,
+        );
       },
       onWindowFocused: () => {
-        if (liveApprovals.length > 0) section = "approvals";
+        if (liveApprovals.length > 0) {
+          settingsOpen = false;
+          navigateTo("overview");
+        }
       },
       onRefreshRequested: () => {
         if (connected) {
@@ -340,6 +360,31 @@
     if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") {
       e.preventDefault();
       commandOpen = !commandOpen;
+      return;
+    }
+
+    if (commandOpen || pairModalOpen || settingsOpen) return;
+    if (e.metaKey || e.ctrlKey || e.altKey) return;
+    const target = e.target as HTMLElement | null;
+    if (
+      target &&
+      (target.tagName === "INPUT" ||
+        target.tagName === "TEXTAREA" ||
+        target.tagName === "SELECT" ||
+        target.isContentEditable)
+    ) {
+      return;
+    }
+
+    if (e.key === "1") {
+      e.preventDefault();
+      navigateTo("overview");
+    } else if (e.key === "2") {
+      e.preventDefault();
+      navigateTo("access");
+    } else if (e.key === "3") {
+      e.preventDefault();
+      navigateTo("audit");
     }
   }
 
@@ -371,7 +416,7 @@
         await refreshLive();
         await refreshBootstrap();
         if (params.mode === "cross_device") {
-          section = "devices";
+          navigateTo("access");
         }
         showToast(m.toastConnected);
       }
@@ -536,7 +581,10 @@
   async function handleReloadAudit() {
     try {
       liveAudit = await fetchAudit(200);
-      showToast(liveAudit.verified ? m.toastAuditReverified : m.toastAuditBroken, !liveAudit.verified);
+      showToast(
+        liveAudit.verified ? m.toastAuditReverified : m.toastAuditBroken,
+        !liveAudit.verified,
+      );
     } catch (err) {
       showToast(err instanceof Error ? err.message : m.toastAuditBroken, true);
     }
@@ -593,82 +641,74 @@
     onProbeLocal={() => runProbe(true)}
   />
 {:else if connected && liveStatus}
-  <div class={["app-shell", sidebarCollapsed && "collapsed"]}>
-    <Sidebar
+  <div class="app-shell">
+    <TopNav
       active={section}
-      collapsed={sidebarCollapsed}
-      pendingCount={liveApprovals.length}
-      auditCount={activeAudit.total_events}
-      peerCount={livePeers.length}
-      killActive={liveStatus.kill_switch.active}
-      {connected}
-      {sseState}
-      relayUrl={liveStatus.relay.relay_url || bootstrap?.configured_relay_url}
-      managedRelayRunning={Boolean(bootstrap?.managed_relay_running)}
-      configuredRelayMode={bootstrap?.configured_relay_mode}
-      {theme}
-      {locale}
-      {nodeLabel}
-      {m}
-      onSelect={(s) => (section = s)}
-      onToggleCollapse={() => (sidebarCollapsed = !sidebarCollapsed)}
-      onToggleTheme={() => applyTheme(theme === "light" ? "dark" : "light")}
-      onToggleLocale={() => applyLocale(locale === "zh-CN" ? "en" : "zh-CN")}
-    />
-
-    <Topbar
-      {section}
       {nodeLabel}
       {connected}
       {sseState}
       killActive={liveStatus.kill_switch.active}
       {busyKill}
+      pendingCount={liveApprovals.length}
+      {settingsOpen}
+      relayUrl={liveStatus.relay.relay_url || bootstrap?.configured_relay_url}
+      managedRelayRunning={Boolean(bootstrap?.managed_relay_running)}
+      configuredRelayMode={bootstrap?.configured_relay_mode}
       {m}
+      onSelect={navigateTo}
       onOpenCommand={() => (commandOpen = true)}
       onRefresh={() => {
         void refreshLive().catch((err) => {
           showToast(err instanceof Error ? err.message : "Refresh failed", true);
         });
       }}
+      onOpenSettings={() => (settingsOpen = !settingsOpen)}
       onToggleKill={() => void handleToggleKill()}
     />
 
     <main class="stage">
       {#key section}
-        <div class="stage-view">
-          {#if section === "approvals"}
-            <ApprovalsWorkspace
+        <div
+          class={[
+            "stage-view",
+            navDirection > 0 && "dir-next",
+            navDirection < 0 && "dir-prev",
+          ]}
+        >
+          {#if section === "overview"}
+            <OverviewWorkspace
               status={liveStatus}
+              {nodeLabel}
               approvals={liveApprovals}
               {approvalSyncedAtMs}
+              peers={livePeers}
+              agents={activeAgents}
+              surfaces={activeSurfaces}
+              compute={activeCompute}
+              audit={activeAudit}
+              {auditPulseSeq}
+              {sseState}
+              relayUrl={liveStatus.relay.relay_url || bootstrap?.configured_relay_url}
+              managedRelayRunning={Boolean(bootstrap?.managed_relay_running)}
+              configuredRelayMode={bootstrap?.configured_relay_mode}
               {locale}
               {busyKill}
-              shortcutsDisabled={commandOpen || pairModalOpen}
-              peerCount={livePeers.length}
-              capabilityCount={activeAgents.agents.filter((a) => a.selected).length +
-                activeSurfaces.surface_roots.length +
-                activeCompute.jobs.length}
-              auditCount={activeAudit.total_events}
-              auditVerified={activeAudit.verified}
+              shortcutsDisabled={commandOpen || pairModalOpen || settingsOpen}
               {m}
               onDecide={handleDecideApproval}
               onDismissExpired={handleDismissExpired}
               onResumeNode={handleToggleKill}
-              onOpenDevices={() => (section = "devices")}
-              onOpenCapabilities={() => (section = "capabilities")}
-              onOpenAudit={() => (section = "audit")}
+              onSaveAgents={handleSaveAgents}
+              onOpenAccess={() => navigateTo("access")}
+              onOpenAudit={() => navigateTo("audit")}
             />
-          {:else if section === "audit"}
-            <AuditWorkspace
-              audit={activeAudit}
-              {locale}
-              {m}
-              onReload={handleReloadAudit}
-            />
-          {:else if section === "devices"}
-            <DevicesWorkspace
+          {:else if section === "access"}
+            <AccessWorkspace
               peers={livePeers}
               pairings={livePairings}
+              agents={activeAgents}
+              surfaces={activeSurfaces}
+              compute={activeCompute}
               {pairModalOpen}
               {locale}
               {m}
@@ -678,36 +718,15 @@
               onCreatePairing={handleCreatePairing}
               onAcceptPairing={handleAcceptPairing}
               onRevokePairing={handleRevokePairing}
-            />
-          {:else if section === "capabilities"}
-            <CapabilitiesWorkspace
-              agents={activeAgents}
-              surfaces={activeSurfaces}
-              compute={activeCompute}
-              {m}
               onSaveAgents={handleSaveAgents}
               onSaveSurfaces={handleSaveSurfaces}
             />
-          {:else if section === "settings"}
-            <SettingsWorkspace
-              status={liveStatus}
-              {theme}
+          {:else if section === "audit"}
+            <AuditWorkspace
+              audit={activeAudit}
               {locale}
-              {nodeUrl}
-              {discovery}
-              {bootstrap}
-              {autostart}
-              {minimizeToTray}
               {m}
-              onProbeLocal={() => runProbe(true)}
-              onConnectManual={handleConnectManual}
-              onStopManagedNode={handleStopManagedNode}
-              onUnlockOrRestartNode={handleUnlockAndStart}
-              onCopyText={handleCopyText}
-              onSetTheme={applyTheme}
-              onSetLocale={applyLocale}
-              onToggleMinimizeToTray={handleToggleMinimizeToTray}
-              onToggleAutostart={handleToggleAutostart}
+              onReload={handleReloadAudit}
             />
           {/if}
         </div>
@@ -715,14 +734,42 @@
     </main>
   </div>
 
+  <SettingsSheet
+    open={settingsOpen}
+    status={liveStatus}
+    {theme}
+    {locale}
+    {nodeUrl}
+    {discovery}
+    {bootstrap}
+    {autostart}
+    {minimizeToTray}
+    {m}
+    onClose={() => (settingsOpen = false)}
+    onProbeLocal={() => runProbe(true)}
+    onConnectManual={handleConnectManual}
+    onStopManagedNode={handleStopManagedNode}
+    onUnlockOrRestartNode={handleUnlockAndStart}
+    onCopyText={handleCopyText}
+    onSetTheme={applyTheme}
+    onSetLocale={applyLocale}
+    onToggleMinimizeToTray={handleToggleMinimizeToTray}
+    onToggleAutostart={handleToggleAutostart}
+  />
+
   <CommandPalette
     open={commandOpen}
     killActive={liveStatus.kill_switch.active}
     {m}
     onClose={() => (commandOpen = false)}
-    onNavigate={(s) => (section = s)}
+    onNavigate={(s) => {
+      settingsOpen = false;
+      navigateTo(s);
+    }}
+    onOpenSettings={() => (settingsOpen = true)}
     onOpenPair={() => {
-      section = "devices";
+      settingsOpen = false;
+      navigateTo("access");
       pairModalOpen = true;
     }}
     onToggleKill={() => void handleToggleKill()}
@@ -851,8 +898,7 @@
 
 <style>
   .stage {
-    grid-column: 2;
-    grid-row: 2;
+    flex: 1;
     min-width: 0;
     min-height: 0;
     overflow: hidden;
@@ -861,17 +907,45 @@
   .stage-view {
     height: 100%;
     width: 100%;
-    animation: stage-enter 160ms var(--ease-out-quint) backwards;
+    animation: stage-enter-fade 180ms var(--ease-out-quart) backwards;
   }
 
-  @keyframes stage-enter {
+  .stage-view.dir-next {
+    animation: stage-enter-next 180ms var(--ease-out-quart) backwards;
+  }
+
+  .stage-view.dir-prev {
+    animation: stage-enter-prev 180ms var(--ease-out-quart) backwards;
+  }
+
+  @keyframes stage-enter-fade {
     from {
       opacity: 0;
-      transform: translateY(4px);
     }
     to {
       opacity: 1;
-      transform: translateY(0);
+    }
+  }
+
+  @keyframes stage-enter-next {
+    from {
+      opacity: 0;
+      transform: translateX(10px);
+    }
+    to {
+      opacity: 1;
+      transform: translateX(0);
+    }
+  }
+
+  @keyframes stage-enter-prev {
+    from {
+      opacity: 0;
+      transform: translateX(-10px);
+    }
+    to {
+      opacity: 1;
+      transform: translateX(0);
     }
   }
 
@@ -894,10 +968,10 @@
     display: flex;
     align-items: center;
     justify-content: space-between;
-    height: 50px;
+    height: 54px;
     padding: 0 22px;
     border-bottom: 1px solid var(--line);
-    background: var(--rail);
+    background: var(--nav-bg);
   }
 
   .preview-brand {
@@ -909,16 +983,16 @@
   .preview-brand-mark {
     width: 28px;
     height: 28px;
-    border-radius: 7px;
+    border-radius: var(--radius-md);
     background: var(--surface);
-    box-shadow: 0 0 0 1px var(--line);
+    box-shadow: var(--shadow-card);
     display: grid;
     place-items: center;
   }
 
   .preview-brand-logo {
-    width: 20px;
-    height: 20px;
+    width: 19px;
+    height: 19px;
     object-fit: contain;
     display: block;
   }
@@ -950,7 +1024,7 @@
     width: 100%;
     max-width: 480px;
     padding: var(--space-6);
-    border-radius: var(--radius-lg);
+    border-radius: var(--radius-xl);
     background: var(--surface);
     box-shadow: var(--shadow-modal);
     display: flex;
@@ -1019,13 +1093,13 @@
     bottom: var(--space-4);
     z-index: 70;
     overflow: hidden;
-    border-radius: var(--radius-md);
+    border-radius: var(--radius-lg);
     background: var(--surface);
     color: var(--ink);
     font-size: var(--text-sub);
     font-weight: var(--weight-medium);
     box-shadow: var(--shadow-modal);
-    animation: toast-enter 180ms var(--ease-out-quint) both;
+    animation: toast-enter 180ms var(--ease-out-quint) backwards;
   }
 
   .toast-body {
