@@ -513,6 +513,12 @@ export function formatNodeDisplayName(
   return locale === "en" ? "Local node" : "本机节点";
 }
 
+export function formatAgentVersion(version: string | undefined): string {
+  const trimmed = version?.trim() || "";
+  if (!trimmed) return "";
+  return /^\d/.test(trimmed) ? `v${trimmed}` : trimmed;
+}
+
 export const DEFAULT_LOCAL_RELAY_URL = "ws://127.0.0.1:9000";
 
 export function isLoopbackRelayUrl(raw: string | undefined): boolean {

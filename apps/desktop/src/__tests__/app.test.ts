@@ -8,6 +8,7 @@ import detailSheetRaw from "../components/DetailSheet.svelte?raw";
 import onboardingSvelteRaw from "../components/OnboardingView.svelte?raw";
 import overviewSvelteRaw from "../components/OverviewWorkspace.svelte?raw";
 import settingsSheetRaw from "../components/SettingsSheet.svelte?raw";
+import tooltipSvelteRaw from "../components/Tooltip.svelte?raw";
 import type {
   AgentsResponse,
   AuditResponse,
@@ -194,6 +195,7 @@ import {
   TOOLTIP_WARM_GRACE_MS,
 } from "../lib/tooltip";
 import {
+  formatAgentVersion,
   formatCountdown,
   formatFutureExpiry,
   formatRelayHost,
@@ -981,6 +983,35 @@ describe("A2A-Link Desktop v0.6.1 Spatial Craft, Scalable Topology & Pointer Mic
       expect(src).toContain("scrollbar-gutter: stable;");
     }
     expect(settingsSheetRaw).not.toContain("settingsMcpShowConfig");
+
+    // v0.6.2 regression guards: Tooltip non-shrinking default + Overview agent-tile rigid truncation
+    const tooltipAnchorRule = tooltipSvelteRaw.match(/\.tooltip-anchor\s*\{[^}]*\}/)?.[0] ?? "";
+    expect(tooltipAnchorRule).toMatch(/flex:\s*none|flex-shrink:\s*0/);
+    const tooltipShrinkRule =
+      tooltipSvelteRaw.match(/\.tooltip-anchor\.shrink\s*\{[^}]*\}/)?.[0] ?? "";
+    expect(tooltipShrinkRule).toContain("min-width: 0");
+
+    const agentTileRule = overviewSvelteRaw.match(/\.agent-tile\s*\{[^}]*\}/)?.[0] ?? "";
+    expect(agentTileRule).toContain("min-width: 0;");
+    expect(agentTileRule).toContain("overflow: hidden;");
+
+    const agentTileTopRule = overviewSvelteRaw.match(/\.agent-tile-top\s*\{[^}]*\}/)?.[0] ?? "";
+    expect(agentTileTopRule).toContain("display: grid;");
+    expect(agentTileTopRule).toContain("grid-template-columns: minmax(0, 1fr) auto;");
+
+    const agentInfoRule = accessSvelteRaw.match(/\.agent-info\s*\{[^}]*\}/)?.[0] ?? "";
+    expect(agentInfoRule).toContain("flex: 1;");
+    expect(agentInfoRule).toContain("min-width: 0;");
+  });
+
+  it("formats agent versions cleanly without duplicate v prefixes across Overview and Access", () => {
+    expect(formatAgentVersion("2.1.302 (Claude Code)")).toBe("v2.1.302 (Claude Code)");
+    expect(formatAgentVersion("opencode v2.6.7")).toBe("opencode v2.6.7");
+    expect(formatAgentVersion("v1.2.3")).toBe("v1.2.3");
+    expect(formatAgentVersion("  0.12.0-beta.1  ")).toBe("v0.12.0-beta.1");
+    expect(formatAgentVersion("V2.0.0")).toBe("V2.0.0");
+    expect(formatAgentVersion("   ")).toBe("");
+    expect(formatAgentVersion(undefined)).toBe("");
   });
 
   it("scales Overview topology across 0, 1-4, and 5+ devices with direct pairing, peer DetailSheet, Fleet Matrix search/filter, and cross-card hover linkage", async () => {

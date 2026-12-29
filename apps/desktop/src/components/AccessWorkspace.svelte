@@ -6,7 +6,7 @@
   import PairingModal from "./PairingModal.svelte";
   import PeerDetailContent from "./PeerDetailContent.svelte";
   import Tooltip from "./Tooltip.svelte";
-  import { formatFutureExpiry, formatPeerDisplayName } from "../lib/humanize";
+  import { formatAgentVersion, formatFutureExpiry, formatPeerDisplayName } from "../lib/humanize";
   import { pointerSurface } from "../lib/pointer";
   import type { Messages } from "../lib/i18n";
   import type {
@@ -375,8 +375,8 @@
                   {#if defaultAgent === entry.agent.id && entry.checked}
                     <span class="micro-tag">{m.capDefaultTag}</span>
                   {/if}
-                  {#if entry.agent.version}
-                    <span class="row-meta mono">v{entry.agent.version}</span>
+                  {#if formatAgentVersion(entry.agent.version)}
+                    <span class="row-meta mono">{formatAgentVersion(entry.agent.version)}</span>
                   {/if}
                   {#if !entry.agent.installed}
                     <span class={["micro-tag", entry.unavailable && "warn"]}>
@@ -817,6 +817,7 @@
     display: flex;
     flex-direction: column;
     gap: 2px;
+    flex: 1;
     min-width: 0;
   }
 

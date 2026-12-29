@@ -21,6 +21,7 @@
     type OverviewCardLayoutItem,
   } from "../lib/cards";
   import {
+    formatAgentVersion,
     formatApprovalView,
     formatClockTime,
     formatCountdown,
@@ -1281,7 +1282,10 @@ ${JSON.stringify(selectedApproval.params_summary || {}, null, 2)}`}</pre>
                                     : "dot-muted",
                               ]}
                             ></span>
-                            <span class="agent-tile-name truncate">
+                            <span
+                              class="agent-tile-name truncate"
+                              title={agentRow.agent.display_name || agentRow.agent.id}
+                            >
                               {agentRow.agent.display_name || agentRow.agent.id}
                             </span>
                           </div>
@@ -1310,8 +1314,13 @@ ${JSON.stringify(selectedApproval.params_summary || {}, null, 2)}`}</pre>
                         </div>
 
                         <div class="agent-tile-meta">
-                          {#if agentRow.agent.version}
-                            <span class="meta-mono mono">v{agentRow.agent.version}</span>
+                          {#if formatAgentVersion(agentRow.agent.version)}
+                            <span
+                              class="meta-mono mono"
+                              title={formatAgentVersion(agentRow.agent.version)}
+                            >
+                              {formatAgentVersion(agentRow.agent.version)}
+                            </span>
                           {/if}
                           {#if agents.default_agent === agentRow.agent.id && agentRow.agent.selected}
                             <span class="micro-tag">{m.capDefaultTag}</span>
@@ -2690,6 +2699,8 @@ ${JSON.stringify(selectedApproval.params_summary || {}, null, 2)}`}</pre>
     border-radius: var(--radius-md);
     background: var(--surface-subtle);
     box-shadow: inset 0 0 0 1px var(--line-soft);
+    min-width: 0;
+    overflow: hidden;
     transition: background-color 140ms var(--ease-out-quint), box-shadow 140ms var(--ease-out-quint);
   }
 
@@ -2703,17 +2714,21 @@ ${JSON.stringify(selectedApproval.params_summary || {}, null, 2)}`}</pre>
   }
 
   .agent-tile-top {
-    display: flex;
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
     align-items: center;
-    justify-content: space-between;
     gap: 8px;
+    min-width: 0;
+    width: 100%;
   }
 
   .agent-tile-title-row {
     display: flex;
     align-items: center;
     gap: 7px;
+    flex: 1 1 0;
     min-width: 0;
+    overflow: hidden;
   }
 
   .agent-tile-name {
@@ -2728,12 +2743,17 @@ ${JSON.stringify(selectedApproval.params_summary || {}, null, 2)}`}</pre>
     align-items: center;
     gap: 5px;
     flex-wrap: wrap;
+    min-width: 0;
     min-height: 18px;
   }
 
   .meta-mono {
     font-size: 11px;
     color: var(--faint);
+    max-width: 100%;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
   }
 
   .micro-tag {

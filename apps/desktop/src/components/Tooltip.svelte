@@ -20,6 +20,7 @@
     shortcut?: string;
     placement?: Placement;
     block?: boolean;
+    shrink?: boolean;
     disabled?: boolean;
     children: Snippet;
   }
@@ -29,6 +30,7 @@
     shortcut,
     placement = "top",
     block = false,
+    shrink = false,
     disabled = false,
     children,
   }: Props = $props();
@@ -221,7 +223,7 @@
 <!-- svelte-ignore a11y_no_static_element_interactions -->
 <span
   bind:this={anchorEl}
-  class={["tooltip-anchor", block && "block"]}
+  class={["tooltip-anchor", block && "block", shrink && "shrink"]}
   onmouseenter={handleMouseEnter}
   onmouseleave={handleMouseLeave}
   onpointerdown={handlePointerDown}
@@ -252,12 +254,19 @@
   .tooltip-anchor {
     display: inline-flex;
     align-items: center;
+    flex: none;
+  }
+
+  .tooltip-anchor.shrink {
+    flex: 0 1 auto;
     min-width: 0;
   }
 
   .tooltip-anchor.block {
     display: flex;
+    flex: 1 1 auto;
     width: 100%;
+    min-width: 0;
   }
 
   .tooltip-bubble {
