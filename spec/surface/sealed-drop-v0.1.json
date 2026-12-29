@@ -1,0 +1,72 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://a2a-link.dev/spec/surface/sealed-drop-v0.1.json",
+  "title": "A2A-Link Sealed Drop v0.1",
+  "description": "One-time encrypted blind drop slot and receipt contract for star-control multi-hop transfers. Storage node C never receives K_data and enforces owner_org_id binding, single-use upload_token consumption, max_bytes cutoff, and TTL auto-purge.",
+  "type": "object",
+  "$defs": {
+    "SealedDropSlot": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "spec_version",
+        "claim_id",
+        "owner_org_id",
+        "upload_endpoint",
+        "max_bytes",
+        "expires_at",
+        "status",
+        "created_at"
+      ],
+      "properties": {
+        "spec_version": { "const": "a2a-sealed-drop/v0.1" },
+        "claim_id": { "type": "string", "pattern": "^[A-Za-z0-9_-]{8,64}$" },
+        "owner_org_id": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "upload_endpoint": { "type": "string", "format": "uri" },
+        "max_bytes": { "type": "integer", "minimum": 1 },
+        "cipher_bytes": { "type": "integer", "minimum": 0 },
+        "sha256_cipher": { "type": "string", "pattern": "^sha256:[0-9a-f]{64}$" },
+        "status": {
+          "type": "string",
+          "enum": ["awaiting_upload", "sealed_ready", "claimed", "expired", "deleted"]
+        },
+        "created_at": { "type": "string", "format": "date-time" },
+        "expires_at": { "type": "string", "format": "date-time" }
+      }
+    },
+    "SealedTransferReceipt": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "spec_version",
+        "claim_id",
+        "sha256_plain",
+        "sha256_cipher",
+        "total_bytes",
+        "cipher_bytes",
+        "chunk_size",
+        "chunks",
+        "aead_algorithm",
+        "completed_at"
+      ],
+      "properties": {
+        "spec_version": { "const": "a2a-sealed-drop/v0.1" },
+        "claim_id": { "type": "string", "pattern": "^[A-Za-z0-9_-]{8,64}$" },
+        "sha256_plain": { "type": "string", "pattern": "^sha256:[0-9a-f]{64}$" },
+        "sha256_cipher": { "type": "string", "pattern": "^sha256:[0-9a-f]{64}$" },
+        "total_bytes": { "type": "integer", "minimum": 0 },
+        "cipher_bytes": { "type": "integer", "minimum": 1 },
+        "chunk_size": { "type": "integer", "minimum": 1024, "maximum": 16777216 },
+        "chunks": { "type": "integer", "minimum": 1 },
+        "aead_algorithm": { "const": "ChaCha20-Poly1305" },
+        "completed_at": { "type": "string", "format": "date-time" }
+      }
+    }
+  },
+  "required": ["spec_version", "slot"],
+  "properties": {
+    "spec_version": { "const": "a2a-sealed-drop/v0.1" },
+    "slot": { "$ref": "#/$defs/SealedDropSlot" },
+    "receipt": { "$ref": "#/$defs/SealedTransferReceipt" }
+  }
+}

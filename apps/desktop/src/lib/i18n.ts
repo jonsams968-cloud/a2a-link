@@ -108,6 +108,17 @@ export interface Messages {
   cardPeersTitle: string;
   cardPeersDesc: string;
   cardPeersPairShort: string;
+  cardKnockTitle: string;
+  cardKnockDesc: string;
+  cardKnockEmpty: string;
+  cardKnockReject: string;
+  cardKnockBlock: string;
+  cardKnockAllowOnce: string;
+  cardKnockPromoteFriend: string;
+  cardTransfersTitle: string;
+  cardTransfersDesc: string;
+  cardTransfersEmpty: string;
+  cardTransfersCancel: string;
   cardTelemetryTitle: string;
   cardTelemetryDesc: string;
   cardTelemetryChainLabel: string;
@@ -133,12 +144,72 @@ export interface Messages {
   auditFieldResult: string;
   auditFieldReason: string;
   auditTechDetailsToggle: string;
+  auditTraceFilterPrefix: string;
+  auditTraceClear: string;
+  auditViewTraceBtn: string;
 
   // Access workspace (Trusted devices + Local capabilities)
   accessHeading: string;
   accessDevicesTitle: string;
   accessDevicesSubtitle: string;
+  circleAll: string;
+  circleSelfDevice: string;
+  circleFriend: string;
+  circleGuest: string;
   devicesPairButton: string;
+  devicesInviteFriendBtn: string;
+  devicesDoorbellBtn: string;
+  doorbellEnabledLabel: string;
+  doorbellPublicCardTitle: string;
+  doorbellRelayHintLabel: string;
+  doorbellBlockedTitle: string;
+  doorbellUnblockBtn: string;
+  doorbellSaveBtn: string;
+  peerAclTitle: string;
+  peerAclCircleLabel: string;
+  peerAclRemarkLabel: string;
+  peerAclSurfacesLabel: string;
+  peerAclIdsLabel: string;
+  peerAclApprovalLabel: string;
+  peerAclApprovalAlwaysAsk: string;
+  peerAclApprovalAutoReadOnly: string;
+  peerAclApprovalBoundedBudget: string;
+  peerAclExpiresLabel: string;
+  peerAclSaveBtn: string;
+  surfaceKindData: string;
+  surfaceKindControlledAgent: string;
+  surfaceKindTransfer: string;
+  surfaceKindStorageDrop: string;
+  surfaceKindCompute: string;
+  pairCircleLabel: string;
+  pairFriendLabelPlaceholder: string;
+  capGroupControlledAgents: string;
+  capControlledProxyBadge: string;
+  capControlledNoProfiles: string;
+  capControlledProfileIdPlaceholder: string;
+  capControlledWorkdirPlaceholder: string;
+  capControlledIsoDirPlaceholder: string;
+  capControlledDomainsPlaceholder: string;
+  capControlledRequireApproval: string;
+  capControlledAddProfileBtn: string;
+  capGroupTransfer: string;
+  capTransferEnableLabel: string;
+  capTransferMaxBytesLabel: string;
+  capTransferConcurrencyLabel: string;
+  capTransferTimeoutLabel: string;
+  capGroupStorageDrop: string;
+  capDropEnableLabel: string;
+  capDropRootLabel: string;
+  capDropTotalBytesLabel: string;
+  capDropSlotBytesLabel: string;
+  capDropTtlLabel: string;
+  toastPeerPolicySaved: string;
+  toastKnockDecided: string;
+  toastDoorbellSaved: string;
+  toastControlledAgentsSaved: string;
+  toastTransferSaved: string;
+  toastStorageDropSaved: string;
+  toastJobCancelled: string;
   devicesEmptyTitle: string;
   devicesEmptyBody: string;
   devicesRevoke: string;
@@ -426,6 +497,17 @@ const ZH: Messages = {
   cardPeersTitle: "信任设备群像",
   cardPeersDesc: "紧凑设备徽章格，悬停联动点亮顶部贝塞尔拓扑连线",
   cardPeersPairShort: "配对",
+  cardKnockTitle: "门铃 · 访客敲门",
+  cardKnockDesc: "陌生访客通过公开名片敲门时浮现，支持四选一快速处置",
+  cardKnockEmpty: "当前没有待处理的陌生敲门请求。",
+  cardKnockReject: "拒绝",
+  cardKnockBlock: "拉黑",
+  cardKnockAllowOnce: "仅允许本次",
+  cardKnockPromoteFriend: "设为朋友",
+  cardTransfersTitle: "跨节点任务进度",
+  cardTransfersDesc: "实时追踪异步拉取与加密盲投递进度、速率与哈希核验",
+  cardTransfersEmpty: "当前没有运行中的跨节点任务。",
+  cardTransfersCancel: "取消",
   cardTelemetryTitle: "防篡改链与节点仪表",
   cardTelemetryDesc: "加密审计链校验状态、中继通道模式与急停恢复控制",
   cardTelemetryChainLabel: "防篡改审计链",
@@ -450,11 +532,71 @@ const ZH: Messages = {
   auditFieldResult: "执行结果",
   auditFieldReason: "阻断原因",
   auditTechDetailsToggle: "查看开发者原始字段",
+  auditTraceFilterPrefix: "多跳链路过滤",
+  auditTraceClear: "清除链路过滤",
+  auditViewTraceBtn: "按 trace_id 查看整条多跳链路",
 
   accessHeading: "权限",
-  accessDevicesTitle: "信任设备与配对",
-  accessDevicesSubtitle: "管理允许连接本机的对端设备，随时签发一次性配对码或撤销信任。",
-  devicesPairButton: "配对新设备",
+  accessDevicesTitle: "三圈连接与门铃",
+  accessDevicesSubtitle: "按「我的设备 / 朋友 / 访客」三圈分层管理连接与细粒度权限，随时开关对外公开名片与门铃。",
+  circleAll: "全部",
+  circleSelfDevice: "我的设备",
+  circleFriend: "朋友",
+  circleGuest: "访客",
+  devicesPairButton: "配对我的设备",
+  devicesInviteFriendBtn: "邀请朋友",
+  devicesDoorbellBtn: "公开名片与门铃",
+  doorbellEnabledLabel: "开启对外陌生人门铃（关闭时直接拒收全部敲门）",
+  doorbellPublicCardTitle: "对外公开名片（仅含公开面摘要）",
+  doorbellRelayHintLabel: "公开中继路由标识",
+  doorbellBlockedTitle: "已拉黑访客公钥",
+  doorbellUnblockBtn: "解除拉黑",
+  doorbellSaveBtn: "保存门铃设置",
+  peerAclTitle: "实时权限策略（Per-Peer ACL）",
+  peerAclCircleLabel: "信任圈层",
+  peerAclRemarkLabel: "备注名",
+  peerAclSurfacesLabel: "允许访问的面",
+  peerAclIdsLabel: "允许资源 ID 白名单（逗号分隔，留空默认拒绝）",
+  peerAclApprovalLabel: "审批模式",
+  peerAclApprovalAlwaysAsk: "每次请求弹窗确认",
+  peerAclApprovalAutoReadOnly: "仅只读免批",
+  peerAclApprovalBoundedBudget: "限定额度自动放行",
+  peerAclExpiresLabel: "有效期截止（RFC3339，可选）",
+  peerAclSaveBtn: "应用权限策略",
+  surfaceKindData: "只读数据面",
+  surfaceKindControlledAgent: "通用受控操控面",
+  surfaceKindTransfer: "高速传输面",
+  surfaceKindStorageDrop: "本地存储中转面",
+  surfaceKindCompute: "受控计算面",
+  pairCircleLabel: "邀请圈层",
+  pairFriendLabelPlaceholder: "朋友备注（如：老王）",
+  capGroupControlledAgents: "通用受控操控面",
+  capControlledProxyBadge: "内置本地出站代理已拦截局域网与非白名单出站",
+  capControlledNoProfiles: "尚未配置隔离操控 Profile。",
+  capControlledProfileIdPlaceholder: "Profile ID（如 web-reader）",
+  capControlledWorkdirPlaceholder: "隔离工作目录绝对路径",
+  capControlledIsoDirPlaceholder: "专用隔离浏览器 Profile 目录（禁止系统主配置）",
+  capControlledDomainsPlaceholder: "允许域名白名单（逗号分隔，如 example.com, *.docs.rs）",
+  capControlledRequireApproval: "高敏调用需单次人工审批",
+  capControlledAddProfileBtn: "保存操控 Profile",
+  capGroupTransfer: "高速传输面",
+  capTransferEnableLabel: "启用 Rust 原生高速拉取与流式 AEAD 加密直投引擎",
+  capTransferMaxBytesLabel: "单任务体积上限（字节）",
+  capTransferConcurrencyLabel: "最大并发任务数",
+  capTransferTimeoutLabel: "传输超时（毫秒）",
+  capGroupStorageDrop: "本地存储中转面",
+  capDropEnableLabel: "启用本地隔离中转目录与一次性加密盲投递槽",
+  capDropRootLabel: "隔离中转根目录（绝对路径）",
+  capDropTotalBytesLabel: "总空间上限（字节）",
+  capDropSlotBytesLabel: "单槽体积上限（字节）",
+  capDropTtlLabel: "默认自动过期时间（秒）",
+  toastPeerPolicySaved: "已热更新对端权限策略",
+  toastKnockDecided: "已处置访客敲门请求",
+  toastDoorbellSaved: "已保存对外名片与门铃设置",
+  toastControlledAgentsSaved: "已保存通用受控操控面与出站代理白名单",
+  toastTransferSaved: "已保存高速传输面配额",
+  toastStorageDropSaved: "已保存本地存储中转面配置",
+  toastJobCancelled: "已取消跨节点任务",
   devicesEmptyTitle: "尚未配对其他设备",
   devicesEmptyBody: "点击「配对新设备」生成一次性二维码或粘贴对端码，完成双端加密建信。",
   devicesRevoke: "撤销信任",
@@ -736,6 +878,17 @@ const EN: Messages = {
   cardPeersTitle: "Trusted devices",
   cardPeersDesc: "Compact peer badges linked live to the topology stage above",
   cardPeersPairShort: "Pair",
+  cardKnockTitle: "Doorbell · Visitor knocks",
+  cardKnockDesc: "Appears when strangers knock via your public card with 4-way disposition",
+  cardKnockEmpty: "No pending visitor knocks.",
+  cardKnockReject: "Reject",
+  cardKnockBlock: "Block key",
+  cardKnockAllowOnce: "Allow once",
+  cardKnockPromoteFriend: "Promote to Friend",
+  cardTransfersTitle: "Cross-node jobs & transfers",
+  cardTransfersDesc: "Live async transfer progress, throughput, hash verification, and cancel",
+  cardTransfersEmpty: "No active cross-node jobs.",
+  cardTransfersCancel: "Cancel",
   cardTelemetryTitle: "Audit chain & node telemetry",
   cardTelemetryDesc: "Tamper-evident chain status, relay channel, and pause control",
   cardTelemetryChainLabel: "Audit hash chain",
@@ -760,11 +913,71 @@ const EN: Messages = {
   auditFieldResult: "Outcome",
   auditFieldReason: "Block reason",
   auditTechDetailsToggle: "Developer raw fields",
+  auditTraceFilterPrefix: "Trace filter",
+  auditTraceClear: "Clear trace filter",
+  auditViewTraceBtn: "Filter full multi-hop trace",
 
   accessHeading: "Access",
-  accessDevicesTitle: "Trusted devices & pairing",
-  accessDevicesSubtitle: "Control which remote devices can reach this node, issue one-time pairing codes, or revoke trust anytime.",
-  devicesPairButton: "Pair device",
+  accessDevicesTitle: "Three-circle peers & doorbell",
+  accessDevicesSubtitle: "Manage Self Devices, Friends, and Guests with live per-peer ACLs and stranger doorbell controls.",
+  circleAll: "All",
+  circleSelfDevice: "My devices",
+  circleFriend: "Friends",
+  circleGuest: "Guests",
+  devicesPairButton: "Pair my device",
+  devicesInviteFriendBtn: "Invite friend",
+  devicesDoorbellBtn: "Public card & doorbell",
+  doorbellEnabledLabel: "Enable stranger doorbell (fail-closed when off)",
+  doorbellPublicCardTitle: "Public Agent Card (public surfaces only)",
+  doorbellRelayHintLabel: "Public relay route hint",
+  doorbellBlockedTitle: "Blocked visitor keys",
+  doorbellUnblockBtn: "Unblock",
+  doorbellSaveBtn: "Save doorbell settings",
+  peerAclTitle: "Live Per-Peer ACL",
+  peerAclCircleLabel: "Trust circle",
+  peerAclRemarkLabel: "Label",
+  peerAclSurfacesLabel: "Allowed surface kinds",
+  peerAclIdsLabel: "Allowed surface IDs (comma-separated; empty denies all)",
+  peerAclApprovalLabel: "Approval mode",
+  peerAclApprovalAlwaysAsk: "Always ask",
+  peerAclApprovalAutoReadOnly: "Auto read-only",
+  peerAclApprovalBoundedBudget: "Bounded budget",
+  peerAclExpiresLabel: "Expires at (RFC3339, optional)",
+  peerAclSaveBtn: "Apply ACL policy",
+  surfaceKindData: "Read-only data",
+  surfaceKindControlledAgent: "Controlled agent",
+  surfaceKindTransfer: "High-speed transfer",
+  surfaceKindStorageDrop: "Local storage drop",
+  surfaceKindCompute: "Controlled compute",
+  pairCircleLabel: "Invite circle",
+  pairFriendLabelPlaceholder: "Friend label (e.g. Alex)",
+  capGroupControlledAgents: "Controlled agent surface",
+  capControlledProxyBadge: "Local egress proxy blocks LAN & non-allowlisted domains",
+  capControlledNoProfiles: "No isolated controlled agent profiles configured.",
+  capControlledProfileIdPlaceholder: "Profile ID (e.g. web-reader)",
+  capControlledWorkdirPlaceholder: "Isolated workspace absolute path",
+  capControlledIsoDirPlaceholder: "Dedicated browser profile dir (default browser paths rejected)",
+  capControlledDomainsPlaceholder: "Allowed domains (comma-separated, e.g. example.com, *.docs.rs)",
+  capControlledRequireApproval: "Require single-use approval for sensitive runs",
+  capControlledAddProfileBtn: "Save controlled profile",
+  capGroupTransfer: "High-speed transfer surface",
+  capTransferEnableLabel: "Enable native Rust HTTP/HTTPS pull & streaming AEAD sealed push",
+  capTransferMaxBytesLabel: "Max job size (bytes)",
+  capTransferConcurrencyLabel: "Max concurrent jobs",
+  capTransferTimeoutLabel: "Transfer timeout (ms)",
+  capGroupStorageDrop: "Local storage drop surface",
+  capDropEnableLabel: "Enable isolated local drop directory & one-time sealed slots",
+  capDropRootLabel: "Isolated drop root directory (absolute path)",
+  capDropTotalBytesLabel: "Total quota (bytes)",
+  capDropSlotBytesLabel: "Max slot size (bytes)",
+  capDropTtlLabel: "Default TTL (seconds)",
+  toastPeerPolicySaved: "Updated peer ACL policy live",
+  toastKnockDecided: "Resolved visitor knock request",
+  toastDoorbellSaved: "Saved public card & doorbell settings",
+  toastControlledAgentsSaved: "Saved controlled agent profile & egress allowlist",
+  toastTransferSaved: "Saved high-speed transfer settings",
+  toastStorageDropSaved: "Saved local storage drop settings",
+  toastJobCancelled: "Cancelled cross-node job",
   devicesEmptyTitle: "No paired devices yet",
   devicesEmptyBody: "Generate a one-time pairing code or paste a peer code to establish signed trust.",
   devicesRevoke: "Revoke trust",

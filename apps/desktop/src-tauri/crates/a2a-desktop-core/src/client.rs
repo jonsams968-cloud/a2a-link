@@ -162,6 +162,78 @@ impl ControlClient {
         .await
     }
 
+    pub async fn update_peer_policy(&self, payload: Value) -> Result<Value, ControlError> {
+        self.request_json(Method::PUT, "/api/v1/peers/policy", Some(payload))
+            .await
+    }
+
+    pub async fn create_scoped_pairing(&self, payload: Value) -> Result<Value, ControlError> {
+        self.request_json(Method::POST, "/api/v1/pairings/create", Some(payload))
+            .await
+    }
+
+    pub async fn get_knocks(&self) -> Result<Value, ControlError> {
+        self.request_json(Method::GET, "/api/v1/knocks", None).await
+    }
+
+    pub async fn decide_knock(&self, payload: Value) -> Result<Value, ControlError> {
+        self.request_json(Method::POST, "/api/v1/knocks/decide", Some(payload))
+            .await
+    }
+
+    pub async fn get_doorbell(&self) -> Result<Value, ControlError> {
+        self.request_json(Method::GET, "/api/v1/doorbell", None)
+            .await
+    }
+
+    pub async fn put_doorbell(&self, payload: Value) -> Result<Value, ControlError> {
+        self.request_json(Method::PUT, "/api/v1/doorbell", Some(payload))
+            .await
+    }
+
+    pub async fn get_controlled_agents(&self) -> Result<Value, ControlError> {
+        self.request_json(Method::GET, "/api/v1/controlled-agents", None)
+            .await
+    }
+
+    pub async fn put_controlled_agents(&self, payload: Value) -> Result<Value, ControlError> {
+        self.request_json(Method::PUT, "/api/v1/controlled-agents", Some(payload))
+            .await
+    }
+
+    pub async fn get_transfer(&self) -> Result<Value, ControlError> {
+        self.request_json(Method::GET, "/api/v1/transfer", None)
+            .await
+    }
+
+    pub async fn put_transfer(&self, payload: Value) -> Result<Value, ControlError> {
+        self.request_json(Method::PUT, "/api/v1/transfer", Some(payload))
+            .await
+    }
+
+    pub async fn get_storage_drop(&self) -> Result<Value, ControlError> {
+        self.request_json(Method::GET, "/api/v1/storage-drop", None)
+            .await
+    }
+
+    pub async fn put_storage_drop(&self, payload: Value) -> Result<Value, ControlError> {
+        self.request_json(Method::PUT, "/api/v1/storage-drop", Some(payload))
+            .await
+    }
+
+    pub async fn get_jobs(&self) -> Result<Value, ControlError> {
+        self.request_json(Method::GET, "/api/v1/jobs", None).await
+    }
+
+    pub async fn cancel_job(&self, job_id: &str) -> Result<Value, ControlError> {
+        self.request_json(
+            Method::POST,
+            "/api/v1/jobs/cancel",
+            Some(json!({ "job_id": job_id })),
+        )
+        .await
+    }
+
     pub async fn list_pairings(&self) -> Result<Value, ControlError> {
         self.request_json(Method::GET, "/api/v1/pairings", None)
             .await

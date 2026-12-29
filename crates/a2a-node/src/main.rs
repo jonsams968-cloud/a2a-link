@@ -4,25 +4,32 @@ mod control;
 mod selfcheck;
 
 use a2a_protocol::{
-    ErrorCode, ProofGrade, DEFAULT_SURFACE_MAX_OUTPUT_BYTES, DEFAULT_SURFACE_TIMEOUT_MS,
-    SPEC_PACKAGE_VERSION,
+    ErrorCode, ProofGrade, StandardSurfaceKind, DEFAULT_SURFACE_MAX_OUTPUT_BYTES,
+    DEFAULT_SURFACE_TIMEOUT_MS, SPEC_PACKAGE_VERSION,
 };
 use a2a_runtime::{
-    accept_pairing_code, audit, call, create_pairing_offer, default_state_dir, export_peer,
-    find_with_peers, import_peer, init, inspect_compute_jobs, list_pairings, list_peers,
-    load_agent_surface_config, load_compute_surface_config, load_local_node_summary,
-    load_node_profile, load_stored_keys, migrate_legacy_keys, parse_ttl_seconds,
-    record_local_audit_event, resolve_surface_worker_program, revoke_pairing, revoke_peer,
-    rotate_keystore_passphrase, save_agent_surface_config, save_compute_surface_config,
-    save_node_profile, validate_controlled_workdir, validate_surface_root,
-    write_restricted_state_file, AgentProbeResult, AgentSurfaceConfig, AgentSurfaceRuntime,
-    ApprovalAuditSink, ApprovalDecisionKind, ApprovalExecutionPrecheck, ApprovalTicketStore,
-    ComputeApprovalGate, ComputeApprovalPolicy, ComputeDevice, ComputeJobAdminView, ComputeJobSpec,
-    ComputeParamSpec, ComputeParamType, ComputeSurfaceExecutor, CustomAgentSpec, CustomPromptMode,
-    HttpRevocationOracle, HumanApprovalGate, HumanApprovalGateConfig, L0CardFormat, L0Error,
-    LocalAgentRegistry, NodeClient, NodeServer, OracleClientConfig, OracleIssuer, PairingEndpoints,
-    PeerBundle, PersistentSessionClient, ProbeContext, ReferenceOracle, ReferenceOracleConfig,
-    RevocationOracleRouter, SurfaceConfig, AGENT_SURFACE_VERSION, BUILTIN_AGENT_IDS,
+    accept_pairing_code, audit, call, create_scoped_pairing_offer, decide_knock, default_state_dir,
+    export_peer, export_public_agent_card, find_with_peers_filtered, import_peer, init,
+    inspect_compute_jobs, list_blocked_peers, list_pairings, list_peers, list_pending_knocks,
+    load_agent_surface_config, load_compute_surface_config, load_controlled_agents_config,
+    load_doorbell_config, load_local_node_summary, load_node_profile, load_peer_metadata,
+    load_storage_drop_config, load_stored_keys, load_transfer_config, migrate_legacy_keys,
+    parse_ttl_seconds, record_local_audit_event, resolve_surface_worker_program, revoke_pairing,
+    revoke_peer, rotate_keystore_passphrase, save_agent_surface_config,
+    save_compute_surface_config, save_doorbell_config, save_node_profile, save_storage_drop_config,
+    save_transfer_config, unblock_peer, update_peer_policy, validate_controlled_workdir,
+    validate_surface_root, write_restricted_state_file, AgentProbeResult, AgentSurfaceConfig,
+    AgentSurfaceRuntime, ApprovalAuditSink, ApprovalDecisionKind, ApprovalExecutionPrecheck,
+    ApprovalTicketStore, AsyncJobManager, ComputeApprovalGate, ComputeApprovalPolicy,
+    ComputeDevice, ComputeJobAdminView, ComputeJobSpec, ComputeParamSpec, ComputeParamType,
+    ComputeSurfaceExecutor, ControlledAgentExecutor, CustomAgentSpec, CustomPromptMode,
+    DropStorageBackend, EgressAuditSink, EgressBlockedEvent, HttpRevocationOracle,
+    HumanApprovalGate, HumanApprovalGateConfig, KnockDecision, L0CardFormat, L0Error,
+    LocalAgentRegistry, LocalDropStorage, NativeHttpTransferEngine, NodeClient, NodeServer,
+    OracleClientConfig, OracleIssuer, PairingEndpoints, PeerApprovalMode, PeerBundle, PeerPolicy,
+    PersistentSessionClient, ProbeContext, PublicSurfaceEntry, ReferenceOracle,
+    ReferenceOracleConfig, RevocationOracleRouter, StorageDropExecutor, SurfaceConfig,
+    TransferSurfaceExecutor, TrustCircle, AGENT_SURFACE_VERSION, BUILTIN_AGENT_IDS,
     COMPUTE_SURFACE_VERSION, DEFAULT_AGENT_MAX_OUTPUT_BYTES, DEFAULT_AGENT_TIMEOUT_MS,
     DEFAULT_APPROVAL_TTL_SECONDS, DEFAULT_COMPUTE_MAX_OUTPUT_BYTES, DEFAULT_COMPUTE_TIMEOUT_MS,
     DEFAULT_MAX_PENDING_APPROVALS, DEFAULT_PAIRING_TTL_SECONDS, DEFAULT_SURFACE_WORKER_BIN_ENV,
@@ -72,14 +79,20 @@ USAGE:
   a2a-node [--state-dir <path>] keys migrate
   a2a-node [--state-dir <path>] keys rotate --new-passphrase-env <VAR>
   a2a-node [--state-dir <path>] keys verify
-  a2a-node [--state-dir <path>] pair create [--ttl <5m>] [--relay <url>] [--oracle <url>] [--allow-insecure-loopback]
+  a2a-node [--state-dir <path>] pair create [--ttl <5m>] [--circle self_device|friend|guest] [--label <name>] [--allow-surface <kind> ...] [--allow-id <id> ...] [--approval-mode always_ask|auto_read_only|bounded_budget] [--max-calls <n>] [--max-bytes <n>] [--expires-at <rfc3339>] [--relay <url>] [--oracle <url>] [--allow-insecure-loopback]
   a2a-node [--state-dir <path>] pair accept <code> [--allow-insecure-loopback]
   a2a-node [--state-dir <path>] pair list
   a2a-node [--state-dir <path>] pair revoke <pairing-id>
   a2a-node [--state-dir <path>] peer export [--out <path>]
   a2a-node [--state-dir <path>] peer import --file <path>
   a2a-node [--state-dir <path>] peer list
+  a2a-node [--state-dir <path>] peer policy <get|set> <org-id> [--circle ...] [--label ...] [--allow-surface <kind> ...] [--allow-id <id> ...] [--approval-mode ...] [--max-calls <n>] [--max-bytes <n>] [--expires-at <rfc3339>]
   a2a-node [--state-dir <path>] peer revoke <org-id>
+  a2a-node [--state-dir <path>] knock <list|decide> [<knock-id>] [--action reject|block|allow_guest_once|promote_friend] [--ttl-secs <n>] [--label <name>] [--allow-surface <kind> ...] [--allow-id <id> ...]
+  a2a-node [--state-dir <path>] doorbell <status|enable|disable|card|blocked|unblock> [<fingerprint-or-org>]
+  a2a-node [--state-dir <path>] drop <status|enable|disable> [--root <dir>] [--max-total-bytes <n>] [--max-slot-bytes <n>] [--ttl-secs <n>]
+  a2a-node [--state-dir <path>] transfer <status|enable|disable> [--max-bytes <n>] [--max-concurrent <n>] [--timeout-ms <n>]
+  a2a-node [--state-dir <path>] jobs <list|cancel> [<job-id>]
   a2a-node [--state-dir <path>] agents discover [--json]
   a2a-node [--state-dir <path>] agents select [<id> ...] [--default <id>] [--workdir <dir>] [--clear]
   a2a-node [--state-dir <path>] agents custom add --id <id> --command <exe> [--arg <arg> ...] [--prompt-mode arg|flag|stdin] [--prompt-flag <flag>] [--version-arg <arg> ...] [--description <text>]
@@ -171,7 +184,8 @@ fn run() -> Result<(), (u8, String)> {
                 return Ok(());
             }
             "setup" | "init" | "find" | "call" | "client" | "control" | "ui" | "audit" | "keys"
-            | "pair" | "peer" | "agents" | "compute" | "relay" | "oracle" | "serve" => break,
+            | "pair" | "peer" | "agents" | "compute" | "knock" | "doorbell" | "drop"
+            | "transfer" | "jobs" | "relay" | "oracle" | "serve" => break,
             "surface-worker" => {
                 return Err((
                     2,
@@ -195,8 +209,19 @@ fn run() -> Result<(), (u8, String)> {
     let options = parsed.single;
     let multi_options = parsed.multi;
     let positionals = parsed.positionals;
-    if !matches!(subcommand, "peer" | "keys" | "agents" | "pair" | "compute")
-        && !positionals.is_empty()
+    if !matches!(
+        subcommand,
+        "peer"
+            | "keys"
+            | "agents"
+            | "pair"
+            | "compute"
+            | "knock"
+            | "doorbell"
+            | "drop"
+            | "transfer"
+            | "jobs"
+    ) && !positionals.is_empty()
     {
         return Err((2, format!("unexpected argument `{}`", positionals[0])));
     }
@@ -255,9 +280,31 @@ fn run() -> Result<(), (u8, String)> {
                 }
             };
             let include_peers = options.contains_key("peers");
+            let circle_filter = match options.get("circle") {
+                Some(raw) => Some(TrustCircle::parse(raw).ok_or_else(|| {
+                    (
+                        2,
+                        format!("unknown --circle `{raw}`; expected self_device, friend, or guest"),
+                    )
+                })?),
+                None => None,
+            };
+            let surface_filter = match options.get("surface-kind") {
+                Some(raw) => Some(StandardSurfaceKind::parse(raw).ok_or_else(|| {
+                    (2, format!("unknown --surface-kind `{raw}`; expected data, controlled_agent, transfer, storage_drop, or compute"))
+                })?),
+                None => None,
+            };
             println!(
                 "{}",
-                find_with_peers(&state_dir, format, include_peers).map_err(to_exit)?
+                find_with_peers_filtered(
+                    &state_dir,
+                    format,
+                    include_peers,
+                    circle_filter,
+                    surface_filter,
+                )
+                .map_err(to_exit)?
             );
         }
         "call" => {
@@ -524,7 +571,7 @@ fn run() -> Result<(), (u8, String)> {
             })?;
         }
         "pair" => {
-            handle_pair_subcommand(&state_dir, &positionals, &options, &now)?;
+            handle_pair_subcommand(&state_dir, &positionals, &options, &multi_options, &now)?;
         }
         "audit" => {
             let verify = options.contains_key("verify");
@@ -644,6 +691,15 @@ fn run() -> Result<(), (u8, String)> {
                             .map_err(|error| (1, error.to_string()))?
                     );
                 }
+                "policy" => {
+                    handle_peer_policy_subcommand(
+                        &state_dir,
+                        &positionals[1..],
+                        &options,
+                        &multi_options,
+                        &now,
+                    )?;
+                }
                 "revoke" => {
                     let org_id = if let Some(arg) = positionals.get(1) {
                         if positionals.len() > 2 {
@@ -678,6 +734,21 @@ fn run() -> Result<(), (u8, String)> {
         }
         "compute" => {
             handle_compute_subcommand(&state_dir, &positionals, &options, &multi_options)?;
+        }
+        "knock" => {
+            handle_knock_subcommand(&state_dir, &positionals, &options, &multi_options, &now)?;
+        }
+        "doorbell" => {
+            handle_doorbell_subcommand(&state_dir, &positionals, &options, &now)?;
+        }
+        "drop" => {
+            handle_drop_subcommand(&state_dir, &positionals, &options)?;
+        }
+        "transfer" => {
+            handle_transfer_subcommand(&state_dir, &positionals, &options)?;
+        }
+        "jobs" => {
+            handle_jobs_subcommand(&state_dir, &positionals, &options)?;
         }
         "relay" => {
             let listen = options
@@ -1194,10 +1265,19 @@ fn run() -> Result<(), (u8, String)> {
                     shared.update_compute_surface(Some(gated_compute));
                 }
 
+                let async_jobs = Arc::new(AsyncJobManager::new(Some((
+                    relay_signing_key.clone(),
+                    relay_key_id.clone(),
+                ))));
+                shared.update_async_jobs_surface(Arc::clone(&async_jobs));
+
                 let (kill_tx, kill_rx) = tokio::sync::watch::channel(false);
                 let mut control_handle: Option<Arc<control::ControlRuntimeHandle>> = None;
                 let mut control_shutdown_tx: Option<tokio::sync::watch::Sender<bool>> = None;
                 let mut control_task: Option<tokio::task::JoinHandle<()>> = None;
+                let mut control_port_for_egress: u16 = 0;
+                let drop_storage_slot: std::sync::Mutex<Option<Arc<LocalDropStorage>>> =
+                    std::sync::Mutex::new(None);
 
                 if let Some(listen_addr) = control_listen {
                     let handle = Arc::new(control::ControlRuntimeHandle {
@@ -1236,6 +1316,10 @@ fn run() -> Result<(), (u8, String)> {
                         agent_max_output_bytes,
                         audit_notify: Arc::clone(&audit_notify),
                         approval_gate: Some(Arc::clone(&approval_gate)),
+                        async_jobs: Arc::clone(&async_jobs),
+                        knock_notify: Arc::clone(shared.knock_notify()),
+                        drop_storage: std::sync::Mutex::new(None),
+                        control_api_port: std::sync::atomic::AtomicU16::new(0),
                     });
                     let mut bound_ctrl = control::BoundControlServer::bind_with_options(
                         &listen_addr,
@@ -1246,6 +1330,7 @@ fn run() -> Result<(), (u8, String)> {
                         },
                     )
                     .await?;
+                    control_port_for_egress = bound_ctrl.local_addr().port();
                     let mut ready_payload = json!({
                         "status": "control_listening",
                         "listen": bound_ctrl.local_addr().to_string(),
@@ -1275,6 +1360,73 @@ fn run() -> Result<(), (u8, String)> {
                     control_task = Some(tokio::spawn(async move {
                         let _ = bound_ctrl.run_until_shutdown(Some(ctrl_rx)).await;
                     }));
+                }
+
+                // Auto-mount persisted v0.7.0 surfaces (ControlledAgent, Transfer, StorageDrop).
+                let mut forbidden_control_ports = BTreeSet::new();
+                if control_port_for_egress > 0 {
+                    forbidden_control_ports.insert(control_port_for_egress);
+                }
+                if let Ok(ctrl_cfg) = load_controlled_agents_config(&state_dir) {
+                    if !ctrl_cfg.profiles.is_empty() {
+                        let egress_sink: Arc<dyn EgressAuditSink> =
+                            Arc::new(NodeServerEgressAuditSink {
+                                server: Arc::downgrade(&shared),
+                                audit_notify: Arc::clone(&audit_notify),
+                            });
+                        if let Ok(exec) = ControlledAgentExecutor::new(
+                            state_dir.clone(),
+                            ctrl_cfg,
+                            ProbeContext::from_env(),
+                            forbidden_control_ports.clone(),
+                            Some(egress_sink),
+                            Some(Arc::clone(&approval_gate)),
+                        ) {
+                            shared.update_controlled_agent_surface(Some(Arc::new(exec)));
+                        }
+                    }
+                }
+                if let Ok(transfer_cfg) = load_transfer_config(&state_dir) {
+                    if transfer_cfg.enabled {
+                        let engine = Arc::new(NativeHttpTransferEngine::new(
+                            forbidden_control_ports.clone(),
+                            transfer_cfg.allow_loopback_for_test,
+                        ));
+                        if let Ok(exec) = TransferSurfaceExecutor::new(
+                            engine,
+                            transfer_cfg,
+                            Arc::clone(&async_jobs),
+                        ) {
+                            shared.update_transfer_surface(Some(Arc::new(exec)));
+                        }
+                    }
+                }
+                if let Ok(drop_cfg) = load_storage_drop_config(&state_dir) {
+                    if drop_cfg.enabled {
+                        if let Some(root_dir) = drop_cfg.root_dir.clone() {
+                            if let Ok(storage) = LocalDropStorage::new(
+                                root_dir,
+                                Some(&state_dir),
+                                drop_cfg.max_total_bytes,
+                                drop_cfg.max_slot_bytes,
+                                drop_cfg.default_ttl_secs,
+                            ) {
+                                let storage = Arc::new(storage);
+                                let _ = storage.start_upload_server(&drop_cfg.listen_addr).await;
+                                shared.update_storage_drop_surface(Some(Arc::new(
+                                    StorageDropExecutor::new(
+                                        Arc::clone(&storage) as Arc<dyn DropStorageBackend>
+                                    ),
+                                )));
+                                if let Some(ref ch) = control_handle {
+                                    *ch.drop_storage.lock().expect("drop storage lock") =
+                                        Some(Arc::clone(&storage));
+                                }
+                                *drop_storage_slot.lock().expect("drop storage slot") =
+                                    Some(storage);
+                            }
+                        }
+                    }
                 }
 
                 let mut interactive_shutdown_tx: Option<tokio::sync::watch::Sender<bool>> = None;
@@ -1538,6 +1690,33 @@ fn is_fatal_relay_error(error: &std::io::Error) -> bool {
                 .starts_with("relay rejected registration: ORG_ALREADY_REGISTERED:")
         }
         _ => false,
+    }
+}
+
+struct NodeServerEgressAuditSink {
+    server: std::sync::Weak<NodeServer>,
+    audit_notify: Arc<tokio::sync::Notify>,
+}
+
+impl EgressAuditSink for NodeServerEgressAuditSink {
+    fn record_egress_blocked(&self, event: EgressBlockedEvent) {
+        if let Some(server) = self.server.upgrade() {
+            let now = OffsetDateTime::now_utc()
+                .format(&Rfc3339)
+                .unwrap_or_else(|_| "1970-01-01T00:00:00Z".into());
+            let _ = server.record_control_audit_event(
+                "egress.blocked",
+                &json!({
+                    "profile_id": event.profile_id,
+                    "target_host": event.target_host,
+                    "target_port": event.target_port,
+                    "reason": event.reason,
+                    "resolved_ips": event.resolved_ips,
+                }),
+                &now,
+            );
+            self.audit_notify.notify_waiters();
+        }
     }
 }
 
@@ -2241,6 +2420,7 @@ fn handle_pair_subcommand(
     state_dir: &Path,
     positionals: &[String],
     options: &Options,
+    multi_options: &MultiOptions,
     now: &str,
 ) -> Result<(), (u8, String)> {
     let Some(sub) = positionals.first().map(String::as_str) else {
@@ -2255,7 +2435,7 @@ fn handle_pair_subcommand(
             if positionals.len() != 1 {
                 return Err((
                     2,
-                    "usage: a2a-node pair create [--ttl <5m>] [--relay <url>] [--oracle <url>] [--allow-insecure-loopback]"
+                    "usage: a2a-node pair create [--ttl <5m>] [--circle self_device|friend|guest] [--label <name>] [--allow-surface <kind> ...] [--allow-id <id> ...] [--approval-mode always_ask|auto_read_only|bounded_budget] [--max-calls <n>] [--max-bytes <n>] [--expires-at <rfc3339>] [--relay <url>] [--oracle <url>] [--allow-insecure-loopback]"
                         .into(),
                 ));
             }
@@ -2267,11 +2447,25 @@ fn handle_pair_subcommand(
                 relay_url: options.get("relay").cloned(),
                 oracle_url: options.get("oracle").cloned(),
             };
-            let summary = create_pairing_offer(
+            let circle = match options.get("circle") {
+                Some(raw) => TrustCircle::parse(raw).ok_or_else(|| {
+                    (
+                        2,
+                        format!("unknown --circle `{raw}`; expected self_device, friend, or guest"),
+                    )
+                })?,
+                None => TrustCircle::SelfDevice,
+            };
+            let label = options.get("label").cloned();
+            let policy = build_peer_policy_from_cli(circle, options, multi_options)?;
+            let summary = create_scoped_pairing_offer(
                 state_dir,
                 ttl_seconds,
                 endpoints,
                 allow_insecure_loopback,
+                circle,
+                label,
+                policy,
                 now,
             )
             .map_err(to_exit)?;
@@ -3989,6 +4183,499 @@ fn open_browser_url(url: &str) -> bool {
     {
         false
     }
+}
+
+fn build_peer_policy_from_cli(
+    circle: TrustCircle,
+    options: &Options,
+    multi_options: &MultiOptions,
+) -> Result<Option<PeerPolicy>, (u8, String)> {
+    let has_policy_flags = multi_options.contains_key("allow-surface")
+        || multi_options.contains_key("allow-id")
+        || options.contains_key("approval-mode")
+        || options.contains_key("max-calls")
+        || options.contains_key("max-bytes")
+        || options.contains_key("expires-at");
+    if circle == TrustCircle::SelfDevice && !has_policy_flags {
+        return Ok(None);
+    }
+    let mut allowed_surface_kinds = Vec::new();
+    if let Some(kinds) = multi_options.get("allow-surface") {
+        for raw in kinds {
+            for item in raw.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                let kind = StandardSurfaceKind::parse(item).ok_or_else(|| {
+                    (
+                        2,
+                        format!(
+                            "unknown --allow-surface `{item}`; expected data, controlled_agent, transfer, storage_drop, or compute"
+                        ),
+                    )
+                })?;
+                allowed_surface_kinds.push(kind);
+            }
+        }
+    }
+    let mut allowed_surface_ids = Vec::new();
+    if let Some(ids) = multi_options.get("allow-id") {
+        for raw in ids {
+            for item in raw.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                allowed_surface_ids.push(item.to_string());
+            }
+        }
+    }
+    let approval_mode = match options.get("approval-mode") {
+        Some(raw) => PeerApprovalMode::parse(raw).ok_or_else(|| {
+            (
+                2,
+                format!(
+                    "unknown --approval-mode `{raw}`; expected always_ask, auto_read_only, or bounded_budget"
+                ),
+            )
+        })?,
+        None => PeerApprovalMode::AlwaysAsk,
+    };
+    let max_calls = options
+        .get("max-calls")
+        .map(|s| {
+            s.parse::<u64>()
+                .map_err(|_| (2, format!("invalid --max-calls `{s}`")))
+        })
+        .transpose()?;
+    let max_bytes = options
+        .get("max-bytes")
+        .map(|s| {
+            s.parse::<u64>()
+                .map_err(|_| (2, format!("invalid --max-bytes `{s}`")))
+        })
+        .transpose()?;
+    let expires_at = options.get("expires-at").cloned();
+    let label = options.get("label").cloned();
+    Ok(Some(PeerPolicy {
+        allowed_surface_kinds,
+        allowed_surface_ids,
+        approval_mode,
+        max_calls,
+        used_calls: 0,
+        max_bytes,
+        used_bytes: 0,
+        expires_at,
+        label,
+    }))
+}
+
+fn handle_peer_policy_subcommand(
+    state_dir: &Path,
+    positionals: &[String],
+    options: &Options,
+    multi_options: &MultiOptions,
+    now: &str,
+) -> Result<(), (u8, String)> {
+    let Some(action) = positionals.first().map(String::as_str) else {
+        return Err((
+            2,
+            "usage: a2a-node peer policy <get|set> <org-id> [--circle ...]".into(),
+        ));
+    };
+    let org_id = positionals
+        .get(1)
+        .map(String::as_str)
+        .or_else(|| options.get("org").map(String::as_str))
+        .ok_or((2, "peer policy requires <org-id>".to_string()))?;
+    match action {
+        "get" => {
+            let meta = load_peer_metadata(state_dir, org_id);
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&json!({
+                    "org_id": org_id,
+                    "metadata": meta,
+                }))
+                .map_err(|e| (1, e.to_string()))?
+            );
+            Ok(())
+        }
+        "set" => {
+            let circle = match options.get("circle") {
+                Some(raw) => TrustCircle::parse(raw).ok_or_else(|| {
+                    (
+                        2,
+                        format!("unknown --circle `{raw}`; expected self_device, friend, or guest"),
+                    )
+                })?,
+                None => load_peer_metadata(state_dir, org_id).circle,
+            };
+            let label = options.get("label").cloned();
+            let policy = build_peer_policy_from_cli(circle, options, multi_options)?;
+            let updated = update_peer_policy(state_dir, org_id, circle, label, policy, now)
+                .map_err(to_exit)?;
+            let _ = record_local_audit_event(
+                state_dir,
+                "peer.policy_updated",
+                &json!({ "org_id": org_id, "circle": updated.circle.as_str() }),
+                now,
+            );
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&json!({
+                    "ok": true,
+                    "org_id": org_id,
+                    "metadata": updated,
+                }))
+                .map_err(|e| (1, e.to_string()))?
+            );
+            Ok(())
+        }
+        other => Err((
+            2,
+            format!("unknown peer policy action `{other}`; expected get or set"),
+        )),
+    }
+}
+
+fn handle_knock_subcommand(
+    state_dir: &Path,
+    positionals: &[String],
+    options: &Options,
+    multi_options: &MultiOptions,
+    now: &str,
+) -> Result<(), (u8, String)> {
+    let Some(sub) = positionals.first().map(String::as_str) else {
+        return Err((2, "usage: a2a-node knock <list|decide> ...".into()));
+    };
+    match sub {
+        "list" => {
+            let knocks = list_pending_knocks(state_dir).map_err(to_exit)?;
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&json!({ "knocks": knocks }))
+                    .map_err(|e| (1, e.to_string()))?
+            );
+            Ok(())
+        }
+        "decide" => {
+            let knock_id = positionals
+                .get(1)
+                .map(String::as_str)
+                .or_else(|| options.get("id").map(String::as_str))
+                .ok_or((2, "knock decide requires <knock-id>".to_string()))?;
+            let action = required(options, "action")?;
+            let decision = match action {
+                "reject" => KnockDecision::Reject {
+                    reason: options.get("reason").cloned(),
+                },
+                "block" => KnockDecision::Block {
+                    reason: options.get("reason").cloned(),
+                },
+                "allow_guest_once" => {
+                    let ttl_secs = options
+                        .get("ttl-secs")
+                        .map(|s| {
+                            s.parse::<u64>()
+                                .map_err(|_| (2, format!("invalid --ttl-secs `{s}`")))
+                        })
+                        .transpose()?;
+                    KnockDecision::AllowGuestOnce { ttl_secs }
+                }
+                "promote_friend" => {
+                    let policy =
+                        build_peer_policy_from_cli(TrustCircle::Friend, options, multi_options)?
+                            .unwrap_or_default();
+                    KnockDecision::PromoteFriend {
+                        label: options.get("label").cloned(),
+                        policy,
+                    }
+                }
+                other => {
+                    return Err((
+                        2,
+                        format!(
+                            "unknown --action `{other}`; expected reject, block, allow_guest_once, or promote_friend"
+                        ),
+                    ));
+                }
+            };
+            let summary = decide_knock(state_dir, knock_id, decision, now).map_err(to_exit)?;
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&summary).map_err(|e| (1, e.to_string()))?
+            );
+            Ok(())
+        }
+        other => Err((2, format!("unknown knock subcommand `{other}`"))),
+    }
+}
+
+fn handle_doorbell_subcommand(
+    state_dir: &Path,
+    positionals: &[String],
+    options: &Options,
+    now: &str,
+) -> Result<(), (u8, String)> {
+    let Some(sub) = positionals.first().map(String::as_str) else {
+        return Err((
+            2,
+            "usage: a2a-node doorbell <status|enable|disable|card|blocked|unblock>".into(),
+        ));
+    };
+    match sub {
+        "status" => {
+            let cfg = load_doorbell_config(state_dir).map_err(to_exit)?;
+            let blocked = list_blocked_peers(state_dir).map_err(to_exit)?;
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&json!({
+                    "config": cfg,
+                    "blocked_peers": blocked,
+                }))
+                .map_err(|e| (1, e.to_string()))?
+            );
+            Ok(())
+        }
+        "enable" | "disable" => {
+            let mut cfg = load_doorbell_config(state_dir).map_err(to_exit)?;
+            cfg.enabled = sub == "enable";
+            if let Some(hint) = options.get("relay-hint") {
+                cfg.public_relay_hint = Some(hint.clone());
+            }
+            if let Some(surface_spec) = options.get("public-surface") {
+                let (kind_raw, id_raw) = surface_spec.split_once(':').ok_or((
+                    2,
+                    "--public-surface expects <kind>:<surface_id>".to_string(),
+                ))?;
+                let kind = StandardSurfaceKind::parse(kind_raw)
+                    .ok_or((2, format!("unknown surface kind `{kind_raw}`")))?;
+                cfg.public_surfaces.push(PublicSurfaceEntry {
+                    surface_kind: kind,
+                    surface_id: id_raw.to_string(),
+                    title: options
+                        .get("title")
+                        .cloned()
+                        .unwrap_or_else(|| id_raw.to_string()),
+                    summary: options.get("summary").cloned().unwrap_or_default(),
+                    public_discoverable: true,
+                });
+            }
+            let saved = save_doorbell_config(state_dir, cfg).map_err(to_exit)?;
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&saved).map_err(|e| (1, e.to_string()))?
+            );
+            Ok(())
+        }
+        "card" => {
+            let card = export_public_agent_card(state_dir, now).map_err(to_exit)?;
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&card).map_err(|e| (1, e.to_string()))?
+            );
+            Ok(())
+        }
+        "blocked" => {
+            let blocked = list_blocked_peers(state_dir).map_err(to_exit)?;
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&json!({ "blocked_peers": blocked }))
+                    .map_err(|e| (1, e.to_string()))?
+            );
+            Ok(())
+        }
+        "unblock" => {
+            let target = positionals.get(1).map(String::as_str).ok_or((
+                2,
+                "doorbell unblock requires <fingerprint-or-org>".to_string(),
+            ))?;
+            let removed = unblock_peer(state_dir, target).map_err(to_exit)?;
+            println!("{}", json!({ "ok": true, "removed": removed }));
+            Ok(())
+        }
+        other => Err((2, format!("unknown doorbell subcommand `{other}`"))),
+    }
+}
+
+fn handle_drop_subcommand(
+    state_dir: &Path,
+    positionals: &[String],
+    options: &Options,
+) -> Result<(), (u8, String)> {
+    let Some(sub) = positionals.first().map(String::as_str) else {
+        return Err((2, "usage: a2a-node drop <status|enable|disable> ...".into()));
+    };
+    let mut cfg = load_storage_drop_config(state_dir).map_err(to_exit)?;
+    match sub {
+        "status" => {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&cfg).map_err(|e| (1, e.to_string()))?
+            );
+            Ok(())
+        }
+        "enable" => {
+            cfg.enabled = true;
+            if let Some(root) = options.get("root") {
+                cfg.root_dir = Some(PathBuf::from(root));
+            }
+            if let Some(v) = options.get("max-total-bytes") {
+                cfg.max_total_bytes = v
+                    .parse()
+                    .map_err(|_| (2, format!("invalid --max-total-bytes `{v}`")))?;
+            }
+            if let Some(v) = options.get("max-slot-bytes") {
+                cfg.max_slot_bytes = v
+                    .parse()
+                    .map_err(|_| (2, format!("invalid --max-slot-bytes `{v}`")))?;
+            }
+            if let Some(v) = options.get("ttl-secs") {
+                cfg.default_ttl_secs = v
+                    .parse()
+                    .map_err(|_| (2, format!("invalid --ttl-secs `{v}`")))?;
+            }
+            let saved = save_storage_drop_config(state_dir, cfg).map_err(to_exit)?;
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&saved).map_err(|e| (1, e.to_string()))?
+            );
+            Ok(())
+        }
+        "disable" => {
+            cfg.enabled = false;
+            let saved = save_storage_drop_config(state_dir, cfg).map_err(to_exit)?;
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&saved).map_err(|e| (1, e.to_string()))?
+            );
+            Ok(())
+        }
+        other => Err((2, format!("unknown drop subcommand `{other}`"))),
+    }
+}
+
+fn handle_transfer_subcommand(
+    state_dir: &Path,
+    positionals: &[String],
+    options: &Options,
+) -> Result<(), (u8, String)> {
+    let Some(sub) = positionals.first().map(String::as_str) else {
+        return Err((
+            2,
+            "usage: a2a-node transfer <status|enable|disable> ...".into(),
+        ));
+    };
+    let mut cfg = load_transfer_config(state_dir).map_err(to_exit)?;
+    match sub {
+        "status" => {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&cfg).map_err(|e| (1, e.to_string()))?
+            );
+            Ok(())
+        }
+        "enable" => {
+            cfg.enabled = true;
+            if let Some(v) = options.get("max-bytes") {
+                cfg.max_bytes = v
+                    .parse()
+                    .map_err(|_| (2, format!("invalid --max-bytes `{v}`")))?;
+            }
+            if let Some(v) = options.get("max-concurrent") {
+                cfg.max_concurrent = v
+                    .parse()
+                    .map_err(|_| (2, format!("invalid --max-concurrent `{v}`")))?;
+            }
+            if let Some(v) = options.get("timeout-ms") {
+                cfg.timeout_ms = v
+                    .parse()
+                    .map_err(|_| (2, format!("invalid --timeout-ms `{v}`")))?;
+            }
+            let saved = save_transfer_config(state_dir, cfg).map_err(to_exit)?;
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&saved).map_err(|e| (1, e.to_string()))?
+            );
+            Ok(())
+        }
+        "disable" => {
+            cfg.enabled = false;
+            let saved = save_transfer_config(state_dir, cfg).map_err(to_exit)?;
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&saved).map_err(|e| (1, e.to_string()))?
+            );
+            Ok(())
+        }
+        other => Err((2, format!("unknown transfer subcommand `{other}`"))),
+    }
+}
+
+fn handle_jobs_subcommand(
+    state_dir: &Path,
+    positionals: &[String],
+    options: &Options,
+) -> Result<(), (u8, String)> {
+    let Some(sub) = positionals.first().map(String::as_str) else {
+        return Err((2, "usage: a2a-node jobs <list|cancel> [<job-id>]".into()));
+    };
+    let info_path = state_dir.join(control::CONTROL_API_FILE);
+    if !info_path.exists() {
+        return match sub {
+            "list" => {
+                println!("{}", json!({ "jobs": [], "active_count": 0 }));
+                Ok(())
+            }
+            _ => Err((
+                1,
+                "no running control server found for jobs command (missing control-api.json)"
+                    .into(),
+            )),
+        };
+    }
+    let raw = fs::read_to_string(&info_path).map_err(|e| (1, e.to_string()))?;
+    let info: control::ControlApiInfo =
+        serde_json::from_str(&raw).map_err(|e| (1, e.to_string()))?;
+    let addr = info
+        .url
+        .strip_prefix("http://")
+        .ok_or((1, "invalid control API url".to_string()))?;
+    let sock_addr: std::net::SocketAddr = addr.parse().map_err(|e| (1, format!("{e}")))?;
+    let (method, path, body) = match sub {
+        "list" => ("GET", "/api/v1/jobs", String::new()),
+        "cancel" => {
+            let job_id = positionals
+                .get(1)
+                .map(String::as_str)
+                .or_else(|| options.get("id").map(String::as_str))
+                .ok_or((2, "jobs cancel requires <job-id>".to_string()))?;
+            (
+                "POST",
+                "/api/v1/jobs/cancel",
+                serde_json::to_string(&json!({ "job_id": job_id })).unwrap_or_default(),
+            )
+        }
+        other => return Err((2, format!("unknown jobs subcommand `{other}`"))),
+    };
+    let mut stream = std::net::TcpStream::connect(sock_addr).map_err(|e| (1, e.to_string()))?;
+    let req = if body.is_empty() {
+        format!(
+            "{method} {path} HTTP/1.1\r\nHost: {sock_addr}\r\nAuthorization: Bearer {}\r\nConnection: close\r\n\r\n",
+            info.token
+        )
+    } else {
+        format!(
+            "{method} {path} HTTP/1.1\r\nHost: {sock_addr}\r\nAuthorization: Bearer {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            info.token,
+            body.len()
+        )
+    };
+    stream
+        .write_all(req.as_bytes())
+        .map_err(|e| (1, e.to_string()))?;
+    let mut resp = String::new();
+    use std::io::Read;
+    stream
+        .read_to_string(&mut resp)
+        .map_err(|e| (1, e.to_string()))?;
+    let (_, resp_body) = resp.split_once("\r\n\r\n").unwrap_or(("", "{}"));
+    println!("{resp_body}");
+    Ok(())
 }
 
 #[cfg(test)]

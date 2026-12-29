@@ -3,6 +3,30 @@
 All notable changes to **A2A-Link** are documented in this file.
 The frozen protocol core `spec/v0.2.1/` remains strictly untouched across releases.
 
+## [0.7.0] - 2026-12-29
+
+### Added
+- **Three-Circle Trust Model, Fail-Closed Per-Peer ACL & Stranger Doorbell (`crates/a2a-runtime/src/storage/trust.rs`, `doorbell.rs`, `pairing.rs`, `spec/surface/trust-circle-v0.1.json`)**:
+  - Introduced explicit `self_device`, `friend`, and `guest` trust circles with fail-closed `PeerPolicy` (`allowed_surface_kinds`, `allowed_surface_ids`, `approval_mode`, call/byte budgets, and TTL expiry), preserving automatic `self_device` compatibility for legacy paired peers.
+  - Added signed Scoped Pairing Invites (`create_scoped_pairing_offer`) with atomic zero-grace-window policy persistence prior to peer bundle import, plus automatic `guest` peer reclamation upon single-use exhaustion or expiry and ACL-filtered `surfaces.discover` projection.
+  - Added Stranger Public Agent Cards (`export_public_agent_card`, zero private directory/agent leakage) and signed `A2KN` Doorbell (`Knock`) routing over the blind relay with anti-abuse guardrails (`doorbell_enabled = false` default fail-closed, persistent `blocked_peers` silent drop, per-fingerprint cooldown, bounded 64-item queue) and 4-way owner disposition (`reject`, `block`, `allow_guest_once`, `promote_friend`).
+- **Unified `SurfaceDescriptor v0.2` & Universal Controlled Agent Surface with 4 Deterministic Guardrails (`crates/a2a-protocol/src/surface.rs`, `crates/a2a-runtime/src/surfaces/egress_proxy.rs`, `guardrails.rs`, `spec/surface/surface-descriptor-v0.2.json`)**:
+  - Standardized 5 surface kinds (`data`, `controlled_agent`, `transfer`, `storage_drop`, `compute`) under `SurfaceDescriptorV2` while preserving full v0.1 backward compatibility.
+  - Built a zero-dependency **Local Controlled Egress Policy Proxy** (`127.0.0.1:0`, per-execution constant-time `Proxy-Authorization`, HTTP + `CONNECT`, strict domain allowlist, bare IP / numeric-shorthand rejection, DNS-first dual IP validation eliminating TOCTOU DNS Rebinding across RFC 1918/loopback/CGNAT/link-local/cloud-metadata/ULA/IPv4-mapped IPv6/NAT64, local Control API port blocking, and `egress.blocked` audit emission).
+  - Enforced isolated browser profile directory validation (hard-rejecting Chrome/Edge/Chromium/Brave/Firefox/Safari default profile dirs across Linux/macOS/Windows, `/`, `$HOME`, and `state_dir`), human approval gating for `friend`/`guest`, and deterministic output credential redaction (`Cookie`, `Set-Cookie`, `Authorization: Bearer ...`, JWTs, API keys) with `redaction_count`.
+- **Star-Control Async Job Engine, Local Isolated Storage Drop & Streaming AEAD Sealed Push (`crates/a2a-runtime/src/surfaces/async_jobs.rs`, `storage_drop.rs`, `transfer.rs`, `spec/surface/sealed-drop-v0.1.json`, `crates/a2a-mcp`)**:
+  - Added `AsyncJobManager` (`queued -> waiting_approval -> running -> verifying -> completed | failed | cancelled | expired`) with signed acceptance receipts, SSE progress notifications, and bilateral task-abort cancellation.
+  - Added extensible `DropStorageBackend` trait + built-in `LocalDropStorage` (`drop.create` / `drop.stat` / `drop.claim` / `drop.delete`) with isolated canonicalized directory confinement, byte quotas, background TTL auto-purge, atomic single-use `upload_token` burn before body read, strict `owner_org_id` binding, and zero-knowledge ciphertext storage.
+  - Added extensible `TransferEngine` trait + zero-extra-dependency `NativeHttpTransferEngine` supporting both `direct_return` and `sealed_drop` (chunked `A2SD` v1 ChaCha20-Poly1305 AEAD bound to `claim_id || chunk_index || is_final` AAD, direct blind upload to Node C, immediate `K_data` zeroization, and dual `sha256_plain` / `sha256_cipher` verification).
+  - Expanded `a2a-mcp` with `circle`/`surface_kind` filtering on `a2a_find` and star multi-hop tools (`a2a_operate`, `a2a_drop_create`, `a2a_drop_claim`, `a2a_transfer_run`, `a2a_job_status`, `a2a_job_cancel`), keeping ephemeral `K_data` strictly in memory.
+- **Control API, CLI, Tauri Core & Desktop UI (`crates/a2a-node`, `apps/desktop`)**:
+  - Extended Control API (`/api/v1/peers/policy`, `/api/v1/knocks`, `/api/v1/knocks/decide`, `/api/v1/doorbell`, `/api/v1/controlled-agents`, `/api/v1/transfer`, `/api/v1/storage-drop`, `/api/v1/jobs`, `/api/v1/jobs/cancel`, plus SSE `knock` & `job` events), `a2a-node` CLI subcommands, and `a2a-desktop-core` / `src-tauri` bindings.
+  - Upgraded Desktop UI (`apps/desktop`) with 3-circle filtering & visual semantics, Scoped Friend Invite wizard, live Per-Peer ACL editor, Doorbell 4-way card (`knock-doorbell`), Cross-Node Async Transfers card (`async-transfers`), Controlled Agent / Transfer / Storage Drop config panels, plain-language bilingual v0.7.0 audit copy + `trace_id` correlation filter (100% ZH/EN parity, 0 dead keys), and 19/19 Vitest coverage.
+- **Security Red-Team & Real 4-Node Star Multi-Hop E2E Tests**: Added `crates/a2a-runtime/tests/v070_security_and_e2e.rs` and `crates/a2a-mcp/tests/v070_four_node_e2e.rs` (real 4-node star `Initiator -> Node A -> Node C -> Node B -> Initiator` E2E over live `BlindRelay`).
+
+### Changed
+- **Version Alignment (`0.7.0`)**: Bumped Rust workspace crates, `apps/desktop`, `@a2a-link/sdk`, and bilingual documentation to `0.7.0` while keeping `spec/v0.2.1/` strictly untouched.
+
 ## [0.6.2] - 2026-12-29
 
 ### Fixed

@@ -14,9 +14,16 @@
     AppLocale,
     ComputeJobSummary,
     ComputeResponse,
+    ControlledAgentProfile,
+    ControlledAgentsResponse,
     DiscoveredAgent,
+    DoorbellResponse,
     PairingRecord,
+    PeerPolicy,
+    StorageDropResponse,
     SurfacesResponse,
+    TransferResponse,
+    TrustCircle,
     TrustedPeer,
   } from "../types/a2a";
 
@@ -26,15 +33,30 @@
     agents: AgentsResponse;
     surfaces: SurfacesResponse;
     compute: ComputeResponse;
+    doorbell?: DoorbellResponse;
+    controlledAgents?: ControlledAgentsResponse;
+    transfer?: TransferResponse;
+    storageDrop?: StorageDropResponse;
     pairModalOpen: boolean;
     locale: AppLocale;
     m: Messages;
     onOpenPairModal: () => void;
     onClosePairModal: () => void;
     onRevokePeer: (orgId: string) => Promise<void>;
+    onUpdatePeerPolicy?: (payload: {
+      org_id: string;
+      circle: TrustCircle;
+      label?: string;
+      policy?: PeerPolicy;
+    }) => Promise<void>;
     onCreatePairing: (
       ttl: string,
       allowLoopback: boolean,
+      scoped?: {
+        circle?: TrustCircle;
+        label?: string;
+        policy?: PeerPolicy;
+      },
     ) => Promise<{ pairing_id: string; code: string; expires_at: string }>;
     onAcceptPairing: (
       code: string,
@@ -43,6 +65,10 @@
     onRevokePairing: (pairingId: string) => Promise<void>;
     onSaveAgents: (selectedIds: string[], defaultAgent: string, workdir: string) => Promise<void>;
     onSaveSurfaces: (roots: string[], maxOutputBytes?: number, timeoutMs?: number) => Promise<void>;
+    onSaveDoorbell?: (payload: Record<string, unknown>) => Promise<void>;
+    onSaveControlledAgents?: (profiles: ControlledAgentProfile[]) => Promise<void>;
+    onSaveTransfer?: (payload: Record<string, unknown>) => Promise<void>;
+    onSaveStorageDrop?: (payload: Record<string, unknown>) => Promise<void>;
   }
 
   let {
@@ -51,17 +77,26 @@
     agents,
     surfaces,
     compute,
+    doorbell,
+    controlledAgents,
+    transfer,
+    storageDrop,
     pairModalOpen,
     locale,
     m,
     onOpenPairModal,
     onClosePairModal,
     onRevokePeer,
+    onUpdatePeerPolicy,
     onCreatePairing,
     onAcceptPairing,
     onRevokePairing,
     onSaveAgents,
     onSaveSurfaces,
+    onSaveDoorbell,
+    onSaveControlledAgents,
+    onSaveTransfer,
+    onSaveStorageDrop,
   }: Props = $props();
 
   type ActiveSheet =
@@ -70,6 +105,60 @@
     | null;
 
   let activeSheet = $state<ActiveSheet>(null);
+  let circleFilter = $state<"all" | TrustCircle>("all");
+  let pairInitialCircle = $state<TrustCircle>("self_device");
+  let doorbellOpen = $state(false);
+
+  // Doorbell drafts
+  let doorbellEnabled = $state(false);
+  let doorbellRelayHint = $state("");
+
+  // Controlled Agent Surface drafts
+  let ctrlProfileId = $state("");
+  let ctrlAgentId = $state("codex");
+  let ctrlWorkdir = $state("");
+  let ctrlIsoDir = $state("");
+  let ctrlDomainsText = $state("");
+  let ctrlRequireApproval = $state(true);
+
+  // Transfer Surface drafts
+  let transferEnabled = $state(false);
+  let transferMaxBytes = $state<string | number>("268435456");
+  let transferConcurrency = $state<string | number>("4");
+  let transferTimeoutMs = $state<string | number>("120000");
+
+  // Local Storage Drop Surface drafts
+  let dropEnabled = $state(false);
+  let dropRootDir = $state("");
+  let dropTotalBytes = $state<string | number>("1073741824");
+  let dropSlotBytes = $state<string | number>("268435456");
+  let dropTtlSecs = $state<string | number>("1800");
+
+  $effect(() => {
+    if (doorbell) {
+      doorbellEnabled = doorbell.config.enabled;
+      doorbellRelayHint = doorbell.config.public_relay_hint ?? "";
+    }
+  });
+
+  $effect(() => {
+    if (transfer) {
+      transferEnabled = transfer.config.enabled;
+      transferMaxBytes = String(transfer.config.max_bytes);
+      transferConcurrency = String(transfer.config.max_concurrent);
+      transferTimeoutMs = String(transfer.config.timeout_ms);
+    }
+  });
+
+  $effect(() => {
+    if (storageDrop) {
+      dropEnabled = storageDrop.config.enabled;
+      dropRootDir = storageDrop.config.root_dir ?? "";
+      dropTotalBytes = String(storageDrop.config.max_total_bytes);
+      dropSlotBytes = String(storageDrop.config.max_slot_bytes);
+      dropTtlSecs = String(storageDrop.config.default_ttl_secs);
+    }
+  });
 
   // Capability drafts
   let selectedIds = $state<string[]>([]);
@@ -123,11 +212,102 @@
   let capSeparator = $derived(locale === "en" ? ", " : "、");
 
   let peerRows = $derived(
-    peers.map((peer) => ({
-      peer,
-      capsText: peerCapabilities(peer).join(capSeparator) || "-",
-    })),
+    peers
+      .filter((peer) => {
+        if (circleFilter === "all") return true;
+        return (peer.metadata?.circle ?? "self_device") === circleFilter;
+      })
+      .map((peer) => ({
+        peer,
+        circle: (peer.metadata?.circle ?? "self_device") as TrustCircle,
+        capsText: peerCapabilities(peer).join(capSeparator) || "-",
+      })),
   );
+
+  function circleLabel(c: TrustCircle): string {
+    if (c === "friend") return m.circleFriend;
+    if (c === "guest") return m.circleGuest;
+    return m.circleSelfDevice;
+  }
+
+  async function saveDoorbellSettings(unblockTarget?: string) {
+    if (!onSaveDoorbell) return;
+    saving = "doorbell";
+    try {
+      await onSaveDoorbell({
+        enabled: doorbellEnabled,
+        public_relay_hint: doorbellRelayHint.trim(),
+        unblock: unblockTarget,
+      });
+    } finally {
+      saving = null;
+    }
+  }
+
+  async function addControlledProfile() {
+    if (!onSaveControlledAgents || !ctrlProfileId.trim() || !ctrlWorkdir.trim()) return;
+    const domains = ctrlDomainsText
+      .split(",")
+      .map((s) => s.trim())
+      .filter(Boolean);
+    const existing = controlledAgents?.profiles ?? [];
+    const next: ControlledAgentProfile[] = [
+      ...existing.filter((p) => p.id !== ctrlProfileId.trim()),
+      {
+        id: ctrlProfileId.trim(),
+        agent_id: ctrlAgentId.trim() || "codex",
+        workdir: ctrlWorkdir.trim(),
+        isolated_profile_dir: ctrlIsoDir.trim() || undefined,
+        allowed_domains: domains,
+        require_approval: ctrlRequireApproval,
+        timeout_ms: 60000,
+        max_output_bytes: 65536,
+      },
+    ];
+    saving = "controlled";
+    try {
+      await onSaveControlledAgents(next);
+      ctrlProfileId = "";
+      ctrlDomainsText = "";
+    } finally {
+      saving = null;
+    }
+  }
+
+  async function saveTransferSettings() {
+    if (!onSaveTransfer) return;
+    saving = "transfer";
+    try {
+      await onSaveTransfer({
+        version: "a2a-transfer/v1",
+        enabled: transferEnabled,
+        max_bytes: Number(transferMaxBytes) || 268435456,
+        max_concurrent: Number(transferConcurrency) || 4,
+        timeout_ms: Number(transferTimeoutMs) || 120000,
+        default_chunk_size: 65536,
+      });
+    } finally {
+      saving = null;
+    }
+  }
+
+  async function saveStorageDropSettings() {
+    if (!onSaveStorageDrop) return;
+    saving = "drop";
+    try {
+      await onSaveStorageDrop({
+        version: "a2a-storage-drop/v1",
+        enabled: dropEnabled,
+        root_dir: dropRootDir.trim() || undefined,
+        max_total_bytes: Number(dropTotalBytes) || 1073741824,
+        max_slot_bytes: Number(dropSlotBytes) || 268435456,
+        default_ttl_secs: Number(dropTtlSecs) || 1800,
+        listen_addr: storageDrop?.config.listen_addr || "127.0.0.1:0",
+      });
+    } finally {
+      saving = null;
+    }
+  }
 
   let agentRows = $derived(
     agents.agents.map((agent) => {
@@ -272,18 +452,113 @@
   <div class="access-canvas" aria-label={m.accessHeading}>
     <h1 class="sr-only">{m.accessHeading}</h1>
 
-    <!-- Upper Zone: Trusted Devices & Pairing -->
+    <!-- Upper Zone: Three-Circle Peers, Scoped Invites & Doorbell -->
     <section class="zone" aria-label={m.accessDevicesTitle}>
       <div class="zone-head">
         <div>
           <h2 class="ts-title zone-title">{m.accessDevicesTitle}</h2>
           <p class="zone-sub">{m.accessDevicesSubtitle}</p>
         </div>
-        <button type="button" class="btn btn-primary" onclick={onOpenPairModal}>
-          <Icon name="plus" size={14} />
-          <span>{m.devicesPairButton}</span>
-        </button>
+        <div class="zone-actions">
+          <button
+            type="button"
+            class="btn btn-secondary btn-sm"
+            data-testid="doorbell-toggle-panel-btn"
+            onclick={() => (doorbellOpen = !doorbellOpen)}
+          >
+            <Icon name="bell" size={13} />
+            <span>{m.devicesDoorbellBtn}</span>
+          </button>
+          <button
+            type="button"
+            class="btn btn-secondary btn-sm"
+            data-testid="invite-friend-btn"
+            onclick={() => {
+              pairInitialCircle = "friend";
+              onOpenPairModal();
+            }}
+          >
+            <Icon name="plus" size={13} />
+            <span>{m.devicesInviteFriendBtn}</span>
+          </button>
+          <button
+            type="button"
+            class="btn btn-primary btn-sm"
+            onclick={() => {
+              pairInitialCircle = "self_device";
+              onOpenPairModal();
+            }}
+          >
+            <Icon name="plus" size={13} />
+            <span>{m.devicesPairButton}</span>
+          </button>
+        </div>
       </div>
+
+      <!-- Three-circle spring pill filter -->
+      <div class="circle-tabs" role="tablist" aria-label={m.accessDevicesTitle} data-testid="circle-filter-tabs">
+        {#each [
+          { id: "all" as const, label: m.circleAll },
+          { id: "self_device" as const, label: m.circleSelfDevice },
+          { id: "friend" as const, label: m.circleFriend },
+          { id: "guest" as const, label: m.circleGuest },
+        ] as tab (tab.id)}
+          <button
+            type="button"
+            role="tab"
+            aria-selected={circleFilter === tab.id}
+            class={["ctab", circleFilter === tab.id && "active"]}
+            onclick={() => (circleFilter = tab.id)}
+          >
+            {tab.label}
+          </button>
+        {/each}
+      </div>
+
+      <!-- Collapsible Public Agent Card & Doorbell Settings -->
+      <Collapsible open={doorbellOpen}>
+        <div class="panel-card doorbell-panel" data-testid="doorbell-panel">
+          <label class="toggle-line">
+            <input type="checkbox" bind:checked={doorbellEnabled} />
+            <span>{m.doorbellEnabledLabel}</span>
+          </label>
+          <label class="field-col">
+            <span>{m.doorbellRelayHintLabel}</span>
+            <input bind:value={doorbellRelayHint} placeholder="wss://relay.example.com" class="field mono" />
+          </label>
+          <button
+            type="button"
+            class="btn btn-sm btn-primary"
+            disabled={saving === "doorbell"}
+            onclick={() => void saveDoorbellSettings()}
+          >
+            {m.doorbellSaveBtn}
+          </button>
+          {#if doorbell?.public_card}
+            <div class="field-col">
+              <span>{m.doorbellPublicCardTitle}</span>
+              <pre class="code-block" data-selectable="true">{JSON.stringify(doorbell.public_card, null, 2)}</pre>
+            </div>
+          {/if}
+          {#if doorbell && doorbell.blocked_peers.length > 0}
+            <div class="field-col">
+              <span>{m.doorbellBlockedTitle} ({doorbell.blocked_peers.length})</span>
+              {#each doorbell.blocked_peers as b (b.key_fingerprint)}
+                <div class="pairing-row">
+                  <span class="mono">{b.org_id} · {b.key_fingerprint.slice(0, 16)}…</span>
+                  <button
+                    type="button"
+                    class="btn btn-sm btn-ghost"
+                    onclick={() => void saveDoorbellSettings(b.key_fingerprint)}
+                  >
+                    {m.doorbellUnblockBtn}
+                  </button>
+                </div>
+              {/each}
+            </div>
+          {/if}
+        </div>
+      </Collapsible>
 
       <div class="panel-card sheen-surface" {@attach pointerSurface}>
         {#if peerRows.length === 0}
@@ -303,6 +578,7 @@
               <div class="row-primary">
                 <span class={["dot", entry.peer.online === true ? "dot-ok" : "dot-muted"]}></span>
                 <span class="row-title truncate">{formatPeerDisplayName(entry.peer, locale)}</span>
+                <span class="micro-tag">{circleLabel(entry.circle)}</span>
                 <span class="row-caps truncate">{entry.capsText}</span>
               </div>
 
@@ -602,6 +878,149 @@
           {/each}
         {/if}
       </div>
+      <!-- Group 4: Universal Controlled Agent Surface + Local Egress Policy Proxy -->
+      <div class="panel-card sheen-surface" {@attach pointerSurface} data-testid="controlled-agents-panel">
+        <div class="group-head">
+          <span class="group-title">{m.capGroupControlledAgents}</span>
+          <span class="policy-tag ok proxy-badge">
+            <Icon name="shield" size={12} />
+            <span>{m.capControlledProxyBadge}</span>
+          </span>
+        </div>
+
+        {#if !controlledAgents?.profiles || controlledAgents.profiles.length === 0}
+          <div class="empty-line">{m.capControlledNoProfiles}</div>
+        {:else}
+          {#each controlledAgents.profiles as prof (prof.id)}
+            <div class="list-row">
+              <div class="row-primary">
+                <span class="row-title mono">{prof.id}</span>
+                <span class="micro-tag">{prof.agent_id}</span>
+                <span class="row-caps truncate mono">
+                  {(prof.allowed_domains ?? []).length > 0 ? (prof.allowed_domains ?? []).join(", ") : "deny-all"}
+                </span>
+              </div>
+              <span class="policy-tag">
+                {prof.require_approval ? m.capPolicyApproval : m.capPolicyReadOnly}
+              </span>
+            </div>
+          {/each}
+        {/if}
+
+        <div class="inline-config-block">
+          <div class="config-grid">
+            <input bind:value={ctrlProfileId} placeholder={m.capControlledProfileIdPlaceholder} class="field mono flex-1" />
+            <input bind:value={ctrlWorkdir} placeholder={m.capControlledWorkdirPlaceholder} class="field mono flex-1" />
+          </div>
+          <div class="config-grid">
+            <input bind:value={ctrlIsoDir} placeholder={m.capControlledIsoDirPlaceholder} class="field mono flex-1" />
+            <input bind:value={ctrlDomainsText} placeholder={m.capControlledDomainsPlaceholder} class="field mono flex-1" />
+          </div>
+          <div class="surface-save-row">
+            <label class="toggle-line">
+              <input type="checkbox" bind:checked={ctrlRequireApproval} />
+              <span>{m.capControlledRequireApproval}</span>
+            </label>
+            <button
+              type="button"
+              class="btn btn-sm btn-primary"
+              data-testid="save-controlled-profile-btn"
+              disabled={saving === "controlled"}
+              onclick={() => void addControlledProfile()}
+            >
+              {m.capControlledAddProfileBtn}
+            </button>
+          </div>
+        </div>
+      </div>
+
+      <!-- Group 5: High-Speed Transfer Surface -->
+      <div class="panel-card sheen-surface" {@attach pointerSurface} data-testid="transfer-surface-panel">
+        <div class="group-head">
+          <span class="group-title">{m.capGroupTransfer}</span>
+          <span class={["policy-tag", transferEnabled && "ok"]}>
+            {transferEnabled ? m.capComputeMounted : m.capComputeEmpty}
+          </span>
+        </div>
+        <div class="inline-config-block">
+          <label class="toggle-line">
+            <input type="checkbox" bind:checked={transferEnabled} />
+            <span>{m.capTransferEnableLabel}</span>
+          </label>
+          <div class="config-grid">
+            <label class="field-col flex-1">
+              <span>{m.capTransferMaxBytesLabel}</span>
+              <input type="number" bind:value={transferMaxBytes} class="field mono" />
+            </label>
+            <label class="field-col flex-1">
+              <span>{m.capTransferConcurrencyLabel}</span>
+              <input type="number" bind:value={transferConcurrency} class="field mono" />
+            </label>
+            <label class="field-col flex-1">
+              <span>{m.capTransferTimeoutLabel}</span>
+              <input type="number" bind:value={transferTimeoutMs} class="field mono" />
+            </label>
+          </div>
+          <div class="surface-save-row">
+            <span></span>
+            <button
+              type="button"
+              class="btn btn-sm btn-primary"
+              data-testid="save-transfer-btn"
+              disabled={saving === "transfer"}
+              onclick={() => void saveTransferSettings()}
+            >
+              {m.capApplyChanges}
+            </button>
+          </div>
+        </div>
+      </div>
+
+      <!-- Group 6: Local Isolated Storage Drop Surface -->
+      <div class="panel-card sheen-surface" {@attach pointerSurface} data-testid="storage-drop-panel">
+        <div class="group-head">
+          <span class="group-title">{m.capGroupStorageDrop}</span>
+          <span class={["policy-tag", dropEnabled && "ok"]}>
+            {dropEnabled ? m.capComputeMounted : m.capComputeEmpty}
+          </span>
+        </div>
+        <div class="inline-config-block">
+          <label class="toggle-line">
+            <input type="checkbox" bind:checked={dropEnabled} />
+            <span>{m.capDropEnableLabel}</span>
+          </label>
+          <label class="field-col">
+            <span>{m.capDropRootLabel}</span>
+            <input bind:value={dropRootDir} placeholder="/path/to/isolated-drop-dir" class="field mono" />
+          </label>
+          <div class="config-grid">
+            <label class="field-col flex-1">
+              <span>{m.capDropTotalBytesLabel}</span>
+              <input type="number" bind:value={dropTotalBytes} class="field mono" />
+            </label>
+            <label class="field-col flex-1">
+              <span>{m.capDropSlotBytesLabel}</span>
+              <input type="number" bind:value={dropSlotBytes} class="field mono" />
+            </label>
+            <label class="field-col flex-1">
+              <span>{m.capDropTtlLabel}</span>
+              <input type="number" bind:value={dropTtlSecs} class="field mono" />
+            </label>
+          </div>
+          <div class="surface-save-row">
+            <span></span>
+            <button
+              type="button"
+              class="btn btn-sm btn-primary"
+              data-testid="save-drop-btn"
+              disabled={saving === "drop"}
+              onclick={() => void saveStorageDropSettings()}
+            >
+              {m.capApplyChanges}
+            </button>
+          </div>
+        </div>
+      </div>
     </section>
   </div>
 </div>
@@ -614,7 +1033,12 @@
   onClose={() => (activeSheet = null)}
 >
   {#if selectedPeer}
-    <PeerDetailContent peer={selectedPeer} {locale} {m} />
+    <PeerDetailContent
+      peer={selectedPeer}
+      {locale}
+      {m}
+      onUpdatePolicy={onUpdatePeerPolicy}
+    />
   {:else if selectedJob}
     <ComputeDetailContent job={selectedJob} {m} />
   {/if}
@@ -635,6 +1059,7 @@
 <!-- Centered Frosted Pairing Modal -->
 <PairingModal
   open={pairModalOpen}
+  initialCircle={pairInitialCircle}
   {m}
   onClose={onClosePairModal}
   {onCreatePairing}
@@ -669,6 +1094,69 @@
     justify-content: space-between;
     gap: var(--space-4);
     padding: 0 2px;
+    flex-wrap: wrap;
+  }
+
+  .zone-actions {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+
+  .circle-tabs {
+    display: inline-flex;
+    align-self: flex-start;
+    padding: 2px;
+    border-radius: var(--radius-md);
+    background: var(--rail);
+    box-shadow: inset 0 0 0 1px var(--line);
+    gap: 2px;
+  }
+
+  .ctab {
+    height: 26px;
+    padding: 0 11px;
+    border-radius: var(--radius-sm);
+    font-size: var(--text-sub);
+    color: var(--muted);
+    transition: background-color 160ms var(--ease-spring-snappy), color 140ms var(--ease-out-quint);
+  }
+
+  .ctab.active {
+    background: var(--surface);
+    color: var(--ink);
+    font-weight: var(--weight-medium);
+    box-shadow: var(--shadow-active-nav);
+  }
+
+  .doorbell-panel {
+    padding: 14px 16px;
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+  }
+
+  .toggle-line {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    font-size: var(--text-sub);
+    color: var(--ink);
+  }
+
+  .proxy-badge {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+  }
+
+  .surface-save-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    margin-top: 8px;
   }
 
   .zone-title {

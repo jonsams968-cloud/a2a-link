@@ -3,16 +3,25 @@ import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import type {
   AgentsResponse,
   AppTheme,
+  AsyncJobRecord,
   AuditEventRow,
   AuditResponse,
   BootstrapStatus,
   ComputeResponse,
   ConnectionProbeResult,
+  ControlledAgentsResponse,
+  DoorbellResponse,
+  JobsResponse,
   NodeStatusResponse,
   PairingRecord,
+  PeerPolicy,
   PendingApproval,
+  PendingKnock,
   StartupMode,
+  StorageDropResponse,
   SurfacesResponse,
+  TransferResponse,
+  TrustCircle,
   TrustedPeer,
 } from "../types/a2a";
 
@@ -115,6 +124,15 @@ export async function revokePeer(orgId: string): Promise<unknown> {
   return invoke("control_revoke_peer", { orgId });
 }
 
+export async function updatePeerPolicy(payload: {
+  org_id: string;
+  circle: TrustCircle;
+  label?: string;
+  policy?: PeerPolicy;
+}): Promise<unknown> {
+  return invoke("control_update_peer_policy", { payload });
+}
+
 export async function fetchPairings(): Promise<{ pairings: PairingRecord[] }> {
   return invoke("control_pairings");
 }
@@ -122,8 +140,76 @@ export async function fetchPairings(): Promise<{ pairings: PairingRecord[] }> {
 export async function createPairing(
   ttl: string,
   allowInsecureLoopback: boolean,
-): Promise<{ pairing_id: string; code: string; expires_at: string }> {
+  scoped?: {
+    circle?: TrustCircle;
+    label?: string;
+    policy?: PeerPolicy;
+  },
+): Promise<{ pairing_id: string; code: string; expires_at: string; circle?: TrustCircle }> {
+  if (scoped && (scoped.circle || scoped.label || scoped.policy)) {
+    return invoke("control_create_scoped_pairing", {
+      payload: {
+        ttl,
+        allow_insecure_loopback: allowInsecureLoopback,
+        circle: scoped.circle,
+        label: scoped.label || undefined,
+        policy: scoped.policy,
+      },
+    });
+  }
   return invoke("control_create_pairing", { ttl, allowInsecureLoopback });
+}
+
+export async function fetchKnocks(): Promise<{ knocks: PendingKnock[] }> {
+  return invoke("control_knocks");
+}
+
+export async function decideKnock(payload: Record<string, unknown>): Promise<unknown> {
+  return invoke("control_decide_knock", { payload });
+}
+
+export async function fetchDoorbell(): Promise<DoorbellResponse> {
+  return invoke("control_doorbell");
+}
+
+export async function updateDoorbell(payload: Record<string, unknown>): Promise<DoorbellResponse> {
+  return invoke("control_put_doorbell", { payload });
+}
+
+export async function fetchControlledAgents(): Promise<ControlledAgentsResponse> {
+  return invoke("control_controlled_agents");
+}
+
+export async function updateControlledAgents(
+  payload: Record<string, unknown>,
+): Promise<ControlledAgentsResponse> {
+  return invoke("control_put_controlled_agents", { payload });
+}
+
+export async function fetchTransfer(): Promise<TransferResponse> {
+  return invoke("control_transfer");
+}
+
+export async function updateTransfer(payload: Record<string, unknown>): Promise<TransferResponse> {
+  return invoke("control_put_transfer", { payload });
+}
+
+export async function fetchStorageDrop(): Promise<StorageDropResponse> {
+  return invoke("control_storage_drop");
+}
+
+export async function updateStorageDrop(
+  payload: Record<string, unknown>,
+): Promise<StorageDropResponse> {
+  return invoke("control_put_storage_drop", { payload });
+}
+
+export async function fetchJobs(): Promise<JobsResponse> {
+  return invoke("control_jobs");
+}
+
+export async function cancelJob(jobId: string): Promise<unknown> {
+  return invoke("control_cancel_job", { jobId });
 }
 
 export async function acceptPairing(
@@ -224,6 +310,8 @@ export async function subscribeDesktopEvents(handlers: {
   onSseStatus?: (state: string) => void;
   onSseAudit?: (row: AuditEventRow) => void;
   onSseApproval?: (pending: PendingApproval[]) => void;
+  onSseKnock?: (pending: PendingKnock[]) => void;
+  onSseJob?: (jobs: AsyncJobRecord[]) => void;
   onSseError?: (payload: { error?: string }) => void;
   onTrayToggleKill?: (targetActive: boolean) => void;
   onWindowFocused?: () => void;
@@ -251,6 +339,24 @@ export async function subscribeDesktopEvents(handlers: {
       await listen<{ pending?: PendingApproval[] }>("a2a://sse-approval", (e) => {
         if (Array.isArray(e.payload?.pending)) {
           handlers.onSseApproval?.(e.payload.pending);
+        }
+      }),
+    );
+  }
+  if (handlers.onSseKnock) {
+    unlisteners.push(
+      await listen<{ pending?: PendingKnock[] }>("a2a://sse-knock", (e) => {
+        if (Array.isArray(e.payload?.pending)) {
+          handlers.onSseKnock?.(e.payload.pending);
+        }
+      }),
+    );
+  }
+  if (handlers.onSseJob) {
+    unlisteners.push(
+      await listen<{ jobs?: AsyncJobRecord[] }>("a2a://sse-job", (e) => {
+        if (Array.isArray(e.payload?.jobs)) {
+          handlers.onSseJob?.(e.payload.jobs);
         }
       }),
     );

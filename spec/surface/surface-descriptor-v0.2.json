@@ -1,0 +1,108 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://a2a-link.dev/spec/surface/surface-descriptor-v0.2.json",
+  "title": "A2A-Link SurfaceDescriptor v0.2",
+  "description": "Backward-compatible v0.2 unified surface descriptor covering five standard surface kinds (data, controlled_agent, transfer, storage_drop, compute), public discoverability, async execution capability, quotas, and Ed25519 signature. Discovery metadata only; never an execution grant.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "spec_version",
+    "record_type",
+    "descriptor_id",
+    "network_id",
+    "org_id",
+    "resource",
+    "surface_kind",
+    "surface_id",
+    "public_discoverable",
+    "async_supported",
+    "max_bytes",
+    "timeout_ms",
+    "max_concurrent",
+    "issued_at",
+    "expires_at",
+    "signature"
+  ],
+  "properties": {
+    "spec_version": {
+      "const": "a2a-surface/v0.2"
+    },
+    "record_type": {
+      "const": "SurfaceDescriptor"
+    },
+    "descriptor_id": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 256,
+      "pattern": "^[A-Za-z0-9._:-]+$"
+    },
+    "network_id": {
+      "type": "string",
+      "minLength": 1
+    },
+    "org_id": {
+      "type": "string",
+      "minLength": 1
+    },
+    "resource": {
+      "type": "string",
+      "format": "uri",
+      "pattern": "^a2a://[^*\\s]+$"
+    },
+    "surface_kind": {
+      "enum": ["data", "controlled_agent", "transfer", "storage_drop", "compute"]
+    },
+    "surface_id": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 256,
+      "pattern": "^[A-Za-z0-9._:-]+$"
+    },
+    "mode": {
+      "enum": ["read_only_data", "controlled_operate", "transfer_stream", "sealed_drop", "controlled_compute"]
+    },
+    "public_discoverable": {
+      "type": "boolean"
+    },
+    "async_supported": {
+      "type": "boolean"
+    },
+    "max_bytes": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 10737418240
+    },
+    "timeout_ms": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 3600000
+    },
+    "max_concurrent": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 64
+    },
+    "summary": {
+      "type": "string",
+      "maxLength": 512
+    },
+    "issued_at": {
+      "type": "string",
+      "format": "date-time"
+    },
+    "expires_at": {
+      "type": "string",
+      "format": "date-time"
+    },
+    "signature": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["key_id", "algorithm", "value"],
+      "properties": {
+        "key_id": { "type": "string", "minLength": 1 },
+        "algorithm": { "const": "Ed25519" },
+        "value": { "type": "string", "pattern": "^[A-Za-z0-9_-]+$" }
+      }
+    }
+  }
+}

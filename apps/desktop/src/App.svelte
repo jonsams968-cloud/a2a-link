@@ -13,18 +13,26 @@
   import TopNav from "./components/TopNav.svelte";
   import {
     acceptPairing,
+    cancelJob,
     connectManual,
     createPairing,
     decideApproval,
+    decideKnock,
     engageKillSwitch,
     fetchAgents,
     fetchApprovals,
     fetchAudit,
     fetchCompute,
+    fetchControlledAgents,
+    fetchDoorbell,
+    fetchJobs,
+    fetchKnocks,
     fetchPairings,
     fetchPeers,
     fetchStatus,
+    fetchStorageDrop,
     fetchSurfaces,
+    fetchTransfer,
     getAutostartEnabled,
     getBootstrapStatus,
     getMinimizeToTray,
@@ -42,7 +50,12 @@
     syncTrayState,
     syncWindowTheme,
     unlockAndStartNode,
+    updateControlledAgents,
+    updateDoorbell,
+    updatePeerPolicy,
+    updateStorageDrop,
     updateSurfaces,
+    updateTransfer,
   } from "./lib/api";
   import { formatNodeDisplayName } from "./lib/humanize";
   import { getMessages } from "./lib/i18n";
@@ -50,17 +63,26 @@
     AgentsResponse,
     AppLocale,
     AppTheme,
+    AsyncJobRecord,
     AuditResponse,
     BootstrapStatus,
     ComputeResponse,
     ControlApiDiscovery,
+    ControlledAgentProfile,
+    ControlledAgentsResponse,
+    DoorbellResponse,
     NavSection,
     NodeStatusResponse,
     PairingRecord,
+    PeerPolicy,
     PendingApproval,
+    PendingKnock,
     SseConnectionState,
     StartupMode,
+    StorageDropResponse,
     SurfacesResponse,
+    TransferResponse,
+    TrustCircle,
     TrustedPeer,
   } from "./types/a2a";
 
@@ -104,6 +126,12 @@
   let liveApprovals = $state<PendingApproval[]>([]);
   let livePeers = $state<TrustedPeer[]>([]);
   let livePairings = $state<PairingRecord[]>([]);
+  let liveKnocks = $state<PendingKnock[]>([]);
+  let liveDoorbell = $state<DoorbellResponse | undefined>(undefined);
+  let liveControlledAgents = $state<ControlledAgentsResponse | undefined>(undefined);
+  let liveTransfer = $state<TransferResponse | undefined>(undefined);
+  let liveStorageDrop = $state<StorageDropResponse | undefined>(undefined);
+  let liveJobs = $state<AsyncJobRecord[]>([]);
   let liveAgents = $state<AgentsResponse | null>(null);
   let liveSurfaces = $state<SurfacesResponse | null>(null);
   let liveCompute = $state<ComputeResponse | null>(null);
@@ -216,6 +244,12 @@
     liveApprovals = [];
     livePeers = [];
     livePairings = [];
+    liveKnocks = [];
+    liveDoorbell = undefined;
+    liveControlledAgents = undefined;
+    liveTransfer = undefined;
+    liveStorageDrop = undefined;
+    liveJobs = [];
     liveAgents = null;
     liveSurfaces = null;
     liveCompute = null;
@@ -229,17 +263,37 @@
   }
 
   async function refreshLive() {
-    const [st, appResp, peersResp, pairResp, agentsResp, surfResp, compResp, auditResp] =
-      await Promise.all([
-        fetchStatus(),
-        fetchApprovals(),
-        fetchPeers(),
-        fetchPairings(),
-        fetchAgents(),
-        fetchSurfaces(),
-        fetchCompute(),
-        fetchAudit(200),
-      ]);
+    const [
+      st,
+      appResp,
+      peersResp,
+      pairResp,
+      agentsResp,
+      surfResp,
+      compResp,
+      auditResp,
+      knocksResp,
+      doorbellResp,
+      ctrlResp,
+      transferResp,
+      dropResp,
+      jobsResp,
+    ] = await Promise.all([
+      fetchStatus(),
+      fetchApprovals(),
+      fetchPeers(),
+      fetchPairings(),
+      fetchAgents(),
+      fetchSurfaces(),
+      fetchCompute(),
+      fetchAudit(200),
+      fetchKnocks().catch(() => ({ knocks: [] })),
+      fetchDoorbell().catch(() => undefined),
+      fetchControlledAgents().catch(() => undefined),
+      fetchTransfer().catch(() => undefined),
+      fetchStorageDrop().catch(() => undefined),
+      fetchJobs().catch(() => ({ jobs: [], active_count: 0 })),
+    ]);
     liveStatus = st;
     liveApprovals = appResp.pending || [];
     approvalSyncedAtMs = Date.now();
@@ -249,6 +303,12 @@
     liveSurfaces = surfResp;
     liveCompute = compResp;
     liveAudit = auditResp;
+    liveKnocks = knocksResp?.knocks || [];
+    liveDoorbell = doorbellResp;
+    liveControlledAgents = ctrlResp;
+    liveTransfer = transferResp;
+    liveStorageDrop = dropResp;
+    liveJobs = jobsResp?.jobs || [];
   }
 
   async function refreshBootstrap() {
@@ -325,6 +385,12 @@
       onSseApproval: (pending) => {
         liveApprovals = pending;
         approvalSyncedAtMs = Date.now();
+      },
+      onSseKnock: (pending) => {
+        liveKnocks = pending;
+      },
+      onSseJob: (jobs) => {
+        liveJobs = jobs;
       },
       onSseError: (payload) => {
         if (liveAudit) liveAudit = { ...liveAudit, verified: false };
@@ -527,10 +593,105 @@
     }
   }
 
-  async function handleCreatePairing(ttl: string, allowLoopback: boolean) {
-    const res = await createPairing(ttl, allowLoopback);
+  async function handleCreatePairing(
+    ttl: string,
+    allowLoopback: boolean,
+    scoped?: { circle?: TrustCircle; label?: string; policy?: PeerPolicy },
+  ) {
+    const res = await createPairing(ttl, allowLoopback, scoped);
     await refreshLive();
     return res;
+  }
+
+  async function handleUpdatePeerPolicy(payload: {
+    org_id: string;
+    circle: TrustCircle;
+    label?: string;
+    policy?: PeerPolicy;
+  }) {
+    try {
+      await updatePeerPolicy(payload);
+      await refreshLive();
+      showToast(m.toastPeerPolicySaved);
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : "Failed", true);
+      throw err;
+    }
+  }
+
+  async function handleDecideKnock(
+    knockId: string,
+    action: "reject" | "block" | "allow_guest_once" | "promote_friend",
+    knock: PendingKnock,
+  ) {
+    try {
+      const payload: Record<string, unknown> = { knock_id: knockId, action };
+      if (action === "allow_guest_once") {
+        payload.ttl_secs = 1800;
+      } else if (action === "promote_friend") {
+        payload.label = knock.sender_name;
+        payload.policy = {
+          allowed_surface_kinds: [knock.requested_surface_kind],
+          allowed_surface_ids: [knock.requested_surface_id],
+          approval_mode: "always_ask",
+        };
+      }
+      await decideKnock(payload);
+      await refreshLive();
+      showToast(m.toastKnockDecided);
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : "Failed", true);
+    }
+  }
+
+  async function handleSaveDoorbell(payload: Record<string, unknown>) {
+    try {
+      await updateDoorbell(payload);
+      await refreshLive();
+      showToast(m.toastDoorbellSaved);
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : "Failed", true);
+    }
+  }
+
+  async function handleSaveControlledAgents(profiles: ControlledAgentProfile[]) {
+    try {
+      await updateControlledAgents({ profiles });
+      await refreshLive();
+      showToast(m.toastControlledAgentsSaved);
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : "Failed", true);
+    }
+  }
+
+  async function handleSaveTransfer(payload: Record<string, unknown>) {
+    try {
+      await updateTransfer(payload);
+      await refreshLive();
+      showToast(m.toastTransferSaved);
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : "Failed", true);
+    }
+  }
+
+  async function handleSaveStorageDrop(payload: Record<string, unknown>) {
+    try {
+      await updateStorageDrop(payload);
+      await refreshLive();
+      showToast(m.toastStorageDropSaved);
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : "Failed", true);
+    }
+  }
+
+  async function handleCancelJob(jobId: string) {
+    try {
+      await cancelJob(jobId);
+      await refreshLive();
+      showToast(m.toastJobCancelled);
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : "Failed", true);
+    }
   }
 
   async function handleAcceptPairing(code: string, allowLoopback: boolean) {
@@ -683,6 +844,8 @@
               approvals={liveApprovals}
               {approvalSyncedAtMs}
               peers={livePeers}
+              knocks={liveKnocks}
+              jobs={liveJobs}
               agents={activeAgents}
               surfaces={activeSurfaces}
               compute={activeCompute}
@@ -697,6 +860,9 @@
               shortcutsDisabled={commandOpen || pairModalOpen || settingsOpen}
               {m}
               onDecide={handleDecideApproval}
+              onDecideKnock={handleDecideKnock}
+              onCancelJob={handleCancelJob}
+              onUpdatePeerPolicy={handleUpdatePeerPolicy}
               onDismissExpired={handleDismissExpired}
               onResumeNode={handleToggleKill}
               onReloadAudit={handleReloadAudit}
@@ -713,17 +879,26 @@
               agents={activeAgents}
               surfaces={activeSurfaces}
               compute={activeCompute}
+              doorbell={liveDoorbell}
+              controlledAgents={liveControlledAgents}
+              transfer={liveTransfer}
+              storageDrop={liveStorageDrop}
               {pairModalOpen}
               {locale}
               {m}
               onOpenPairModal={() => (pairModalOpen = true)}
               onClosePairModal={() => (pairModalOpen = false)}
               onRevokePeer={handleRevokePeer}
+              onUpdatePeerPolicy={handleUpdatePeerPolicy}
               onCreatePairing={handleCreatePairing}
               onAcceptPairing={handleAcceptPairing}
               onRevokePairing={handleRevokePairing}
               onSaveAgents={handleSaveAgents}
               onSaveSurfaces={handleSaveSurfaces}
+              onSaveDoorbell={handleSaveDoorbell}
+              onSaveControlledAgents={handleSaveControlledAgents}
+              onSaveTransfer={handleSaveTransfer}
+              onSaveStorageDrop={handleSaveStorageDrop}
             />
           {:else if section === "audit"}
             <AuditWorkspace

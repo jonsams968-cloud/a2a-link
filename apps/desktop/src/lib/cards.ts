@@ -6,6 +6,8 @@ export type OverviewCardId =
   | "activity-pulse"
   | "boundary-bay"
   | "peers-dock"
+  | "knock-doorbell"
+  | "async-transfers"
   | "node-telemetry";
 
 export type CardSpan = "compact" | "wide";
@@ -59,6 +61,22 @@ export const OVERVIEW_CARD_REGISTRY: readonly OverviewCardDefinition[] = [
     defaultSpan: "compact",
     titleKey: "cardPeersTitle",
     descKey: "cardPeersDesc",
+  },
+  {
+    id: "knock-doorbell",
+    icon: "bell",
+    defaultVisible: false,
+    defaultSpan: "compact",
+    titleKey: "cardKnockTitle",
+    descKey: "cardKnockDesc",
+  },
+  {
+    id: "async-transfers",
+    icon: "activity",
+    defaultVisible: false,
+    defaultSpan: "compact",
+    titleKey: "cardTransfersTitle",
+    descKey: "cardTransfersDesc",
   },
   {
     id: "node-telemetry",

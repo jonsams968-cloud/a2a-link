@@ -2,7 +2,7 @@
 //! concrete execution backends (read-only data surface, local CLI agent
 //! surface, and future v0.5 compute/GPU surfaces).
 
-use a2a_protocol::{ErrorCode, SurfaceMode};
+use a2a_protocol::{ErrorCode, StandardSurfaceKind, SurfaceMode};
 use async_trait::async_trait;
 use serde_json::Value;
 
@@ -10,8 +10,25 @@ use serde_json::Value;
 pub enum SurfaceKind {
     ReadOnlyData,
     LocalAgent,
+    ControlledAgent,
+    Transfer,
+    StorageDrop,
     Compute,
+    AsyncJobs,
     Custom(&'static str),
+}
+
+impl SurfaceKind {
+    pub fn standard_kind(self) -> Option<StandardSurfaceKind> {
+        match self {
+            Self::ReadOnlyData => Some(StandardSurfaceKind::Data),
+            Self::LocalAgent | Self::ControlledAgent => Some(StandardSurfaceKind::ControlledAgent),
+            Self::Transfer => Some(StandardSurfaceKind::Transfer),
+            Self::StorageDrop => Some(StandardSurfaceKind::StorageDrop),
+            Self::Compute => Some(StandardSurfaceKind::Compute),
+            Self::AsyncJobs | Self::Custom(_) => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
