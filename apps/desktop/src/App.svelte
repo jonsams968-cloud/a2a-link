@@ -7,6 +7,7 @@
   import Icon from "./components/Icon.svelte";
   import OnboardingView from "./components/OnboardingView.svelte";
   import OverviewWorkspace from "./components/OverviewWorkspace.svelte";
+  import PairingModal from "./components/PairingModal.svelte";
   import SettingsSheet from "./components/SettingsSheet.svelte";
   import Tooltip from "./components/Tooltip.svelte";
   import TopNav from "./components/TopNav.svelte";
@@ -699,6 +700,8 @@
               onDismissExpired={handleDismissExpired}
               onResumeNode={handleToggleKill}
               onSaveAgents={handleSaveAgents}
+              onRevokePeer={handleRevokePeer}
+              onOpenPairModal={() => (pairModalOpen = true)}
               onOpenAccess={() => navigateTo("access")}
               onOpenAudit={() => navigateTo("audit")}
             />
@@ -757,6 +760,16 @@
     onToggleAutostart={handleToggleAutostart}
   />
 
+  {#if section !== "access"}
+    <PairingModal
+      open={pairModalOpen}
+      {m}
+      onClose={() => (pairModalOpen = false)}
+      onCreatePairing={handleCreatePairing}
+      onAcceptPairing={handleAcceptPairing}
+    />
+  {/if}
+
   <CommandPalette
     open={commandOpen}
     killActive={liveStatus.kill_switch.active}
@@ -769,7 +782,6 @@
     onOpenSettings={() => (settingsOpen = true)}
     onOpenPair={() => {
       settingsOpen = false;
-      navigateTo("access");
       pairModalOpen = true;
     }}
     onToggleKill={() => void handleToggleKill()}

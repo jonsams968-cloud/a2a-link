@@ -3,8 +3,11 @@ import { fireEvent, render, screen, waitFor, within } from "@testing-library/sve
 import accessSvelteRaw from "../components/AccessWorkspace.svelte?raw";
 import appSvelteRaw from "../App.svelte?raw";
 import auditSvelteRaw from "../components/AuditWorkspace.svelte?raw";
+import commandPaletteRaw from "../components/CommandPalette.svelte?raw";
 import detailSheetRaw from "../components/DetailSheet.svelte?raw";
+import onboardingSvelteRaw from "../components/OnboardingView.svelte?raw";
 import overviewSvelteRaw from "../components/OverviewWorkspace.svelte?raw";
+import settingsSheetRaw from "../components/SettingsSheet.svelte?raw";
 import type {
   AgentsResponse,
   AuditResponse,
@@ -174,9 +177,11 @@ import App from "../App.svelte";
 import AccessWorkspace from "../components/AccessWorkspace.svelte";
 import AuditWorkspace from "../components/AuditWorkspace.svelte";
 import OnboardingView from "../components/OnboardingView.svelte";
+import OverviewWorkspace from "../components/OverviewWorkspace.svelte";
 import SettingsSheet from "../components/SettingsSheet.svelte";
 import TopNav from "../components/TopNav.svelte";
 import { getMessages } from "../lib/i18n";
+import { magneticPull, pointerSurface } from "../lib/pointer";
 import { encodeQrSvgData } from "../lib/qr";
 import {
   resetTooltipGroupForTest,
@@ -433,7 +438,7 @@ describe("Bilingual audit, countdown, relay & i18n parity helpers", () => {
   });
 });
 
-describe("A2A-Link Desktop v0.6.0 Spatial Redesign", () => {
+describe("A2A-Link Desktop v0.6.1 Spatial Craft, Scalable Topology & Pointer Micro-Interactions", () => {
   it("shows clean connection state in non-Tauri browser preview with zero fake approvals", async () => {
     render(App);
 
@@ -727,7 +732,7 @@ describe("A2A-Link Desktop v0.6.0 Spatial Redesign", () => {
     expect(unlockPass.value).toBe("");
   });
 
-  it("layers SettingsSheet: blocks managed restart on external live node and folds raw MCP JSON and advanced connect by default", async () => {
+  it("layers SettingsSheet: blocks managed restart on external live node, removes raw MCP JSON toggle, and folds advanced connect by default", async () => {
     const onCopyText = vi.fn().mockResolvedValue(true);
 
     render(SettingsSheet, {
@@ -763,6 +768,7 @@ describe("A2A-Link Desktop v0.6.0 Spatial Redesign", () => {
     expect(screen.getByText(/请先停止当前外部运行的 a2a-node 进程/)).toBeInTheDocument();
     expect(screen.queryByRole("button", { name: "应用并重启节点" })).not.toBeInTheDocument();
 
+    expect(screen.queryByRole("button", { name: "查看原始 MCP JSON" })).not.toBeInTheDocument();
     expect(screen.queryByText(/"mcpServers"/)).not.toBeInTheDocument();
     expect(screen.queryByPlaceholderText(/粘贴 control-api.json/)).not.toBeInTheDocument();
 
@@ -770,9 +776,6 @@ describe("A2A-Link Desktop v0.6.0 Spatial Redesign", () => {
     expect(onCopyText).toHaveBeenCalledWith(
       '{"mcpServers":{"a2a-link":{"command":"/opt/A2A-Link/a2a-mcp"}}}',
     );
-
-    await fireEvent.click(screen.getByRole("button", { name: "查看原始 MCP JSON" }));
-    expect(screen.getByText(/"mcpServers"/)).toBeInTheDocument();
 
     await fireEvent.click(screen.getByRole("button", { name: "手动控制面连接（开发者）" }));
     expect(screen.getByPlaceholderText(/粘贴 control-api.json/)).toBeInTheDocument();
@@ -959,5 +962,299 @@ describe("A2A-Link Desktop v0.6.0 Spatial Redesign", () => {
     const sseRowRule = auditSvelteRaw.match(/\.audit-row\.row-sse-new\s*\{[^}]*\}/)?.[0] ?? "";
     expect(sseRowRule).toContain("sse-row-enter 220ms var(--ease-out-quint) backwards");
     expect(sseRowRule).toContain("sse-hairline-fade 900ms var(--ease-out-quart);");
+
+    // Zero-jitter scrollbar-gutter: stable across all 6 scroll containers + no raw MCP toggle
+    for (const src of [
+      overviewSvelteRaw,
+      accessSvelteRaw,
+      auditSvelteRaw,
+      detailSheetRaw,
+      onboardingSvelteRaw,
+      commandPaletteRaw,
+    ]) {
+      expect(src).toContain("scrollbar-gutter: stable;");
+    }
+    expect(settingsSheetRaw).not.toContain("settingsMcpShowConfig");
+  });
+
+  it("scales Overview topology across 0, 1-4, and 5+ devices with direct pairing, peer DetailSheet, Fleet Matrix search/filter, and Bento cockpit", async () => {
+    const onOpenPairModal = vi.fn();
+    const onRevokePeer = vi.fn().mockResolvedValue(undefined);
+    const onSaveAgents = vi.fn().mockResolvedValue(undefined);
+
+    const baseProps = {
+      status: makeLiveStatus("wss://relay.example.com"),
+      nodeLabel: "BIGBOX",
+      approvals: [],
+      approvalSyncedAtMs: Date.now(),
+      agents: {
+        agents: [
+          {
+            id: "codex",
+            display_name: "Codex CLI",
+            installed: true,
+            selected: true,
+            default: true,
+          },
+        ],
+        allowed_workdir: "/tmp/work",
+        default_agent: "codex",
+      },
+      surfaces: {
+        surface_roots: ["/tmp/docs", "/tmp/Desktop", "/tmp/notes", "/tmp/archive"],
+        worker_available: true,
+      },
+      compute: {
+        configured: true,
+        active_on_node: true,
+        jobs: [
+          {
+            id: "whisper-local",
+            device: "cuda:0",
+            approval_policy: "require_approval",
+            ready: true,
+            timeout_ms: 30_000,
+            max_output_bytes: 65_536,
+          },
+        ],
+      },
+      audit: {
+        verified: true,
+        total_events: 1,
+        events: [
+          {
+            sequence: 7,
+            event: {
+              event_name: "cap.invoke.succeeded",
+              occurred_at: new Date().toISOString(),
+              actor: { org_id: "org:peer-1", principal_id: "mac-studio" },
+            },
+          },
+        ],
+      },
+      auditPulseSeq: 0,
+      sseState: "connected" as const,
+      relayUrl: "wss://relay.example.com",
+      managedRelayRunning: false,
+      configuredRelayMode: "cross_device" as StartupMode,
+      locale: "zh-CN" as const,
+      busyKill: false,
+      shortcutsDisabled: false,
+      m: getMessages("zh-CN"),
+      onDecide: async () => {},
+      onDismissExpired: () => {},
+      onResumeNode: async () => {},
+      onSaveAgents,
+      onRevokePeer,
+      onOpenPairModal,
+      onOpenAccess: () => {},
+      onOpenAudit: () => {},
+    };
+
+    // Tier 0: 0 peers -> dashed placeholder opens pairing directly + Bento dock shows folders & compute
+    const { unmount: unmountZero } = render(OverviewWorkspace, {
+      props: { ...baseProps, peers: [] },
+    });
+    const emptyNode = screen.getByTestId("topo-empty-node");
+    await fireEvent.click(emptyNode);
+    await fireEvent.click(screen.getByTestId("topo-pair-btn"));
+    expect(onOpenPairModal).toHaveBeenCalledTimes(2);
+
+    const capCard = screen.getByTestId("bento-capabilities-card");
+    expect(within(capCard).getByText("docs")).toBeInTheDocument();
+    expect(within(capCard).getByText("Desktop")).toBeInTheDocument();
+    expect(within(capCard).getByText("notes")).toBeInTheDocument();
+    expect(within(capCard).getByText("+1")).toBeInTheDocument();
+    expect(within(capCard).getByText("受控算力")).toBeInTheDocument();
+
+    await fireEvent.click(within(capCard).getByRole("switch", { name: "Codex CLI" }));
+    expect(onSaveAgents).toHaveBeenCalledWith([], "", "/tmp/work");
+
+    const pulseCard = screen.getByTestId("bento-pulse-card");
+    await fireEvent.click(within(pulseCard).getByRole("button", { name: /完成授权能力调用/ }));
+    expect(await screen.findByRole("dialog", { name: "审计详单" })).toBeInTheDocument();
+    await fireEvent.keyDown(window, { key: "Escape" });
+    unmountZero();
+
+    // Tier 1: 3 peers -> 3 independent nodes, hover highlights path & dims siblings, click opens Peer DetailSheet
+    const threePeers: TrustedPeer[] = [
+      {
+        org_id: "org:mac-1",
+        principal_id: "MacBook-Pro",
+        online: true,
+        surface_descriptor: { id: "s1" },
+      },
+      {
+        org_id: "org:linux-2",
+        principal_id: "Ubuntu-Rig",
+        online: true,
+        agent_surface: { selected_agents: ["codex", "claude"] },
+      },
+      {
+        org_id: "org:win-3",
+        principal_id: "Surface-Lab",
+        online: false,
+      },
+    ];
+    const { container: c3, unmount: unmountThree } = render(OverviewWorkspace, {
+      props: { ...baseProps, peers: threePeers },
+    });
+    const peerNodes = screen.getAllByTestId("topo-peer-node");
+    expect(peerNodes).toHaveLength(3);
+    expect(screen.queryByTestId("topo-cluster-node")).not.toBeInTheDocument();
+
+    await fireEvent.mouseEnter(peerNodes[0]);
+    const topoPaths = Array.from(c3.querySelectorAll("path.topo-path"));
+    expect(topoPaths[0]).toHaveClass("lit-ok");
+    expect(topoPaths[1]).toHaveClass("dimmed");
+    expect(topoPaths[2]).toHaveClass("dimmed");
+
+    await fireEvent.click(peerNodes[1]);
+    const peerDialog = await screen.findByRole("dialog", { name: "设备详单" });
+    expect(within(peerDialog).getByText("Ubuntu-Rig")).toBeInTheDocument();
+    await fireEvent.click(within(peerDialog).getByRole("button", { name: "撤销信任" }));
+    expect(onRevokePeer).toHaveBeenCalledWith("org:linux-2");
+    unmountThree();
+
+    // Tier 2: 6 peers -> locked to 3 online-prioritized nodes + 1 cluster node (+3), Fleet Matrix search & filter
+    const sixPeers: TrustedPeer[] = [
+      { org_id: "org:off-1", principal_id: "Cold-Archive", online: false },
+      { org_id: "org:on-1", principal_id: "Alpha-GPU", online: true },
+      { org_id: "org:on-2", principal_id: "Beta-Mac", online: true },
+      { org_id: "org:off-2", principal_id: "Delta-NAS", online: false },
+      { org_id: "org:on-3", principal_id: "Gamma-Node", online: true },
+      { org_id: "org:on-4", principal_id: "Epsilon-Edge", online: true },
+    ];
+    render(OverviewWorkspace, {
+      props: { ...baseProps, peers: sixPeers },
+    });
+    const topNodes = screen.getAllByTestId("topo-peer-node");
+    expect(topNodes).toHaveLength(3);
+    expect(topNodes[0]).toHaveTextContent("Alpha-GPU");
+    expect(topNodes[1]).toHaveTextContent("Beta-Mac");
+    expect(topNodes[2]).toHaveTextContent("Gamma-Node");
+
+    const clusterNode = screen.getByTestId("topo-cluster-node");
+    expect(clusterNode).toHaveTextContent("+3 台其他设备");
+    await fireEvent.click(clusterNode);
+
+    const fleetMatrix = screen.getByTestId("fleet-matrix");
+    const searchInput = within(fleetMatrix).getByPlaceholderText(/搜索设备名称或标识/);
+    await fireEvent.input(searchInput, { target: { value: "Epsilon" } });
+    expect(within(fleetMatrix).getByText("Epsilon-Edge")).toBeInTheDocument();
+    expect(within(fleetMatrix).queryByText("Cold-Archive")).not.toBeInTheDocument();
+
+    await fireEvent.input(searchInput, { target: { value: "" } });
+    await fireEvent.click(within(fleetMatrix).getByRole("button", { name: /^在线/ }));
+    expect(within(fleetMatrix).queryByText("Cold-Archive")).not.toBeInTheDocument();
+    expect(within(fleetMatrix).getByText("Epsilon-Edge")).toBeInTheDocument();
+
+    await fireEvent.click(within(fleetMatrix).getByRole("button", { name: /Epsilon-Edge/ }));
+    const fleetPeerDialog = await screen.findByRole("dialog", { name: "设备详单" });
+    expect(within(fleetPeerDialog).getByText("Epsilon-Edge")).toBeInTheDocument();
+  });
+
+  it("enforces exclusive top-most Escape dismissal for stacked overlays and normalizes numeric quotaDirty comparison", async () => {
+    // P2-1: SettingsSheet (z=55) + CommandPalette (z=65) -> first Escape closes ONLY CommandPalette
+    (window as unknown as Record<string, unknown>).__TAURI_INTERNALS__ = {};
+    mockTauri.status = makeLiveStatus("ws://127.0.0.1:9000");
+    mockTauri.bootstrap = makeBootstrap();
+
+    const { unmount } = render(App);
+    expect(await screen.findByRole("heading", { name: "总览" })).toBeInTheDocument();
+
+    await fireEvent.click(screen.getByRole("button", { name: "节点设置" }));
+    expect(await screen.findByRole("dialog", { name: "节点设置" })).toBeInTheDocument();
+
+    await fireEvent.keyDown(window, { key: "k", ctrlKey: true });
+    expect(await screen.findByRole("dialog", { name: "快捷命令面板" })).toBeInTheDocument();
+
+    // First Escape closes only CommandPalette; SettingsSheet remains open
+    await fireEvent.keyDown(window, { key: "Escape" });
+    expect(screen.queryByRole("dialog", { name: "快捷命令面板" })).not.toBeInTheDocument();
+    expect(screen.getByRole("dialog", { name: "节点设置" })).toBeInTheDocument();
+
+    // Second Escape closes SettingsSheet
+    await fireEvent.keyDown(window, { key: "Escape" });
+    expect(screen.queryByRole("dialog", { name: "节点设置" })).not.toBeInTheDocument();
+    unmount();
+
+    // P2-2: AccessWorkspace numeric <input type="number"> quotaDirty returns to false when reverted to original number
+    render(AccessWorkspace, {
+      props: {
+        peers: [],
+        pairings: [],
+        agents: { agents: [] },
+        surfaces: {
+          surface_roots: ["/tmp/docs"],
+          max_output_bytes: 262144,
+          timeout_ms: 15000,
+          worker_available: true,
+        },
+        compute: { configured: false, active_on_node: false, jobs: [] },
+        pairModalOpen: false,
+        locale: "zh-CN",
+        m: getMessages("zh-CN"),
+        onOpenPairModal: () => {},
+        onClosePairModal: () => {},
+        onRevokePeer: async () => {},
+        onCreatePairing: async () => ({
+          pairing_id: "p",
+          code: "c",
+          expires_at: new Date().toISOString(),
+        }),
+        onAcceptPairing: async () => ({ peer_org_id: "org:x", kind: "k" }),
+        onRevokePairing: async () => {},
+        onSaveAgents: async () => {},
+        onSaveSurfaces: async () => {},
+      },
+    });
+
+    await fireEvent.click(screen.getByRole("button", { name: "配额与超时高级设置" }));
+    const maxBytesInput = screen.getByLabelText("单次输出上限（字节）") as HTMLInputElement;
+    expect(screen.queryByText("有未保存更改")).not.toBeInTheDocument();
+
+    await fireEvent.input(maxBytesInput, { target: { value: "131072" } });
+    expect(await screen.findByText("有未保存更改")).toBeInTheDocument();
+
+    await fireEvent.input(maxBytesInput, { target: { value: "262144" } });
+    await waitFor(() => {
+      expect(screen.queryByText("有未保存更改")).not.toBeInTheDocument();
+    });
+  });
+
+  it("silences pointer sheen and magnetic pull completely when prefers-reduced-motion is active", () => {
+    const origMatchMedia = window.matchMedia;
+    window.matchMedia = vi.fn().mockImplementation((q: string) => ({
+      matches: q.includes("prefers-reduced-motion"),
+      media: q,
+      onchange: null,
+      addListener: () => {},
+      removeListener: () => {},
+      addEventListener: () => {},
+      removeEventListener: () => {},
+      dispatchEvent: () => false,
+    }));
+
+    try {
+      const el = document.createElement("div");
+      el.getBoundingClientRect = () =>
+        ({ left: 0, top: 0, width: 200, height: 100, right: 200, bottom: 100, x: 0, y: 0, toJSON: () => ({}) }) as DOMRect;
+      document.body.appendChild(el);
+
+      const cleanupSurface = pointerSurface(el);
+      const cleanupMagnetic = magneticPull(el);
+      el.dispatchEvent(new MouseEvent("pointermove", { clientX: 150, clientY: 50 }));
+
+      expect(el.getAttribute("data-pointer-hover")).toBeNull();
+      expect(el.getAttribute("data-magnetic-active")).toBeNull();
+      expect(el.style.getPropertyValue("--mx")).toBe("");
+
+      cleanupSurface();
+      cleanupMagnetic();
+      el.remove();
+    } finally {
+      window.matchMedia = origMatchMedia;
+    }
   });
 });

@@ -37,11 +37,22 @@ export interface Messages {
   previewRetryBtn: string;
   previewManualToggle: string;
 
-  // Overview workspace (topology + approval morph + activity + quick caps)
+  // Overview workspace (scalable topology + approval morph + Bento cockpit)
   overviewHeading: string;
-  topoRemoteTitle: string;
+  topoTrustedDevicesUnit: string;
+  topoTrustedDeviceSingular: string;
+  topoPairQuickBtn: string;
   topoRemoteEmpty: string;
-  topoRemoteCountSuffix: string;
+  topoEmptyHint: string;
+  topoClusterMoreSuffix: string;
+  topoClusterExpand: string;
+  topoClusterCollapse: string;
+  topoNodeCapsUnit: string;
+  topoNodeNoCaps: string;
+  topoFleetSearchPlaceholder: string;
+  topoFleetFilterAll: string;
+  topoFleetFilterOnline: string;
+  topoFleetEmpty: string;
   topoChannelLocal: string;
   topoChannelCross: string;
   topoChannelPaused: string;
@@ -69,6 +80,9 @@ export interface Messages {
   overviewQuickCapsEmpty: string;
   overviewManageAccess: string;
   overviewFoldersSummary: string;
+  overviewNoFoldersShort: string;
+  overviewComputeDockLabel: string;
+  overviewComputeNoneShort: string;
 
   // Audit workspace & detail sheet
   auditHeading: string;
@@ -199,8 +213,6 @@ export interface Messages {
   settingsMcpPathLabel: string;
   settingsMcpCopyBtn: string;
   settingsMcpCopied: string;
-  settingsMcpShowConfig: string;
-  settingsMcpHideConfig: string;
   settingsAdvancedConnToggle: string;
 
   // Tooltips
@@ -316,9 +328,20 @@ const ZH: Messages = {
   previewManualToggle: "手动连接外部控制面",
 
   overviewHeading: "总览",
-  topoRemoteTitle: "远端信任节点",
+  topoTrustedDevicesUnit: "台信任设备",
+  topoTrustedDeviceSingular: "台信任设备",
+  topoPairQuickBtn: "配对设备",
   topoRemoteEmpty: "尚未配对设备",
-  topoRemoteCountSuffix: "台已配对",
+  topoEmptyHint: "点击立即配对",
+  topoClusterMoreSuffix: "台其他设备",
+  topoClusterExpand: "展开全部",
+  topoClusterCollapse: "收起阵列",
+  topoNodeCapsUnit: "项授权",
+  topoNodeNoCaps: "已建信",
+  topoFleetSearchPlaceholder: "搜索设备名称或标识…",
+  topoFleetFilterAll: "全部",
+  topoFleetFilterOnline: "在线",
+  topoFleetEmpty: "没有匹配的信任设备",
   topoChannelLocal: "本机直连通道",
   topoChannelCross: "加密中继通道",
   topoChannelPaused: "通道已暂停",
@@ -339,13 +362,16 @@ const ZH: Messages = {
   fieldTarget: "执行环境",
   fieldParams: "目标与参数",
   techPayloadToggle: "查看技术载荷（开发者）",
-  overviewRecentTitle: "最近动态",
+  overviewRecentTitle: "实时安全动态",
   overviewRecentEmpty: "暂无安全审计动态，节点正安静护航中。",
   overviewViewAllAudit: "查看全部",
-  overviewQuickCapsTitle: "本机能力速览",
-  overviewQuickCapsEmpty: "尚未检测到本地 AI 助手或共享目录。",
-  overviewManageAccess: "管理全部权限 / 配对设备",
+  overviewQuickCapsTitle: "本机能力",
+  overviewQuickCapsEmpty: "尚未检测到本地 AI 助手。",
+  overviewManageAccess: "管理全部权限",
   overviewFoldersSummary: "只读共享目录",
+  overviewNoFoldersShort: "未共享目录",
+  overviewComputeDockLabel: "受控算力",
+  overviewComputeNoneShort: "未配置",
 
   auditHeading: "安全审计",
   auditDetailTitle: "审计详单",
@@ -473,8 +499,6 @@ const ZH: Messages = {
   settingsMcpPathLabel: "内置 a2a-mcp 路径",
   settingsMcpCopyBtn: "一键复制 MCP 配置",
   settingsMcpCopied: "已复制配置",
-  settingsMcpShowConfig: "查看原始 MCP JSON",
-  settingsMcpHideConfig: "收起原始 MCP JSON",
   settingsAdvancedConnToggle: "手动控制面连接（开发者）",
 
   tooltipKillEngage: "立即暂停节点并断开所有远端会话；本地密钥与配置保留，随时可恢复",
@@ -585,9 +609,20 @@ const EN: Messages = {
   previewManualToggle: "Connect manually to external control plane",
 
   overviewHeading: "Overview",
-  topoRemoteTitle: "Trusted peers",
+  topoTrustedDevicesUnit: "trusted devices",
+  topoTrustedDeviceSingular: "trusted device",
+  topoPairQuickBtn: "Pair device",
   topoRemoteEmpty: "No paired devices",
-  topoRemoteCountSuffix: "paired",
+  topoEmptyHint: "Click to pair",
+  topoClusterMoreSuffix: "more devices",
+  topoClusterExpand: "Show all",
+  topoClusterCollapse: "Collapse",
+  topoNodeCapsUnit: "caps",
+  topoNodeNoCaps: "Trusted",
+  topoFleetSearchPlaceholder: "Search device name or ID…",
+  topoFleetFilterAll: "All",
+  topoFleetFilterOnline: "Online",
+  topoFleetEmpty: "No matching trusted devices",
   topoChannelLocal: "Local direct channel",
   topoChannelCross: "Encrypted relay",
   topoChannelPaused: "Channel paused",
@@ -608,13 +643,16 @@ const EN: Messages = {
   fieldTarget: "Target runner",
   fieldParams: "Target & parameters",
   techPayloadToggle: "Technical payload (developer)",
-  overviewRecentTitle: "Recent activity",
+  overviewRecentTitle: "Live security pulse",
   overviewRecentEmpty: "No audit events yet. Your local node is guarding quietly.",
   overviewViewAllAudit: "View all",
   overviewQuickCapsTitle: "Local capabilities",
-  overviewQuickCapsEmpty: "No local AI agents or shared folders configured yet.",
-  overviewManageAccess: "Manage access & pairing",
+  overviewQuickCapsEmpty: "No local AI agents detected yet.",
+  overviewManageAccess: "Manage access",
   overviewFoldersSummary: "Read-only folders",
+  overviewNoFoldersShort: "No folders shared",
+  overviewComputeDockLabel: "Compute",
+  overviewComputeNoneShort: "None",
 
   auditHeading: "Audit log",
   auditDetailTitle: "Audit detail",
@@ -742,8 +780,6 @@ const EN: Messages = {
   settingsMcpPathLabel: "Bundled a2a-mcp path",
   settingsMcpCopyBtn: "Copy MCP config",
   settingsMcpCopied: "Copied",
-  settingsMcpShowConfig: "Show raw MCP JSON",
-  settingsMcpHideConfig: "Hide raw MCP JSON",
   settingsAdvancedConnToggle: "Manual control-plane connection (developer)",
 
   tooltipKillEngage: "Pause node and disconnect all active remote sessions. Local keys and settings stay intact.",

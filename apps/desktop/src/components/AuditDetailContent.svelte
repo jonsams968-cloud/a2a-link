@@ -188,6 +188,7 @@
     gap: 5px;
     font-size: var(--text-sub);
     font-weight: var(--weight-medium);
+    line-height: 1;
     color: var(--muted);
     align-self: flex-start;
     transition: color 140ms var(--ease-out-quint);
@@ -199,6 +200,7 @@
 
   .chev {
     display: inline-flex;
+    align-items: center;
     transition: transform 200ms var(--ease-out-quart);
   }
 

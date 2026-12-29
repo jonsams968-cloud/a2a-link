@@ -1,6 +1,7 @@
 <script lang="ts">
   import type { Snippet } from "svelte";
   import Icon from "./Icon.svelte";
+  import { registerEscapeHandler } from "../lib/escape";
   import { portal } from "../lib/portal";
 
   interface Props {
@@ -46,16 +47,11 @@
     }
   });
 
-  function onWindowKeydown(e: KeyboardEvent) {
-    if (!open || e.defaultPrevented) return;
-    if (e.key === "Escape") {
-      e.preventDefault();
-      onClose();
-    }
-  }
+  $effect(() => {
+    if (!open) return;
+    return registerEscapeHandler(55, onClose);
+  });
 </script>
-
-<svelte:window onkeydown={onWindowKeydown} />
 
 {#if open}
   <div
@@ -142,7 +138,7 @@
 
   .sheet-head {
     display: flex;
-    align-items: flex-start;
+    align-items: center;
     justify-content: space-between;
     gap: var(--space-3);
     padding: 16px 18px 14px 20px;
@@ -207,7 +203,8 @@
     flex: 1;
     min-height: 0;
     overflow-y: auto;
-    padding: 18px 20px 24px;
+    scrollbar-gutter: stable;
+    padding: 18px 14px 24px 20px;
     display: flex;
     flex-direction: column;
     gap: var(--space-4);
