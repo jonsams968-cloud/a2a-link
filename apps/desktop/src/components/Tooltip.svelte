@@ -1,5 +1,6 @@
 <script lang="ts">
   import { onDestroy, onMount, type Snippet } from "svelte";
+  import { portal } from "../lib/portal";
   import {
     TOOLTIP_OPEN_DELAY_MS,
     allocateTooltipId,
@@ -45,8 +46,36 @@
 
   let hoverTimer: number | null = null;
   let unsub: (() => void) | undefined;
+  let describedTarget: HTMLElement | null = null;
+  let prevDescribedBy: string | null = null;
 
   let canShow = $derived(Boolean(text) && !disabled);
+
+  function syncAriaDescribedBy(active: boolean) {
+    const trigger = (anchorEl?.firstElementChild as HTMLElement | null) ?? null;
+    if (active && trigger) {
+      if (describedTarget !== trigger) {
+        if (describedTarget) {
+          if (prevDescribedBy !== null) {
+            describedTarget.setAttribute("aria-describedby", prevDescribedBy);
+          } else {
+            describedTarget.removeAttribute("aria-describedby");
+          }
+        }
+        describedTarget = trigger;
+        prevDescribedBy = trigger.getAttribute("aria-describedby");
+      }
+      trigger.setAttribute("aria-describedby", tooltipId);
+    } else if (describedTarget) {
+      if (prevDescribedBy !== null) {
+        describedTarget.setAttribute("aria-describedby", prevDescribedBy);
+      } else {
+        describedTarget.removeAttribute("aria-describedby");
+      }
+      describedTarget = null;
+      prevDescribedBy = null;
+    }
+  }
 
   function clearHoverTimer() {
     if (hoverTimer !== null) {
@@ -164,6 +193,7 @@
   });
 
   $effect(() => {
+    syncAriaDescribedBy(open && canShow);
     if (open && bubbleEl) {
       computePosition();
     }
@@ -181,6 +211,7 @@
   onDestroy(() => {
     clearHoverTimer();
     unsub?.();
+    syncAriaDescribedBy(false);
     if (open) {
       closeTooltip(tooltipId);
     }
@@ -191,7 +222,6 @@
 <span
   bind:this={anchorEl}
   class={["tooltip-anchor", block && "block"]}
-  aria-describedby={open && canShow ? tooltipId : undefined}
   onmouseenter={handleMouseEnter}
   onmouseleave={handleMouseLeave}
   onpointerdown={handlePointerDown}
@@ -203,6 +233,7 @@
 
 {#if open && canShow}
   <div
+    {@attach portal}
     bind:this={bubbleEl}
     id={tooltipId}
     role="tooltip"

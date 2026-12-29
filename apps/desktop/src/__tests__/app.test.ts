@@ -1,5 +1,7 @@
 import { beforeEach, afterEach, describe, expect, it, vi } from "vitest";
 import { fireEvent, render, screen, waitFor } from "@testing-library/svelte";
+import appSvelteRaw from "../App.svelte?raw";
+import auditSvelteRaw from "../components/AuditWorkspace.svelte?raw";
 import type {
   AgentsResponse,
   AuditResponse,
@@ -761,11 +763,17 @@ describe("A2A-Link Desktop v0.5.5 Lifecycle, Motion, Tooltip & P2 Fixes", () => 
     await vi.advanceTimersByTimeAsync(25);
     const firstTooltip = screen.getByRole("tooltip");
     expect(firstTooltip).toHaveTextContent(/打开命令面板/);
+    expect(firstTooltip.parentElement).toBe(document.body);
+    expect(searchBtn.getAttribute("aria-describedby")).toBe(firstTooltip.id);
 
-    // Moving to adjacent button while open switches immediately (0ms delay)
+    // Moving to adjacent button while open switches immediately (0ms delay) and updates aria-describedby
     await fireEvent.mouseLeave(searchBtn.parentElement!);
+    expect(searchBtn.hasAttribute("aria-describedby")).toBe(false);
     await fireEvent.mouseEnter(refreshBtn.parentElement!);
-    expect(screen.getByRole("tooltip")).toHaveTextContent("刷新数据");
+    const secondTooltip = screen.getByRole("tooltip");
+    expect(secondTooltip).toHaveTextContent("刷新数据");
+    expect(secondTooltip.parentElement).toBe(document.body);
+    expect(refreshBtn.getAttribute("aria-describedby")).toBe(secondTooltip.id);
 
     // Leaving and re-entering within 250ms grace period also opens with 0ms delay
     await fireEvent.mouseLeave(refreshBtn.parentElement!);
@@ -925,5 +933,54 @@ describe("A2A-Link Desktop v0.5.5 Lifecycle, Motion, Tooltip & P2 Fixes", () => 
       },
     });
     expect(screen.getByText("Read-only folders, Agents (1)")).toBeInTheDocument();
+  });
+
+  it("portals pairing modal backdrop to document.body and avoids forwards transform/background locks on stage-view and SSE audit rows", async () => {
+    const { container, unmount } = render(DevicesWorkspace, {
+      props: {
+        peers: [],
+        pairings: [],
+        pairModalOpen: true,
+        locale: "zh-CN",
+        m: getMessages("zh-CN"),
+        onOpenPairModal: () => {},
+        onClosePairModal: () => {},
+        onRevokePeer: async () => {},
+        onCreatePairing: async () => ({ pairing_id: "p", code: "c", expires_at: new Date().toISOString() }),
+        onAcceptPairing: async () => ({ peer_org_id: "org:x", kind: "k" }),
+        onRevokePairing: async () => {},
+      },
+    });
+
+    const dialog = screen.getByRole("dialog", { name: "配对新设备" });
+    const backdrop = dialog.parentElement!;
+    expect(backdrop).toHaveClass("modal-backdrop");
+    expect(backdrop.parentElement).toBe(document.body);
+    expect(container.querySelector(".modal-backdrop")).toBeNull();
+
+    unmount();
+    expect(document.body.querySelector(".modal-backdrop")).toBeNull();
+
+    // Verify AuditWorkspace chain-state badge is keyboard-focusable for tooltip access
+    const { unmount: unmountAudit } = render(AuditWorkspace, {
+      props: {
+        audit: { verified: true, total_events: 0, events: [] },
+        locale: "zh-CN",
+        m: getMessages("zh-CN"),
+        onReload: async () => {},
+      },
+    });
+    const chainBadge = screen.getByText("签名链完整").closest(".chain-state");
+    expect(chainBadge).toHaveAttribute("tabindex", "0");
+    unmountAudit();
+
+    // Verify CSS animation fill modes do not leave permanent transform/background locks
+    const stageViewRule = appSvelteRaw.match(/\.stage-view\s*\{[^}]*\}/)?.[0] ?? "";
+    expect(stageViewRule).toContain("backwards");
+    expect(stageViewRule).not.toMatch(/\b(both|forwards)\b/);
+
+    const sseRowRule = auditSvelteRaw.match(/\.table-row\.row-sse-new\s*\{[^}]*\}/)?.[0] ?? "";
+    expect(sseRowRule).toContain("sse-row-enter 220ms var(--ease-out-quint) backwards");
+    expect(sseRowRule).toContain("sse-hairline-fade 900ms var(--ease-out-quart);");
   });
 });

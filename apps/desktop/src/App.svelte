@@ -861,7 +861,7 @@
   .stage-view {
     height: 100%;
     width: 100%;
-    animation: stage-enter 160ms var(--ease-out-quint) both;
+    animation: stage-enter 160ms var(--ease-out-quint) backwards;
   }
 
   @keyframes stage-enter {

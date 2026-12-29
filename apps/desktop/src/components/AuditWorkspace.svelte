@@ -126,7 +126,8 @@
             text={audit.verified ? m.tooltipAuditVerified : m.tooltipAuditBroken}
             placement="bottom"
           >
-            <span class={["chain-state", !audit.verified && "broken"]}>
+            <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
+            <span class={["chain-state", !audit.verified && "broken"]} tabindex="0">
               <span class={["dot", audit.verified ? "dot-ok" : "dot-danger"]}></span>
               <span>{audit.verified ? m.auditVerified : m.auditBroken}</span>
             </span>
@@ -310,6 +311,7 @@
     display: inline-flex;
     align-items: center;
     gap: 6px;
+    border-radius: var(--radius-sm);
     font-size: var(--text-sub);
     font-weight: var(--weight-medium);
     color: var(--ink-2);
@@ -475,8 +477,8 @@
   }
 
   .table-row.row-sse-new {
-    animation: sse-row-enter 220ms var(--ease-out-quint) both,
-      sse-hairline-fade 900ms var(--ease-out-quart) both;
+    animation: sse-row-enter 220ms var(--ease-out-quint) backwards,
+      sse-hairline-fade 900ms var(--ease-out-quart);
   }
 
   @keyframes sse-row-enter {

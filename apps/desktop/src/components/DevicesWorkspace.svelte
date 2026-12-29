@@ -1,6 +1,7 @@
 <script lang="ts">
   import Collapsible from "./Collapsible.svelte";
   import Icon from "./Icon.svelte";
+  import { portal } from "../lib/portal";
   import { formatClockTime, formatFutureExpiry, formatPeerDisplayName } from "../lib/humanize";
   import { encodeQrSvgData } from "../lib/qr";
   import type { Messages } from "../lib/i18n";
@@ -299,6 +300,7 @@ fingerprint: ${selectedPeer.key_fingerprint || "-"}`}</pre>
 <!-- Centered Pairing Modal -->
 {#if pairModalOpen}
   <div
+    {@attach portal}
     class="modal-backdrop"
     role="presentation"
     onclick={(e) => {
