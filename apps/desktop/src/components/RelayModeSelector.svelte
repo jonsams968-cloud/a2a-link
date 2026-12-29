@@ -1,4 +1,5 @@
 <script lang="ts">
+  import Collapsible from "./Collapsible.svelte";
   import Icon from "./Icon.svelte";
   import type { Messages } from "../lib/i18n";
   import type { StartupMode } from "../types/a2a";
@@ -104,7 +105,7 @@
         </span>
       </button>
 
-      {#if advancedOpen}
+      <Collapsible open={advancedOpen}>
         <label class="check-row">
           <input
             type="checkbox"
@@ -115,7 +116,7 @@
           />
           <span>{m.relayLoopbackAllow}</span>
         </label>
-      {/if}
+      </Collapsible>
     </div>
   {/if}
 </div>
@@ -135,11 +136,11 @@
 
   .mode-card {
     text-align: left;
-    padding: 13px 14px;
+    padding: var(--space-3) 14px;
     border-radius: var(--radius-md);
     background: var(--surface-subtle);
     box-shadow: inset 0 0 0 1px var(--line-strong);
-    transition: background-color 140ms var(--ease-out), box-shadow 140ms var(--ease-out);
+    transition: background-color 140ms var(--ease-out-quint), box-shadow 140ms var(--ease-out-quint);
   }
 
   .mode-card:not(:disabled):hover {
@@ -155,16 +156,16 @@
     display: flex;
     align-items: center;
     justify-content: space-between;
-    gap: 8px;
-    font-size: 13px;
+    gap: var(--space-2);
+    font-size: var(--text-body);
     color: var(--ink);
   }
 
   .badge {
     padding: 2px 7px;
     border-radius: 999px;
-    font-size: 11px;
-    font-weight: 560;
+    font-size: var(--text-meta);
+    font-weight: var(--weight-medium);
     flex: none;
   }
 
@@ -176,13 +177,13 @@
 
   .mode-card p {
     margin: 5px 0 0;
-    font-size: 12px;
+    font-size: var(--text-sub);
     color: var(--muted);
-    line-height: 1.45;
+    line-height: var(--leading-sub);
   }
 
   .cross-box {
-    padding: 12px;
+    padding: var(--space-3);
     border-radius: var(--radius-md);
     background: var(--surface-subtle);
     box-shadow: inset 0 0 0 1px var(--line);
@@ -195,7 +196,7 @@
     display: flex;
     flex-direction: column;
     gap: 5px;
-    font-size: 11.5px;
+    font-size: var(--text-meta);
     color: var(--muted);
   }
 
@@ -204,8 +205,10 @@
     align-items: center;
     gap: 5px;
     align-self: flex-start;
-    font-size: 11.5px;
+    font-size: var(--text-meta);
+    font-weight: var(--weight-medium);
     color: var(--muted);
+    transition: color 140ms var(--ease-out-quint);
   }
 
   .adv-toggle:hover {
@@ -214,7 +217,7 @@
 
   .chev {
     display: inline-flex;
-    transition: transform 150ms var(--ease-out);
+    transition: transform 200ms var(--ease-out-quart);
   }
 
   .chev.open {
@@ -225,7 +228,7 @@
     display: inline-flex;
     align-items: center;
     gap: 7px;
-    font-size: 12px;
+    font-size: var(--text-sub);
     color: var(--ink-2);
   }
 </style>

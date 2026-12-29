@@ -3,6 +3,20 @@
 All notable changes to **A2A-Link** are documented in this file.
 The frozen protocol core `spec/v0.2.1/` remains strictly untouched across releases.
 
+## [0.5.5] - 2026-12-29
+
+### Changed
+- **Desktop Typography Scale, OKLCH Surface Ladder & Layout Simplification (`apps/desktop`)**:
+  - Standardized semantic typography tokens (`--text-title: 18px`, `--text-body: 13px`, `--text-sub: 12px`, `--text-meta: 11.5px`, `--weight-medium: 510`, `--weight-title: 590`) and `4px / 8px` spatial rhythm in `tokens.css` across all views and components.
+  - Removed duplicate workspace `<h1>` headers (moving semantic `<h1>` into the `Topbar.svelte` breadcrumb) and consolidated duplicate status readouts (`Topbar.svelte` status dot on the left; clean right bar with `⌘K`, refresh, and pause/resume).
+  - Calibrated 5-step paper-ink light (`#fafaf8` -> `#f3f3f0` -> `#ffffff` -> `#f5f5f2` -> `#ecece8`) and quiet graphite dark (`#101114` -> `#14161a` -> `#181a20` -> `#1e2128` -> `#242832` with `1px` `--inset-specular` top highlight) surface ladders.
+  - Purified `ApprovalsWorkspace.svelte` empty state into a single-layer centered escort view with a subtle breathing status dot and pure-typography live telemetry links (trusted devices, enabled capabilities, verified audit entries), and layered `SettingsWorkspace.svelte` by collapsing raw MCP JSON and advanced manual control-plane connection forms by default.
+- **Critical-Damping Non-Linear Motion & Unified Tooltip Warmup System (`apps/desktop`)**:
+  - Added `--ease-out-quart`, `--ease-out-quint`, and `--ease-spring-snappy` curves with strict `140ms–260ms` timing and `prefers-reduced-motion: reduce` support.
+  - Implemented view transition (`App.svelte`), smooth sliding indicators (`Sidebar.svelte`, `AuditWorkspace.svelte`, `DevicesWorkspace.svelte` pairing tabs), unified `grid-template-rows: 0fr -> 1fr` `Collapsible.svelte` accordions across all 5 workspaces, tactile switch thumb stretch and button `:active` scale, 360° refresh spin, blurred modal/command-palette entrance, SSE audit row hairline highlight (`isNew`), and hover-pausing countdown Toast.
+  - Added zero-dependency `Tooltip.svelte` and `tooltip.ts` warmup group (`320ms` initial hover delay, `0ms` instant switching while open and within `250ms` grace period, keyboard `:focus-visible`, `Esc` dismiss, viewport clamping) replacing every native `title="..."` attribute across the desktop app.
+- **Version Alignment (`0.5.5`)**: Bumped Rust workspace crates, `apps/desktop`, `@a2a-link/sdk`, and bilingual documentation to `0.5.5` while keeping `spec/v0.2.1/` strictly untouched.
+
 ## [0.5.4] - 2026-12-29
 
 ### Fixed

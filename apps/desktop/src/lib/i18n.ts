@@ -49,7 +49,10 @@ export interface Messages {
   approvalsEmptyTitle: string;
   approvalsEmptyBody: string;
   approvalsProtectionActive: string;
-  approvalsViewAllAudit: string;
+  approvalsTelemetryPeers: string;
+  approvalsTelemetryCaps: string;
+  approvalsTelemetryAudit: string;
+  approvalsTelemetryAuditBroken: string;
   colTime: string;
   colStatus: string;
   colRequest: string;
@@ -194,6 +197,19 @@ export interface Messages {
   settingsMcpPathLabel: string;
   settingsMcpCopyBtn: string;
   settingsMcpCopied: string;
+  settingsMcpShowConfig: string;
+  settingsMcpHideConfig: string;
+  settingsAdvancedConnToggle: string;
+
+  // Tooltips
+  tooltipKillEngage: string;
+  tooltipKillResume: string;
+  tooltipSearch: string;
+  tooltipAuditVerified: string;
+  tooltipAuditBroken: string;
+  tooltipFolderAlias: string;
+  tooltipSidebarCollapse: string;
+  tooltipSidebarExpand: string;
 
   // Relay 2-choice selector
   relayModeLocalTitle: string;
@@ -309,7 +325,10 @@ const ZH: Messages = {
   approvalsEmptyTitle: "当前没有待确认请求",
   approvalsEmptyBody: "节点保护已开启。当远端设备请求调用本机 AI 助手或受控算力时，会在这里等待你的单次确认。",
   approvalsProtectionActive: "节点保护已开启",
-  approvalsViewAllAudit: "查看安全审计",
+  approvalsTelemetryPeers: "已信任设备",
+  approvalsTelemetryCaps: "已开启能力",
+  approvalsTelemetryAudit: "已校验审计",
+  approvalsTelemetryAuditBroken: "审计链异常",
   colTime: "时间",
   colStatus: "状态",
   colRequest: "请求内容",
@@ -450,6 +469,18 @@ const ZH: Messages = {
   settingsMcpPathLabel: "内置 a2a-mcp 路径",
   settingsMcpCopyBtn: "一键复制 MCP 配置",
   settingsMcpCopied: "已复制配置",
+  settingsMcpShowConfig: "查看配置 JSON",
+  settingsMcpHideConfig: "收起配置 JSON",
+  settingsAdvancedConnToggle: "高级连接设置（开发者）",
+
+  tooltipKillEngage: "立即阻断所有远端调用，本地密钥与配置保留，随时可恢复",
+  tooltipKillResume: "恢复中继连接并重新允许受信任设备发起调用",
+  tooltipSearch: "打开命令面板快速跳转页面或执行常用操作",
+  tooltipAuditVerified: "每条记录经 SHA-256 链式签名，篡改可即时检出",
+  tooltipAuditBroken: "检测到审计签名链校验异常，请排查日志完整性",
+  tooltipFolderAlias: "远端仅可通过该目录别名隔离访问，无法跨目录读取",
+  tooltipSidebarCollapse: "收起侧栏",
+  tooltipSidebarExpand: "展开侧栏",
 
   relayModeLocalTitle: "本机快速中继",
   relayModeLocalDesc: "自动使用内嵌本地中继（ws://127.0.0.1:9000，默认自动启用回环），无需手动填写地址。",
@@ -561,7 +592,10 @@ const EN: Messages = {
   approvalsEmptyTitle: "No requests waiting",
   approvalsEmptyBody: "Node protection is active. Remote requests to run local AI agents or guarded compute tasks will appear here for single-use confirmation.",
   approvalsProtectionActive: "Node protection active",
-  approvalsViewAllAudit: "Open audit log",
+  approvalsTelemetryPeers: "trusted devices",
+  approvalsTelemetryCaps: "enabled capabilities",
+  approvalsTelemetryAudit: "verified audit entries",
+  approvalsTelemetryAuditBroken: "audit chain alert",
   colTime: "Time",
   colStatus: "State",
   colRequest: "Request",
@@ -702,6 +736,18 @@ const EN: Messages = {
   settingsMcpPathLabel: "Bundled a2a-mcp path",
   settingsMcpCopyBtn: "Copy MCP config",
   settingsMcpCopied: "Copied",
+  settingsMcpShowConfig: "Show config JSON",
+  settingsMcpHideConfig: "Hide config JSON",
+  settingsAdvancedConnToggle: "Advanced connection settings (developer)",
+
+  tooltipKillEngage: "Immediately blocks all remote calls. Local keys and settings stay intact and can be resumed anytime.",
+  tooltipKillResume: "Resume relay connection and allow trusted devices to connect again.",
+  tooltipSearch: "Open command palette to jump to a view or run actions.",
+  tooltipAuditVerified: "Each entry is SHA-256 hash-chained; any tampering is detected immediately.",
+  tooltipAuditBroken: "Audit hash chain verification failed; inspect log integrity.",
+  tooltipFolderAlias: "Remote callers access this folder via its isolated alias without cross-folder traversal.",
+  tooltipSidebarCollapse: "Collapse sidebar",
+  tooltipSidebarExpand: "Expand sidebar",
 
   relayModeLocalTitle: "Local Quickstart Relay",
   relayModeLocalDesc: "Automatically uses the bundled local relay (ws://127.0.0.1:9000 with loopback enabled)—no manual URL needed.",

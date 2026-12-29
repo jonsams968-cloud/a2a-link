@@ -1,5 +1,7 @@
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { beforeEach, afterEach, describe, expect, it, vi } from "vitest";
 import { fireEvent, render, screen, waitFor } from "@testing-library/svelte";
+import appSvelteRaw from "../App.svelte?raw";
+import auditSvelteRaw from "../components/AuditWorkspace.svelte?raw";
 import type {
   AgentsResponse,
   AuditResponse,
@@ -133,10 +135,15 @@ vi.mock("@tauri-apps/api/event", () => ({
 }));
 
 import App from "../App.svelte";
+import ApprovalsWorkspace from "../components/ApprovalsWorkspace.svelte";
+import AuditWorkspace from "../components/AuditWorkspace.svelte";
+import DevicesWorkspace from "../components/DevicesWorkspace.svelte";
 import OnboardingView from "../components/OnboardingView.svelte";
 import SettingsWorkspace from "../components/SettingsWorkspace.svelte";
+import Topbar from "../components/Topbar.svelte";
 import { getMessages } from "../lib/i18n";
 import { encodeQrSvgData } from "../lib/qr";
+import { resetTooltipGroupForTest, TOOLTIP_OPEN_DELAY_MS, TOOLTIP_WARM_GRACE_MS } from "../lib/tooltip";
 import {
   formatCountdown,
   formatFutureExpiry,
@@ -224,6 +231,11 @@ beforeEach(() => {
   mockTauri.audit = { verified: true, total_events: 0, events: [] };
   mockTauri.calls = [];
   mockTauri.unlockError = null;
+  resetTooltipGroupForTest();
+});
+
+afterEach(() => {
+  vi.useRealTimers();
 });
 
 describe("QR encoder", () => {
@@ -385,7 +397,7 @@ describe("Bilingual audit, countdown & relay helpers", () => {
   });
 });
 
-describe("A2A-Link Desktop v0.5.4 Lifecycle & Master-Detail Workspace", () => {
+describe("A2A-Link Desktop v0.5.5 Lifecycle, Motion, Tooltip & P2 Fixes", () => {
   it("shows clean connection state in non-Tauri browser preview with zero fake approvals", async () => {
     render(App);
 
@@ -457,16 +469,19 @@ describe("A2A-Link Desktop v0.5.4 Lifecycle & Master-Detail Workspace", () => {
     expect(screen.getByAltText("A2A-Link")).toBeInTheDocument();
     await fireEvent.click(screen.getByRole("button", { name: "Expand sidebar" }));
 
-    // Approve live request -> shows clean single-layer empty state with audit link
+    // Approve live request -> shows clean single-layer empty state with telemetry links
     await fireEvent.click(screen.getByRole("button", { name: /^允许本次执行/ }));
     await waitFor(() => {
       expect(screen.getByText("当前没有待确认请求")).toBeInTheDocument();
     });
-    expect(screen.getByText("节点保护已开启")).toBeInTheDocument();
+    expect(screen.getByRole("navigation", { name: "节点保护已开启" })).toBeInTheDocument();
+    expect(screen.getByText("已信任设备")).toBeInTheDocument();
+    expect(screen.getByText("已开启能力")).toBeInTheDocument();
+    expect(screen.getByText("已校验审计")).toBeInTheDocument();
     expect(screen.queryByLabelText("Inspector")).not.toBeInTheDocument();
 
-    // Navigate to Audit via empty state button -> plain-language summary shown, tech details collapsed by default
-    await fireEvent.click(screen.getByRole("button", { name: "查看安全审计" }));
+    // Navigate to Audit via empty state telemetry link -> plain-language summary shown, tech details collapsed by default
+    await fireEvent.click(screen.getByRole("button", { name: /已校验审计/ }));
     expect(await screen.findByRole("heading", { name: "安全审计" })).toBeInTheDocument();
     expect(screen.getAllByText("完成访问安全检查").length).toBeGreaterThanOrEqual(1);
     expect(screen.queryByText(/trace-secret-999/)).not.toBeInTheDocument();
@@ -663,7 +678,7 @@ describe("A2A-Link Desktop v0.5.4 Lifecycle & Master-Detail Workspace", () => {
     expect(screen.getByText("ws://127.0.0.1:9443")).toBeInTheDocument();
   });
 
-  it("blocks managed restart on external live node and renders copyable a2a-mcp config in Settings", async () => {
+  it("blocks managed restart on external live node, folds raw MCP JSON and advanced connect by default in Settings", async () => {
     const onCopyText = vi.fn().mockResolvedValue(true);
 
     render(SettingsWorkspace, {
@@ -699,9 +714,273 @@ describe("A2A-Link Desktop v0.5.4 Lifecycle & Master-Detail Workspace", () => {
     ).toBeInTheDocument();
     expect(screen.queryByRole("button", { name: "应用并重启节点" })).not.toBeInTheDocument();
 
+    // MCP JSON snippet and manual control-plane form are collapsed by default
+    expect(screen.queryByText(/"mcpServers"/)).not.toBeInTheDocument();
+    expect(screen.queryByPlaceholderText(/粘贴 control-api.json/)).not.toBeInTheDocument();
+
     await fireEvent.click(screen.getByRole("button", { name: "一键复制 MCP 配置" }));
     expect(onCopyText).toHaveBeenCalledWith(
       '{"mcpServers":{"a2a-link":{"command":"/opt/A2A-Link/a2a-mcp"}}}',
     );
+
+    // Expanding MCP JSON and Advanced connection reveals both blocks
+    await fireEvent.click(screen.getByRole("button", { name: "查看配置 JSON" }));
+    expect(screen.getByText(/"mcpServers"/)).toBeInTheDocument();
+
+    await fireEvent.click(screen.getByRole("button", { name: "高级连接设置（开发者）" }));
+    expect(screen.getByPlaceholderText(/粘贴 control-api.json/)).toBeInTheDocument();
+  });
+
+  it("supports Tooltip warmup delay (320ms), 0ms instant switching in grace period, keyboard focus, and Escape close", async () => {
+    vi.useFakeTimers();
+
+    render(Topbar, {
+      props: {
+        section: "approvals",
+        nodeLabel: "org-studio-pc / operator",
+        connected: true,
+        sseState: "connected",
+        killActive: false,
+        busyKill: false,
+        m: getMessages("zh-CN"),
+        onOpenCommand: () => {},
+        onRefresh: () => {},
+        onToggleKill: () => {},
+      },
+    });
+
+    const searchBtn = screen.getByRole("button", { name: /搜索或指令/ });
+    const refreshBtn = screen.getByRole("button", { name: "刷新数据" });
+    const killBtn = screen.getByRole("button", { name: "暂停节点" });
+
+    // First hover waits 320ms before showing
+    await fireEvent.mouseEnter(searchBtn.parentElement!);
+    expect(screen.queryByRole("tooltip")).not.toBeInTheDocument();
+
+    await vi.advanceTimersByTimeAsync(TOOLTIP_OPEN_DELAY_MS - 20);
+    expect(screen.queryByRole("tooltip")).not.toBeInTheDocument();
+
+    await vi.advanceTimersByTimeAsync(25);
+    const firstTooltip = screen.getByRole("tooltip");
+    expect(firstTooltip).toHaveTextContent(/打开命令面板/);
+    expect(firstTooltip.parentElement).toBe(document.body);
+    expect(searchBtn.getAttribute("aria-describedby")).toBe(firstTooltip.id);
+
+    // Moving to adjacent button while open switches immediately (0ms delay) and updates aria-describedby
+    await fireEvent.mouseLeave(searchBtn.parentElement!);
+    expect(searchBtn.hasAttribute("aria-describedby")).toBe(false);
+    await fireEvent.mouseEnter(refreshBtn.parentElement!);
+    const secondTooltip = screen.getByRole("tooltip");
+    expect(secondTooltip).toHaveTextContent("刷新数据");
+    expect(secondTooltip.parentElement).toBe(document.body);
+    expect(refreshBtn.getAttribute("aria-describedby")).toBe(secondTooltip.id);
+
+    // Leaving and re-entering within 250ms grace period also opens with 0ms delay
+    await fireEvent.mouseLeave(refreshBtn.parentElement!);
+    await vi.advanceTimersByTimeAsync(TOOLTIP_WARM_GRACE_MS - 50);
+    await fireEvent.mouseEnter(killBtn.parentElement!);
+    expect(screen.getByRole("tooltip")).toHaveTextContent(/立即阻断所有远端调用/);
+
+    // Escape closes tooltip immediately
+    await fireEvent.keyDown(window, { key: "Escape" });
+    expect(screen.queryByRole("tooltip")).not.toBeInTheDocument();
+
+    // After Escape cooled the group, keyboard focus displays tooltip cleanly
+    await fireEvent.keyDown(window, { key: "Tab" });
+    await fireEvent.focusIn(searchBtn);
+    expect(screen.getByRole("tooltip")).toHaveTextContent(/打开命令面板/);
+  });
+
+  it("renders pure-typography telemetry links on empty approvals and routes clicks to Devices, Capabilities, and Audit", async () => {
+    const onOpenDevices = vi.fn();
+    const onOpenCapabilities = vi.fn();
+    const onOpenAudit = vi.fn();
+
+    render(ApprovalsWorkspace, {
+      props: {
+        status: makeLiveStatus(),
+        approvals: [],
+        approvalSyncedAtMs: Date.now(),
+        locale: "zh-CN",
+        busyKill: false,
+        shortcutsDisabled: false,
+        peerCount: 2,
+        capabilityCount: 4,
+        auditCount: 19,
+        auditVerified: true,
+        m: getMessages("zh-CN"),
+        onDecide: async () => {},
+        onDismissExpired: () => {},
+        onResumeNode: async () => {},
+        onOpenDevices,
+        onOpenCapabilities,
+        onOpenAudit,
+      },
+    });
+
+    await fireEvent.click(screen.getByRole("button", { name: /2\s*已信任设备/ }));
+    expect(onOpenDevices).toHaveBeenCalledTimes(1);
+
+    await fireEvent.click(screen.getByRole("button", { name: /4\s*已开启能力/ }));
+    expect(onOpenCapabilities).toHaveBeenCalledTimes(1);
+
+    await fireEvent.click(screen.getByRole("button", { name: /19\s*已校验审计/ }));
+    expect(onOpenAudit).toHaveBeenCalledTimes(1);
+  });
+
+  it("pauses toast countdown on hover and resumes for the remaining duration on mouse leave", async () => {
+    vi.useFakeTimers();
+    (window as unknown as Record<string, unknown>).__TAURI_INTERNALS__ = {};
+    mockTauri.status = makeLiveStatus("ws://127.0.0.1:9000");
+    mockTauri.bootstrap = makeBootstrap();
+
+    render(App);
+
+    const toastEl = await screen.findByRole("status");
+    expect(toastEl).toHaveTextContent("已连接本机安全节点");
+
+    // Advance 2000ms of 3400ms, then hover
+    await vi.advanceTimersByTimeAsync(2000);
+    await fireEvent.mouseEnter(toastEl);
+    expect(toastEl).toHaveClass("paused");
+
+    // Advancing past original 3400ms must keep toast alive while hovered
+    await vi.advanceTimersByTimeAsync(3000);
+    expect(screen.getByRole("status")).toHaveTextContent("已连接本机安全节点");
+
+    // Mouse leave resumes only the remaining ~1400ms
+    await fireEvent.mouseLeave(toastEl);
+    expect(toastEl).not.toHaveClass("paused");
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(screen.getByRole("status")).toBeInTheDocument();
+
+    await vi.advanceTimersByTimeAsync(500);
+    expect(screen.queryByRole("status")).not.toBeInTheDocument();
+  });
+
+  it("fixes P2: AuditWorkspace developer <pre> inserts newline after error_code and DevicesWorkspace localizes capability separator", async () => {
+    const { unmount } = render(AuditWorkspace, {
+      props: {
+        audit: {
+          verified: true,
+          total_events: 1,
+          events: [
+            {
+              sequence: 42,
+              event: {
+                event_name: "policy.decision_recorded",
+                occurred_at: new Date().toISOString(),
+                actor: { org_id: "org:peer-alpha" },
+                trace_id: "trace-42",
+              },
+              receipt: {
+                task_state: "failed",
+                error_code: "PolicyDenied",
+              },
+            },
+          ],
+        },
+        locale: "zh-CN",
+        m: getMessages("zh-CN"),
+        onReload: async () => {},
+      },
+    });
+
+    await fireEvent.click(screen.getByRole("button", { name: "查看技术详情（开发者）" }));
+    const pre = screen.getByText(/error_code: PolicyDenied/).closest("pre");
+    expect(pre?.textContent).toMatch(/error_code: PolicyDenied\nactor_org:\s+org:peer-alpha/);
+    unmount();
+
+    const peer: TrustedPeer = {
+      org_id: "org:peer-alpha",
+      principal_id: "bob",
+      online: true,
+      surface_descriptor: { descriptor_id: "sd1" },
+      agent_surface: { selected_agents: ["codex"] },
+    };
+
+    const { unmount: unmountZh } = render(DevicesWorkspace, {
+      props: {
+        peers: [peer],
+        pairings: [],
+        pairModalOpen: false,
+        locale: "zh-CN",
+        m: getMessages("zh-CN"),
+        onOpenPairModal: () => {},
+        onClosePairModal: () => {},
+        onRevokePeer: async () => {},
+        onCreatePairing: async () => ({ pairing_id: "p", code: "c", expires_at: new Date().toISOString() }),
+        onAcceptPairing: async () => ({ peer_org_id: "org:x", kind: "k" }),
+        onRevokePairing: async () => {},
+      },
+    });
+    expect(screen.getByText("只读目录、AI 助手 (1)")).toBeInTheDocument();
+    unmountZh();
+
+    render(DevicesWorkspace, {
+      props: {
+        peers: [peer],
+        pairings: [],
+        pairModalOpen: false,
+        locale: "en",
+        m: getMessages("en"),
+        onOpenPairModal: () => {},
+        onClosePairModal: () => {},
+        onRevokePeer: async () => {},
+        onCreatePairing: async () => ({ pairing_id: "p", code: "c", expires_at: new Date().toISOString() }),
+        onAcceptPairing: async () => ({ peer_org_id: "org:x", kind: "k" }),
+        onRevokePairing: async () => {},
+      },
+    });
+    expect(screen.getByText("Read-only folders, Agents (1)")).toBeInTheDocument();
+  });
+
+  it("portals pairing modal backdrop to document.body and avoids forwards transform/background locks on stage-view and SSE audit rows", async () => {
+    const { container, unmount } = render(DevicesWorkspace, {
+      props: {
+        peers: [],
+        pairings: [],
+        pairModalOpen: true,
+        locale: "zh-CN",
+        m: getMessages("zh-CN"),
+        onOpenPairModal: () => {},
+        onClosePairModal: () => {},
+        onRevokePeer: async () => {},
+        onCreatePairing: async () => ({ pairing_id: "p", code: "c", expires_at: new Date().toISOString() }),
+        onAcceptPairing: async () => ({ peer_org_id: "org:x", kind: "k" }),
+        onRevokePairing: async () => {},
+      },
+    });
+
+    const dialog = screen.getByRole("dialog", { name: "配对新设备" });
+    const backdrop = dialog.parentElement!;
+    expect(backdrop).toHaveClass("modal-backdrop");
+    expect(backdrop.parentElement).toBe(document.body);
+    expect(container.querySelector(".modal-backdrop")).toBeNull();
+
+    unmount();
+    expect(document.body.querySelector(".modal-backdrop")).toBeNull();
+
+    // Verify AuditWorkspace chain-state badge is keyboard-focusable for tooltip access
+    const { unmount: unmountAudit } = render(AuditWorkspace, {
+      props: {
+        audit: { verified: true, total_events: 0, events: [] },
+        locale: "zh-CN",
+        m: getMessages("zh-CN"),
+        onReload: async () => {},
+      },
+    });
+    const chainBadge = screen.getByText("签名链完整").closest(".chain-state");
+    expect(chainBadge).toHaveAttribute("tabindex", "0");
+    unmountAudit();
+
+    // Verify CSS animation fill modes do not leave permanent transform/background locks
+    const stageViewRule = appSvelteRaw.match(/\.stage-view\s*\{[^}]*\}/)?.[0] ?? "";
+    expect(stageViewRule).toContain("backwards");
+    expect(stageViewRule).not.toMatch(/\b(both|forwards)\b/);
+
+    const sseRowRule = auditSvelteRaw.match(/\.table-row\.row-sse-new\s*\{[^}]*\}/)?.[0] ?? "";
+    expect(sseRowRule).toContain("sse-row-enter 220ms var(--ease-out-quint) backwards");
+    expect(sseRowRule).toContain("sse-hairline-fade 900ms var(--ease-out-quart);");
   });
 });

@@ -1228,13 +1228,16 @@ fn has_node_shebang(path: &Path) -> bool {
     if file.take(512).read_to_end(&mut buf).is_err() {
         return false;
     }
-    let Ok(text) = std::str::from_utf8(&buf) else {
+    // Slice at the first newline before UTF-8 validation so multi-byte comments
+    // on subsequent lines crossing byte 512 never trigger a false rejection.
+    let first_line_bytes = match buf.iter().position(|&b| b == b'\n') {
+        Some(idx) => &buf[..idx],
+        None => &buf[..],
+    };
+    let Ok(first_line) = std::str::from_utf8(first_line_bytes) else {
         return false;
     };
-    let first_line = text
-        .lines()
-        .next()
-        .unwrap_or_default()
+    let first_line = first_line
         .trim_start_matches('\u{feff}')
         .trim_end_matches('\r');
     let Some(rest) = first_line.strip_prefix("#!") else {
@@ -2923,6 +2926,46 @@ mod tests {
             hang_runtime.ask(None, &big_prompt).await,
             Err(AgentSurfaceError::Timeout)
         ));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn has_node_shebang_handles_utf8_comment_across_512_byte_boundary() {
+        let dir = temp_dir("shebang-utf8-512");
+        let valid_script = dir.join("opencode");
+        let mut content = String::from("#!/usr/bin/env node\r\n// ");
+        // Pad ASCII bytes so a 3-byte UTF-8 character ('中') straddles byte 512.
+        while content.len() < 510 {
+            content.push('a');
+        }
+        content.push_str("中文注释跨越512字节边界\nconsole.log('ok');\n");
+        assert!(content.len() > 512);
+        assert!(!content.is_char_boundary(512));
+        fs::write(&valid_script, content.as_bytes()).unwrap();
+        assert!(has_node_shebang(&valid_script));
+
+        // Fail closed when invalid UTF-8 appears in the first line itself.
+        let invalid_first_line = dir.join("bad-utf8");
+        let mut bad_bytes = b"#!/usr/bin/env node \xff\xfe\nconsole.log('ok');\n".to_vec();
+        fs::write(&invalid_first_line, &bad_bytes).unwrap();
+        assert!(!has_node_shebang(&invalid_first_line));
+
+        // Fail closed when the first line has no newline and exceeds 512 bytes with cut UTF-8.
+        let truncated_first_line = dir.join("truncated-shebang");
+        bad_bytes.clear();
+        bad_bytes.extend_from_slice(b"#!/usr/bin/env node ");
+        while bad_bytes.len() < 510 {
+            bad_bytes.push(b'a');
+        }
+        bad_bytes.extend_from_slice("中".as_bytes());
+        fs::write(&truncated_first_line, &bad_bytes).unwrap();
+        assert!(!has_node_shebang(&truncated_first_line));
+
+        // Fail closed for non-node shebangs even with valid UTF-8 comments.
+        let bash_script = dir.join("bash-tool");
+        fs::write(&bash_script, "#!/bin/bash\n// 中文注释\necho hi\n").unwrap();
+        assert!(!has_node_shebang(&bash_script));
 
         let _ = fs::remove_dir_all(&dir);
     }

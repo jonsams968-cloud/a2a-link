@@ -1,5 +1,7 @@
 <script lang="ts">
+  import Collapsible from "./Collapsible.svelte";
   import Icon from "./Icon.svelte";
+  import { portal } from "../lib/portal";
   import { formatClockTime, formatFutureExpiry, formatPeerDisplayName } from "../lib/humanize";
   import { encodeQrSvgData } from "../lib/qr";
   import type { Messages } from "../lib/i18n";
@@ -159,10 +161,10 @@
 <div class="workspace-split">
   <section class="workspace-main" aria-label={m.devicesHeading}>
     <div class="head-bar">
-      <div>
-        <h1 class="ts-title page-h1">{m.devicesHeading}</h1>
-      </div>
-      <button type="button" class="btn btn-primary" onclick={onOpenPairModal}>
+      <span class="head-meta nums">
+        {peers.length} {m.approvalsTelemetryPeers}
+      </span>
+      <button type="button" class="btn btn-primary btn-sm" onclick={onOpenPairModal}>
         <Icon name="plus" size={14} />
         <span>{m.devicesPairButton}</span>
       </button>
@@ -252,7 +254,7 @@
 
         <dl class="facts-grid">
           <dt>{m.devicesAuthorizedCaps}</dt>
-          <dd>{selectedPeerCaps.join("、") || "-"}</dd>
+          <dd>{selectedPeerCaps.join(locale === "en" ? ", " : "、") || "-"}</dd>
           <dt>{m.colDevice}</dt>
           <dd class="mono truncate">{selectedPeer.org_id.replace(/^org:/, "")}</dd>
         </dl>
@@ -270,13 +272,13 @@
             </span>
           </button>
 
-          {#if showTechIds}
+          <Collapsible open={showTechIds}>
             <pre class="code-block" data-selectable="true">{`org_id:      ${selectedPeer.org_id}
 instance_id: ${selectedPeer.instance_id || "-"}
 harness_id:  ${selectedPeer.harness_id || "a2a-node"}
 org_key_id:  ${selectedPeer.org_key_id || "-"}
 fingerprint: ${selectedPeer.key_fingerprint || "-"}`}</pre>
-          {/if}
+          </Collapsible>
         </div>
       </div>
 
@@ -298,6 +300,7 @@ fingerprint: ${selectedPeer.key_fingerprint || "-"}`}</pre>
 <!-- Centered Pairing Modal -->
 {#if pairModalOpen}
   <div
+    {@attach portal}
     class="modal-backdrop"
     role="presentation"
     onclick={(e) => {
@@ -318,9 +321,16 @@ fingerprint: ${selectedPeer.key_fingerprint || "-"}`}</pre>
         </button>
       </div>
 
-      <div class="modal-tabs">
+      <div class="modal-tabs" role="tablist">
+        <span
+          class="mtab-pill"
+          style="transform: translateX({modalTab === 'accept' ? '100%' : '0%'});"
+          aria-hidden="true"
+        ></span>
         <button
           type="button"
+          role="tab"
+          aria-selected={modalTab === "create"}
           class={["mtab", modalTab === "create" && "active"]}
           onclick={() => {
             modalTab = "create";
@@ -331,6 +341,8 @@ fingerprint: ${selectedPeer.key_fingerprint || "-"}`}</pre>
         </button>
         <button
           type="button"
+          role="tab"
+          aria-selected={modalTab === "accept"}
           class={["mtab", modalTab === "accept" && "active"]}
           onclick={() => {
             modalTab = "accept";
@@ -453,23 +465,25 @@ fingerprint: ${selectedPeer.key_fingerprint || "-"}`}</pre>
     display: flex;
     align-items: center;
     justify-content: space-between;
-    padding: 18px 18px 12px;
+    min-height: 44px;
+    padding: var(--space-2) var(--space-4);
     border-bottom: 1px solid var(--line);
   }
 
-  .page-h1 {
-    margin: 0;
-    font-size: 16px;
-    color: var(--ink);
+  .head-meta {
+    font-size: var(--text-sub);
+    font-weight: var(--weight-medium);
+    color: var(--ink-2);
   }
 
   .table-head {
     display: grid;
     align-items: center;
-    gap: 0 12px;
+    gap: 0 var(--space-3);
     height: 30px;
-    padding: 0 18px;
-    font-size: 11.5px;
+    padding: 0 var(--space-4);
+    font-size: var(--text-meta);
+    font-weight: var(--weight-medium);
     color: var(--faint);
     border-bottom: 1px solid var(--line);
   }
@@ -487,12 +501,13 @@ fingerprint: ${selectedPeer.key_fingerprint || "-"}`}</pre>
     position: relative;
     display: grid;
     align-items: center;
-    gap: 0 12px;
+    gap: 0 var(--space-3);
     height: 40px;
     width: 100%;
-    padding: 0 18px;
+    padding: 0 var(--space-4);
     text-align: left;
-    font-size: 13px;
+    font-size: var(--text-body);
+    transition: background-color 140ms var(--ease-out-quint);
   }
 
   .table-row:hover {
@@ -513,14 +528,14 @@ fingerprint: ${selectedPeer.key_fingerprint || "-"}`}</pre>
   }
 
   .cell-primary {
-    font-weight: 520;
+    font-weight: var(--weight-medium);
     color: var(--ink);
     min-width: 0;
   }
 
   .cell-muted {
     color: var(--muted);
-    font-size: 12.5px;
+    font-size: var(--text-sub);
     min-width: 0;
   }
 
@@ -529,7 +544,7 @@ fingerprint: ${selectedPeer.key_fingerprint || "-"}`}</pre>
     align-items: center;
     justify-content: flex-end;
     gap: 6px;
-    font-size: 12px;
+    font-size: var(--text-sub);
     color: var(--ink-2);
   }
 
@@ -544,29 +559,29 @@ fingerprint: ${selectedPeer.key_fingerprint || "-"}`}</pre>
   }
 
   .empty-block {
-    padding: 28px 18px;
+    padding: var(--space-6) var(--space-4);
   }
   .empty-title {
     margin: 0;
-    font-weight: 560;
-    font-size: 13.5px;
+    font-weight: var(--weight-medium);
+    font-size: var(--text-body);
   }
   .empty-desc {
-    margin: 4px 0 0;
-    font-size: 12.5px;
+    margin: var(--space-1) 0 0;
+    font-size: var(--text-sub);
     color: var(--muted);
   }
 
   .sub-section {
-    padding: 18px;
+    padding: var(--space-4);
     border-top: 1px solid var(--line);
-    margin-top: 10px;
+    margin-top: var(--space-2);
   }
 
   .sub-h2 {
     margin: 0 0 10px;
-    font-size: 12.5px;
-    font-weight: 560;
+    font-size: var(--text-sub);
+    font-weight: var(--weight-medium);
     color: var(--ink-2);
   }
 
@@ -581,11 +596,11 @@ fingerprint: ${selectedPeer.key_fingerprint || "-"}`}</pre>
     align-items: center;
     justify-content: space-between;
     gap: 10px;
-    padding: 8px 10px;
+    padding: var(--space-2) 10px;
     border-radius: var(--radius-md);
     background: var(--surface-subtle);
     box-shadow: inset 0 0 0 1px var(--line);
-    font-size: 12px;
+    font-size: var(--text-sub);
   }
 
   .insp-top {
@@ -598,28 +613,31 @@ fingerprint: ${selectedPeer.key_fingerprint || "-"}`}</pre>
     display: inline-flex;
     align-items: center;
     gap: 6px;
-    font-size: 12px;
+    font-size: var(--text-sub);
     color: var(--ink-2);
   }
 
   .insp-name {
     margin: 0;
-    font-size: 16px;
+    font-size: var(--text-title);
+    line-height: var(--leading-title);
   }
 
   .tech-wrap {
     display: flex;
     flex-direction: column;
-    gap: 8px;
+    gap: var(--space-2);
   }
 
   .tech-toggle {
     display: inline-flex;
     align-items: center;
     gap: 5px;
-    font-size: 12px;
+    font-size: var(--text-sub);
+    font-weight: var(--weight-medium);
     color: var(--muted);
     align-self: flex-start;
+    transition: color 140ms var(--ease-out-quint);
   }
 
   .tech-toggle:hover {
@@ -628,7 +646,7 @@ fingerprint: ${selectedPeer.key_fingerprint || "-"}`}</pre>
 
   .chev {
     display: inline-flex;
-    transition: transform 150ms var(--ease-out);
+    transition: transform 200ms var(--ease-out-quart);
   }
 
   .chev.open {
@@ -637,7 +655,7 @@ fingerprint: ${selectedPeer.key_fingerprint || "-"}`}</pre>
 
   .empty-insp {
     color: var(--muted);
-    font-size: 12.5px;
+    font-size: var(--text-sub);
     justify-content: center;
     align-items: center;
   }
@@ -650,8 +668,10 @@ fingerprint: ${selectedPeer.key_fingerprint || "-"}`}</pre>
     display: flex;
     align-items: center;
     justify-content: center;
-    padding: 16px;
+    padding: var(--space-4);
     background: rgba(15, 18, 24, 0.42);
+    backdrop-filter: blur(8px);
+    animation: modal-fade 160ms var(--ease-out-quart) both;
   }
 
   .modal-card {
@@ -661,19 +681,41 @@ fingerprint: ${selectedPeer.key_fingerprint || "-"}`}</pre>
     background: var(--surface);
     box-shadow: var(--shadow-modal);
     overflow: hidden;
+    animation: modal-enter 220ms var(--ease-out-quart) both;
+  }
+
+  @keyframes modal-fade {
+    from {
+      opacity: 0;
+    }
+    to {
+      opacity: 1;
+    }
+  }
+
+  @keyframes modal-enter {
+    from {
+      opacity: 0;
+      transform: translateY(-6px) scale(0.96);
+    }
+    to {
+      opacity: 1;
+      transform: translateY(0) scale(1);
+    }
   }
 
   .modal-head {
     display: flex;
     align-items: center;
     justify-content: space-between;
-    padding: 14px 18px;
+    padding: var(--space-3) var(--space-4);
     border-bottom: 1px solid var(--line);
   }
 
   .modal-head h2 {
     margin: 0;
-    font-size: 14.5px;
+    font-size: var(--text-body);
+    font-weight: var(--weight-title);
   }
 
   .icon-close {
@@ -683,6 +725,7 @@ fingerprint: ${selectedPeer.key_fingerprint || "-"}`}</pre>
     display: grid;
     place-items: center;
     color: var(--muted);
+    transition: background-color 140ms var(--ease-out-quint), color 140ms var(--ease-out-quint);
   }
   .icon-close:hover {
     background: var(--hover);
@@ -690,34 +733,48 @@ fingerprint: ${selectedPeer.key_fingerprint || "-"}`}</pre>
   }
 
   .modal-tabs {
+    position: relative;
     display: grid;
     grid-template-columns: 1fr 1fr;
-    gap: 4px;
-    margin: 14px 18px 0;
+    margin: var(--space-3) var(--space-4) 0;
     padding: 2px;
     border-radius: var(--radius-md);
     background: var(--rail);
     box-shadow: inset 0 0 0 1px var(--line);
   }
 
-  .mtab {
+  .mtab-pill {
+    position: absolute;
+    top: 2px;
+    left: 2px;
+    width: calc(50% - 2px);
     height: 28px;
     border-radius: var(--radius-sm);
-    font-size: 12.5px;
+    background: var(--surface);
+    box-shadow: var(--shadow-active-nav);
+    pointer-events: none;
+    transition: transform 220ms var(--ease-spring-snappy);
+  }
+
+  .mtab {
+    position: relative;
+    z-index: 1;
+    height: 28px;
+    border-radius: var(--radius-sm);
+    font-size: var(--text-sub);
     color: var(--muted);
+    transition: color 140ms var(--ease-out-quint);
   }
   .mtab.active {
-    background: var(--surface);
     color: var(--ink);
-    font-weight: 540;
-    box-shadow: var(--shadow-active-nav);
+    font-weight: var(--weight-medium);
   }
 
   .modal-body {
-    padding: 16px 18px 18px;
+    padding: var(--space-4);
     display: flex;
     flex-direction: column;
-    gap: 14px;
+    gap: var(--space-3);
   }
 
   .ttl-row {
@@ -728,7 +785,7 @@ fingerprint: ${selectedPeer.key_fingerprint || "-"}`}</pre>
   }
 
   .ttl-label {
-    font-size: 12.5px;
+    font-size: var(--text-sub);
     color: var(--ink-2);
   }
 
@@ -740,14 +797,15 @@ fingerprint: ${selectedPeer.key_fingerprint || "-"}`}</pre>
   .ttl-opt {
     padding: 4px 10px;
     border-radius: var(--radius-sm);
-    font-size: 12px;
+    font-size: var(--text-sub);
     color: var(--muted);
     background: var(--rail);
+    transition: background-color 140ms var(--ease-out-quint), color 140ms var(--ease-out-quint);
   }
   .ttl-opt.active {
     background: var(--ink);
     color: var(--bg);
-    font-weight: 540;
+    font-weight: var(--weight-medium);
   }
 
   .full-btn {
@@ -757,8 +815,8 @@ fingerprint: ${selectedPeer.key_fingerprint || "-"}`}</pre>
   .qr-panel {
     display: flex;
     flex-direction: column;
-    gap: 12px;
-    padding: 14px;
+    gap: var(--space-3);
+    padding: var(--space-3);
     border-radius: var(--radius-md);
     background: var(--surface-subtle);
     box-shadow: inset 0 0 0 1px var(--line);
@@ -768,7 +826,7 @@ fingerprint: ${selectedPeer.key_fingerprint || "-"}`}</pre>
     display: flex;
     align-items: center;
     justify-content: space-between;
-    font-size: 12px;
+    font-size: var(--text-sub);
     color: var(--muted);
   }
 
@@ -788,25 +846,25 @@ fingerprint: ${selectedPeer.key_fingerprint || "-"}`}</pre>
 
   .code-readonly {
     resize: none;
-    font-size: 11.5px;
+    font-size: var(--text-meta);
   }
 
   .field-stack {
     display: flex;
     flex-direction: column;
     gap: 6px;
-    font-size: 12.5px;
+    font-size: var(--text-sub);
     color: var(--ink-2);
   }
 
   .ack-panel {
-    padding: 12px;
+    padding: var(--space-3);
     border-radius: var(--radius-md);
     background: var(--ok-soft);
     display: flex;
     flex-direction: column;
-    gap: 8px;
-    font-size: 12.5px;
+    gap: var(--space-2);
+    font-size: var(--text-sub);
   }
   .ack-panel p {
     margin: 0;
@@ -816,16 +874,16 @@ fingerprint: ${selectedPeer.key_fingerprint || "-"}`}</pre>
   .loopback-opt {
     display: flex;
     align-items: center;
-    gap: 8px;
-    font-size: 12px;
+    gap: var(--space-2);
+    font-size: var(--text-sub);
     color: var(--muted);
   }
 
   .modal-err {
-    padding: 8px 10px;
+    padding: var(--space-2) 10px;
     border-radius: var(--radius-md);
     background: var(--accent-soft);
     color: var(--accent);
-    font-size: 12px;
+    font-size: var(--text-sub);
   }
 </style>
