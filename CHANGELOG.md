@@ -3,6 +3,18 @@
 All notable changes to **A2A-Link** are documented in this file.
 The frozen protocol core `spec/v0.2.1/` remains strictly untouched across releases.
 
+## [0.6.2] - 2026-12-29
+
+### Fixed
+- **Prevent Switch Overflow in Long-Label Agent Tiles (`apps/desktop`)**:
+  - Updated `Tooltip.svelte` `.tooltip-anchor` to default to `flex: none;` (non-shrinking) with an opt-in `shrink` prop (`flex: 0 1 auto; min-width: 0;`) applied specifically to `TopNav.svelte`'s `.node-identity`, preventing wrapped switches, buttons, and pills from being compressed past their fixed widths in flex rows.
+  - Hardened `OverviewWorkspace.svelte` `.agent-tile` (`min-width: 0; overflow: hidden;`), converted `.agent-tile-top` to a rigid two-column grid (`grid-template-columns: minmax(0, 1fr) auto`), constrained `.agent-tile-title-row` and `.meta-mono` truncation (with full-name `title` tooltip), and added `flex: 1; min-width: 0;` to `.agent-info` in `AccessWorkspace.svelte`.
+- **Clean Agent Version Formatting (`apps/desktop/src/lib/humanize.ts`)**:
+  - Added `formatAgentVersion(version)` so numeric versions receive a `v` prefix (`2.1.302 (Claude Code)` → `v2.1.302 (Claude Code)`) while already-prefixed or tool-named strings (`opencode v2.6.7`, `v1.2.3`) are rendered without duplicate `v` prefixes across `OverviewWorkspace.svelte` and `AccessWorkspace.svelte`.
+
+### Changed
+- **Version Alignment (`0.6.2`)**: Bumped Rust workspace crates, `apps/desktop`, `@a2a-link/sdk`, and bilingual documentation to `0.6.2` while keeping `spec/v0.2.1/` and `crates/` untouched.
+
 ## [0.6.1] - 2026-12-29
 
 ### Changed

@@ -151,7 +151,7 @@
       <img src={logoUrl} alt="A2A-Link" class="brand-logo" />
     </div>
 
-    <Tooltip text={identityTooltip} placement="bottom">
+    <Tooltip text={identityTooltip} placement="bottom" shrink>
       <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
       <div class="node-identity" tabindex="0">
         <span class="node-name ts-title">{nodeLabel}</span>
