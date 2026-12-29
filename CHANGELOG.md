@@ -3,6 +3,21 @@
 All notable changes to **A2A-Link** are documented in this file.
 The frozen protocol core `spec/v0.2.1/` remains strictly untouched across releases.
 
+## [0.5.4] - 2026-12-29
+
+### Fixed
+- **Windows npm `.cmd` Shim Compatibility (`opencode` & Native `.exe` Wrappers)**: Extended `resolve_windows_cmd_shim` in `crates/a2a-runtime/src/surfaces/agents.rs` (zero `cmd.exe`, zero path traversal) to support extensionless Node entrypoints under `node_modules` with a verified Node shebang (`#!/usr/bin/env node`, launched directly via `node.exe`) as well as safe relative `.exe` wrappers inside the shim directory (checked with `canonicalize` and `is_disallowed_shell_wrapper_path`). Added clear plain-language `Unavailable` status feedback and disabled-toggle protection in `CapabilitiesWorkspace.svelte`, plus positive/negative unit tests.
+- **Multi-Root Read-Only Shared Folders (`surface_roots`)**: Extended `SurfaceConfig` and `SurfaceRuntime` in `crates/a2a-runtime/src/surfaces/files.rs`, `update_file_surface` in `l0_net.rs`, `PUT /api/v1/surfaces` in `control.rs`, and `a2a-node serve` in `main.rs` so all configured `surface_roots` are mounted concurrently. Single-root configurations retain exact backward compatibility; multi-root configurations list unique safe folder aliases under `"."` and route subpath `list`/`read` calls into per-root isolated `a2a-surface-worker` sandboxes with cross-root traversal and symlink escape protection, covered by unit and E2E tests.
+
+### Changed
+- **Desktop UX Simplification & Plain-Language Audit Localization (`apps/desktop`)**:
+  - Removed the redundant lower "Recent activity" table from `ApprovalsWorkspace.svelte`; when no approvals are pending, shows a calm single-layer protection status state with an "Open audit log" link without forcing open an empty right inspector.
+  - Lowered the 2-column responsive collapse breakpoint in `tokens.css` from `960px` to `820px` and refined the inspector width to `336px` so the minimum `960px` window stays cleanly side-by-side without unintended vertical stacking.
+  - Redesigned `AuditWorkspace.svelte` and `DevicesWorkspace.svelte` inspectors to highlight plain-language titles, one-sentence explanations, and key facts while collapsing raw envelopes, digests, `task_id`/`trace_id`, and key fingerprints behind a developer toggle by default.
+  - Completed bilingual plain-language localization in `apps/desktop/src/lib/humanize.ts` for all real backend audit events (`node.setup`, `cap.grant_issued`, `policy.decision_recorded`, `task.completed`, `peer.*`, `control.*`, `approval.*`) and protocol error codes (`IdRevocationStateStale`, `PolicyDenied`, `EnvDeadlineExceeded`, `EnvPayloadTooLarge`, `EnvExpired`, `EnvInvalidSignature`, `CapNotYetValid`, etc.), removed stale demo node mappings, and eliminated raw `event_name` leaks in fallbacks.
+  - Removed harsh `:focus-visible` black outlines on text inputs in `tokens.css`, `CommandPalette.svelte`, and `AuditWorkspace.svelte`, replacing them with subtle border darkening and a low-opacity focus ring across light and dark themes.
+- **Version Alignment (`0.5.4`)**: Bumped Rust workspace crates, `apps/desktop`, `@a2a-link/sdk`, and bilingual documentation to `0.5.4` while keeping `spec/v0.2.1/` strictly untouched.
+
 ## [0.5.3] - 2026-12-28
 
 ### Added

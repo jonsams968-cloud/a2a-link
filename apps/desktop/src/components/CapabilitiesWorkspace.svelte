@@ -5,6 +5,7 @@
     AgentsResponse,
     ComputeJobSummary,
     ComputeResponse,
+    DiscoveredAgent,
     SurfacesResponse,
   } from "../types/a2a";
 
@@ -33,6 +34,7 @@
   let maxBytes = $state("262144");
   let timeoutMs = $state("15000");
   let saving = $state<string | null>(null);
+  let showComputeParams = $state(false);
 
   $effect(() => {
     selectedIds = agents.agents.filter((a) => a.selected).map((a) => a.id);
@@ -59,12 +61,34 @@
   });
 
   let agentRows = $derived(
-    agents.agents.map((agent) => ({
-      agent,
-      checked: selectedIds.includes(agent.id),
-      placeholder: agent.id === "custom" && !agent.installed && !agent.selected,
-    })),
+    agents.agents.map((agent) => {
+      const checked = selectedIds.includes(agent.id);
+      const unavailable = !agent.installed && agent.readiness === "unavailable";
+      const missing = !agent.installed && !unavailable;
+      return {
+        agent,
+        checked,
+        unavailable,
+        missing,
+        toggleDisabled: !agent.installed && !checked,
+      };
+    }),
   );
+
+  function agentStatusText(agent: DiscoveredAgent): string {
+    if (agent.installed) {
+      return agent.readiness === "installed_unverified"
+        ? m.capAgentUnverified
+        : m.capAgentReady;
+    }
+    return agent.readiness === "unavailable" ? m.capAgentUnavailable : m.capAgentMissing;
+  }
+
+  function folderBasename(path: string): string {
+    const clean = path.replace(/[\\/]+$/, "");
+    const parts = clean.split(/[\\/]/);
+    return parts[parts.length - 1] || path;
+  }
 
   let computeRows = $derived(
     compute.jobs.map((job) => ({
@@ -191,13 +215,23 @@
       {:else}
         {#each agentRows as entry (entry.agent.id)}
           <div class="cap-row">
-            <div class="cap-row-left">
-              <span class="row-title">{entry.agent.display_name || entry.agent.id}</span>
-              {#if defaultAgent === entry.agent.id && entry.checked}
-                <span class="subtle-tag">{m.capDefaultTag}</span>
-              {/if}
-              {#if entry.agent.version}
-                <span class="row-meta mono">v{entry.agent.version}</span>
+            <div class="cap-row-main">
+              <div class="cap-row-left">
+                <span class="row-title">{entry.agent.display_name || entry.agent.id}</span>
+                {#if defaultAgent === entry.agent.id && entry.checked}
+                  <span class="subtle-tag">{m.capDefaultTag}</span>
+                {/if}
+                {#if entry.agent.version}
+                  <span class="row-meta mono">v{entry.agent.version}</span>
+                {/if}
+                {#if !entry.agent.installed}
+                  <span class={["status-tag", entry.unavailable && "warn"]}>
+                    {agentStatusText(entry.agent)}
+                  </span>
+                {/if}
+              </div>
+              {#if entry.unavailable}
+                <div class="row-sub-hint">{m.capAgentUnavailableHint}</div>
               {/if}
             </div>
             <button
@@ -205,7 +239,8 @@
               role="switch"
               aria-checked={entry.checked}
               aria-label={entry.agent.display_name || entry.agent.id}
-              disabled={entry.placeholder}
+              disabled={entry.toggleDisabled}
+              title={entry.unavailable ? m.capAgentUnavailableHint : undefined}
               class="switch"
               onclick={() => void toggleAgent(entry.agent.id, !entry.checked)}
             >
@@ -245,9 +280,17 @@
       {#if roots.length === 0}
         <div class="empty-line">{m.capNoFolders}</div>
       {:else}
+        {#if roots.length > 1}
+          <div class="multi-folder-hint">{m.capFoldersMultiHint}</div>
+        {/if}
         {#each roots as root, idx (root)}
           <div class="cap-row">
-            <span class="mono truncate row-path" data-selectable="true">{root}</span>
+            <div class="cap-row-left">
+              {#if roots.length > 1}
+                <span class="subtle-tag">{folderBasename(root)}</span>
+              {/if}
+              <span class="mono truncate row-path" data-selectable="true">{root}</span>
+            </div>
             <button
               type="button"
               class="btn btn-sm btn-ghost"
@@ -281,7 +324,10 @@
           <button
             type="button"
             class={["cap-row", "clickable", entry.isSelected && "selected-neutral"]}
-            onclick={() => (focus = { kind: "compute", jobId: entry.job.id })}
+            onclick={() => {
+              focus = { kind: "compute", jobId: entry.job.id };
+              showComputeParams = false;
+            }}
           >
             <div class="cap-row-left">
               <span class="row-title mono">{entry.job.id}</span>
@@ -318,7 +364,12 @@
         <dl class="facts-grid">
           {#each agents.agents as a}
             <dt>{a.display_name || a.id}</dt>
-            <dd class="mono">{a.readiness || (a.installed ? "ready" : "missing")} {a.version ? `· ${a.version}` : ""}</dd>
+            <dd>
+              <span>{agentStatusText(a)}</span>
+              {#if a.version}
+                <span class="mono row-meta"> · v{a.version}</span>
+              {/if}
+            </dd>
           {/each}
         </dl>
       </div>
@@ -394,12 +445,24 @@
         </dl>
 
         <div class="param-section">
-          <div class="block-label">{m.capParamWhitelist}</div>
-          <pre class="code-block" data-selectable="true">{focusedJob.params?.length
-            ? focusedJob.params
-                .map((p) => `${p.name}: ${p.param_type}${p.required ? " (required)" : ""}`)
-                .join("\n")
-            : "-"}</pre>
+          <button
+            type="button"
+            class="tech-toggle"
+            aria-expanded={showComputeParams}
+            onclick={() => (showComputeParams = !showComputeParams)}
+          >
+            <span>{m.capParamWhitelist}</span>
+            <span class={["chev", showComputeParams && "open"]}>
+              <Icon name="chevron" size={13} />
+            </span>
+          </button>
+          {#if showComputeParams}
+            <pre class="code-block" data-selectable="true">{focusedJob.params?.length
+              ? focusedJob.params
+                  .map((p) => `${p.name}: ${p.param_type}${p.required ? " (required)" : ""}`)
+                  .join("\n")
+              : "-"}</pre>
+          {/if}
         </div>
       </div>
     {/if}
@@ -474,10 +537,66 @@
     align-items: center;
     justify-content: space-between;
     gap: 12px;
-    height: 38px;
+    min-height: 38px;
     width: 100%;
-    padding: 0 18px;
+    padding: 6px 18px;
     text-align: left;
+  }
+
+  .cap-row-main {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    min-width: 0;
+  }
+
+  .row-sub-hint {
+    font-size: 11.5px;
+    color: var(--warn);
+    line-height: 1.35;
+  }
+
+  .status-tag {
+    font-size: 11px;
+    color: var(--muted);
+    padding: 1px 6px;
+    border-radius: var(--radius-sm);
+    background: var(--rail);
+    white-space: nowrap;
+  }
+
+  .status-tag.warn {
+    color: var(--warn);
+    background: var(--warn-soft);
+  }
+
+  .multi-folder-hint {
+    padding: 2px 18px 8px;
+    font-size: 11.5px;
+    color: var(--muted);
+    line-height: 1.45;
+  }
+
+  .tech-toggle {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    font-size: 12px;
+    color: var(--muted);
+    align-self: flex-start;
+  }
+
+  .tech-toggle:hover {
+    color: var(--ink);
+  }
+
+  .chev {
+    display: inline-flex;
+    transition: transform 150ms var(--ease-out);
+  }
+
+  .chev.open {
+    transform: rotate(180deg);
   }
 
   .cap-row.clickable:hover {
@@ -569,12 +688,6 @@
     display: flex;
     flex-direction: column;
     gap: 6px;
-  }
-
-  .block-label {
-    font-size: 11.5px;
-    font-weight: 540;
-    color: var(--muted);
   }
 
   .btn-row {

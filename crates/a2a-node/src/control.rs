@@ -1679,6 +1679,7 @@ fn handle_surfaces_get(handle: &ControlRuntimeHandle) -> (u16, Value) {
             "max_output_bytes": profile.surface_max_output_bytes.unwrap_or(handle.surface_max_output_bytes),
             "timeout_ms": profile.surface_timeout_ms.unwrap_or(handle.surface_timeout_ms),
             "worker_available": worker_available,
+            "multi_root": profile.surface_roots.len() > 1,
             "surface_descriptor": surface_descriptor,
         }),
     )
@@ -1728,7 +1729,7 @@ fn handle_surfaces_put(handle: &ControlRuntimeHandle, body: &[u8]) -> (u16, Valu
         .unwrap_or(handle.surface_timeout_ms);
 
     let live_cfg = if handle.node_server.is_some() {
-        if let Some(primary) = validated_roots.first() {
+        if !validated_roots.is_empty() {
             let Some(prog) = resolve_worker_program_opt(handle.surface_worker_override.as_deref())
             else {
                 return (
@@ -1738,8 +1739,8 @@ fn handle_surfaces_put(handle: &ControlRuntimeHandle, body: &[u8]) -> (u16, Valu
                     }),
                 );
             };
-            let cfg = SurfaceConfig::new(
-                primary.clone(),
+            let cfg = SurfaceConfig::with_roots(
+                validated_roots.clone(),
                 effective_max_bytes,
                 Duration::from_millis(effective_timeout_ms),
                 prog,

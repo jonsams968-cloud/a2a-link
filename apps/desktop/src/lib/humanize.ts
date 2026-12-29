@@ -2,6 +2,7 @@ import type { AppLocale, AuditEventRow, PendingApproval, StartupMode, TrustedPee
 
 export interface HumanAuditSummary {
   title: string;
+  description: string;
   sourceName: string;
   outcomeLabel: string;
   reasonDetail?: string;
@@ -17,21 +18,13 @@ export interface HumanApprovalView {
   paramPairs: Array<{ label: string; value: string }>;
 }
 
-const KNOWN_NODE_NAMES: Record<string, { zh: string; en: string }> = {
-  "org:workstation-local": { zh: "本机工作站", en: "Local Workstation" },
-  "org:macbook-studio": { zh: "工作室 MacBook Pro", en: "Studio MacBook Pro" },
-  "org:linux-builder": { zh: "研发台式机 Linux", en: "Build Workstation Linux" },
-  "org:ipad-field": { zh: "移动终端 iPad", en: "Field iPad" },
-};
-
-const KNOWN_JOB_NAMES: Record<string, { zh: string; en: string }> = {
-  "local-whisper-transcribe": { zh: "语音转写 · 会议录音", en: "Speech transcription" },
-  "local-subtitle-extract": { zh: "字幕提取 · 演示视频", en: "Subtitle extraction" },
-  "local-ocr-batch": { zh: "文档识别 · 批量扫描", en: "Batch document OCR" },
-  "local-embedding-index": { zh: "向量索引 · 本地知识库", en: "Local embedding index" },
-};
-
 const KNOWN_PARAM_LABELS: Record<string, { zh: string; en: string }> = {
+  op: { zh: "操作类型", en: "Operation" },
+  path: { zh: "目标路径", en: "Path" },
+  agent: { zh: "AI 助手", en: "Agent" },
+  prompt: { zh: "任务指令", en: "Prompt" },
+  workdir: { zh: "工作目录", en: "Working directory" },
+  query: { zh: "查询内容", en: "Query" },
   input_clip: { zh: "音频文件", en: "Audio file" },
   input_video: { zh: "视频文件", en: "Video file" },
   model: { zh: "模型", en: "Model" },
@@ -50,10 +43,6 @@ const KNOWN_ERROR_REASONS: Record<string, { zh: string; en: string }> = {
     zh: "本机操作员手动拒绝了本次请求",
     en: "Denied manually by the local operator",
   },
-  APPROVAL_EXPIRED: {
-    zh: "等待人工确认超时，系统自动阻断执行",
-    en: "Timed out waiting for approval and blocked automatically",
-  },
   PEER_REVOKED: {
     zh: "来源设备已被移出信任列表",
     en: "Source device was removed from trusted peers",
@@ -62,6 +51,455 @@ const KNOWN_ERROR_REASONS: Record<string, { zh: string; en: string }> = {
     zh: "节点正处于暂停状态",
     en: "Node is currently paused",
   },
+  ID_REVOCATION_STATE_STALE: {
+    zh: "对端吊销状态已过期或未通过实时校验，系统拒绝放行",
+    en: "Peer revocation status is stale or could not be verified",
+  },
+  ID_UNKNOWN_PRINCIPAL: {
+    zh: "未能识别请求的发起身份",
+    en: "Requesting principal is not recognized",
+  },
+  ID_KEY_REVOKED: {
+    zh: "对端签名密钥已被吊销",
+    en: "Peer signing key has been revoked",
+  },
+  ID_SUBJECT_REVOKED: {
+    zh: "请求主体已被撤销信任",
+    en: "Requesting subject has been revoked",
+  },
+  ID_CROSS_ORG_AUTHORITY_DENIED: {
+    zh: "跨设备越权校验未通过",
+    en: "Cross-device authority check was denied",
+  },
+  POLICY_DENIED: {
+    zh: "不符合本机安全策略或超出授权范围，请求被拦截",
+    en: "Blocked because the request violates local security policy or scope",
+  },
+  ENV_DEADLINE_EXCEEDED: {
+    zh: "任务执行超过允许的时长上限，系统已自动终止",
+    en: "Execution exceeded the timeout limit and was stopped automatically",
+  },
+  ENV_PAYLOAD_TOO_LARGE: {
+    zh: "请求或返回内容超出设定的字节上限",
+    en: "Request or output exceeded the configured size limit",
+  },
+  ENV_PAYLOAD_INVALID: {
+    zh: "请求参数格式无效或未通过校验",
+    en: "Request parameters are invalid or malformed",
+  },
+  ENV_EXPIRED: {
+    zh: "请求消息已超过有效期",
+    en: "Request envelope has expired",
+  },
+  ENV_INVALID_SIGNATURE: {
+    zh: "消息签名校验失败，请求被丢弃",
+    en: "Envelope signature verification failed",
+  },
+  ENV_REPLAY_DETECTED: {
+    zh: "检测到重复提交的请求消息，已拦截防重放",
+    en: "Duplicate or replayed request detected and blocked",
+  },
+  ENV_RATE_LIMITED: {
+    zh: "请求过于频繁，触发本机限流保护",
+    en: "Too many requests; local rate limit applied",
+  },
+  ENV_NETWORK_MISMATCH: {
+    zh: "对端所属网络标识与本机不一致",
+    en: "Peer network ID does not match this node",
+  },
+  CAP_NOT_YET_VALID: {
+    zh: "授权凭证尚未到生效时间",
+    en: "Capability grant is not valid yet",
+  },
+  CAP_EXPIRED: {
+    zh: "授权凭证已过期，请重新发起授权",
+    en: "Capability grant has expired",
+  },
+  CAP_REVOKED: {
+    zh: "对应的授权凭证已被撤销",
+    en: "Capability grant has been revoked",
+  },
+  CAP_NOT_FOUND: {
+    zh: "未找到请求对应的本机能力授权",
+    en: "Requested capability grant was not found",
+  },
+  CAP_INVALID_SIGNATURE: {
+    zh: "授权凭证签名校验失败",
+    en: "Capability grant signature is invalid",
+  },
+  CAP_RESOURCE_DENIED: {
+    zh: "无权访问目标资源",
+    en: "Access to the requested resource is denied",
+  },
+  CAP_ACTION_DENIED: {
+    zh: "当前授权不允许执行该操作",
+    en: "Requested action is not permitted by this grant",
+  },
+  CAP_ALREADY_CONSUMED: {
+    zh: "单次授权凭证已被使用，无法重复执行",
+    en: "Single-use capability grant has already been consumed",
+  },
+  APPROVAL_REQUIRED: {
+    zh: "该高敏操作需要本机操作员单次确认",
+    en: "This sensitive action requires single-use local approval",
+  },
+  APPROVAL_EXPIRED: {
+    zh: "等待人工确认超时，系统自动阻断执行",
+    en: "Timed out waiting for approval and blocked automatically",
+  },
+  APPROVAL_ALREADY_CONSUMED: {
+    zh: "本次审批许可已使用，不能重复生效",
+    en: "Approval ticket was already consumed",
+  },
+  APPROVAL_REVOKED: {
+    zh: "审批请求已被撤销",
+    en: "Approval request was revoked",
+  },
+  APPROVAL_DIGEST_MISMATCH: {
+    zh: "执行参数与已批准内容不一致，已自动拦截",
+    en: "Execution parameters did not match the approved request",
+  },
+  APPROVAL_TOCTOU_DETECTED: {
+    zh: "检测到审批后参数发生变化，已自动阻断",
+    en: "Parameter change detected after approval; execution blocked",
+  },
+};
+
+const NORMALIZED_ERROR_REASONS: Record<string, { zh: string; en: string }> = Object.fromEntries(
+  Object.entries(KNOWN_ERROR_REASONS).map(([key, val]) => [
+    key.replace(/[^a-z0-9]/gi, "").toUpperCase(),
+    val,
+  ]),
+);
+
+export function resolveErrorReason(errorCode: string | undefined, locale: AppLocale): string | undefined {
+  if (!errorCode) return undefined;
+  const normalized = errorCode.replace(/[^a-z0-9]/gi, "").toUpperCase();
+  const mapped = KNOWN_ERROR_REASONS[errorCode] ?? NORMALIZED_ERROR_REASONS[normalized];
+  if (mapped) {
+    return locale === "en" ? mapped.en : mapped.zh;
+  }
+  return locale === "en"
+    ? "Request was blocked by local security verification"
+    : "请求未通过本机安全校验，已被拦截";
+}
+
+interface BilingualCopy {
+  zh: { title: string; description: string };
+  en: { title: string; description: string };
+}
+
+const AUDIT_EVENT_COPY: Record<string, BilingualCopy> = {
+  "node.setup": {
+    zh: {
+      title: "初始化本机节点",
+      description: "完成本机加密身份与节点基础配置初始化。",
+    },
+    en: {
+      title: "Initialized local node",
+      description: "Created local cryptographic identity and saved node configuration.",
+    },
+  },
+  "cap.grant_issued": {
+    zh: {
+      title: "签发临时访问凭证",
+      description: "为已信任的对端设备签发了受限范围的一次性/短期访问凭证。",
+    },
+    en: {
+      title: "Issued capability grant",
+      description: "Issued a scoped capability grant for a trusted peer request.",
+    },
+  },
+  "policy.decision_recorded": {
+    zh: {
+      title: "完成访问安全检查",
+      description: "节点已对本次访问请求完成身份、权限与本地策略核验。",
+    },
+    en: {
+      title: "Completed access policy check",
+      description: "Verified caller identity, capability grant, and local security policy.",
+    },
+  },
+  "task.completed": {
+    zh: {
+      title: "完成受控任务",
+      description: "在本地隔离环境中完成受控任务并返回执行回执。",
+    },
+    en: {
+      title: "Completed controlled task",
+      description: "Finished the controlled task in an isolated environment and recorded its receipt.",
+    },
+  },
+  "approval.requested": {
+    zh: {
+      title: "收到跨设备审批请求",
+      description: "远端设备请求调用本机受控能力，等待你单次确认。",
+    },
+    en: {
+      title: "Approval requested by remote device",
+      description: "A remote peer requested access to a guarded local capability.",
+    },
+  },
+  "approval.ticket_issued": {
+    zh: {
+      title: "已允许本次执行",
+      description: "你已确认并签发单次执行许可，仅对本次参数生效。",
+    },
+    en: {
+      title: "Approved once and issued ticket",
+      description: "Issued a single-use approval ticket bound to these exact parameters.",
+    },
+  },
+  "approval.ticket_consumed": {
+    zh: {
+      title: "已核销单次许可并开始运行",
+      description: "单次执行许可已被核销作废，受控任务开始在沙箱中运行。",
+    },
+    en: {
+      title: "Single-use ticket consumed",
+      description: "Consumed the single-use approval ticket and started execution.",
+    },
+  },
+  "approval.granted": {
+    zh: {
+      title: "已允许本次执行",
+      description: "你已批准该次跨设备调用请求。",
+    },
+    en: {
+      title: "Approved once and issued ticket",
+      description: "Approved this cross-device request once.",
+    },
+  },
+  "approval.denied": {
+    zh: {
+      title: "已拒绝跨设备请求",
+      description: "你手动拒绝了本次请求，未向远端开放任何本地能力。",
+    },
+    en: {
+      title: "Remote request denied",
+      description: "You manually denied this request; no local action was run.",
+    },
+  },
+  "approval.rejected": {
+    zh: {
+      title: "校验未通过，拒绝请求",
+      description: "审批凭据与请求参数或来源不匹配，系统已自动拒收。",
+    },
+    en: {
+      title: "Request rejected by verification",
+      description: "Approval ticket verification failed and the request was rejected.",
+    },
+  },
+  "approval.expired": {
+    zh: {
+      title: "确认超时，自动阻断请求",
+      description: "在有效期内未收到人工确认，系统已安全拦截该请求。",
+    },
+    en: {
+      title: "Approval timed out and blocked",
+      description: "No confirmation arrived before the deadline; the request was blocked.",
+    },
+  },
+  "approval.cancelled": {
+    zh: {
+      title: "审批请求已取消",
+      description: "该待确认请求在执行前已被取消。",
+    },
+    en: {
+      title: "Approval request cancelled",
+      description: "The pending approval request was cancelled before execution.",
+    },
+  },
+  "approval.disconnected": {
+    zh: {
+      title: "来源设备断开，终止请求",
+      description: "发起请求的对端设备已断开连接，待审批项自动结束。",
+    },
+    en: {
+      title: "Caller disconnected; request stopped",
+      description: "The requesting peer disconnected while waiting for approval.",
+    },
+  },
+  "approval.queue_full": {
+    zh: {
+      title: "审批队列已满，拒收新请求",
+      description: "待处理审批数量已达上限，为保护本机已拒绝新请求。",
+    },
+    en: {
+      title: "Approval queue full; request rejected",
+      description: "Pending approval queue reached capacity and rejected the new request.",
+    },
+  },
+  "approval.peer_revoked": {
+    zh: {
+      title: "设备信任已撤销，终止请求",
+      description: "来源设备已被移出信任列表，相关审批请求立即终止。",
+    },
+    en: {
+      title: "Caller trust revoked; request stopped",
+      description: "Source peer was revoked from trusted devices and its pending request stopped.",
+    },
+  },
+  "control.kill_switch_engaged": {
+    zh: {
+      title: "暂停节点",
+      description: "已手动暂停节点中继连接并断开所有活跃远端会话。",
+    },
+    en: {
+      title: "Node paused",
+      description: "Paused relay traffic and closed all active remote sessions.",
+    },
+  },
+  "control.kill_switch.engaged": {
+    zh: {
+      title: "暂停节点",
+      description: "已手动暂停节点中继连接并断开所有活跃远端会话。",
+    },
+    en: {
+      title: "Node paused",
+      description: "Paused relay traffic and closed all active remote sessions.",
+    },
+  },
+  "control.kill_switch_resumed": {
+    zh: {
+      title: "恢复节点连接",
+      description: "节点已退出暂停状态，恢复正常的跨设备安全协同。",
+    },
+    en: {
+      title: "Node connection resumed",
+      description: "Resumed normal relay connectivity and policy checks.",
+    },
+  },
+  "control.kill_switch.resumed": {
+    zh: {
+      title: "恢复节点连接",
+      description: "节点已退出暂停状态，恢复正常的跨设备安全协同。",
+    },
+    en: {
+      title: "Node connection resumed",
+      description: "Resumed normal relay connectivity and policy checks.",
+    },
+  },
+  "control.agents_updated": {
+    zh: {
+      title: "更新本机 AI 助手策略",
+      description: "已更新允许远端调用的本机 AI 助手列表或工作目录。",
+    },
+    en: {
+      title: "Updated local AI agent policy",
+      description: "Updated the allowlisted local AI agents or working directory.",
+    },
+  },
+  "control.surfaces_updated": {
+    zh: {
+      title: "更新只读共享目录与配额",
+      description: "已更新本机允许远端只读访问的文件夹白名单或资源限制。",
+    },
+    en: {
+      title: "Updated read-only folders and limits",
+      description: "Updated the shared read-only folders or worker output/timeout limits.",
+    },
+  },
+  "peer.pairing.created": {
+    zh: {
+      title: "生成一次性配对码",
+      description: "创建了有时效的一次性配对码，用于添加新的可信设备。",
+    },
+    en: {
+      title: "Generated one-time pairing code",
+      description: "Created a time-limited pairing code for a new trusted device.",
+    },
+  },
+  "peer.paired": {
+    zh: {
+      title: "完成新设备配对",
+      description: "已验证签名并把新设备加入本机信任列表。",
+    },
+    en: {
+      title: "Completed device pairing",
+      description: "Verified signatures and added the peer to trusted devices.",
+    },
+  },
+  "peer.pairing.accepted": {
+    zh: {
+      title: "完成新设备配对",
+      description: "已导入对端配对码并建立双向签名信任。",
+    },
+    en: {
+      title: "Completed device pairing",
+      description: "Accepted the peer pairing code and established mutual trust.",
+    },
+  },
+  "peer.revoked": {
+    zh: {
+      title: "撤销设备信任",
+      description: "已将该设备移出信任列表，后续远端请求将被拒绝。",
+    },
+    en: {
+      title: "Revoked device trust",
+      description: "Removed the device from trusted peers and invalidated its access.",
+    },
+  },
+  "cap.invoke.succeeded": {
+    zh: {
+      title: "完成授权能力调用",
+      description: "已完成一次已授权的本机能力调用。",
+    },
+    en: {
+      title: "Authorized capability call completed",
+      description: "Completed an authorized local capability invocation.",
+    },
+  },
+  "cap.invoke.denied": {
+    zh: {
+      title: "拦截越界能力调用",
+      description: "请求超出本机授权范围，已被安全边界拦截。",
+    },
+    en: {
+      title: "Blocked out-of-scope capability call",
+      description: "Blocked a capability call that exceeded allowed scope.",
+    },
+  },
+  "policy.allow": {
+    zh: {
+      title: "策略检查通过",
+      description: "请求符合本地安全策略，允许继续执行。",
+    },
+    en: {
+      title: "Policy check passed",
+      description: "Request satisfied local security policy.",
+    },
+  },
+  "policy.deny": {
+    zh: {
+      title: "策略检查拦截请求",
+      description: "本地安全策略未放行本次请求。",
+    },
+    en: {
+      title: "Blocked by local policy",
+      description: "Request was denied by local security policy.",
+    },
+  },
+  "policy.aggregate_impact": {
+    zh: {
+      title: "触发影响范围安全检查",
+      description: "系统对高影响操作的累计风险进行了安全核查。",
+    },
+    en: {
+      title: "Checked aggregate impact policy",
+      description: "Evaluated cumulative impact safeguards for a guarded action.",
+    },
+  },
+  "policy.bounded_preauth_used": {
+    zh: {
+      title: "使用受限预授权额度",
+      description: "在预设安全额度内放行了本次受控调用。",
+    },
+    en: {
+      title: "Used bounded pre-authorization",
+      description: "Allowed a controlled call within pre-authorized safety bounds.",
+    },
+  },
 };
 
 export function formatNodeDisplayName(
@@ -69,10 +507,7 @@ export function formatNodeDisplayName(
   principalId: string | undefined,
   locale: AppLocale,
 ): string {
-  if (orgId && KNOWN_NODE_NAMES[orgId]) {
-    return locale === "en" ? KNOWN_NODE_NAMES[orgId].en : KNOWN_NODE_NAMES[orgId].zh;
-  }
-  const cleanPrincipal = principalId && principalId.toLowerCase() !== "dick" ? principalId : "";
+  const cleanPrincipal = principalId?.trim() || "";
   if (cleanPrincipal) return cleanPrincipal;
   if (orgId) return orgId.replace(/^org:/, "");
   return locale === "en" ? "Local node" : "本机节点";
@@ -137,6 +572,19 @@ export function formatClockTime(iso: string): string {
   return `${hh}:${mm}:${ss}`;
 }
 
+export function formatDateTime(iso: string, locale: AppLocale): string {
+  const ts = Date.parse(iso);
+  if (!Number.isFinite(ts)) return iso;
+  return new Date(ts).toLocaleString(locale === "en" ? "en-US" : "zh-CN", {
+    month: "2-digit",
+    day: "2-digit",
+    hour: "2-digit",
+    minute: "2-digit",
+    second: "2-digit",
+    hour12: false,
+  });
+}
+
 export function formatRelativeTime(iso: string, locale: AppLocale): string {
   const ts = Date.parse(iso);
   if (!Number.isFinite(ts)) return iso;
@@ -177,17 +625,20 @@ export function formatCountdown(remainingMs: number): string {
 
 export function formatApprovalView(item: PendingApproval, locale: AppLocale): HumanApprovalView {
   const jobId = item.job_id || item.operation || "task";
-  const knownJob = KNOWN_JOB_NAMES[jobId];
-  const title = knownJob
-    ? locale === "en"
-      ? knownJob.en
-      : knownJob.zh
-    : locale === "en"
-      ? `Run ${jobId}`
-      : `运行任务 · ${jobId}`;
+  let title: string;
+  if (item.job_id) {
+    title = locale === "en" ? `Controlled task · ${item.job_id}` : `受控任务 · ${item.job_id}`;
+  } else if (item.operation === "agent.ask" || item.operation === "agent.run") {
+    title = locale === "en" ? "Invoke local AI agent" : "调用本机 AI 助手";
+  } else if (item.operation === "resource.read") {
+    title = locale === "en" ? "Read shared local folder" : "访问本机只读共享目录";
+  } else {
+    title = locale === "en" ? "Remote execution request" : "跨设备受控执行请求";
+  }
 
   const callerName = formatNodeDisplayName(item.caller_org_id, item.caller_principal_id, locale);
-  const targetName = item.device_label || item.device || (locale === "en" ? "Local runner" : "本机算力环境");
+  const targetName =
+    item.device_label || item.device || (locale === "en" ? "Local runner" : "本机受控环境");
 
   const paramPairs: Array<{ label: string; value: string }> = [];
   for (const [k, v] of Object.entries(item.params_summary || {})) {
@@ -211,6 +662,58 @@ export function formatApprovalView(item: PendingApproval, locale: AppLocale): Hu
   };
 }
 
+function fallbackAuditCopy(
+  category: HumanAuditSummary["category"],
+  locale: AppLocale,
+): { title: string; description: string } {
+  if (locale === "en") {
+    switch (category) {
+      case "approval":
+        return {
+          title: "Approval activity",
+          description: "Recorded a human approval decision or status update.",
+        };
+      case "control":
+        return {
+          title: "Node control update",
+          description: "Recorded a local node configuration or state change.",
+        };
+      case "pairing":
+        return {
+          title: "Device trust activity",
+          description: "Recorded a device pairing or trust status change.",
+        };
+      case "policy":
+        return {
+          title: "Security policy check",
+          description: "Recorded an access or capability policy evaluation.",
+        };
+    }
+  }
+  switch (category) {
+    case "approval":
+      return {
+        title: "安全审批记录",
+        description: "记录了一次跨设备调用的人工审批状态变化。",
+      };
+    case "control":
+      return {
+        title: "节点控制操作",
+        description: "记录了一次本机节点配置或运行状态调整。",
+      };
+    case "pairing":
+      return {
+        title: "设备信任记录",
+        description: "记录了一次可信设备配对或信任关系变更。",
+      };
+    case "policy":
+      return {
+        title: "安全策略检查记录",
+        description: "记录了一次本地权限与安全边界核验。",
+      };
+  }
+}
+
 export function humanizeAuditRow(row: AuditEventRow, locale: AppLocale): HumanAuditSummary {
   const ev = row.event;
   const name = ev.event_name || "unknown";
@@ -219,69 +722,18 @@ export function humanizeAuditRow(row: AuditEventRow, locale: AppLocale): HumanAu
 
   let category: HumanAuditSummary["category"] = "policy";
   if (name.startsWith("approval.")) category = "approval";
-  else if (name.startsWith("control.")) category = "control";
+  else if (name.startsWith("control.") || name.startsWith("node.")) category = "control";
   else if (name.startsWith("peer.")) category = "pairing";
 
-  const titlesZh: Record<string, string> = {
-    "approval.requested": "收到跨设备审批请求",
-    "approval.ticket_issued": "已允许本次执行",
-    "approval.ticket_consumed": "已核销单次许可并开始运行",
-    "approval.granted": "已允许本次执行",
-    "approval.denied": "已拒绝跨设备请求",
-    "approval.rejected": "校验未通过，拒绝请求",
-    "approval.expired": "确认超时，自动阻断请求",
-    "approval.cancelled": "请求已取消",
-    "approval.disconnected": "来源设备断开，终止请求",
-    "approval.queue_full": "审批队列已满，拒收新请求",
-    "approval.peer_revoked": "设备信任已撤销，终止请求",
-    "control.kill_switch_engaged": "暂停节点",
-    "control.kill_switch.engaged": "暂停节点",
-    "control.kill_switch_resumed": "恢复节点连接",
-    "control.kill_switch.resumed": "恢复节点连接",
-    "control.agents_updated": "更新本机 AI 助手策略",
-    "control.surfaces_updated": "更新只读共享目录与配额",
-    "peer.pairing.created": "生成一次性配对码",
-    "peer.paired": "完成新设备配对",
-    "peer.pairing.accepted": "完成新设备配对",
-    "peer.revoked": "撤销设备信任",
-    "cap.invoke.succeeded": "完成授权能力调用",
-    "cap.invoke.denied": "拦截越界能力调用",
-    "policy.allow": "策略检查通过",
-    "policy.deny": "策略检查拦截请求",
-  };
+  const copyEntry = AUDIT_EVENT_COPY[name];
+  const baseCopy = copyEntry
+    ? locale === "en"
+      ? copyEntry.en
+      : copyEntry.zh
+    : fallbackAuditCopy(category, locale);
 
-  const titlesEn: Record<string, string> = {
-    "approval.requested": "Approval requested by remote device",
-    "approval.ticket_issued": "Approved once and issued ticket",
-    "approval.ticket_consumed": "Single-use ticket consumed",
-    "approval.granted": "Approved once and issued ticket",
-    "approval.denied": "Remote request denied",
-    "approval.rejected": "Request rejected by verification",
-    "approval.expired": "Approval timed out and blocked",
-    "approval.cancelled": "Approval request cancelled",
-    "approval.disconnected": "Caller disconnected; request cancelled",
-    "approval.queue_full": "Approval queue full; request rejected",
-    "approval.peer_revoked": "Caller trust revoked; request stopped",
-    "control.kill_switch_engaged": "Node paused",
-    "control.kill_switch.engaged": "Node paused",
-    "control.kill_switch_resumed": "Node connection resumed",
-    "control.kill_switch.resumed": "Node connection resumed",
-    "control.agents_updated": "Updated local AI agent policy",
-    "control.surfaces_updated": "Updated read-only folders and limits",
-    "peer.pairing.created": "Generated one-time pairing code",
-    "peer.paired": "Completed device pairing",
-    "peer.pairing.accepted": "Completed device pairing",
-    "peer.revoked": "Revoked device trust",
-    "cap.invoke.succeeded": "Authorized capability call completed",
-    "cap.invoke.denied": "Blocked out-of-scope capability call",
-    "policy.allow": "Policy check passed",
-    "policy.deny": "Blocked by local policy",
-  };
-
-  const title =
-    (locale === "en" ? titlesEn[name] : titlesZh[name]) ||
-    (locale === "en" ? `Node event (${name})` : `节点记录 · ${name}`);
-
+  let title = baseCopy.title;
+  let description = baseCopy.description;
   let outcomeLabel = locale === "en" ? "Recorded" : "已记录";
   let tone: HumanAuditSummary["tone"] = "neutral";
   let reasonDetail: string | undefined;
@@ -293,16 +745,22 @@ export function humanizeAuditRow(row: AuditEventRow, locale: AppLocale): HumanAu
     } else {
       outcomeLabel = locale === "en" ? "Blocked" : "已阻断";
       tone = "danger";
-      if (row.receipt.error_code) {
-        const mapped = KNOWN_ERROR_REASONS[row.receipt.error_code];
-        reasonDetail = mapped
-          ? locale === "en"
-            ? mapped.en
-            : mapped.zh
-          : row.receipt.error_code;
+      reasonDetail = resolveErrorReason(row.receipt.error_code, locale);
+      if (name === "policy.decision_recorded") {
+        title = locale === "en" ? "Blocked by access policy check" : "访问安全检查已拦截";
+        description =
+          locale === "en"
+            ? "Access check failed and the request was blocked before reaching local resources."
+            : "访问安全检查未通过，系统已在到达本地资源前拦截该请求。";
       }
     }
   } else if (
+    name === "node.setup" ||
+    name === "cap.grant_issued" ||
+    name === "task.completed" ||
+    name === "policy.decision_recorded" ||
+    name === "policy.allow" ||
+    name === "cap.invoke.succeeded" ||
     name.includes("ticket_issued") ||
     name.includes("ticket_consumed") ||
     name.includes("granted") ||
@@ -311,10 +769,18 @@ export function humanizeAuditRow(row: AuditEventRow, locale: AppLocale): HumanAu
     name === "peer.paired" ||
     name.includes("updated")
   ) {
-    outcomeLabel = locale === "en" ? "Completed" : "已完成";
+    outcomeLabel =
+      name === "policy.decision_recorded" || name === "policy.allow"
+        ? locale === "en"
+          ? "Allowed"
+          : "已放行"
+        : locale === "en"
+          ? "Completed"
+          : "已完成";
     tone = "ok";
   } else if (
     name.includes("denied") ||
+    name.includes("deny") ||
     name.includes("rejected") ||
     name.includes("revoked") ||
     name.includes("kill") ||
@@ -350,7 +816,10 @@ export function humanizeAuditRow(row: AuditEventRow, locale: AppLocale): HumanAu
             ? "Pending"
             : "待确认";
     tone = "warn";
+  } else if (name === "peer.pairing.created") {
+    outcomeLabel = locale === "en" ? "Completed" : "已生成";
+    tone = "ok";
   }
 
-  return { title, sourceName, outcomeLabel, reasonDetail, tone, category };
+  return { title, description, sourceName, outcomeLabel, reasonDetail, tone, category };
 }

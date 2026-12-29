@@ -1,6 +1,11 @@
 <script lang="ts">
   import Icon from "./Icon.svelte";
-  import { formatClockTime, formatRelativeTime, humanizeAuditRow } from "../lib/humanize";
+  import {
+    formatClockTime,
+    formatDateTime,
+    formatRelativeTime,
+    humanizeAuditRow,
+  } from "../lib/humanize";
   import type { Messages } from "../lib/i18n";
   import type { AppLocale, AuditEventRow, AuditResponse } from "../types/a2a";
 
@@ -16,6 +21,7 @@
   let filterCategory = $state<"all" | "approval" | "policy" | "pairing" | "control">("all");
   let search = $state("");
   let selectedSeq = $state<number | null>(null);
+  let showTechDetails = $state(false);
   let reloading = $state(false);
 
   let filtered = $derived.by(() => {
@@ -26,6 +32,7 @@
       if (!q) return true;
       const hay = [
         h.title,
+        h.description,
         h.sourceName,
         h.outcomeLabel,
         h.reasonDetail || "",
@@ -43,9 +50,11 @@
     if (filtered.length > 0) {
       if (!selectedSeq || !filtered.some((r) => r.sequence === selectedSeq)) {
         selectedSeq = filtered[0].sequence;
+        showTechDetails = false;
       }
     } else {
       selectedSeq = null;
+      showTechDetails = false;
     }
   });
 
@@ -160,7 +169,10 @@
               entry.isSelected && entry.h.tone === "danger" && "selected",
               entry.isSelected && entry.h.tone !== "danger" && "selected-neutral",
             ]}
-            onclick={() => (selectedSeq = entry.row.sequence)}
+            onclick={() => {
+              selectedSeq = entry.row.sequence;
+              showTechDetails = false;
+            }}
           >
             <span class="cell-muted mono nums">{formatClockTime(entry.row.event.occurred_at)}</span>
             <span class={["cell-status", entry.h.tone === "danger" && "text-danger"]}>
@@ -180,16 +192,23 @@
     {#if selectedRow && selectedHuman}
       <div class="inspector-body">
         <div class="insp-top">
-          <span class={["insp-status", selectedHuman.tone === "danger" && "text-danger"]}>
+          <span
+            class={[
+              "insp-badge",
+              selectedHuman.tone === "ok" && "ok",
+              selectedHuman.tone === "danger" && "danger",
+              selectedHuman.tone === "warn" && "warn",
+            ]}
+          >
             <span class={["dot", dotToneClass(selectedHuman.tone)]}></span>
             <span>{selectedHuman.outcomeLabel}</span>
           </span>
-          <span class="mono nums seq-tag">#{selectedRow.sequence}</span>
+          <span class="insp-rel">{formatRelativeTime(selectedRow.event.occurred_at, locale)}</span>
         </div>
 
         <div class="insp-head">
           <h2 class="ts-title">{selectedHuman.title}</h2>
-          <p class="insp-rel">{formatRelativeTime(selectedRow.event.occurred_at, locale)}</p>
+          <p class="insp-desc">{selectedHuman.description}</p>
         </div>
 
         {#if selectedHuman.reasonDetail}
@@ -200,27 +219,37 @@
         {/if}
 
         <dl class="facts-grid">
-          <dt>{m.auditFieldSeq}</dt>
-          <dd class="mono nums">#{selectedRow.sequence}</dd>
-          <dt>{m.auditFieldTime}</dt>
-          <dd class="mono nums">{selectedRow.event.occurred_at}</dd>
           <dt>{m.auditFieldActor}</dt>
           <dd>{selectedHuman.sourceName}</dd>
           <dt>{m.auditFieldResult}</dt>
-          <dd>{selectedHuman.outcomeLabel}</dd>
-          {#if selectedRow.event.event_hash}
-            <dt>{m.auditFieldHash}</dt>
-            <dd class="mono truncate" data-selectable="true">{selectedRow.event.event_hash}</dd>
-          {/if}
+          <dd class={[selectedHuman.tone === "danger" && "text-danger"]}>
+            {selectedHuman.outcomeLabel}
+          </dd>
+          <dt>{m.auditFieldTime}</dt>
+          <dd class="mono nums">{formatDateTime(selectedRow.event.occurred_at, locale)}</dd>
         </dl>
 
-        <div class="raw-section">
-          <div class="raw-label">{m.auditRawEnvelope}</div>
-          <pre class="code-block" data-selectable="true"><span class="dim">event_name:</span> {selectedRow.event.event_name}
+        <div class="tech-wrap">
+          <button
+            type="button"
+            class="tech-toggle"
+            aria-expanded={showTechDetails}
+            onclick={() => (showTechDetails = !showTechDetails)}
+          >
+            <span>{m.auditTechDetailsToggle}</span>
+            <span class={["chev", showTechDetails && "open"]}>
+              <Icon name="chevron" size={13} />
+            </span>
+          </button>
+
+          {#if showTechDetails}
+            <pre class="code-block" data-selectable="true"><span class="dim">sequence:</span>   #{selectedRow.sequence}
+<span class="dim">event_name:</span> {selectedRow.event.event_name}
 {#if selectedRow.receipt?.error_code}<span class="hl">error_code: {selectedRow.receipt.error_code}</span>{/if}<span class="dim">actor_org:</span>  {selectedRow.event.actor?.org_id || "-"}
 <span class="dim">task_id:</span>    {selectedRow.event.task_id || "-"}
 <span class="dim">trace_id:</span>   {selectedRow.event.trace_id || "-"}
 <span class="dim">digest:</span>     {selectedRow.event.event_hash || "-"}</pre>
+          {/if}
         </div>
       </div>
     {:else}
@@ -295,6 +324,12 @@
     background: var(--surface);
     box-shadow: inset 0 0 0 1px var(--line-strong);
     color: var(--faint);
+    transition: box-shadow 140ms var(--ease-out), color 140ms var(--ease-out);
+  }
+
+  .search-wrap:focus-within {
+    box-shadow: inset 0 0 0 1px var(--focus-border), 0 0 0 3px var(--focus-ring);
+    color: var(--ink-2);
   }
 
   .search-input {
@@ -303,6 +338,11 @@
     color: var(--ink);
     font-size: 12px;
     width: 100%;
+  }
+
+  .search-input:focus,
+  .search-input:focus-visible {
+    outline: none;
   }
 
   .search-input::placeholder {
@@ -346,7 +386,7 @@
   }
 
   .audit-cols {
-    grid-template-columns: 76px 84px minmax(180px, 1.5fr) minmax(120px, 0.9fr);
+    grid-template-columns: 68px 74px minmax(110px, 1.5fr) minmax(80px, 0.9fr);
   }
 
   .table-body {
@@ -438,20 +478,39 @@
     display: flex;
     align-items: center;
     justify-content: space-between;
+    gap: 10px;
   }
 
-  .insp-status {
+  .insp-badge {
     display: inline-flex;
     align-items: center;
     gap: 6px;
-    font-size: 12px;
+    padding: 3px 9px;
+    border-radius: 999px;
+    background: var(--rail);
+    font-size: 11.5px;
     font-weight: 560;
     color: var(--ink-2);
   }
 
-  .seq-tag {
+  .insp-badge.ok {
+    background: var(--ok-soft);
+    color: var(--ok);
+  }
+
+  .insp-badge.danger {
+    background: var(--accent-soft);
+    color: var(--accent);
+  }
+
+  .insp-badge.warn {
+    background: var(--warn-soft);
+    color: var(--warn);
+  }
+
+  .insp-rel {
     font-size: 12px;
-    color: var(--faint);
+    color: var(--muted);
   }
 
   .insp-head h2 {
@@ -461,10 +520,11 @@
     color: var(--ink);
   }
 
-  .insp-rel {
-    margin: 4px 0 0;
-    font-size: 12px;
-    color: var(--muted);
+  .insp-desc {
+    margin: 6px 0 0;
+    font-size: 12.5px;
+    color: var(--ink-2);
+    line-height: 1.5;
   }
 
   .reason-callout {
@@ -487,16 +547,32 @@
     line-height: 1.45;
   }
 
-  .raw-section {
+  .tech-wrap {
     display: flex;
     flex-direction: column;
-    gap: 7px;
+    gap: 8px;
   }
 
-  .raw-label {
-    font-size: 11.5px;
-    font-weight: 540;
+  .tech-toggle {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    font-size: 12px;
     color: var(--muted);
+    align-self: flex-start;
+  }
+
+  .tech-toggle:hover {
+    color: var(--ink);
+  }
+
+  .chev {
+    display: inline-flex;
+    transition: transform 150ms var(--ease-out);
+  }
+
+  .chev.open {
+    transform: rotate(180deg);
   }
 
   .empty-insp {

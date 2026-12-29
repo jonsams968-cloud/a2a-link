@@ -589,7 +589,6 @@
           status={liveStatus}
           approvals={liveApprovals}
           {approvalSyncedAtMs}
-          recentAudit={activeAudit.events}
           {locale}
           {busyKill}
           shortcutsDisabled={commandOpen || pairModalOpen}

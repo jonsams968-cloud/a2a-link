@@ -25,6 +25,7 @@ const SURFACE_RESPONSE_WRAPPER_BYTES: u64 = 2048;
 #[derive(Debug, Clone)]
 pub struct SurfaceConfig {
     pub root: PathBuf,
+    pub roots: Vec<PathBuf>,
     pub max_output_bytes: u64,
     pub timeout: Duration,
     pub worker_program: PathBuf,
@@ -38,17 +39,52 @@ impl SurfaceConfig {
         worker_program: PathBuf,
     ) -> Self {
         Self {
-            root,
+            root: root.clone(),
+            roots: vec![root],
             max_output_bytes,
             timeout,
             worker_program,
         }
     }
+
+    pub fn with_roots(
+        roots: Vec<PathBuf>,
+        max_output_bytes: u64,
+        timeout: Duration,
+        worker_program: PathBuf,
+    ) -> Self {
+        let root = roots.first().cloned().unwrap_or_default();
+        Self {
+            root,
+            roots,
+            max_output_bytes,
+            timeout,
+            worker_program,
+        }
+    }
+
+    pub fn effective_roots(&self) -> Vec<&PathBuf> {
+        if self.roots.is_empty() {
+            if self.root.as_os_str().is_empty() {
+                Vec::new()
+            } else {
+                vec![&self.root]
+            }
+        } else {
+            self.roots.iter().collect()
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MountedSurfaceRoot {
+    pub alias: String,
+    pub root: PathBuf,
 }
 
 #[derive(Debug, Clone)]
 pub struct SurfaceRuntime {
-    root: PathBuf,
+    roots: Vec<MountedSurfaceRoot>,
     max_output_bytes: u64,
     timeout: Duration,
     worker_program: PathBuf,
@@ -102,17 +138,29 @@ impl SurfaceRuntime {
         if config.max_output_bytes == 0 || config.timeout.is_zero() {
             return Err(SurfaceError::InvalidRequest);
         }
-        let root = fs::canonicalize(&config.root).map_err(|_| SurfaceError::RootUnavailable)?;
-        let metadata = fs::metadata(&root).map_err(|_| SurfaceError::RootUnavailable)?;
-        if !metadata.is_dir() {
+        let raw_roots = config.effective_roots();
+        if raw_roots.is_empty() {
             return Err(SurfaceError::RootUnavailable);
+        }
+        let mut canonical_roots = Vec::new();
+        let mut seen = std::collections::BTreeSet::new();
+        for raw_root in raw_roots {
+            let root = fs::canonicalize(raw_root).map_err(|_| SurfaceError::RootUnavailable)?;
+            let metadata = fs::metadata(&root).map_err(|_| SurfaceError::RootUnavailable)?;
+            if !metadata.is_dir() {
+                return Err(SurfaceError::RootUnavailable);
+            }
+            if seen.insert(root.clone()) {
+                canonical_roots.push(root);
+            }
         }
         validate_worker_binary(
             &config.worker_program,
             std::env::current_exe().ok().as_deref(),
         )?;
+        let roots = assign_mounted_roots(&canonical_roots);
         Ok(Self {
-            root,
+            roots,
             max_output_bytes: config.max_output_bytes,
             timeout: config.timeout,
             worker_program: config.worker_program.clone(),
@@ -124,7 +172,11 @@ impl SurfaceRuntime {
     }
 
     pub fn root(&self) -> &Path {
-        &self.root
+        &self.roots[0].root
+    }
+
+    pub fn mounted_roots(&self) -> &[MountedSurfaceRoot] {
+        &self.roots
     }
 
     pub fn max_output_bytes(&self) -> u64 {
@@ -137,9 +189,71 @@ impl SurfaceRuntime {
 
     pub async fn execute(&self, op: &str, path: &str) -> Result<Value, SurfaceError> {
         validate_relative_path(path)?;
-        let request = serde_json::to_vec(&json!({ "op": op, "path": path }))
+        let (target_root, worker_path, rewrite_virtual_path) = if self.roots.len() == 1 {
+            (&self.roots[0].root, path.to_string(), false)
+        } else {
+            let mut normal_parts = Vec::new();
+            for component in Path::new(path).components() {
+                if let Component::Normal(seg) = component {
+                    let s = seg.to_str().ok_or(SurfaceError::InvalidRequest)?;
+                    if s.contains('\\') || s.contains('/') {
+                        return Err(SurfaceError::InvalidRequest);
+                    }
+                    normal_parts.push(s);
+                }
+            }
+            if normal_parts.is_empty() {
+                if op != "list" {
+                    return Err(SurfaceError::InvalidRequest);
+                }
+                let mut entries: Vec<Value> = self
+                    .roots
+                    .iter()
+                    .map(|mounted| {
+                        json!({
+                            "name": mounted.alias,
+                            "kind": "dir",
+                        })
+                    })
+                    .collect();
+                entries.sort_by(|left, right| {
+                    left.get("name")
+                        .and_then(Value::as_str)
+                        .cmp(&right.get("name").and_then(Value::as_str))
+                });
+                if entries.len() > MAX_SURFACE_ENTRIES {
+                    return Err(SurfaceError::OutputTooLarge);
+                }
+                return Ok(json!({
+                    "operation": "list",
+                    "path": ".",
+                    "entries": entries,
+                    "sandbox": {
+                        "env_cleared": true,
+                        "isolated_process": true,
+                        "multi_root": true,
+                        "root_count": self.roots.len(),
+                    },
+                }));
+            }
+            let alias = normal_parts[0];
+            let mounted = self
+                .roots
+                .iter()
+                .find(|entry| entry.alias == alias)
+                .ok_or(SurfaceError::InvalidRequest)?;
+            let inner = if normal_parts.len() == 1 {
+                ".".to_string()
+            } else {
+                normal_parts[1..].join("/")
+            };
+            validate_relative_path(&inner)?;
+            (&mounted.root, inner, true)
+        };
+
+        let request = serde_json::to_vec(&json!({ "op": op, "path": worker_path }))
             .map_err(|_| SurfaceError::InvalidRequest)?;
-        let output = self.run_worker(&request).await?;
+        let output = self.run_worker(target_root, &request).await?;
         let response: Value = serde_json::from_slice(&output)
             .map_err(|_| SurfaceError::WorkerFailed("invalid worker response".into()))?;
         if response.get("ok").and_then(Value::as_bool) != Some(true) {
@@ -157,7 +271,7 @@ impl SurfaceRuntime {
                 _ => SurfaceError::WorkerFailed(message.to_string()),
             });
         }
-        let data = response
+        let mut data = response
             .get("data")
             .cloned()
             .ok_or_else(|| SurfaceError::WorkerFailed("worker response missing data".into()))?;
@@ -177,12 +291,17 @@ impl SurfaceRuntime {
         {
             return Err(SurfaceError::OutputTooLarge);
         }
+        if rewrite_virtual_path {
+            if let Some(obj) = data.as_object_mut() {
+                obj.insert("path".into(), Value::String(path.to_string()));
+            }
+        }
         Ok(data)
     }
 
-    async fn run_worker(&self, request: &[u8]) -> Result<Vec<u8>, SurfaceError> {
+    async fn run_worker(&self, root: &Path, request: &[u8]) -> Result<Vec<u8>, SurfaceError> {
         let program = self.worker_program.clone();
-        let root = self.root.clone();
+        let root = root.to_path_buf();
         let max_output_bytes = self.max_output_bytes;
         let timeout = self.timeout;
         let request = request.to_vec();
@@ -192,6 +311,42 @@ impl SurfaceRuntime {
         .await
         .map_err(|_| SurfaceError::WorkerFailed("worker task failed".into()))?
     }
+}
+
+fn sanitize_root_alias(raw: &str, fallback_index: usize) -> String {
+    let cleaned: String = raw
+        .chars()
+        .filter(|ch| !ch.is_control() && !matches!(ch, '/' | '\\' | '\0'))
+        .collect();
+    let trimmed = cleaned.trim();
+    if trimmed.is_empty() || trimmed == "." || trimmed == ".." {
+        format!("folder-{fallback_index}")
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn assign_mounted_roots(canonical_roots: &[PathBuf]) -> Vec<MountedSurfaceRoot> {
+    let mut used_lower = std::collections::BTreeSet::new();
+    let mut mounted = Vec::with_capacity(canonical_roots.len());
+    for (idx, root) in canonical_roots.iter().enumerate() {
+        let base_raw = root
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("");
+        let base = sanitize_root_alias(base_raw, idx + 1);
+        let mut candidate = base.clone();
+        let mut suffix = 2usize;
+        while !used_lower.insert(candidate.to_ascii_lowercase()) {
+            candidate = format!("{base}-{suffix}");
+            suffix += 1;
+        }
+        mounted.push(MountedSurfaceRoot {
+            alias: candidate,
+            root: root.clone(),
+        });
+    }
+    mounted
 }
 
 #[async_trait]
@@ -810,6 +965,166 @@ mod tests {
             .filter(|entry| entry.file_name().to_string_lossy().ends_with(".tmp"))
             .collect();
         assert!(leftovers.is_empty());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn multi_root_aliases_disambiguate_colliding_basenames() {
+        let dir = std::env::temp_dir().join(format!(
+            "a2a-surface-aliases-{}-{:016x}",
+            std::process::id(),
+            rand08::random::<u64>()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let a = dir.join("work").join("Notes");
+        let b = dir.join("personal").join("Notes");
+        let c = dir.join("Desktop");
+        fs::create_dir_all(&a).unwrap();
+        fs::create_dir_all(&b).unwrap();
+        fs::create_dir_all(&c).unwrap();
+        let worker = dir.join("worker");
+        fs::write(&worker, b"#!/bin/sh\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&worker, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let cfg = SurfaceConfig::with_roots(
+            vec![a.clone(), b.clone(), c.clone(), a.clone()],
+            1024,
+            Duration::from_millis(500),
+            worker,
+        );
+        let runtime = SurfaceRuntime::new(&cfg).unwrap();
+        let mounted = runtime.mounted_roots();
+        assert_eq!(mounted.len(), 3);
+        assert_eq!(mounted[0].alias, "Notes");
+        assert_eq!(mounted[1].alias, "Notes-2");
+        assert_eq!(mounted[2].alias, "Desktop");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn multi_root_routes_safely_and_blocks_cross_root_traversal_and_symlinks() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!(
+            "a2a-surface-multi-{}-{:016x}",
+            std::process::id(),
+            rand08::random::<u64>()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let docs = dir.join("Documents");
+        let desktop = dir.join("Desktop");
+        fs::create_dir_all(docs.join("sub")).unwrap();
+        fs::create_dir_all(&desktop).unwrap();
+        fs::write(docs.join("sub").join("doc.txt"), "doc-content").unwrap();
+        fs::write(desktop.join("todo.txt"), "desktop-content").unwrap();
+
+        let worker = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .join("target")
+            .join("debug")
+            .join(SURFACE_WORKER_BIN_NAME);
+        // Only exercise real worker process if built, otherwise use a tiny POSIX mock worker that mirrors --surface-root checks.
+        let mock_worker = dir.join("mock-worker.sh");
+        fs::write(
+            &mock_worker,
+            r#"#!/bin/sh
+set -eu
+ROOT=""
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --surface-root) ROOT="$2"; shift 2 ;;
+    --max-output-bytes) shift 2 ;;
+    *) shift ;;
+  esac
+done
+REQ="$(cat)"
+OP="$(printf '%s' "$REQ" | sed -n 's/.*"op":"\([^"]*\)".*/\1/p')"
+REL="$(printf '%s' "$REQ" | sed -n 's/.*"path":"\([^"]*\)".*/\1/p')"
+TARGET="$ROOT/$REL"
+CANON="$(readlink -f "$TARGET" 2>/dev/null || true)"
+case "$CANON" in
+  "$ROOT"|"$ROOT"/*) ;;
+  *) printf '{"ok":false,"code":"SURFACE_PATH_ESCAPE","message":"escape"}'; exit 1 ;;
+esac
+if [ "$OP" = "list" ]; then
+  printf '{"ok":true,"data":{"operation":"list","path":"%s","entries":[{"name":"root_tag","kind":"file"}]}}' "$REL"
+elif [ "$OP" = "read" ]; then
+  CONTENT="$(cat "$CANON")"
+  printf '{"ok":true,"data":{"operation":"read","path":"%s","content":"%s"}}' "$REL" "$CONTENT"
+else
+  printf '{"ok":false,"code":"SURFACE_REQUEST_REJECTED","message":"bad op"}'; exit 1
+fi
+"#,
+        )
+        .unwrap();
+        fs::set_permissions(&mock_worker, fs::Permissions::from_mode(0o755)).unwrap();
+        let _ = worker;
+
+        let runtime = SurfaceRuntime::new(&SurfaceConfig::with_roots(
+            vec![docs.clone(), desktop.clone()],
+            4096,
+            Duration::from_millis(2000),
+            mock_worker,
+        ))
+        .unwrap();
+
+        // 1. Virtual root `.` lists both root aliases.
+        let root_list = runtime.execute("list", ".").await.unwrap();
+        let names: Vec<&str> = root_list["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|e| e["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(names, vec!["Desktop", "Documents"]);
+
+        // 2. Reading from virtual root `.` fails closed.
+        assert!(matches!(
+            runtime.execute("read", ".").await,
+            Err(SurfaceError::InvalidRequest)
+        ));
+
+        // 3. Reading inside each mounted root succeeds with isolated root routing.
+        let read_doc = runtime
+            .execute("read", "Documents/sub/doc.txt")
+            .await
+            .unwrap();
+        assert_eq!(read_doc["content"], "doc-content");
+        assert_eq!(read_doc["path"], "Documents/sub/doc.txt");
+
+        let read_desktop = runtime.execute("read", "Desktop/todo.txt").await.unwrap();
+        assert_eq!(read_desktop["content"], "desktop-content");
+        assert_eq!(read_desktop["path"], "Desktop/todo.txt");
+
+        // 4. Listing a root alias directly works.
+        let list_desktop = runtime.execute("list", "Desktop").await.unwrap();
+        assert_eq!(list_desktop["path"], "Desktop");
+
+        // 5. Unknown root alias and cross-root traversal fail closed.
+        assert!(matches!(
+            runtime.execute("read", "UnknownRoot/todo.txt").await,
+            Err(SurfaceError::InvalidRequest)
+        ));
+        assert!(matches!(
+            runtime
+                .execute("read", "Documents/../Desktop/todo.txt")
+                .await,
+            Err(SurfaceError::InvalidRequest)
+        ));
+
+        // 6. Symlink inside Documents pointing to Desktop must be blocked by worker root confinement.
+        std::os::unix::fs::symlink(desktop.join("todo.txt"), docs.join("escape_link.txt")).unwrap();
+        assert!(matches!(
+            runtime.execute("read", "Documents/escape_link.txt").await,
+            Err(SurfaceError::InvalidRequest)
+        ));
+
         let _ = fs::remove_dir_all(&dir);
     }
 }

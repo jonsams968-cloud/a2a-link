@@ -40,6 +40,7 @@
   }: Props = $props();
 
   let selectedOrgId = $state<string | null>(null);
+  let showTechIds = $state(false);
   let modalTab = $state<"create" | "accept">("create");
   let ttl = $state("5m");
   let allowLoopback = $state(false);
@@ -54,9 +55,11 @@
     if (peers.length > 0) {
       if (!selectedOrgId || !peers.some((p) => p.org_id === selectedOrgId)) {
         selectedOrgId = peers[0].org_id;
+        showTechIds = false;
       }
     } else {
       selectedOrgId = null;
+      showTechIds = false;
     }
   });
 
@@ -182,7 +185,10 @@
           <button
             type="button"
             class={["table-row", "peer-cols", row.isSelected && "selected-neutral"]}
-            onclick={() => (selectedOrgId = row.peer.org_id)}
+            onclick={() => {
+              selectedOrgId = row.peer.org_id;
+              showTechIds = false;
+            }}
           >
             <span class="cell-primary truncate">{formatPeerDisplayName(row.peer, locale)}</span>
             <span class="cell-muted truncate">{row.caps.join(" · ") || "-"}</span>
@@ -240,7 +246,6 @@
                   : m.devicesStateTrusted}
             </span>
           </span>
-          <span class="mono harness-tag">{selectedPeer.harness_id || "a2a-node"}</span>
         </div>
 
         <h2 class="ts-title insp-name">{formatPeerDisplayName(selectedPeer, locale)}</h2>
@@ -248,17 +253,30 @@
         <dl class="facts-grid">
           <dt>{m.devicesAuthorizedCaps}</dt>
           <dd>{selectedPeerCaps.join("、") || "-"}</dd>
-          <dt>Org ID</dt>
-          <dd class="mono" data-selectable="true">{selectedPeer.org_id}</dd>
-          <dt>Instance</dt>
-          <dd class="mono" data-selectable="true">{selectedPeer.instance_id || "-"}</dd>
-          <dt>Key ID</dt>
-          <dd class="mono" data-selectable="true">{selectedPeer.org_key_id || "-"}</dd>
+          <dt>{m.colDevice}</dt>
+          <dd class="mono truncate">{selectedPeer.org_id.replace(/^org:/, "")}</dd>
         </dl>
 
-        <div class="fp-block">
-          <div class="block-label">{m.devicesTechIds}</div>
-          <pre class="code-block" data-selectable="true">{selectedPeer.key_fingerprint || "-"}</pre>
+        <div class="tech-wrap">
+          <button
+            type="button"
+            class="tech-toggle"
+            aria-expanded={showTechIds}
+            onclick={() => (showTechIds = !showTechIds)}
+          >
+            <span>{m.devicesTechIds}</span>
+            <span class={["chev", showTechIds && "open"]}>
+              <Icon name="chevron" size={13} />
+            </span>
+          </button>
+
+          {#if showTechIds}
+            <pre class="code-block" data-selectable="true">{`org_id:      ${selectedPeer.org_id}
+instance_id: ${selectedPeer.instance_id || "-"}
+harness_id:  ${selectedPeer.harness_id || "a2a-node"}
+org_key_id:  ${selectedPeer.org_key_id || "-"}
+fingerprint: ${selectedPeer.key_fingerprint || "-"}`}</pre>
+          {/if}
         </div>
       </div>
 
@@ -457,7 +475,7 @@
   }
 
   .peer-cols {
-    grid-template-columns: minmax(150px, 1.1fr) minmax(160px, 1.3fr) 82px;
+    grid-template-columns: minmax(100px, 1.1fr) minmax(100px, 1.3fr) 74px;
   }
 
   .table-body {
@@ -584,26 +602,37 @@
     color: var(--ink-2);
   }
 
-  .harness-tag {
-    font-size: 11.5px;
-    color: var(--faint);
-  }
-
   .insp-name {
     margin: 0;
     font-size: 16px;
   }
 
-  .fp-block {
+  .tech-wrap {
     display: flex;
     flex-direction: column;
-    gap: 6px;
+    gap: 8px;
   }
 
-  .block-label {
-    font-size: 11.5px;
-    font-weight: 540;
+  .tech-toggle {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    font-size: 12px;
     color: var(--muted);
+    align-self: flex-start;
+  }
+
+  .tech-toggle:hover {
+    color: var(--ink);
+  }
+
+  .chev {
+    display: inline-flex;
+    transition: transform 150ms var(--ease-out);
+  }
+
+  .chev.open {
+    transform: rotate(180deg);
   }
 
   .empty-insp {

@@ -269,6 +269,100 @@ describe("Bilingual audit, countdown & relay helpers", () => {
     expect(blockedEn.reasonDetail).toContain("read-only folders");
   });
 
+  it("localizes every real backend audit event and protocol error code without leaking raw codes", () => {
+    const realEvents = [
+      "node.setup",
+      "cap.grant_issued",
+      "policy.decision_recorded",
+      "task.completed",
+      "peer.paired",
+      "peer.revoked",
+      "peer.pairing.created",
+      "peer.pairing.accepted",
+      "control.kill_switch_engaged",
+      "control.kill_switch_resumed",
+      "control.agents_updated",
+      "control.surfaces_updated",
+      "approval.requested",
+      "approval.ticket_issued",
+      "approval.ticket_consumed",
+      "approval.granted",
+      "approval.denied",
+      "approval.rejected",
+      "approval.expired",
+      "approval.cancelled",
+      "approval.disconnected",
+      "approval.queue_full",
+      "approval.peer_revoked",
+    ];
+    for (const eventName of realEvents) {
+      const zh = humanizeAuditRow(
+        {
+          sequence: 1,
+          event: { event_name: eventName, occurred_at: new Date().toISOString() },
+        },
+        "zh-CN",
+      );
+      const en = humanizeAuditRow(
+        {
+          sequence: 1,
+          event: { event_name: eventName, occurred_at: new Date().toISOString() },
+        },
+        "en",
+      );
+      expect(zh.title).not.toContain(eventName);
+      expect(en.title).not.toContain(eventName);
+      expect(zh.description.length).toBeGreaterThan(4);
+      expect(en.description.length).toBeGreaterThan(4);
+    }
+
+    // policy.decision_recorded with failed receipt highlights block
+    const deniedPolicy = humanizeAuditRow(
+      {
+        sequence: 2,
+        event: { event_name: "policy.decision_recorded", occurred_at: new Date().toISOString() },
+        receipt: { task_state: "failed", error_code: "IdRevocationStateStale" },
+      },
+      "zh-CN",
+    );
+    expect(deniedPolicy.outcomeLabel).toBe("已阻断");
+    expect(deniedPolicy.title).toContain("拦截");
+    expect(deniedPolicy.reasonDetail).toContain("吊销状态");
+
+    // All key protocol error codes map cleanly
+    for (const code of [
+      "IdRevocationStateStale",
+      "PolicyDenied",
+      "EnvDeadlineExceeded",
+      "EnvPayloadTooLarge",
+      "EnvExpired",
+      "EnvInvalidSignature",
+      "CapNotYetValid",
+    ]) {
+      const res = humanizeAuditRow(
+        {
+          sequence: 3,
+          event: { event_name: "policy.decision_recorded", occurred_at: new Date().toISOString() },
+          receipt: { task_state: "failed", error_code: code },
+        },
+        "en",
+      );
+      expect(res.reasonDetail).toBeTruthy();
+      expect(res.reasonDetail).not.toContain(code);
+    }
+
+    // Unknown event fallback never leaks raw dot.case/snake_case
+    const unknownZh = humanizeAuditRow(
+      {
+        sequence: 4,
+        event: { event_name: "custom.future_internal_event", occurred_at: new Date().toISOString() },
+      },
+      "zh-CN",
+    );
+    expect(unknownZh.title).not.toContain("custom.future_internal_event");
+    expect(unknownZh.title).not.toContain("节点记录 ·");
+  });
+
   it("formats countdowns cleanly and infers local vs cross-device relay modes", () => {
     expect(formatCountdown(90_000)).toBe("1:30");
     expect(formatCountdown(5_000)).toBe("0:05");
@@ -291,7 +385,7 @@ describe("Bilingual audit, countdown & relay helpers", () => {
   });
 });
 
-describe("A2A-Link Desktop v0.5.3 Lifecycle & Master-Detail Workspace", () => {
+describe("A2A-Link Desktop v0.5.4 Lifecycle & Master-Detail Workspace", () => {
   it("shows clean connection state in non-Tauri browser preview with zero fake approvals", async () => {
     render(App);
 
@@ -303,7 +397,7 @@ describe("A2A-Link Desktop v0.5.3 Lifecycle & Master-Detail Workspace", () => {
     expect(screen.queryByText("语音转写 · 会议录音")).not.toBeInTheDocument();
   });
 
-  it("renders real workbench without demo controls, supports relay switching, and stops cleanly to unlock", async () => {
+  it("renders real workbench without demo controls, removes recent-audit clutter on approvals, folds audit tech details, and clarifies unavailable agents", async () => {
     (window as unknown as Record<string, unknown>).__TAURI_INTERNALS__ = {};
     mockTauri.status = makeLiveStatus("ws://127.0.0.1:9000");
     mockTauri.bootstrap = makeBootstrap();
@@ -316,6 +410,22 @@ describe("A2A-Link Desktop v0.5.3 Lifecycle & Master-Detail Workspace", () => {
         online: true,
       },
     ];
+    mockTauri.agents = {
+      agents: [
+        {
+          id: "opencode",
+          display_name: "OpenCode CLI",
+          installed: false,
+          selected: false,
+          readiness: "unavailable",
+        },
+      ],
+      allowed_workdir: "/tmp/work",
+    };
+    mockTauri.surfaces = {
+      surface_roots: ["/tmp/docs", "/tmp/Desktop"],
+      worker_available: true,
+    };
     mockTauri.audit = {
       verified: true,
       total_events: 1,
@@ -323,9 +433,10 @@ describe("A2A-Link Desktop v0.5.3 Lifecycle & Master-Detail Workspace", () => {
         {
           sequence: 1,
           event: {
-            event_name: "approval.requested",
+            event_name: "policy.decision_recorded",
             occurred_at: new Date().toISOString(),
             actor: { org_id: "org:macbook-studio" },
+            trace_id: "trace-secret-999",
           },
         },
       ],
@@ -335,7 +446,8 @@ describe("A2A-Link Desktop v0.5.3 Lifecycle & Master-Detail Workspace", () => {
 
     // Real approvals workspace rendered; zero demo buttons anywhere
     expect(await screen.findByRole("heading", { name: "审批队列" })).toBeInTheDocument();
-    expect(screen.getAllByText("语音转写 · 会议录音").length).toBeGreaterThanOrEqual(1);
+    expect(screen.getAllByText(/local-whisper-transcribe/).length).toBeGreaterThanOrEqual(1);
+    expect(screen.queryByText("最近记录")).not.toBeInTheDocument();
     expect(screen.queryByRole("button", { name: "演示" })).not.toBeInTheDocument();
     expect(screen.queryByRole("button", { name: "模拟请求" })).not.toBeInTheDocument();
 
@@ -345,11 +457,28 @@ describe("A2A-Link Desktop v0.5.3 Lifecycle & Master-Detail Workspace", () => {
     expect(screen.getByAltText("A2A-Link")).toBeInTheDocument();
     await fireEvent.click(screen.getByRole("button", { name: "Expand sidebar" }));
 
-    // Approve live request
+    // Approve live request -> shows clean single-layer empty state with audit link
     await fireEvent.click(screen.getByRole("button", { name: /^允许本次执行/ }));
     await waitFor(() => {
-      expect(screen.getByText("当前没有待审批请求")).toBeInTheDocument();
+      expect(screen.getByText("当前没有待确认请求")).toBeInTheDocument();
     });
+    expect(screen.getByText("节点保护已开启")).toBeInTheDocument();
+    expect(screen.queryByLabelText("Inspector")).not.toBeInTheDocument();
+
+    // Navigate to Audit via empty state button -> plain-language summary shown, tech details collapsed by default
+    await fireEvent.click(screen.getByRole("button", { name: "查看安全审计" }));
+    expect(await screen.findByRole("heading", { name: "安全审计" })).toBeInTheDocument();
+    expect(screen.getAllByText("完成访问安全检查").length).toBeGreaterThanOrEqual(1);
+    expect(screen.queryByText(/trace-secret-999/)).not.toBeInTheDocument();
+    await fireEvent.click(screen.getByRole("button", { name: "查看技术详情（开发者）" }));
+    expect(screen.getByText(/trace-secret-999/)).toBeInTheDocument();
+
+    // Navigate to Capabilities -> unavailable agent shows clear hint & disabled switch; multi-folder hint shown
+    await fireEvent.click(screen.getByRole("button", { name: /本机能力/ }));
+    expect(await screen.findByRole("heading", { name: "本机能力" })).toBeInTheDocument();
+    expect(screen.getAllByText("暂不可用").length).toBeGreaterThanOrEqual(1);
+    expect(screen.getByRole("switch", { name: "OpenCode CLI" })).toBeDisabled();
+    expect(screen.getByText(/已共享多个目录时/)).toBeInTheDocument();
 
     // Command palette omits simulate command
     await fireEvent.keyDown(window, { key: "k", ctrlKey: true });
