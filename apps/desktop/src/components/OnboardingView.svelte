@@ -1,8 +1,10 @@
 <script lang="ts">
   import { onDestroy } from "svelte";
   import logoUrl from "../assets/logo.png";
+  import Collapsible from "./Collapsible.svelte";
   import Icon from "./Icon.svelte";
   import RelayModeSelector from "./RelayModeSelector.svelte";
+  import Tooltip from "./Tooltip.svelte";
   import { DEFAULT_LOCAL_RELAY_URL, inferRelayMode } from "../lib/humanize";
   import type { Messages } from "../lib/i18n";
   import type { AppLocale, AppTheme, BootstrapStatus, StartupMode } from "../types/a2a";
@@ -230,24 +232,29 @@
     </div>
 
     <div class="top-actions">
-      <button
-        type="button"
-        class="btn btn-sm btn-ghost"
-        onclick={onToggleTheme}
-        title={theme === "light" ? m.themeDark : m.themeLight}
-        aria-label={theme === "light" ? m.themeDark : m.themeLight}
+      <Tooltip text={theme === "light" ? m.themeDark : m.themeLight} placement="bottom">
+        <button
+          type="button"
+          class="btn btn-sm btn-ghost"
+          onclick={onToggleTheme}
+          aria-label={theme === "light" ? m.themeDark : m.themeLight}
+        >
+          <Icon name={theme === "light" ? "moon" : "sun"} size={13} />
+        </button>
+      </Tooltip>
+      <Tooltip
+        text={locale === "zh-CN" ? "Switch to English" : "切换为简体中文"}
+        placement="bottom"
       >
-        <Icon name={theme === "light" ? "moon" : "sun"} size={13} />
-      </button>
-      <button
-        type="button"
-        class="btn btn-sm btn-ghost"
-        onclick={onToggleLocale}
-        title={locale === "zh-CN" ? "Switch to English" : "切换为简体中文"}
-      >
-        <Icon name="globe" size={13} />
-        <span>{m.langSwitchLabel}</span>
-      </button>
+        <button
+          type="button"
+          class="btn btn-sm btn-ghost"
+          onclick={onToggleLocale}
+        >
+          <Icon name="globe" size={13} />
+          <span>{m.langSwitchLabel}</span>
+        </button>
+      </Tooltip>
     </div>
   </header>
 
@@ -301,7 +308,7 @@
             </button>
           </div>
 
-          {#if switchRelayOpen}
+          <Collapsible open={switchRelayOpen}>
             <RelayModeSelector
               mode={unlockMode}
               relayUrl={unlockRelayUrl}
@@ -314,7 +321,7 @@
               onRelayUrlChange={(next) => (unlockRelayUrl = next)}
               onAllowLoopbackChange={(next) => (unlockAllowLoopback = next)}
             />
-          {/if}
+          </Collapsible>
 
           <label class="field-col">
             <span>{m.onboardPassphraseLabel}</span>
@@ -461,7 +468,7 @@
             </span>
           </button>
 
-          {#if manualOpen}
+          <Collapsible open={manualOpen}>
             <form class="manual-box" onsubmit={(e) => void submitManualConnect(e)}>
               <div class="two-cols">
                 <label class="field-col">
@@ -507,7 +514,7 @@
                 {/if}
               </div>
             </form>
-          {/if}
+          </Collapsible>
         </div>
       {/if}
     </div>
@@ -563,7 +570,7 @@
   }
 
   .brand-name {
-    font-size: 14px;
+    font-size: var(--text-body);
     color: var(--ink);
   }
 
@@ -578,20 +585,20 @@
     display: flex;
     align-items: center;
     justify-content: center;
-    padding: 24px;
+    padding: var(--space-6);
     overflow-y: auto;
   }
 
   .onboard-card {
     width: 100%;
     max-width: 520px;
-    padding: 26px 28px;
+    padding: var(--space-6);
     border-radius: var(--radius-lg);
     background: var(--surface);
     box-shadow: var(--shadow-modal);
     display: flex;
     flex-direction: column;
-    gap: 16px;
+    gap: var(--space-4);
   }
 
   .step-pill {
@@ -600,32 +607,33 @@
     border-radius: 999px;
     background: var(--rail);
     color: var(--muted);
-    font-size: 11.5px;
-    font-weight: 520;
+    font-size: var(--text-meta);
+    font-weight: var(--weight-medium);
   }
 
   .card-head h1 {
     margin: 0;
-    font-size: 19px;
+    font-size: var(--text-title);
+    line-height: var(--leading-title);
     color: var(--ink);
   }
 
   .card-head p {
     margin: 5px 0 0;
-    font-size: 12.5px;
+    font-size: var(--text-sub);
     color: var(--muted);
-    line-height: 1.5;
+    line-height: var(--leading-body);
   }
 
   .compact-facts {
     grid-template-columns: 92px minmax(0, 1fr);
-    padding: 12px 0;
+    padding: var(--space-3) 0;
   }
 
   .relay-fact-val {
     display: flex;
     align-items: center;
-    gap: 8px;
+    gap: var(--space-2);
     flex-wrap: wrap;
   }
 
@@ -636,12 +644,12 @@
     border-radius: 999px;
     background: var(--rail);
     color: var(--ink);
-    font-size: 11px;
-    font-weight: 550;
+    font-size: var(--text-meta);
+    font-weight: var(--weight-medium);
   }
 
   .relay-url-muted {
-    font-size: 11.5px;
+    font-size: var(--text-meta);
     color: var(--muted);
   }
 
@@ -654,9 +662,10 @@
     display: inline-flex;
     align-items: center;
     gap: 5px;
-    font-size: 12px;
+    font-size: var(--text-sub);
+    font-weight: var(--weight-medium);
     color: var(--muted);
-    transition: color 140ms var(--ease-out);
+    transition: color 140ms var(--ease-out-quint);
   }
 
   .switch-link:hover {
@@ -665,7 +674,7 @@
 
   .chev {
     display: inline-flex;
-    transition: transform 150ms var(--ease-out);
+    transition: transform 200ms var(--ease-out-quart);
   }
 
   .chev.open {
@@ -675,7 +684,7 @@
   .stack-form {
     display: flex;
     flex-direction: column;
-    gap: 13px;
+    gap: var(--space-3);
   }
 
   .two-cols {
@@ -688,26 +697,26 @@
     display: flex;
     flex-direction: column;
     gap: 5px;
-    font-size: 12px;
+    font-size: var(--text-sub);
     color: var(--ink-2);
   }
 
   .security-note {
     margin: 0;
-    padding: 9px 11px;
+    padding: 9px var(--space-3);
     border-radius: var(--radius-md);
     background: var(--surface-subtle);
     color: var(--muted);
-    font-size: 11.5px;
-    line-height: 1.5;
+    font-size: var(--text-meta);
+    line-height: var(--leading-body);
   }
 
   .err-box,
   .warn-box {
-    padding: 9px 11px;
+    padding: 9px var(--space-3);
     border-radius: var(--radius-md);
-    font-size: 12px;
-    line-height: 1.45;
+    font-size: var(--text-sub);
+    line-height: var(--leading-sub);
     display: flex;
     flex-direction: column;
     gap: 3px;

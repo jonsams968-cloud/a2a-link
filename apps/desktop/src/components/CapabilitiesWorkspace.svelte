@@ -1,5 +1,7 @@
 <script lang="ts">
+  import Collapsible from "./Collapsible.svelte";
   import Icon from "./Icon.svelte";
+  import Tooltip from "./Tooltip.svelte";
   import type { Messages } from "../lib/i18n";
   import type {
     AgentsResponse,
@@ -193,7 +195,9 @@
 <div class="workspace-split">
   <section class="workspace-main" aria-label={m.capHeading}>
     <div class="head-bar">
-      <h1 class="ts-title page-h1">{m.capHeading}</h1>
+      <span class="head-summary nums">
+        {selectedIds.length} {m.capGroupAgents} · {roots.length} {m.capGroupFolders} · {compute.jobs.length} {m.capGroupCompute}
+      </span>
       {#if saving}
         <span class="saving-note">{m.capSaving}</span>
       {/if}
@@ -234,18 +238,23 @@
                 <div class="row-sub-hint">{m.capAgentUnavailableHint}</div>
               {/if}
             </div>
-            <button
-              type="button"
-              role="switch"
-              aria-checked={entry.checked}
-              aria-label={entry.agent.display_name || entry.agent.id}
-              disabled={entry.toggleDisabled}
-              title={entry.unavailable ? m.capAgentUnavailableHint : undefined}
-              class="switch"
-              onclick={() => void toggleAgent(entry.agent.id, !entry.checked)}
+            <Tooltip
+              text={entry.unavailable ? m.capAgentUnavailableHint : ""}
+              placement="left"
+              disabled={!entry.unavailable}
             >
-              <span class="switch-thumb"></span>
-            </button>
+              <button
+                type="button"
+                role="switch"
+                aria-checked={entry.checked}
+                aria-label={entry.agent.display_name || entry.agent.id}
+                disabled={entry.toggleDisabled}
+                class="switch"
+                onclick={() => void toggleAgent(entry.agent.id, !entry.checked)}
+              >
+                <span class="switch-thumb"></span>
+              </button>
+            </Tooltip>
           </div>
         {/each}
       {/if}
@@ -287,7 +296,9 @@
           <div class="cap-row">
             <div class="cap-row-left">
               {#if roots.length > 1}
-                <span class="subtle-tag">{folderBasename(root)}</span>
+                <Tooltip text={m.tooltipFolderAlias} placement="top">
+                  <span class="subtle-tag">{folderBasename(root)}</span>
+                </Tooltip>
               {/if}
               <span class="mono truncate row-path" data-selectable="true">{root}</span>
             </div>
@@ -456,13 +467,13 @@
               <Icon name="chevron" size={13} />
             </span>
           </button>
-          {#if showComputeParams}
+          <Collapsible open={showComputeParams}>
             <pre class="code-block" data-selectable="true">{focusedJob.params?.length
               ? focusedJob.params
                   .map((p) => `${p.name}: ${p.param_type}${p.required ? " (required)" : ""}`)
                   .join("\n")
               : "-"}</pre>
-          {/if}
+          </Collapsible>
         </div>
       </div>
     {/if}
@@ -474,23 +485,25 @@
     display: flex;
     align-items: center;
     justify-content: space-between;
-    padding: 18px 18px 12px;
+    min-height: 40px;
+    padding: var(--space-2) var(--space-4);
     border-bottom: 1px solid var(--line);
   }
 
-  .page-h1 {
-    margin: 0;
-    font-size: 16px;
+  .head-summary {
+    font-size: var(--text-sub);
+    font-weight: var(--weight-medium);
+    color: var(--muted);
   }
 
   .saving-note {
-    font-size: 12px;
+    font-size: var(--text-sub);
     color: var(--muted);
   }
 
   .cap-group {
     border-bottom: 1px solid var(--line);
-    padding-bottom: 6px;
+    padding-bottom: var(--space-2);
   }
 
   .group-bar {
@@ -498,7 +511,7 @@
     align-items: center;
     justify-content: space-between;
     width: 100%;
-    padding: 12px 18px 8px;
+    padding: var(--space-3) var(--space-4) var(--space-2);
     text-align: left;
   }
 
@@ -511,13 +524,14 @@
   }
 
   .group-name {
-    font-size: 12.5px;
-    font-weight: 600;
+    font-size: var(--text-sub);
+    font-weight: var(--weight-title);
     color: var(--ink-2);
   }
 
   .group-policy {
-    font-size: 11.5px;
+    font-size: var(--text-meta);
+    font-weight: var(--weight-medium);
     color: var(--muted);
   }
 
@@ -527,8 +541,8 @@
 
   .add-row {
     display: flex;
-    gap: 8px;
-    padding: 4px 18px 10px;
+    gap: var(--space-2);
+    padding: var(--space-1) var(--space-4) var(--space-3);
   }
 
   .cap-row {
@@ -536,11 +550,12 @@
     display: flex;
     align-items: center;
     justify-content: space-between;
-    gap: 12px;
+    gap: var(--space-3);
     min-height: 38px;
     width: 100%;
-    padding: 6px 18px;
+    padding: 6px var(--space-4);
     text-align: left;
+    transition: background-color 140ms var(--ease-out-quint);
   }
 
   .cap-row-main {
@@ -551,13 +566,13 @@
   }
 
   .row-sub-hint {
-    font-size: 11.5px;
+    font-size: var(--text-meta);
     color: var(--warn);
-    line-height: 1.35;
+    line-height: var(--leading-sub);
   }
 
   .status-tag {
-    font-size: 11px;
+    font-size: var(--text-meta);
     color: var(--muted);
     padding: 1px 6px;
     border-radius: var(--radius-sm);
@@ -571,19 +586,21 @@
   }
 
   .multi-folder-hint {
-    padding: 2px 18px 8px;
-    font-size: 11.5px;
+    padding: 2px var(--space-4) var(--space-2);
+    font-size: var(--text-meta);
     color: var(--muted);
-    line-height: 1.45;
+    line-height: var(--leading-sub);
   }
 
   .tech-toggle {
     display: inline-flex;
     align-items: center;
     gap: 5px;
-    font-size: 12px;
+    font-size: var(--text-sub);
+    font-weight: var(--weight-medium);
     color: var(--muted);
     align-self: flex-start;
+    transition: color 140ms var(--ease-out-quint);
   }
 
   .tech-toggle:hover {
@@ -592,7 +609,7 @@
 
   .chev {
     display: inline-flex;
-    transition: transform 150ms var(--ease-out);
+    transition: transform 200ms var(--ease-out-quart);
   }
 
   .chev.open {
@@ -619,31 +636,33 @@
   .cap-row-left {
     display: flex;
     align-items: baseline;
-    gap: 8px;
+    gap: var(--space-2);
     min-width: 0;
   }
 
   .row-title {
-    font-size: 13px;
-    font-weight: 500;
+    font-size: var(--text-body);
+    font-weight: var(--weight-medium);
     color: var(--ink);
   }
 
   .row-meta {
-    font-size: 11.5px;
+    font-size: var(--text-meta);
     color: var(--faint);
   }
 
   .subtle-tag {
-    font-size: 11px;
+    font-size: var(--text-meta);
+    font-weight: var(--weight-medium);
     color: var(--muted);
     padding: 1px 6px;
     border-radius: var(--radius-sm);
     background: var(--rail);
+    cursor: default;
   }
 
   .row-path {
-    font-size: 12px;
+    font-size: var(--text-sub);
     color: var(--ink);
     min-width: 0;
   }
@@ -655,19 +674,20 @@
   }
 
   .empty-line {
-    padding: 8px 18px 14px;
-    font-size: 12.5px;
+    padding: var(--space-2) var(--space-4) var(--space-3);
+    font-size: var(--text-sub);
     color: var(--muted);
   }
 
   .insp-h2 {
     margin: 0;
-    font-size: 15.5px;
+    font-size: var(--text-title);
+    line-height: var(--leading-title);
   }
 
   .insp-desc {
     margin: -8px 0 0;
-    font-size: 12.5px;
+    font-size: var(--text-sub);
     color: var(--muted);
   }
 
@@ -675,12 +695,12 @@
     display: flex;
     flex-direction: column;
     gap: 6px;
-    font-size: 12px;
+    font-size: var(--text-sub);
     color: var(--ink-2);
   }
 
   .draft-note {
-    font-size: 12px;
+    font-size: var(--text-sub);
     color: var(--warn);
   }
 
@@ -692,7 +712,7 @@
 
   .btn-row {
     display: flex;
-    gap: 8px;
+    gap: var(--space-2);
   }
 
   .flex-1 {

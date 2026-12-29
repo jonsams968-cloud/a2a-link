@@ -1,5 +1,7 @@
 <script lang="ts">
+  import Collapsible from "./Collapsible.svelte";
   import Icon from "./Icon.svelte";
+  import Tooltip from "./Tooltip.svelte";
   import {
     formatClockTime,
     formatDateTime,
@@ -23,6 +25,8 @@
   let selectedSeq = $state<number | null>(null);
   let showTechDetails = $state(false);
   let reloading = $state(false);
+  let filterTabsEl = $state<HTMLDivElement | undefined>();
+  let pillStyle = $state("opacity: 0;");
 
   let filtered = $derived.by(() => {
     const q = search.trim().toLowerCase();
@@ -97,6 +101,20 @@
     { id: "pairing", label: () => m.auditFilterPairing },
     { id: "control", label: () => m.auditFilterControl },
   ];
+
+  $effect(() => {
+    void filterCategory;
+    void locale;
+    queueMicrotask(() => {
+      if (!filterTabsEl) return;
+      const activeTab = filterTabsEl.querySelector<HTMLElement>(".ftab.active");
+      if (!activeTab || activeTab.offsetWidth === 0) {
+        pillStyle = "opacity: 0;";
+        return;
+      }
+      pillStyle = `opacity: 1; width: ${activeTab.offsetWidth}px; transform: translateX(${activeTab.offsetLeft - 2}px);`;
+    });
+  });
 </script>
 
 <div class="workspace-split">
@@ -104,11 +122,15 @@
     <div class="audit-header">
       <div class="audit-title-row">
         <div class="title-left">
-          <h1 class="ts-title page-h1">{m.auditHeading}</h1>
-          <span class={["chain-state", !audit.verified && "broken"]}>
-            <span class={["dot", audit.verified ? "dot-ok" : "dot-danger"]}></span>
-            <span>{audit.verified ? m.auditVerified : m.auditBroken}</span>
-          </span>
+          <Tooltip
+            text={audit.verified ? m.tooltipAuditVerified : m.tooltipAuditBroken}
+            placement="bottom"
+          >
+            <span class={["chain-state", !audit.verified && "broken"]}>
+              <span class={["dot", audit.verified ? "dot-ok" : "dot-danger"]}></span>
+              <span>{audit.verified ? m.auditVerified : m.auditBroken}</span>
+            </span>
+          </Tooltip>
           <span class="meta-count nums">{audit.total_events} {m.auditTotalUnit}</span>
         </div>
 
@@ -133,7 +155,8 @@
           />
         </div>
 
-        <div class="filter-tabs" role="tablist" aria-label="Filter audit">
+        <div bind:this={filterTabsEl} class="filter-tabs" role="tablist" aria-label="Filter audit">
+          <span class="ftab-pill" style={pillStyle} aria-hidden="true"></span>
           {#each categories as cat}
             <button
               type="button"
@@ -166,6 +189,7 @@
             class={[
               "table-row",
               "audit-cols",
+              entry.row.isNew && "row-sse-new",
               entry.isSelected && entry.h.tone === "danger" && "selected",
               entry.isSelected && entry.h.tone !== "danger" && "selected-neutral",
             ]}
@@ -242,14 +266,15 @@
             </span>
           </button>
 
-          {#if showTechDetails}
+          <Collapsible open={showTechDetails}>
             <pre class="code-block" data-selectable="true"><span class="dim">sequence:</span>   #{selectedRow.sequence}
 <span class="dim">event_name:</span> {selectedRow.event.event_name}
-{#if selectedRow.receipt?.error_code}<span class="hl">error_code: {selectedRow.receipt.error_code}</span>{/if}<span class="dim">actor_org:</span>  {selectedRow.event.actor?.org_id || "-"}
+{#if selectedRow.receipt?.error_code}<span class="hl">error_code: {selectedRow.receipt.error_code}</span>
+{/if}<span class="dim">actor_org:</span>  {selectedRow.event.actor?.org_id || "-"}
 <span class="dim">task_id:</span>    {selectedRow.event.task_id || "-"}
 <span class="dim">trace_id:</span>   {selectedRow.event.trace_id || "-"}
 <span class="dim">digest:</span>     {selectedRow.event.event_hash || "-"}</pre>
-          {/if}
+          </Collapsible>
         </div>
       </div>
     {:else}
@@ -260,10 +285,10 @@
 
 <style>
   .audit-header {
-    padding: 18px 18px 12px;
+    padding: var(--space-3) var(--space-4);
     display: flex;
     flex-direction: column;
-    gap: 12px;
+    gap: 10px;
     border-bottom: 1px solid var(--line);
   }
 
@@ -271,37 +296,32 @@
     display: flex;
     align-items: center;
     justify-content: space-between;
-    gap: 12px;
+    gap: var(--space-3);
   }
 
   .title-left {
     display: flex;
-    align-items: baseline;
-    gap: 12px;
+    align-items: center;
+    gap: var(--space-3);
     flex-wrap: wrap;
-  }
-
-  .page-h1 {
-    margin: 0;
-    font-size: 16px;
-    color: var(--ink);
   }
 
   .chain-state {
     display: inline-flex;
     align-items: center;
     gap: 6px;
-    font-size: 12px;
+    font-size: var(--text-sub);
+    font-weight: var(--weight-medium);
     color: var(--ink-2);
+    cursor: default;
   }
 
   .chain-state.broken {
     color: var(--accent);
-    font-weight: 560;
   }
 
   .meta-count {
-    font-size: 12px;
+    font-size: var(--text-sub);
     color: var(--faint);
   }
 
@@ -324,7 +344,7 @@
     background: var(--surface);
     box-shadow: inset 0 0 0 1px var(--line-strong);
     color: var(--faint);
-    transition: box-shadow 140ms var(--ease-out), color 140ms var(--ease-out);
+    transition: box-shadow 140ms var(--ease-out-quint), color 140ms var(--ease-out-quint);
   }
 
   .search-wrap:focus-within {
@@ -336,7 +356,7 @@
     border: 0;
     background: transparent;
     color: var(--ink);
-    font-size: 12px;
+    font-size: var(--text-sub);
     width: 100%;
   }
 
@@ -350,6 +370,7 @@
   }
 
   .filter-tabs {
+    position: relative;
     display: inline-flex;
     height: 28px;
     padding: 2px;
@@ -358,29 +379,45 @@
     box-shadow: inset 0 0 0 1px var(--line);
   }
 
+  .ftab-pill {
+    position: absolute;
+    top: 2px;
+    left: 2px;
+    height: 24px;
+    border-radius: var(--radius-sm);
+    background: var(--surface);
+    box-shadow: var(--shadow-active-nav);
+    pointer-events: none;
+    z-index: 0;
+    transition: transform 220ms var(--ease-spring-snappy), width 220ms var(--ease-spring-snappy),
+      opacity 140ms var(--ease-out-quint);
+  }
+
   .ftab {
+    position: relative;
+    z-index: 1;
     padding: 0 10px;
     border-radius: var(--radius-sm);
-    font-size: 12px;
+    font-size: var(--text-sub);
     color: var(--muted);
+    transition: color 140ms var(--ease-out-quint);
   }
   .ftab:hover {
     color: var(--ink);
   }
   .ftab.active {
-    background: var(--surface);
     color: var(--ink);
-    font-weight: 540;
-    box-shadow: var(--shadow-active-nav);
+    font-weight: var(--weight-medium);
   }
 
   .table-head {
     display: grid;
     align-items: center;
-    gap: 0 12px;
+    gap: 0 var(--space-3);
     height: 30px;
-    padding: 0 18px;
-    font-size: 11.5px;
+    padding: 0 var(--space-4);
+    font-size: var(--text-meta);
+    font-weight: var(--weight-medium);
     color: var(--faint);
     border-bottom: 1px solid var(--line);
   }
@@ -398,13 +435,13 @@
     position: relative;
     display: grid;
     align-items: center;
-    gap: 0 12px;
-    height: 36px;
+    gap: 0 var(--space-3);
+    height: 38px;
     width: 100%;
-    padding: 0 18px;
+    padding: 0 var(--space-4);
     text-align: left;
-    font-size: 13px;
-    transition: background-color 110ms var(--ease-out);
+    font-size: var(--text-body);
+    transition: background-color 140ms var(--ease-out-quint);
   }
 
   .table-row:hover {
@@ -437,24 +474,51 @@
     background: var(--ink);
   }
 
+  .table-row.row-sse-new {
+    animation: sse-row-enter 220ms var(--ease-out-quint) both,
+      sse-hairline-fade 900ms var(--ease-out-quart) both;
+  }
+
+  @keyframes sse-row-enter {
+    from {
+      opacity: 0;
+      transform: translateY(-4px);
+    }
+    to {
+      opacity: 1;
+      transform: translateY(0);
+    }
+  }
+
+  @keyframes sse-hairline-fade {
+    0% {
+      box-shadow: inset 2px 0 0 var(--ok);
+      background-color: var(--ok-soft);
+    }
+    100% {
+      box-shadow: inset 2px 0 0 transparent;
+      background-color: transparent;
+    }
+  }
+
   .cell-status {
     display: inline-flex;
     align-items: center;
     gap: 6px;
-    font-size: 12px;
+    font-size: var(--text-sub);
     color: var(--ink-2);
     white-space: nowrap;
   }
 
   .cell-event {
     color: var(--ink);
-    font-weight: 470;
+    font-weight: var(--weight-medium);
     min-width: 0;
   }
 
   .cell-muted {
     color: var(--muted);
-    font-size: 12.5px;
+    font-size: var(--text-sub);
     min-width: 0;
   }
 
@@ -469,9 +533,9 @@
   }
 
   .empty-msg {
-    padding: 28px 18px;
+    padding: var(--space-6) var(--space-4);
     color: var(--muted);
-    font-size: 12.5px;
+    font-size: var(--text-sub);
   }
 
   .insp-top {
@@ -488,8 +552,8 @@
     padding: 3px 9px;
     border-radius: 999px;
     background: var(--rail);
-    font-size: 11.5px;
-    font-weight: 560;
+    font-size: var(--text-meta);
+    font-weight: var(--weight-medium);
     color: var(--ink-2);
   }
 
@@ -509,57 +573,59 @@
   }
 
   .insp-rel {
-    font-size: 12px;
+    font-size: var(--text-sub);
     color: var(--muted);
   }
 
   .insp-head h2 {
     margin: 0;
-    font-size: 16px;
-    line-height: 1.3;
+    font-size: var(--text-title);
+    line-height: var(--leading-title);
     color: var(--ink);
   }
 
   .insp-desc {
     margin: 6px 0 0;
-    font-size: 12.5px;
+    font-size: var(--text-sub);
     color: var(--ink-2);
-    line-height: 1.5;
+    line-height: var(--leading-body);
   }
 
   .reason-callout {
-    padding: 10px 12px;
+    padding: 10px var(--space-3);
     border-radius: var(--radius-md);
     background: var(--accent-soft);
     box-shadow: inset 2px 0 0 var(--accent);
   }
 
   .reason-title {
-    font-size: 11.5px;
+    font-size: var(--text-meta);
     font-weight: 600;
     color: var(--accent);
   }
 
   .reason-callout p {
     margin: 3px 0 0;
-    font-size: 12.5px;
+    font-size: var(--text-sub);
     color: var(--ink);
-    line-height: 1.45;
+    line-height: var(--leading-sub);
   }
 
   .tech-wrap {
     display: flex;
     flex-direction: column;
-    gap: 8px;
+    gap: var(--space-2);
   }
 
   .tech-toggle {
     display: inline-flex;
     align-items: center;
     gap: 5px;
-    font-size: 12px;
+    font-size: var(--text-sub);
+    font-weight: var(--weight-medium);
     color: var(--muted);
     align-self: flex-start;
+    transition: color 140ms var(--ease-out-quint);
   }
 
   .tech-toggle:hover {
@@ -568,7 +634,7 @@
 
   .chev {
     display: inline-flex;
-    transition: transform 150ms var(--ease-out);
+    transition: transform 200ms var(--ease-out-quart);
   }
 
   .chev.open {
@@ -577,7 +643,7 @@
 
   .empty-insp {
     color: var(--muted);
-    font-size: 12.5px;
+    font-size: var(--text-sub);
     justify-content: center;
     align-items: center;
     text-align: center;

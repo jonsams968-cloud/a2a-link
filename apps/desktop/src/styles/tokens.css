@@ -16,14 +16,37 @@
   --font-ui: "Instrument Sans", "PingFang SC", "Noto Sans SC", "Microsoft YaHei UI", system-ui, sans-serif;
   --font-mono: "JetBrains Mono", "Cascadia Mono", "SFMono-Regular", ui-monospace, Consolas, monospace;
 
-  /* Paper & Ink palette (zero purple, zero neon blue) */
-  --bg: #fbfbfa;
-  --rail: #f4f4f2;
+  /* Typography scale & intermediate weights */
+  --text-title: 18px;
+  --text-body: 13px;
+  --text-sub: 12px;
+  --text-meta: 11.5px;
+
+  --weight-regular: 400;
+  --weight-medium: 510;
+  --weight-title: 590;
+
+  --leading-title: 1.3;
+  --leading-body: 1.5;
+  --leading-sub: 1.45;
+
+  /* 4px / 8px spatial rhythm */
+  --space-1: 4px;
+  --space-2: 8px;
+  --space-3: 12px;
+  --space-4: 16px;
+  --space-5: 20px;
+  --space-6: 24px;
+
+  /* 5-step Paper & Ink surface ladder (OKLCH-calibrated light theme) */
+  --bg: #fafaf8;
+  --rail: #f3f3f0;
   --surface: #ffffff;
-  --surface-subtle: #f7f7f5;
-  --hover: #efefec;
+  --surface-subtle: #f5f5f2;
+  --hover: #ecece8;
   --selected: color-mix(in oklab, #d9383a 5.5%, #ffffff);
   --selected-neutral: color-mix(in oklab, #18191c 4.5%, #ffffff);
+  --inset-specular: inset 0 1px 0 rgba(255, 255, 255, 0.65);
 
   /* Ink at four calibrated strengths */
   --ink: #18191c;
@@ -36,7 +59,7 @@
   --line-strong: color-mix(in oklab, #18191c 17%, transparent);
   --line-soft: color-mix(in oklab, #18191c 5.5%, transparent);
 
-  /* Single focal colour (signal crimson) + restrained operational green */
+  /* Single focal colour (signal crimson) + restrained operational green (1-5% budget) */
   --accent: #d9383a;
   --accent-soft: color-mix(in oklab, #d9383a 9%, #ffffff);
   --accent-line: color-mix(in oklab, #d9383a 28%, transparent);
@@ -56,6 +79,13 @@
   --code-muted: #7c8391;
   --code-hl: rgba(217, 56, 58, 0.22);
 
+  /* Tooltip surface */
+  --tooltip-bg: #18191c;
+  --tooltip-fg: #fafaf8;
+  --tooltip-border: rgba(24, 25, 28, 0.14);
+  --tooltip-kbd-bg: rgba(255, 255, 255, 0.14);
+  --tooltip-shadow: 0 4px 12px rgba(20, 24, 32, 0.16);
+
   /* Tight subtle elevation */
   --shadow-active-nav: 0 0 0 1px var(--line), 0 1px 2px rgba(20, 24, 32, 0.05);
   --shadow-control: 0 0 0 1px var(--line-strong), 0 1px 1.5px rgba(20, 24, 32, 0.04);
@@ -66,20 +96,26 @@
   --radius-sm: 5px;
   --radius-md: 7px;
   --radius-lg: 10px;
-  --ease-out: cubic-bezier(0.23, 1, 0.32, 1);
+
+  /* Non-linear critical-damping motion curves (140ms-260ms) */
+  --ease-out-quart: cubic-bezier(0.16, 1, 0.3, 1);
+  --ease-out-quint: cubic-bezier(0.23, 1, 0.32, 1);
+  --ease-spring-snappy: cubic-bezier(0.22, 1.12, 0.36, 1);
+  --ease-out: var(--ease-out-quint);
 
   color-scheme: light;
 }
 
 :root[data-theme="dark"] {
-  /* Quiet graphite ground within 5 lightness points of black */
-  --bg: #111215;
-  --rail: #15171b;
-  --surface: #181a1f;
-  --surface-subtle: #14161a;
-  --hover: #20232a;
-  --selected: color-mix(in oklab, #e85d5f 11%, #181a1f);
-  --selected-neutral: color-mix(in oklab, #ffffff 6%, #181a1f);
+  /* 5-step quiet graphite surface ladder */
+  --bg: #101114;
+  --rail: #14161a;
+  --surface: #181a20;
+  --surface-subtle: #1e2128;
+  --hover: #242832;
+  --selected: color-mix(in oklab, #e85d5f 11%, #181a20);
+  --selected-neutral: #242832;
+  --inset-specular: inset 0 1px 0 rgba(255, 255, 255, 0.05);
 
   --ink: #eceef2;
   --ink-2: #b5bac4;
@@ -107,9 +143,15 @@
   --code-muted: #6f7684;
   --code-hl: rgba(232, 93, 95, 0.24);
 
+  --tooltip-bg: #242832;
+  --tooltip-fg: #eceef2;
+  --tooltip-border: rgba(255, 255, 255, 0.12);
+  --tooltip-kbd-bg: rgba(255, 255, 255, 0.1);
+  --tooltip-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.06), 0 8px 20px rgba(0, 0, 0, 0.48);
+
   --shadow-active-nav: 0 0 0 1px var(--line-strong), 0 1px 2px rgba(0, 0, 0, 0.32);
   --shadow-control: 0 0 0 1px var(--line-strong), 0 1px 2px rgba(0, 0, 0, 0.25);
-  --shadow-modal: 0 0 0 1px rgba(255, 255, 255, 0.14), 0 24px 64px rgba(0, 0, 0, 0.6);
+  --shadow-modal: inset 0 1px 0 rgba(255, 255, 255, 0.05), 0 0 0 1px rgba(255, 255, 255, 0.14), 0 24px 64px rgba(0, 0, 0, 0.6);
   --focus-border: rgba(255, 255, 255, 0.28);
   --focus-ring: rgba(255, 255, 255, 0.09);
 
@@ -138,8 +180,9 @@ html {
 
 body {
   font-family: var(--font-ui);
-  font-size: 13px;
-  line-height: 1.45;
+  font-size: var(--text-body);
+  font-weight: var(--weight-regular);
+  line-height: var(--leading-body);
   color: var(--ink);
   background: var(--bg);
   overflow: hidden;
@@ -199,8 +242,9 @@ select:focus-visible {
 
 .ts-title {
   font-family: var(--font-ui);
-  font-weight: 560;
-  letter-spacing: -0.015em;
+  font-weight: var(--weight-title);
+  letter-spacing: -0.022em;
+  line-height: var(--leading-title);
 }
 
 /* Shared button system inspired by taste-skill .ts-button */
@@ -211,30 +255,30 @@ select:focus-visible {
   justify-content: center;
   gap: 6px;
   height: 30px;
-  padding: 0 12px;
+  padding: 0 var(--space-3);
   border-radius: var(--radius-md);
-  font-size: 12.5px;
-  font-weight: 540;
+  font-size: var(--text-sub);
+  font-weight: var(--weight-medium);
   line-height: 1;
   white-space: nowrap;
-  transition: background-color 140ms var(--ease-out), color 140ms var(--ease-out),
-    box-shadow 140ms var(--ease-out), transform 90ms var(--ease-out);
+  transition: background-color 140ms var(--ease-out-quint), color 140ms var(--ease-out-quint),
+    box-shadow 140ms var(--ease-out-quint), transform 140ms var(--ease-out-quint);
 }
 
 .btn:not(:disabled):active {
-  transform: scale(0.98);
+  transform: scale(0.975);
 }
 
 .btn-sm {
   height: 26px;
-  padding: 0 9px;
-  font-size: 12px;
+  padding: 0 10px;
+  font-size: var(--text-sub);
 }
 
 .btn-lg {
   height: 34px;
-  padding: 0 14px;
-  font-size: 13px;
+  padding: 0 var(--space-4);
+  font-size: var(--text-body);
 }
 
 .btn-primary {
@@ -285,21 +329,21 @@ select:focus-visible {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  gap: 7px;
+  gap: var(--space-2);
   min-height: 34px;
-  padding: 0 14px;
+  padding: 0 var(--space-4);
   border-radius: var(--radius-md);
-  font-size: 13px;
-  font-weight: 560;
+  font-size: var(--text-body);
+  font-weight: var(--weight-medium);
   background: var(--btn-solid-bg);
   color: var(--btn-solid-fg);
-  transition: transform 110ms var(--ease-out), background-color 140ms var(--ease-out);
+  transition: transform 140ms var(--ease-out-quint), background-color 140ms var(--ease-out-quint);
 }
 .ts-button:not(:disabled):hover {
   background: var(--btn-solid-hover);
 }
 .ts-button:not(:disabled):active {
-  transform: scale(0.984);
+  transform: scale(0.975);
 }
 
 kbd {
@@ -307,8 +351,9 @@ kbd {
   align-items: center;
   justify-content: center;
   font-family: var(--font-ui);
-  font-size: 10.5px;
+  font-size: var(--text-meta);
   font-weight: 500;
+  font-variant-numeric: tabular-nums;
   line-height: 1;
   white-space: nowrap;
   padding: 2px 5px;
@@ -348,7 +393,7 @@ kbd {
 
 /* Inputs */
 .field {
-  height: 30px;
+  height: 32px;
   width: 100%;
   padding: 0 10px;
   border: 0;
@@ -356,8 +401,8 @@ kbd {
   background: var(--surface);
   color: var(--ink);
   box-shadow: inset 0 0 0 1px var(--line-strong);
-  font-size: 12.5px;
-  transition: box-shadow 140ms var(--ease-out);
+  font-size: var(--text-sub);
+  transition: box-shadow 140ms var(--ease-out-quint);
 }
 .field::placeholder {
   color: var(--faint);
@@ -369,12 +414,12 @@ kbd {
 
 textarea.field {
   height: auto;
-  padding: 8px 10px;
-  line-height: 1.5;
+  padding: var(--space-2) 10px;
+  line-height: var(--leading-body);
   resize: vertical;
 }
 
-/* Toggle switch */
+/* Toggle switch with tactile thumb stretch + critical-damping snap */
 .switch {
   position: relative;
   display: inline-flex;
@@ -383,7 +428,7 @@ textarea.field {
   height: 19px;
   border-radius: 999px;
   background: var(--line-strong);
-  transition: background-color 150ms var(--ease-out);
+  transition: background-color 180ms var(--ease-out-quint);
   flex: none;
 }
 .switch[aria-checked="true"] {
@@ -395,11 +440,38 @@ textarea.field {
   border-radius: 50%;
   background: var(--surface);
   transform: translateX(3px);
-  transition: transform 150ms var(--ease-out);
+  transition: transform 200ms var(--ease-spring-snappy), width 140ms var(--ease-out-quint);
   box-shadow: 0 1px 2px rgba(0, 0, 0, 0.2);
 }
 .switch[aria-checked="true"] .switch-thumb {
   transform: translateX(18px);
+}
+.switch:not(:disabled):active .switch-thumb {
+  width: 16px;
+}
+.switch[aria-checked="true"]:not(:disabled):active .switch-thumb {
+  transform: translateX(15px);
+}
+
+/* Unified smooth accordion (grid-template-rows 0fr -> 1fr) */
+.accordion {
+  display: grid;
+  grid-template-rows: 0fr;
+  transition: grid-template-rows 220ms var(--ease-out-quart);
+}
+.accordion.open {
+  grid-template-rows: 1fr;
+}
+.accordion-inner {
+  min-height: 0;
+  overflow: hidden;
+  opacity: 0;
+  transform: translateY(-4px);
+  transition: opacity 180ms var(--ease-out-quart), transform 200ms var(--ease-out-quart);
+}
+.accordion.open .accordion-inner {
+  opacity: 1;
+  transform: translateY(0);
 }
 
 /* Quiet scrollbar */
@@ -460,34 +532,36 @@ textarea.field {
   overflow-y: auto;
   background: var(--surface);
   border-left: 1px solid var(--line);
+  box-shadow: var(--inset-specular);
 }
 
 .inspector-body {
-  padding: 20px;
+  padding: var(--space-5);
   display: flex;
   flex-direction: column;
-  gap: 16px;
+  gap: var(--space-4);
   flex: 1;
 }
 
 .inspector-footer {
-  padding: 14px 20px;
+  padding: var(--space-3) var(--space-5);
   border-top: 1px solid var(--line);
   background: var(--surface);
   display: flex;
   flex-direction: column;
-  gap: 10px;
+  gap: var(--space-2);
 }
 
 .facts-grid {
   display: grid;
   grid-template-columns: 84px minmax(0, 1fr);
-  gap: 9px 10px;
+  gap: var(--space-2) var(--space-3);
   margin: 0;
-  padding: 14px 0;
+  padding: var(--space-3) 0;
   border-top: 1px solid var(--line);
   border-bottom: 1px solid var(--line);
-  font-size: 12.5px;
+  font-size: var(--text-sub);
+  line-height: var(--leading-sub);
 }
 
 .facts-grid dt {
@@ -504,12 +578,12 @@ textarea.field {
 
 .code-block {
   margin: 0;
-  padding: 12px;
+  padding: var(--space-3);
   border-radius: var(--radius-md);
   background: var(--code-bg);
   color: var(--code-fg);
   font-family: var(--font-mono);
-  font-size: 11px;
+  font-size: var(--text-meta);
   line-height: 1.6;
   overflow: auto;
   max-height: 220px;
@@ -518,7 +592,9 @@ textarea.field {
 }
 
 .code-block .hl {
-  display: block;
+  display: inline-block;
+  width: calc(100% + 24px);
+  box-sizing: border-box;
   margin: 0 -12px;
   padding: 0 12px;
   background: var(--code-hl);
@@ -549,5 +625,6 @@ textarea.field {
     animation-duration: 0.01ms !important;
     animation-iteration-count: 1 !important;
     transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
   }
 }

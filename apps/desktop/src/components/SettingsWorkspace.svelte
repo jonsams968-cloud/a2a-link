@@ -1,5 +1,6 @@
 <script lang="ts">
   import { onDestroy } from "svelte";
+  import Collapsible from "./Collapsible.svelte";
   import Icon from "./Icon.svelte";
   import RelayModeSelector from "./RelayModeSelector.svelte";
   import { DEFAULT_LOCAL_RELAY_URL, inferRelayMode } from "../lib/humanize";
@@ -64,6 +65,8 @@
   let manualToken = $state("");
   let connecting = $state(false);
   let connectError = $state<string | null>(null);
+  let showMcpConfig = $state(false);
+  let showAdvancedConnect = $state(false);
   let showDiagnostics = $state(false);
 
   let selectedRelayMode = $state<StartupMode>("local_quickstart");
@@ -171,11 +174,9 @@
 
 <section class="settings-pane" aria-label={m.settingsHeading}>
   <div class="settings-inner">
-    <h1 class="ts-title page-h1">{m.settingsHeading}</h1>
-
     {#if bootstrap}
       <!-- Section 1: Managed Node & Relay Control -->
-      <div class="setting-section">
+      <div class="setting-section first">
         <div class="sec-head">
           <div class="sec-head-row">
             <h2>{m.settingsManagedSection}</h2>
@@ -269,57 +270,33 @@
           </div>
         {/if}
 
-        <pre class="code-block" data-selectable="true">{bootstrap.mcp_config_json}</pre>
-
         <div class="mode-actions">
-          <button type="button" class="btn btn-secondary" onclick={() => void handleCopyMcp()}>
+          <button type="button" class="btn btn-primary" onclick={() => void handleCopyMcp()}>
             <Icon name={mcpCopied ? "check" : "copy"} size={13} />
             <span>{mcpCopied ? m.settingsMcpCopied : m.settingsMcpCopyBtn}</span>
           </button>
+
+          <button
+            type="button"
+            class="diag-toggle"
+            aria-expanded={showMcpConfig}
+            onclick={() => (showMcpConfig = !showMcpConfig)}
+          >
+            <span>{showMcpConfig ? m.settingsMcpHideConfig : m.settingsMcpShowConfig}</span>
+            <span class={["chev", showMcpConfig && "open"]}>
+              <Icon name="chevron" size={13} />
+            </span>
+          </button>
         </div>
+
+        <Collapsible open={showMcpConfig}>
+          <pre class="code-block" data-selectable="true">{bootstrap.mcp_config_json}</pre>
+        </Collapsible>
       </div>
     {/if}
 
-    <!-- Section 2: Control plane connection -->
-    <div class="setting-section">
-      <div class="sec-head">
-        <div class="sec-head-row">
-          <h2>{m.settingsModeSection}</h2>
-          <button type="button" class="btn btn-sm btn-secondary" onclick={() => void onProbeLocal()}>
-            <Icon name="refresh" size={12} />
-            <span>{m.settingsProbeBtn}</span>
-          </button>
-        </div>
-        <p>{m.settingsModeHelp}</p>
-      </div>
-
-      <form class="connect-form" onsubmit={(e) => void handleConnect(e)}>
-        <label class="field-col url-col">
-          <span>{m.settingsUrlLabel}</span>
-          <input bind:value={manualUrl} class="field mono" placeholder="http://127.0.0.1:41234" />
-        </label>
-        <label class="field-col token-col">
-          <span>{m.settingsTokenLabel}</span>
-          <input
-            type="password"
-            autocomplete="off"
-            bind:value={manualToken}
-            class="field mono"
-            placeholder={m.settingsTokenPlaceholder}
-          />
-        </label>
-        <button type="submit" class="btn btn-primary submit-col" disabled={connecting}>
-          {connecting ? m.settingsConnecting : m.settingsConnectBtn}
-        </button>
-      </form>
-
-      {#if connectError}
-        <div class="err-line">{connectError}</div>
-      {/if}
-    </div>
-
-    <!-- Section 3: Appearance & Language -->
-    <div class="setting-section">
+    <!-- Section 2: Appearance & Language -->
+    <div class={["setting-section", !bootstrap && "first"]}>
       <div class="sec-head">
         <h2>{m.settingsAppearanceSection}</h2>
       </div>
@@ -371,7 +348,7 @@
       </div>
     </div>
 
-    <!-- Section 4: Desktop Behavior -->
+    <!-- Section 3: Desktop Behavior -->
     <div class="setting-section">
       <div class="sec-head">
         <h2>{m.settingsDesktopSection}</h2>
@@ -412,6 +389,64 @@
       </div>
     </div>
 
+    <!-- Section 4: Collapsible Advanced Control Plane Connection (Developers) -->
+    <div class="setting-section">
+      <button
+        type="button"
+        class="diag-toggle"
+        aria-expanded={showAdvancedConnect}
+        onclick={() => (showAdvancedConnect = !showAdvancedConnect)}
+      >
+        <span>{m.settingsAdvancedConnToggle}</span>
+        <span class={["chev", showAdvancedConnect && "open"]}>
+          <Icon name="chevron" size={13} />
+        </span>
+      </button>
+
+      <Collapsible open={showAdvancedConnect}>
+        <div class="adv-connect-inner">
+          <div class="sec-head">
+            <div class="sec-head-row">
+              <h2>{m.settingsModeSection}</h2>
+              <button
+                type="button"
+                class="btn btn-sm btn-secondary"
+                onclick={() => void onProbeLocal()}
+              >
+                <Icon name="refresh" size={12} />
+                <span>{m.settingsProbeBtn}</span>
+              </button>
+            </div>
+            <p>{m.settingsModeHelp}</p>
+          </div>
+
+          <form class="connect-form" onsubmit={(e) => void handleConnect(e)}>
+            <label class="field-col url-col">
+              <span>{m.settingsUrlLabel}</span>
+              <input bind:value={manualUrl} class="field mono" placeholder="http://127.0.0.1:41234" />
+            </label>
+            <label class="field-col token-col">
+              <span>{m.settingsTokenLabel}</span>
+              <input
+                type="password"
+                autocomplete="off"
+                bind:value={manualToken}
+                class="field mono"
+                placeholder={m.settingsTokenPlaceholder}
+              />
+            </label>
+            <button type="submit" class="btn btn-primary submit-col" disabled={connecting}>
+              {connecting ? m.settingsConnecting : m.settingsConnectBtn}
+            </button>
+          </form>
+
+          {#if connectError}
+            <div class="err-line">{connectError}</div>
+          {/if}
+        </div>
+      </Collapsible>
+    </div>
+
     <!-- Section 5: Collapsible Technical Diagnostics -->
     <div class="setting-section last">
       <button
@@ -426,7 +461,7 @@
         </span>
       </button>
 
-      {#if showDiagnostics}
+      <Collapsible open={showDiagnostics}>
         <dl class="facts-grid diag-grid">
           <dt>Org ID</dt>
           <dd class="mono" data-selectable="true">{status.node.org_id}</dd>
@@ -449,7 +484,7 @@
             <dd class="mono">{discovery.info_path} (pid={discovery.pid ?? "-"})</dd>
           {/if}
         </dl>
-      {/if}
+      </Collapsible>
     </div>
   </div>
 </section>
@@ -459,7 +494,7 @@
     height: 100%;
     overflow-y: auto;
     background: var(--bg);
-    padding: 22px 26px 40px;
+    padding: var(--space-4) var(--space-6) 40px;
   }
 
   .settings-inner {
@@ -468,17 +503,17 @@
     flex-direction: column;
   }
 
-  .page-h1 {
-    margin: 0 0 18px;
-    font-size: 18px;
-  }
-
   .setting-section {
-    padding: 18px 0;
+    padding: var(--space-4) 0;
     border-top: 1px solid var(--line);
     display: flex;
     flex-direction: column;
-    gap: 14px;
+    gap: var(--space-3);
+  }
+
+  .setting-section.first {
+    border-top: 0;
+    padding-top: var(--space-1);
   }
 
   .setting-section.last {
@@ -487,8 +522,8 @@
 
   .sec-head h2 {
     margin: 0;
-    font-size: 13.5px;
-    font-weight: 580;
+    font-size: var(--text-body);
+    font-weight: var(--weight-title);
     color: var(--ink);
   }
 
@@ -501,20 +536,21 @@
 
   .sec-head p {
     margin: 3px 0 0;
-    font-size: 12.5px;
+    font-size: var(--text-sub);
     color: var(--muted);
+    line-height: var(--leading-sub);
   }
 
   .active-relay-summary {
     display: flex;
     align-items: center;
-    gap: 8px;
+    gap: var(--space-2);
     flex-wrap: wrap;
-    padding: 9px 12px;
+    padding: 9px var(--space-3);
     border-radius: var(--radius-md);
     background: var(--surface-subtle);
     box-shadow: inset 0 0 0 1px var(--line);
-    font-size: 12px;
+    font-size: var(--text-sub);
   }
 
   .summary-label {
@@ -526,19 +562,19 @@
     border-radius: 999px;
     background: var(--ok-soft);
     color: var(--ok);
-    font-size: 11px;
-    font-weight: 560;
+    font-size: var(--text-meta);
+    font-weight: var(--weight-medium);
   }
 
   .summary-url {
     color: var(--ink);
-    font-size: 11.5px;
+    font-size: var(--text-meta);
   }
 
   .mode-actions {
     display: flex;
     align-items: center;
-    gap: 10px;
+    gap: var(--space-3);
     flex-wrap: wrap;
   }
 
@@ -552,10 +588,11 @@
   }
 
   .seg-opt {
-    padding: 0 12px;
+    padding: 0 var(--space-3);
     border-radius: var(--radius-sm);
-    font-size: 12px;
+    font-size: var(--text-sub);
     color: var(--muted);
+    transition: background-color 140ms var(--ease-out-quint), color 140ms var(--ease-out-quint);
   }
   .seg-opt:hover {
     color: var(--ink);
@@ -563,8 +600,15 @@
   .seg-opt.active {
     background: var(--surface);
     color: var(--ink);
-    font-weight: 540;
+    font-weight: var(--weight-medium);
     box-shadow: var(--shadow-active-nav);
+  }
+
+  .adv-connect-inner {
+    display: flex;
+    flex-direction: column;
+    gap: var(--space-3);
+    padding-top: var(--space-2);
   }
 
   .connect-form {
@@ -578,16 +622,16 @@
     display: flex;
     flex-direction: column;
     gap: 5px;
-    font-size: 11.5px;
+    font-size: var(--text-meta);
     color: var(--muted);
   }
 
   .submit-col {
-    height: 30px;
+    height: 32px;
   }
 
   .err-line {
-    font-size: 12px;
+    font-size: var(--text-sub);
     color: var(--accent);
   }
 
@@ -595,17 +639,17 @@
     display: flex;
     align-items: center;
     justify-content: space-between;
-    gap: 16px;
+    gap: var(--space-4);
   }
 
   .row-title {
-    font-size: 13px;
-    font-weight: 500;
+    font-size: var(--text-body);
+    font-weight: var(--weight-medium);
     color: var(--ink);
   }
 
   .row-hint {
-    font-size: 12px;
+    font-size: var(--text-sub);
     color: var(--muted);
     margin-top: 2px;
   }
@@ -614,9 +658,11 @@
     display: inline-flex;
     align-items: center;
     gap: 6px;
-    font-size: 12.5px;
+    font-size: var(--text-sub);
+    font-weight: var(--weight-medium);
     color: var(--muted);
     align-self: flex-start;
+    transition: color 140ms var(--ease-out-quint);
   }
   .diag-toggle:hover {
     color: var(--ink);
@@ -624,7 +670,7 @@
 
   .chev {
     display: inline-flex;
-    transition: transform 160ms var(--ease-out);
+    transition: transform 200ms var(--ease-out-quart);
   }
   .chev.open {
     transform: rotate(180deg);
@@ -632,12 +678,13 @@
 
   .diag-grid {
     grid-template-columns: 120px minmax(0, 1fr);
+    margin-top: var(--space-2);
   }
 
   .managed-form {
     display: flex;
     flex-direction: column;
-    gap: 12px;
+    gap: var(--space-3);
   }
 
   .restart-row {
@@ -654,7 +701,7 @@
     display: flex;
     flex-direction: column;
     gap: 3px;
-    font-size: 12px;
+    font-size: var(--text-sub);
   }
 
   .mcp-path-label {

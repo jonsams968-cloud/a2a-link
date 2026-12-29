@@ -1,5 +1,7 @@
 <script lang="ts">
+  import Collapsible from "./Collapsible.svelte";
   import Icon from "./Icon.svelte";
+  import Tooltip from "./Tooltip.svelte";
   import { formatApprovalView, formatCountdown } from "../lib/humanize";
   import type { Messages } from "../lib/i18n";
   import type { AppLocale, NodeStatusResponse, PendingApproval } from "../types/a2a";
@@ -11,10 +13,16 @@
     locale: AppLocale;
     busyKill: boolean;
     shortcutsDisabled: boolean;
+    peerCount?: number;
+    capabilityCount?: number;
+    auditCount?: number;
+    auditVerified?: boolean;
     m: Messages;
     onDecide: (approvalId: string, decision: "allow_once" | "deny") => Promise<void>;
     onDismissExpired: (approvalId: string) => void;
     onResumeNode: () => Promise<void>;
+    onOpenDevices?: () => void;
+    onOpenCapabilities?: () => void;
     onOpenAudit: () => void;
   }
 
@@ -25,12 +33,24 @@
     locale,
     busyKill,
     shortcutsDisabled,
+    peerCount,
+    capabilityCount,
+    auditCount = 0,
+    auditVerified = true,
     m,
     onDecide,
     onDismissExpired,
     onResumeNode,
+    onOpenDevices,
+    onOpenCapabilities,
     onOpenAudit,
   }: Props = $props();
+
+  let displayPeerCount = $derived(peerCount ?? status.counts.peers);
+  let displayCapCount = $derived(
+    capabilityCount ??
+      status.counts.selected_agents + status.counts.surface_roots + status.counts.compute_jobs,
+  );
 
   let selectedId = $state<string | null>(null);
   let showTechPayload = $state(false);
@@ -178,12 +198,9 @@
       {/if}
 
       <div class="section-head">
-        <div class="section-title-group">
-          <h1 class="ts-title section-h1">{m.approvalsHeading}</h1>
-          <span class="section-meta nums">
-            {approvals.length} {m.approvalsPendingSuffix}
-          </span>
-        </div>
+        <span class="section-meta nums">
+          {approvals.length} {m.approvalsPendingSuffix}
+        </span>
         <span class="shortcut-hint">{m.approvalShortcutsHint}</span>
       </div>
 
@@ -296,7 +313,7 @@
             </span>
           </button>
 
-          {#if showTechPayload}
+          <Collapsible open={showTechPayload}>
             <pre class="code-block" data-selectable="true">{`approval_id:  ${selectedApproval.approval_id}
 template:     ${selectedApprovalView.templateName}
 caller_org:   ${selectedApproval.caller_org_id}
@@ -304,7 +321,7 @@ instance_id:  ${selectedApproval.caller_instance_id || "-"}
 request_hash: ${selectedApproval.request_hash || "-"}
 
 ${JSON.stringify(selectedApproval.params_summary || {}, null, 2)}`}</pre>
-          {/if}
+          </Collapsible>
         </div>
 
         {#if submitError}
@@ -367,29 +384,53 @@ ${JSON.stringify(selectedApproval.params_summary || {}, null, 2)}`}</pre>
       </div>
     {/if}
 
-    <div class="section-head">
-      <div class="section-title-group">
-        <h1 class="ts-title section-h1">{m.approvalsHeading}</h1>
-        <span class="section-meta nums">0 {m.approvalsPendingSuffix}</span>
-      </div>
-    </div>
-
     <div class="empty-stage">
-      <div class="empty-card">
-        <div class={["protection-pill", status.kill_switch.active && "paused"]}>
-          <span class={["dot", status.kill_switch.active ? "dot-danger" : "dot-ok"]}></span>
-          <span>
-            {status.kill_switch.active ? m.statusPaused : m.approvalsProtectionActive}
+      <div class="empty-escort">
+        <Tooltip
+          text={status.kill_switch.active ? m.statusPaused : m.approvalsProtectionActive}
+          placement="top"
+        >
+          <span
+            class="escort-dot-wrap"
+            aria-label={status.kill_switch.active ? m.statusPaused : m.approvalsProtectionActive}
+          >
+            <span
+              class={["breathing-dot", status.kill_switch.active ? "paused" : "active"]}
+            ></span>
           </span>
-        </div>
+        </Tooltip>
+
         <h2 class="ts-title empty-title">{m.approvalsEmptyTitle}</h2>
         <p class="empty-desc">{m.approvalsEmptyBody}</p>
-        <div class="empty-actions">
-          <button type="button" class="btn btn-secondary btn-sm" onclick={onOpenAudit}>
-            <Icon name="audit" size={13} />
-            <span>{m.approvalsViewAllAudit}</span>
+
+        <nav class="empty-telemetry" aria-label={m.approvalsProtectionActive}>
+          <button
+            type="button"
+            class="telemetry-link"
+            onclick={() => onOpenDevices?.()}
+          >
+            <span class="telemetry-num nums">{displayPeerCount}</span>
+            <span>{m.approvalsTelemetryPeers}</span>
           </button>
-        </div>
+          <span class="telemetry-sep" aria-hidden="true">·</span>
+          <button
+            type="button"
+            class="telemetry-link"
+            onclick={() => onOpenCapabilities?.()}
+          >
+            <span class="telemetry-num nums">{displayCapCount}</span>
+            <span>{m.approvalsTelemetryCaps}</span>
+          </button>
+          <span class="telemetry-sep" aria-hidden="true">·</span>
+          <button
+            type="button"
+            class={["telemetry-link", !auditVerified && "warn"]}
+            onclick={onOpenAudit}
+          >
+            <span class="telemetry-num nums">{auditCount}</span>
+            <span>{auditVerified ? m.approvalsTelemetryAudit : m.approvalsTelemetryAuditBroken}</span>
+          </button>
+        </nav>
       </div>
     </div>
   </section>
@@ -404,8 +445,8 @@ ${JSON.stringify(selectedApproval.params_summary || {}, null, 2)}`}</pre>
     display: flex;
     align-items: center;
     justify-content: space-between;
-    gap: 12px;
-    padding: 12px 18px;
+    gap: var(--space-3);
+    padding: var(--space-3) var(--space-4);
     background: var(--accent-soft);
     border-bottom: 1px solid var(--accent-line);
   }
@@ -417,53 +458,45 @@ ${JSON.stringify(selectedApproval.params_summary || {}, null, 2)}`}</pre>
   }
 
   .kill-copy strong {
-    font-size: 13px;
-    font-weight: 600;
+    font-size: var(--text-body);
+    font-weight: var(--weight-medium);
     color: var(--accent);
   }
 
   .kill-copy span {
-    font-size: 12px;
+    font-size: var(--text-sub);
     color: var(--ink-2);
   }
 
   .section-head {
     display: flex;
-    align-items: baseline;
+    align-items: center;
     justify-content: space-between;
-    gap: 12px;
-    padding: 18px 18px 10px;
-  }
-
-  .section-title-group {
-    display: flex;
-    align-items: baseline;
-    gap: 10px;
-  }
-
-  .section-h1 {
-    margin: 0;
-    font-size: 16px;
-    color: var(--ink);
+    gap: var(--space-3);
+    min-height: 40px;
+    padding: var(--space-2) var(--space-4);
+    border-bottom: 1px solid var(--line);
   }
 
   .section-meta {
-    font-size: 12px;
-    color: var(--muted);
+    font-size: var(--text-sub);
+    font-weight: var(--weight-medium);
+    color: var(--ink-2);
   }
 
   .shortcut-hint {
-    font-size: 11.5px;
+    font-size: var(--text-meta);
     color: var(--faint);
   }
 
   .table-head {
     display: grid;
     align-items: center;
-    gap: 0 12px;
+    gap: 0 var(--space-3);
     height: 30px;
-    padding: 0 18px;
-    font-size: 11.5px;
+    padding: 0 var(--space-4);
+    font-size: var(--text-meta);
+    font-weight: var(--weight-medium);
     color: var(--faint);
     border-bottom: 1px solid var(--line);
   }
@@ -481,14 +514,14 @@ ${JSON.stringify(selectedApproval.params_summary || {}, null, 2)}`}</pre>
     position: relative;
     display: grid;
     align-items: center;
-    gap: 0 12px;
-    height: 38px;
+    gap: 0 var(--space-3);
+    height: 40px;
     width: 100%;
-    padding: 0 18px;
+    padding: 0 var(--space-4);
     text-align: left;
-    font-size: 13px;
+    font-size: var(--text-body);
     color: var(--ink);
-    transition: background-color 110ms var(--ease-out);
+    transition: background-color 140ms var(--ease-out-quint);
   }
 
   .table-row:hover {
@@ -512,20 +545,20 @@ ${JSON.stringify(selectedApproval.params_summary || {}, null, 2)}`}</pre>
   .cell-primary {
     display: inline-flex;
     align-items: center;
-    gap: 8px;
+    gap: var(--space-2);
     min-width: 0;
-    font-weight: 500;
+    font-weight: var(--weight-medium);
     color: var(--ink);
   }
 
   .cell-muted {
     color: var(--muted);
-    font-size: 12.5px;
+    font-size: var(--text-sub);
     min-width: 0;
   }
 
   .cell-time {
-    font-size: 12px;
+    font-size: var(--text-sub);
     color: var(--ink-2);
   }
 
@@ -548,51 +581,110 @@ ${JSON.stringify(selectedApproval.params_summary || {}, null, 2)}`}</pre>
     display: flex;
     align-items: center;
     justify-content: center;
-    padding: 32px 24px 56px;
+    padding: var(--space-6) var(--space-6) 56px;
   }
 
-  .empty-card {
-    max-width: 420px;
+  .empty-escort {
+    max-width: 440px;
     display: flex;
     flex-direction: column;
     align-items: center;
     text-align: center;
-    gap: 10px;
+    gap: var(--space-3);
   }
 
-  .protection-pill {
+  .escort-dot-wrap {
     display: inline-flex;
     align-items: center;
-    gap: 6px;
-    padding: 4px 10px;
-    border-radius: 999px;
-    background: var(--ok-soft);
-    color: var(--ok);
-    font-size: 12px;
-    font-weight: 550;
-    margin-bottom: 4px;
+    justify-content: center;
+    width: 20px;
+    height: 20px;
   }
 
-  .protection-pill.paused {
-    background: var(--accent-soft);
-    color: var(--accent);
+  .breathing-dot {
+    width: 8px;
+    height: 8px;
+    border-radius: 50%;
+    display: block;
+  }
+
+  .breathing-dot.active {
+    background: var(--ok);
+    animation: calm-breath 2.8s var(--ease-out-quart) infinite;
+  }
+
+  .breathing-dot.paused {
+    background: var(--accent);
+  }
+
+  @keyframes calm-breath {
+    0%,
+    100% {
+      opacity: 1;
+      transform: scale(1);
+    }
+    50% {
+      opacity: 0.45;
+      transform: scale(0.86);
+    }
   }
 
   .empty-title {
     margin: 0;
-    font-size: 15.5px;
+    font-size: var(--text-title);
     color: var(--ink);
   }
 
   .empty-desc {
     margin: 0;
-    font-size: 12.5px;
+    font-size: var(--text-body);
     color: var(--muted);
-    line-height: 1.55;
+    line-height: var(--leading-body);
   }
 
-  .empty-actions {
-    margin-top: 6px;
+  .empty-telemetry {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    flex-wrap: wrap;
+    gap: var(--space-2);
+    margin-top: var(--space-2);
+    font-size: var(--text-sub);
+    color: var(--muted);
+  }
+
+  .telemetry-link {
+    display: inline-flex;
+    align-items: baseline;
+    gap: 5px;
+    padding: 3px 4px;
+    border-radius: var(--radius-sm);
+    color: var(--muted);
+    font-size: var(--text-sub);
+    transition: color 140ms var(--ease-out-quint), background-color 140ms var(--ease-out-quint);
+  }
+
+  .telemetry-link:hover {
+    color: var(--ink);
+    background: var(--hover);
+  }
+
+  .telemetry-link.warn {
+    color: var(--accent);
+  }
+
+  .telemetry-num {
+    font-weight: var(--weight-medium);
+    color: var(--ink);
+  }
+
+  .telemetry-link.warn .telemetry-num {
+    color: var(--accent);
+  }
+
+  .telemetry-sep {
+    color: var(--faint);
+    user-select: none;
   }
 
   /* Inspector details */
@@ -617,15 +709,15 @@ ${JSON.stringify(selectedApproval.params_summary || {}, null, 2)}`}</pre>
     display: flex;
     align-items: center;
     justify-content: space-between;
-    gap: 10px;
+    gap: var(--space-2);
   }
 
   .insp-state {
     display: inline-flex;
     align-items: center;
     gap: 6px;
-    font-size: 12px;
-    font-weight: 540;
+    font-size: var(--text-sub);
+    font-weight: var(--weight-medium);
     color: var(--ink-2);
   }
 
@@ -634,40 +726,40 @@ ${JSON.stringify(selectedApproval.params_summary || {}, null, 2)}`}</pre>
   }
 
   .insp-timer {
-    font-size: 12.5px;
+    font-size: var(--text-sub);
     font-weight: 600;
     color: var(--ink);
   }
 
   .insp-heading h2 {
     margin: 0;
-    font-size: 16px;
-    line-height: 1.3;
+    font-size: var(--text-title);
+    line-height: var(--leading-title);
     color: var(--ink);
   }
 
   .insp-sub {
-    margin: 5px 0 0;
-    font-size: 12.5px;
+    margin: var(--space-1) 0 0;
+    font-size: var(--text-sub);
     color: var(--muted);
-    line-height: 1.5;
+    line-height: var(--leading-sub);
   }
 
   .param-block {
     display: flex;
     flex-direction: column;
-    gap: 8px;
+    gap: var(--space-2);
   }
 
   .block-label {
-    font-size: 11.5px;
-    font-weight: 540;
+    font-size: var(--text-meta);
+    font-weight: var(--weight-medium);
     color: var(--muted);
   }
 
   .param-list {
     margin: 0;
-    padding: 10px 12px;
+    padding: 10px var(--space-3);
     border-radius: var(--radius-md);
     background: var(--surface-subtle);
     box-shadow: inset 0 0 0 1px var(--line);
@@ -680,8 +772,8 @@ ${JSON.stringify(selectedApproval.params_summary || {}, null, 2)}`}</pre>
     display: flex;
     align-items: baseline;
     justify-content: space-between;
-    gap: 12px;
-    font-size: 12px;
+    gap: var(--space-3);
+    font-size: var(--text-sub);
   }
 
   .param-row dt {
@@ -699,16 +791,18 @@ ${JSON.stringify(selectedApproval.params_summary || {}, null, 2)}`}</pre>
   .tech-wrap {
     display: flex;
     flex-direction: column;
-    gap: 8px;
+    gap: var(--space-2);
   }
 
   .tech-toggle {
     display: inline-flex;
     align-items: center;
     gap: 5px;
-    font-size: 12px;
+    font-size: var(--text-sub);
+    font-weight: var(--weight-medium);
     color: var(--muted);
     align-self: flex-start;
+    transition: color 140ms var(--ease-out-quint);
   }
 
   .tech-toggle:hover {
@@ -717,7 +811,7 @@ ${JSON.stringify(selectedApproval.params_summary || {}, null, 2)}`}</pre>
 
   .chev {
     display: inline-flex;
-    transition: transform 150ms var(--ease-out);
+    transition: transform 200ms var(--ease-out-quart);
   }
 
   .chev.open {
@@ -725,16 +819,16 @@ ${JSON.stringify(selectedApproval.params_summary || {}, null, 2)}`}</pre>
   }
 
   .inline-error {
-    padding: 8px 10px;
+    padding: var(--space-2) 10px;
     border-radius: var(--radius-md);
     background: var(--accent-soft);
     color: var(--accent);
-    font-size: 12px;
+    font-size: var(--text-sub);
   }
 
   .footer-btn-row {
     display: flex;
-    gap: 8px;
+    gap: var(--space-2);
   }
 
   .flex-1 {

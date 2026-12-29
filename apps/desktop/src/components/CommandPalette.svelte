@@ -159,8 +159,10 @@
     display: flex;
     align-items: flex-start;
     justify-content: center;
-    padding: 13vh 16px 0;
+    padding: 13vh var(--space-4) 0;
     background: rgba(15, 18, 24, 0.36);
+    backdrop-filter: blur(8px);
+    animation: backdrop-fade 160ms var(--ease-out-quart) both;
   }
 
   .palette {
@@ -170,17 +172,18 @@
     background: var(--surface);
     box-shadow: var(--shadow-modal);
     overflow: hidden;
+    animation: palette-enter 220ms var(--ease-out-quart) both;
   }
 
   .input-row {
     display: flex;
     align-items: center;
     gap: 10px;
-    padding: 10px 14px;
+    padding: 10px var(--space-3);
     border-bottom: 1px solid var(--line);
     color: var(--muted);
-    transition: border-color 140ms var(--ease-out), box-shadow 140ms var(--ease-out),
-      color 140ms var(--ease-out);
+    transition: border-color 140ms var(--ease-out-quint), box-shadow 140ms var(--ease-out-quint),
+      color 140ms var(--ease-out-quint);
   }
 
   .input-row:focus-within {
@@ -194,7 +197,7 @@
     border: 0;
     background: transparent;
     color: var(--ink);
-    font-size: 13px;
+    font-size: var(--text-body);
   }
 
   .palette-input:focus,
@@ -224,8 +227,10 @@
     padding: 0 10px;
     border-radius: var(--radius-md);
     color: var(--ink-2);
-    font-size: 13px;
+    font-size: var(--text-body);
+    font-weight: var(--weight-medium);
     text-align: left;
+    transition: background-color 120ms var(--ease-out-quint), color 120ms var(--ease-out-quint);
   }
 
   .row.selected,
@@ -235,9 +240,29 @@
   }
 
   .empty {
-    padding: 20px;
+    padding: var(--space-5);
     text-align: center;
-    font-size: 12.5px;
+    font-size: var(--text-sub);
     color: var(--muted);
+  }
+
+  @keyframes backdrop-fade {
+    from {
+      opacity: 0;
+    }
+    to {
+      opacity: 1;
+    }
+  }
+
+  @keyframes palette-enter {
+    from {
+      opacity: 0;
+      transform: translateY(-6px) scale(0.96);
+    }
+    to {
+      opacity: 1;
+      transform: translateY(0) scale(1);
+    }
   }
 </style>

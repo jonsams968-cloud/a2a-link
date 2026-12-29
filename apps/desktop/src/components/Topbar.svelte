@@ -1,5 +1,6 @@
 <script lang="ts">
   import Icon from "./Icon.svelte";
+  import Tooltip from "./Tooltip.svelte";
   import { commandShortcutLabel, type Messages } from "../lib/i18n";
   import type { NavSection, SseConnectionState } from "../types/a2a";
 
@@ -30,6 +31,7 @@
   }: Props = $props();
 
   const shortcut = commandShortcutLabel();
+  let refreshSpinCount = $state(0);
 
   let sectionTitle = $derived.by(() => {
     switch (section) {
@@ -53,6 +55,11 @@
     if (sseState === "reconnecting") return { label: m.statusReconnecting, tone: "warn" as const };
     return { label: m.statusRunning, tone: "ok" as const };
   });
+
+  function handleRefreshClick() {
+    refreshSpinCount += 1;
+    onRefresh();
+  }
 </script>
 
 <header class={["topbar", killActive && "paused"]}>
@@ -60,61 +67,69 @@
     <span class="crumb">
       <span class="crumb-root">{nodeLabel}</span>
       <span class="crumb-sep">/</span>
-      <strong class="crumb-cur">{sectionTitle}</strong>
+      <h1 class="crumb-cur">{sectionTitle}</h1>
     </span>
+
+    <Tooltip text={statusMeta.label} placement="bottom">
+      <span class="status-dot-wrap" role="img" aria-label={statusMeta.label}>
+        <span
+          class={[
+            "dot",
+            statusMeta.tone === "ok" && "dot-ok",
+            statusMeta.tone === "danger" && "dot-danger",
+            statusMeta.tone === "warn" && "dot-warn",
+            statusMeta.tone === "muted" && "dot-muted",
+          ]}
+        ></span>
+      </span>
+    </Tooltip>
   </div>
 
   <div class="bar-right">
-    <div class="status-readout">
-      <span
-        class={[
-          "dot",
-          statusMeta.tone === "ok" && "dot-ok",
-          statusMeta.tone === "danger" && "dot-danger",
-          statusMeta.tone === "warn" && "dot-warn",
-          statusMeta.tone === "muted" && "dot-muted",
-        ]}
-      ></span>
-      <span>{statusMeta.label}</span>
-    </div>
+    <Tooltip text={m.tooltipSearch} {shortcut} placement="bottom">
+      <button type="button" class="search-trigger" onclick={onOpenCommand}>
+        <Icon name="search" size={13} />
+        <span>{m.searchPlaceholder}</span>
+        <kbd>{shortcut}</kbd>
+      </button>
+    </Tooltip>
 
-    <button type="button" class="search-trigger" onclick={onOpenCommand}>
-      <Icon name="search" size={13} />
-      <span>{m.searchPlaceholder}</span>
-      <kbd>{shortcut}</kbd>
-    </button>
-
-    <button
-      type="button"
-      class="icon-action"
-      onclick={onRefresh}
-      title={m.refreshTitle}
-      aria-label={m.refreshTitle}
-    >
-      <Icon name="refresh" size={14} />
-    </button>
-
-    {#if killActive}
+    <Tooltip text={m.refreshTitle} placement="bottom">
       <button
         type="button"
-        class="btn btn-sm btn-danger-solid"
-        disabled={busyKill || !connected}
-        onclick={onToggleKill}
+        class="icon-action"
+        onclick={handleRefreshClick}
+        aria-label={m.refreshTitle}
       >
-        <Icon name="play" size={12} />
-        <span>{m.killSwitchResume}</span>
+        <span class="refresh-spin" style="transform: rotate({refreshSpinCount * 360}deg);">
+          <Icon name="refresh" size={14} />
+        </span>
       </button>
-    {:else}
-      <button
-        type="button"
-        class="btn btn-sm btn-danger-outline"
-        disabled={busyKill || !connected}
-        onclick={onToggleKill}
-      >
-        <Icon name="pause" size={12} />
-        <span>{m.killSwitchEngage}</span>
-      </button>
-    {/if}
+    </Tooltip>
+
+    <Tooltip text={killActive ? m.tooltipKillResume : m.tooltipKillEngage} placement="bottom">
+      {#if killActive}
+        <button
+          type="button"
+          class="btn btn-sm btn-danger-solid"
+          disabled={busyKill || !connected}
+          onclick={onToggleKill}
+        >
+          <Icon name="play" size={12} />
+          <span>{m.killSwitchResume}</span>
+        </button>
+      {:else}
+        <button
+          type="button"
+          class="btn btn-sm btn-danger-outline"
+          disabled={busyKill || !connected}
+          onclick={onToggleKill}
+        >
+          <Icon name="pause" size={12} />
+          <span>{m.killSwitchEngage}</span>
+        </button>
+      {/if}
+    </Tooltip>
   </div>
 </header>
 
@@ -125,8 +140,8 @@
     display: flex;
     align-items: center;
     justify-content: space-between;
-    gap: 12px;
-    padding: 0 18px;
+    gap: var(--space-3);
+    padding: 0 var(--space-4);
     background: var(--bg);
     border-bottom: 1px solid var(--line);
     min-width: 0;
@@ -141,7 +156,7 @@
   .bar-right {
     display: flex;
     align-items: center;
-    gap: 10px;
+    gap: var(--space-2);
     min-width: 0;
   }
 
@@ -149,7 +164,8 @@
     display: inline-flex;
     align-items: center;
     gap: 6px;
-    font-size: 13px;
+    font-size: var(--text-body);
+    line-height: 1;
     white-space: nowrap;
     overflow: hidden;
     text-overflow: ellipsis;
@@ -164,14 +180,27 @@
   }
 
   .crumb-cur {
+    margin: 0;
     color: var(--ink);
-    font-weight: 560;
+    font-size: var(--text-body);
+    font-weight: var(--weight-medium);
+    line-height: 1;
+  }
+
+  .status-dot-wrap {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 18px;
+    height: 18px;
+    border-radius: 50%;
+    cursor: default;
   }
 
   .search-trigger {
     display: inline-flex;
     align-items: center;
-    gap: 8px;
+    gap: var(--space-2);
     height: 28px;
     min-width: 176px;
     padding: 0 9px;
@@ -179,10 +208,11 @@
     background: var(--surface);
     box-shadow: var(--shadow-control);
     color: var(--faint);
-    font-size: 12px;
+    font-size: var(--text-sub);
     white-space: nowrap;
     flex: none;
-    transition: background-color 130ms var(--ease-out), color 130ms var(--ease-out);
+    transition: background-color 140ms var(--ease-out-quint), color 140ms var(--ease-out-quint),
+      transform 140ms var(--ease-out-quint);
   }
 
   .search-trigger:hover {
@@ -190,19 +220,13 @@
     background: var(--hover);
   }
 
+  .search-trigger:active {
+    transform: scale(0.98);
+  }
+
   .search-trigger kbd {
     margin-left: auto;
     white-space: nowrap;
-  }
-
-  .status-readout {
-    display: inline-flex;
-    align-items: center;
-    gap: 6px;
-    font-size: 12px;
-    color: var(--ink-2);
-    white-space: nowrap;
-    padding: 0 4px;
   }
 
   .icon-action {
@@ -212,12 +236,22 @@
     display: grid;
     place-items: center;
     color: var(--muted);
-    transition: background-color 130ms var(--ease-out), color 130ms var(--ease-out);
+    transition: background-color 140ms var(--ease-out-quint), color 140ms var(--ease-out-quint),
+      transform 140ms var(--ease-out-quint);
   }
 
   .icon-action:hover {
     background: var(--hover);
     color: var(--ink);
+  }
+
+  .icon-action:active {
+    transform: scale(0.94);
+  }
+
+  .refresh-spin {
+    display: inline-flex;
+    transition: transform 260ms var(--ease-out-quart);
   }
 
   @media (max-width: 1020px) {

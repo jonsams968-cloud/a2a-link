@@ -1,6 +1,7 @@
 <script lang="ts">
   import logoUrl from "../assets/logo.png";
   import Icon, { type IconName } from "./Icon.svelte";
+  import Tooltip from "./Tooltip.svelte";
   import { formatRelayHost, inferRelayMode } from "../lib/humanize";
   import type { Messages } from "../lib/i18n";
   import type { AppLocale, AppTheme, NavSection, SseConnectionState, StartupMode } from "../types/a2a";
@@ -60,6 +61,9 @@
     { id: "settings", icon: "settings" },
   ];
 
+  let navGroupEl = $state<HTMLElement | undefined>();
+  let indicatorStyle = $state("opacity: 0;");
+
   let relayMode = $derived(inferRelayMode(relayUrl, managedRelayRunning, configuredRelayMode));
 
   let statusTone = $derived.by(() => {
@@ -95,6 +99,23 @@
         return m.navSettings;
     }
   }
+
+  $effect(() => {
+    // Track active section and collapse state to slide shared indicator smoothly
+    void active;
+    void collapsed;
+    queueMicrotask(() => {
+      if (!navGroupEl) return;
+      const activeBtn = navGroupEl.querySelector<HTMLElement>(".nav-item.active");
+      if (!activeBtn || activeBtn.offsetHeight === 0) {
+        indicatorStyle = "opacity: 0;";
+        return;
+      }
+      const top = activeBtn.offsetTop + 7;
+      const height = Math.max(14, activeBtn.offsetHeight - 14);
+      indicatorStyle = `opacity: 1; transform: translateY(${top}px); height: ${height}px;`;
+    });
+  });
 </script>
 
 <aside class={["rail", collapsed && "collapsed"]}>
@@ -112,41 +133,48 @@
         {/if}
       </div>
 
-      <button
-        type="button"
-        class="rail-icon-btn"
-        onclick={onToggleCollapse}
-        title={collapsed ? "Expand" : "Collapse"}
-        aria-label={collapsed ? "Expand sidebar" : "Collapse sidebar"}
+      <Tooltip
+        text={collapsed ? m.tooltipSidebarExpand : m.tooltipSidebarCollapse}
+        placement="right"
       >
-        <Icon name="sidebar" size={15} />
-      </button>
+        <button
+          type="button"
+          class="rail-icon-btn"
+          onclick={onToggleCollapse}
+          aria-label={collapsed ? "Expand sidebar" : "Collapse sidebar"}
+        >
+          <Icon name="sidebar" size={15} />
+        </button>
+      </Tooltip>
     </div>
 
-    <nav aria-label={m.navGroupPrimary} class="nav-group">
+    <nav bind:this={navGroupEl} aria-label={m.navGroupPrimary} class="nav-group">
+      <span class="nav-indicator" style={indicatorStyle} aria-hidden="true"></span>
+
       {#if !collapsed}
         <div class="group-label">{m.navGroupPrimary}</div>
       {/if}
       {#each primaryItems as item}
-        <button
-          type="button"
-          class={["nav-item", active === item.id && "active"]}
-          aria-current={active === item.id ? "page" : undefined}
-          title={collapsed ? labelFor(item.id) : undefined}
-          onclick={() => onSelect(item.id)}
-        >
-          <Icon name={item.icon} size={16} />
-          {#if !collapsed}
-            <span class="nav-label">{labelFor(item.id)}</span>
-            {#if item.id === "approvals" && (pendingCount > 0 || killActive)}
-              <em class="count hot nums">{killActive ? "!" : pendingCount}</em>
-            {:else if item.id === "audit" && auditCount > 0}
-              <em class="count nums">{auditCount}</em>
+        <Tooltip text={labelFor(item.id)} placement="right" block={true} disabled={!collapsed}>
+          <button
+            type="button"
+            class={["nav-item", active === item.id && "active"]}
+            aria-current={active === item.id ? "page" : undefined}
+            onclick={() => onSelect(item.id)}
+          >
+            <Icon name={item.icon} size={16} />
+            {#if !collapsed}
+              <span class="nav-label">{labelFor(item.id)}</span>
+              {#if item.id === "approvals" && (pendingCount > 0 || killActive)}
+                <em class="count hot nums">{killActive ? "!" : pendingCount}</em>
+              {:else if item.id === "audit" && auditCount > 0}
+                <em class="count nums">{auditCount}</em>
+              {/if}
+            {:else if item.id === "approvals" && (pendingCount > 0 || killActive)}
+              <span class="collapsed-dot" aria-hidden="true"></span>
             {/if}
-          {:else if item.id === "approvals" && (pendingCount > 0 || killActive)}
-            <span class="collapsed-dot" aria-hidden="true"></span>
-          {/if}
-        </button>
+          </button>
+        </Tooltip>
       {/each}
 
       {#if !collapsed}
@@ -156,79 +184,95 @@
       {/if}
 
       {#each nodeItems as item}
-        <button
-          type="button"
-          class={["nav-item", active === item.id && "active"]}
-          aria-current={active === item.id ? "page" : undefined}
-          title={collapsed ? labelFor(item.id) : undefined}
-          onclick={() => onSelect(item.id)}
-        >
-          <Icon name={item.icon} size={16} />
-          {#if !collapsed}
-            <span class="nav-label">{labelFor(item.id)}</span>
-            {#if item.id === "devices" && peerCount > 0}
-              <em class="count nums">{peerCount}</em>
+        <Tooltip text={labelFor(item.id)} placement="right" block={true} disabled={!collapsed}>
+          <button
+            type="button"
+            class={["nav-item", active === item.id && "active"]}
+            aria-current={active === item.id ? "page" : undefined}
+            onclick={() => onSelect(item.id)}
+          >
+            <Icon name={item.icon} size={16} />
+            {#if !collapsed}
+              <span class="nav-label">{labelFor(item.id)}</span>
+              {#if item.id === "devices" && peerCount > 0}
+                <em class="count nums">{peerCount}</em>
+              {/if}
             {/if}
-          {/if}
-        </button>
+          </button>
+        </Tooltip>
       {/each}
     </nav>
   </div>
 
   <div class="rail-foot">
-    <button
-      type="button"
-      class={["foot-status-card", collapsed && "compact"]}
-      onclick={() => onSelect("settings")}
-      title={collapsed ? `${statusPrimary} · ${statusSecondary}` : m.sidebarRelayClickHint}
-      aria-label={`${statusPrimary} · ${statusSecondary}`}
+    <Tooltip
+      text={collapsed ? `${statusPrimary} · ${statusSecondary}` : m.sidebarRelayClickHint}
+      placement="right"
+      block={true}
     >
-      <span
-        class={[
-          "dot",
-          statusTone === "ok" && "dot-ok",
-          statusTone === "danger" && "dot-danger",
-          statusTone === "warn" && "dot-warn",
-          statusTone === "muted" && "dot-muted",
-        ]}
-      ></span>
-      {#if !collapsed}
-        <div class="foot-status-copy">
-          <span class="foot-status-main">{statusPrimary}</span>
-          <span class="foot-status-sub mono">{statusSecondary}</span>
-        </div>
-        <span class="foot-status-arrow" aria-hidden="true">
-          <Icon name="chevron" size={12} />
-        </span>
-      {/if}
-    </button>
+      <button
+        type="button"
+        class={["foot-status-card", collapsed && "compact"]}
+        onclick={() => onSelect("settings")}
+        aria-label={`${statusPrimary} · ${statusSecondary}`}
+      >
+        <span
+          class={[
+            "dot",
+            statusTone === "ok" && "dot-ok",
+            statusTone === "danger" && "dot-danger",
+            statusTone === "warn" && "dot-warn",
+            statusTone === "muted" && "dot-muted",
+          ]}
+        ></span>
+        {#if !collapsed}
+          <div class="foot-status-copy">
+            <span class="foot-status-main">{statusPrimary}</span>
+            <span class="foot-status-sub mono">{statusSecondary}</span>
+          </div>
+          <span class="foot-status-arrow" aria-hidden="true">
+            <Icon name="chevron" size={12} />
+          </span>
+        {/if}
+      </button>
+    </Tooltip>
 
     <div class={["foot-controls", collapsed && "stacked"]}>
-      <button
-        type="button"
-        class="foot-btn"
-        onclick={onToggleTheme}
-        title={theme === "light" ? m.themeDark : m.themeLight}
-        aria-label={theme === "light" ? m.themeDark : m.themeLight}
+      <Tooltip
+        text={theme === "light" ? m.themeDark : m.themeLight}
+        placement={collapsed ? "right" : "top"}
+        block={!collapsed}
       >
-        <Icon name={theme === "light" ? "moon" : "sun"} size={14} />
-        {#if !collapsed}
-          <span>{theme === "light" ? m.themeDark : m.themeLight}</span>
-        {/if}
-      </button>
+        <button
+          type="button"
+          class="foot-btn"
+          onclick={onToggleTheme}
+          aria-label={theme === "light" ? m.themeDark : m.themeLight}
+        >
+          <Icon name={theme === "light" ? "moon" : "sun"} size={14} />
+          {#if !collapsed}
+            <span>{theme === "light" ? m.themeDark : m.themeLight}</span>
+          {/if}
+        </button>
+      </Tooltip>
 
-      <button
-        type="button"
-        class="foot-btn"
-        onclick={onToggleLocale}
-        title={locale === "zh-CN" ? "Switch to English" : "切换为简体中文"}
-        aria-label={locale === "zh-CN" ? "Switch to English" : "切换为简体中文"}
+      <Tooltip
+        text={locale === "zh-CN" ? "Switch to English" : "切换为简体中文"}
+        placement={collapsed ? "right" : "top"}
+        block={!collapsed}
       >
-        <Icon name="globe" size={14} />
-        {#if !collapsed}
-          <span>{m.langSwitchLabel}</span>
-        {/if}
-      </button>
+        <button
+          type="button"
+          class="foot-btn"
+          onclick={onToggleLocale}
+          aria-label={locale === "zh-CN" ? "Switch to English" : "切换为简体中文"}
+        >
+          <Icon name="globe" size={14} />
+          {#if !collapsed}
+            <span>{m.langSwitchLabel}</span>
+          {/if}
+        </button>
+      </Tooltip>
     </div>
   </div>
 </aside>
@@ -241,21 +285,21 @@
     justify-content: space-between;
     background: var(--rail);
     border-right: 1px solid var(--line);
-    padding: 12px 10px 10px;
+    padding: var(--space-3) 10px 10px;
     min-width: 0;
     overflow: hidden;
   }
 
   .rail.collapsed {
-    padding: 12px 8px 10px;
+    padding: var(--space-3) var(--space-2) 10px;
   }
 
   .brand-row {
     display: flex;
     align-items: center;
     justify-content: space-between;
-    gap: 8px;
-    padding: 2px 2px 13px;
+    gap: var(--space-2);
+    padding: 2px 2px var(--space-3);
     margin-bottom: 10px;
     border-bottom: 1px solid var(--line-soft);
   }
@@ -264,8 +308,8 @@
     flex-direction: column;
     align-items: center;
     justify-content: center;
-    gap: 8px;
-    padding: 2px 0 12px;
+    gap: var(--space-2);
+    padding: 2px 0 var(--space-3);
   }
 
   .brand {
@@ -278,7 +322,7 @@
   .brand-mark {
     width: 28px;
     height: 28px;
-    border-radius: 7px;
+    border-radius: var(--radius-md);
     background: var(--surface);
     box-shadow: 0 0 0 1px var(--line);
     display: grid;
@@ -305,8 +349,8 @@
   }
 
   .brand-name {
-    font-size: 13.5px;
-    line-height: 1.2;
+    font-size: var(--text-body);
+    line-height: 1.25;
     color: var(--ink);
     white-space: nowrap;
     overflow: hidden;
@@ -314,7 +358,7 @@
   }
 
   .brand-sub {
-    font-size: 11px;
+    font-size: var(--text-meta);
     line-height: 1.25;
     color: var(--muted);
     white-space: nowrap;
@@ -330,35 +374,53 @@
     place-items: center;
     color: var(--muted);
     flex: none;
-    transition: background-color 140ms var(--ease-out), color 140ms var(--ease-out);
+    transition: background-color 140ms var(--ease-out-quint), color 140ms var(--ease-out-quint),
+      transform 140ms var(--ease-out-quint);
   }
   .rail-icon-btn:hover {
     background: var(--hover);
     color: var(--ink);
   }
+  .rail-icon-btn:active {
+    transform: scale(0.95);
+  }
 
   .nav-group {
+    position: relative;
     display: flex;
     flex-direction: column;
     gap: 3px;
   }
 
+  .nav-indicator {
+    position: absolute;
+    left: 0;
+    top: 0;
+    width: 2.5px;
+    border-radius: 0 2px 2px 0;
+    background: var(--ink);
+    z-index: 2;
+    pointer-events: none;
+    transition: transform 220ms var(--ease-spring-snappy), height 220ms var(--ease-spring-snappy),
+      opacity 140ms var(--ease-out-quint);
+  }
+
   .group-label {
-    font-size: 11px;
-    font-weight: 520;
+    font-size: var(--text-meta);
+    font-weight: var(--weight-medium);
     letter-spacing: 0.02em;
     color: var(--faint);
-    padding: 4px 10px 4px;
+    padding: 4px 10px;
   }
 
   .group-gap {
-    padding-top: 15px;
+    padding-top: var(--space-4);
   }
 
   .rail-sep {
     height: 1px;
     background: var(--line);
-    margin: 8px 6px;
+    margin: var(--space-2) 6px;
   }
 
   .nav-item {
@@ -366,15 +428,16 @@
     display: flex;
     align-items: center;
     gap: 10px;
+    width: 100%;
     height: 34px;
     padding: 0 10px;
     border-radius: 8px;
     color: var(--ink-2);
-    font-size: 13px;
-    font-weight: 470;
+    font-size: var(--text-body);
+    font-weight: var(--weight-regular);
     text-align: left;
-    transition: background-color 130ms var(--ease-out), color 130ms var(--ease-out),
-      box-shadow 130ms var(--ease-out);
+    transition: background-color 140ms var(--ease-out-quint), color 140ms var(--ease-out-quint),
+      box-shadow 140ms var(--ease-out-quint);
   }
 
   .rail.collapsed .nav-item {
@@ -390,19 +453,8 @@
   .nav-item.active {
     background: var(--surface);
     color: var(--ink);
-    font-weight: 560;
+    font-weight: var(--weight-medium);
     box-shadow: var(--shadow-active-nav);
-  }
-
-  .nav-item.active::before {
-    content: "";
-    position: absolute;
-    left: 0;
-    top: 7px;
-    bottom: 7px;
-    width: 2.5px;
-    border-radius: 0 2px 2px 0;
-    background: var(--ink);
   }
 
   .nav-label {
@@ -415,7 +467,7 @@
 
   .count {
     font-style: normal;
-    font-size: 11px;
+    font-size: var(--text-meta);
     color: var(--faint);
     margin-left: auto;
   }
@@ -444,7 +496,7 @@
     padding-top: 10px;
     display: flex;
     flex-direction: column;
-    gap: 8px;
+    gap: var(--space-2);
   }
 
   .foot-status-card {
@@ -452,17 +504,17 @@
     align-items: center;
     gap: 9px;
     width: 100%;
-    padding: 8px 10px;
+    padding: var(--space-2) 10px;
     border-radius: 8px;
     background: var(--surface);
-    box-shadow: 0 0 0 1px var(--line);
+    box-shadow: var(--inset-specular), 0 0 0 1px var(--line);
     text-align: left;
-    transition: background-color 130ms var(--ease-out), box-shadow 130ms var(--ease-out);
+    transition: background-color 140ms var(--ease-out-quint), box-shadow 140ms var(--ease-out-quint);
   }
 
   .foot-status-card:hover {
     background: var(--hover);
-    box-shadow: 0 0 0 1px var(--line-strong);
+    box-shadow: var(--inset-specular), 0 0 0 1px var(--line-strong);
   }
 
   .foot-status-card.compact {
@@ -482,8 +534,8 @@
   }
 
   .foot-status-main {
-    font-size: 12px;
-    font-weight: 540;
+    font-size: var(--text-sub);
+    font-weight: var(--weight-medium);
     color: var(--ink);
     line-height: 1.25;
     white-space: nowrap;
@@ -492,7 +544,7 @@
   }
 
   .foot-status-sub {
-    font-size: 10.5px;
+    font-size: var(--text-meta);
     color: var(--muted);
     line-height: 1.25;
     white-space: nowrap;
@@ -510,7 +562,7 @@
   .foot-controls {
     display: grid;
     grid-template-columns: 1fr 1fr;
-    gap: 4px;
+    gap: var(--space-1);
   }
 
   .foot-controls.stacked {
@@ -526,9 +578,11 @@
     height: 29px;
     width: 100%;
     border-radius: var(--radius-md);
-    font-size: 12px;
+    font-size: var(--text-sub);
+    font-weight: var(--weight-medium);
     color: var(--muted);
-    transition: background-color 130ms var(--ease-out), color 130ms var(--ease-out);
+    transition: background-color 140ms var(--ease-out-quint), color 140ms var(--ease-out-quint),
+      transform 140ms var(--ease-out-quint);
   }
 
   .foot-controls.stacked .foot-btn {
@@ -539,5 +593,9 @@
   .foot-btn:hover {
     background: var(--hover);
     color: var(--ink);
+  }
+
+  .foot-btn:active {
+    transform: scale(0.975);
   }
 </style>

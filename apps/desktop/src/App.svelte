@@ -11,6 +11,7 @@
   import SettingsWorkspace from "./components/SettingsWorkspace.svelte";
   import OnboardingView from "./components/OnboardingView.svelte";
   import CommandPalette from "./components/CommandPalette.svelte";
+  import Tooltip from "./components/Tooltip.svelte";
   import {
     acceptPairing,
     connectManual,
@@ -69,6 +70,8 @@
   const EMPTY_COMPUTE: ComputeResponse = { configured: false, active_on_node: false, jobs: [] };
   const EMPTY_AUDIT: AuditResponse = { verified: true, total_events: 0, events: [] };
 
+  const TOAST_DURATION_MS = 3400;
+
   let section = $state<NavSection>("approvals");
   let sidebarCollapsed = $state(false);
   let theme = $state<AppTheme>("light");
@@ -77,7 +80,16 @@
   let commandOpen = $state(false);
   let pairModalOpen = $state(false);
   let busyKill = $state(false);
-  let toast = $state<{ text: string; isError: boolean } | null>(null);
+  let toast = $state<{
+    id: number;
+    text: string;
+    isError: boolean;
+    durationMs: number;
+    remainingMs: number;
+    paused: boolean;
+  } | null>(null);
+  let toastSeq = 0;
+  let toastStartedAtMs = 0;
 
   let nodeUrl = $state<string | undefined>(undefined);
   let discovery = $state<ControlApiDiscovery | undefined>(undefined);
@@ -119,12 +131,50 @@
       : formatNodeDisplayName(bootstrap?.configured_org_id, bootstrap?.configured_principal_id, locale),
   );
 
-  function showToast(text: string, isError = false) {
-    toast = { text, isError };
-    if (toastTimer !== null) window.clearTimeout(toastTimer);
+  function scheduleToastTimer(ms: number) {
+    if (toastTimer !== null) {
+      window.clearTimeout(toastTimer);
+      toastTimer = null;
+    }
+    toastStartedAtMs = Date.now();
     toastTimer = window.setTimeout(() => {
       toast = null;
-    }, 3400);
+      toastTimer = null;
+    }, Math.max(0, ms));
+  }
+
+  function showToast(text: string, isError = false) {
+    toastSeq += 1;
+    toast = {
+      id: toastSeq,
+      text,
+      isError,
+      durationMs: TOAST_DURATION_MS,
+      remainingMs: TOAST_DURATION_MS,
+      paused: false,
+    };
+    scheduleToastTimer(TOAST_DURATION_MS);
+  }
+
+  function pauseToast() {
+    if (!toast || toast.paused) return;
+    const elapsed = Math.max(0, Date.now() - toastStartedAtMs);
+    const remainingMs = Math.max(0, toast.remainingMs - elapsed);
+    if (toastTimer !== null) {
+      window.clearTimeout(toastTimer);
+      toastTimer = null;
+    }
+    toast = { ...toast, remainingMs, paused: true };
+  }
+
+  function resumeToast() {
+    if (!toast || !toast.paused) return;
+    if (toast.remainingMs <= 0) {
+      toast = null;
+      return;
+    }
+    toast = { ...toast, paused: false };
+    scheduleToastTimer(toast.remainingMs);
   }
 
   function applyTheme(next: AppTheme) {
@@ -584,72 +634,84 @@
     />
 
     <main class="stage">
-      {#if section === "approvals"}
-        <ApprovalsWorkspace
-          status={liveStatus}
-          approvals={liveApprovals}
-          {approvalSyncedAtMs}
-          {locale}
-          {busyKill}
-          shortcutsDisabled={commandOpen || pairModalOpen}
-          {m}
-          onDecide={handleDecideApproval}
-          onDismissExpired={handleDismissExpired}
-          onResumeNode={handleToggleKill}
-          onOpenAudit={() => (section = "audit")}
-        />
-      {:else if section === "audit"}
-        <AuditWorkspace
-          audit={activeAudit}
-          {locale}
-          {m}
-          onReload={handleReloadAudit}
-        />
-      {:else if section === "devices"}
-        <DevicesWorkspace
-          peers={livePeers}
-          pairings={livePairings}
-          {pairModalOpen}
-          {locale}
-          {m}
-          onOpenPairModal={() => (pairModalOpen = true)}
-          onClosePairModal={() => (pairModalOpen = false)}
-          onRevokePeer={handleRevokePeer}
-          onCreatePairing={handleCreatePairing}
-          onAcceptPairing={handleAcceptPairing}
-          onRevokePairing={handleRevokePairing}
-        />
-      {:else if section === "capabilities"}
-        <CapabilitiesWorkspace
-          agents={activeAgents}
-          surfaces={activeSurfaces}
-          compute={activeCompute}
-          {m}
-          onSaveAgents={handleSaveAgents}
-          onSaveSurfaces={handleSaveSurfaces}
-        />
-      {:else if section === "settings"}
-        <SettingsWorkspace
-          status={liveStatus}
-          {theme}
-          {locale}
-          {nodeUrl}
-          {discovery}
-          {bootstrap}
-          {autostart}
-          {minimizeToTray}
-          {m}
-          onProbeLocal={() => runProbe(true)}
-          onConnectManual={handleConnectManual}
-          onStopManagedNode={handleStopManagedNode}
-          onUnlockOrRestartNode={handleUnlockAndStart}
-          onCopyText={handleCopyText}
-          onSetTheme={applyTheme}
-          onSetLocale={applyLocale}
-          onToggleMinimizeToTray={handleToggleMinimizeToTray}
-          onToggleAutostart={handleToggleAutostart}
-        />
-      {/if}
+      {#key section}
+        <div class="stage-view">
+          {#if section === "approvals"}
+            <ApprovalsWorkspace
+              status={liveStatus}
+              approvals={liveApprovals}
+              {approvalSyncedAtMs}
+              {locale}
+              {busyKill}
+              shortcutsDisabled={commandOpen || pairModalOpen}
+              peerCount={livePeers.length}
+              capabilityCount={activeAgents.agents.filter((a) => a.selected).length +
+                activeSurfaces.surface_roots.length +
+                activeCompute.jobs.length}
+              auditCount={activeAudit.total_events}
+              auditVerified={activeAudit.verified}
+              {m}
+              onDecide={handleDecideApproval}
+              onDismissExpired={handleDismissExpired}
+              onResumeNode={handleToggleKill}
+              onOpenDevices={() => (section = "devices")}
+              onOpenCapabilities={() => (section = "capabilities")}
+              onOpenAudit={() => (section = "audit")}
+            />
+          {:else if section === "audit"}
+            <AuditWorkspace
+              audit={activeAudit}
+              {locale}
+              {m}
+              onReload={handleReloadAudit}
+            />
+          {:else if section === "devices"}
+            <DevicesWorkspace
+              peers={livePeers}
+              pairings={livePairings}
+              {pairModalOpen}
+              {locale}
+              {m}
+              onOpenPairModal={() => (pairModalOpen = true)}
+              onClosePairModal={() => (pairModalOpen = false)}
+              onRevokePeer={handleRevokePeer}
+              onCreatePairing={handleCreatePairing}
+              onAcceptPairing={handleAcceptPairing}
+              onRevokePairing={handleRevokePairing}
+            />
+          {:else if section === "capabilities"}
+            <CapabilitiesWorkspace
+              agents={activeAgents}
+              surfaces={activeSurfaces}
+              compute={activeCompute}
+              {m}
+              onSaveAgents={handleSaveAgents}
+              onSaveSurfaces={handleSaveSurfaces}
+            />
+          {:else if section === "settings"}
+            <SettingsWorkspace
+              status={liveStatus}
+              {theme}
+              {locale}
+              {nodeUrl}
+              {discovery}
+              {bootstrap}
+              {autostart}
+              {minimizeToTray}
+              {m}
+              onProbeLocal={() => runProbe(true)}
+              onConnectManual={handleConnectManual}
+              onStopManagedNode={handleStopManagedNode}
+              onUnlockOrRestartNode={handleUnlockAndStart}
+              onCopyText={handleCopyText}
+              onSetTheme={applyTheme}
+              onSetLocale={applyLocale}
+              onToggleMinimizeToTray={handleToggleMinimizeToTray}
+              onToggleAutostart={handleToggleAutostart}
+            />
+          {/if}
+        </div>
+      {/key}
     </main>
   </div>
 
@@ -679,24 +741,29 @@
       </div>
 
       <div class="preview-top-actions">
-        <button
-          type="button"
-          class="btn btn-sm btn-ghost"
-          onclick={() => applyTheme(theme === "light" ? "dark" : "light")}
-          title={theme === "light" ? m.themeDark : m.themeLight}
-          aria-label={theme === "light" ? m.themeDark : m.themeLight}
+        <Tooltip text={theme === "light" ? m.themeDark : m.themeLight} placement="bottom">
+          <button
+            type="button"
+            class="btn btn-sm btn-ghost"
+            onclick={() => applyTheme(theme === "light" ? "dark" : "light")}
+            aria-label={theme === "light" ? m.themeDark : m.themeLight}
+          >
+            <Icon name={theme === "light" ? "moon" : "sun"} size={13} />
+          </button>
+        </Tooltip>
+        <Tooltip
+          text={locale === "zh-CN" ? "Switch to English" : "切换为简体中文"}
+          placement="bottom"
         >
-          <Icon name={theme === "light" ? "moon" : "sun"} size={13} />
-        </button>
-        <button
-          type="button"
-          class="btn btn-sm btn-ghost"
-          onclick={() => applyLocale(locale === "zh-CN" ? "en" : "zh-CN")}
-          title={locale === "zh-CN" ? "Switch to English" : "切换为简体中文"}
-        >
-          <Icon name="globe" size={13} />
-          <span>{m.langSwitchLabel}</span>
-        </button>
+          <button
+            type="button"
+            class="btn btn-sm btn-ghost"
+            onclick={() => applyLocale(locale === "zh-CN" ? "en" : "zh-CN")}
+          >
+            <Icon name="globe" size={13} />
+            <span>{m.langSwitchLabel}</span>
+          </button>
+        </Tooltip>
       </div>
     </header>
 
@@ -760,10 +827,26 @@
 {/if}
 
 {#if toast}
-  <div class={["toast", toast.isError && "error"]} role="status" aria-live="polite">
-    <span class={["dot", toast.isError ? "dot-danger" : "dot-ok"]}></span>
-    <span>{toast.text}</span>
-  </div>
+  {#key toast.id}
+    <div
+      class={["toast", toast.isError && "error", toast.paused && "paused"]}
+      role="status"
+      aria-live="polite"
+      onmouseenter={pauseToast}
+      onmouseleave={resumeToast}
+      onfocusin={pauseToast}
+      onfocusout={resumeToast}
+    >
+      <div class="toast-body">
+        <span class={["dot", toast.isError ? "dot-danger" : "dot-ok"]}></span>
+        <span>{toast.text}</span>
+      </div>
+      <div
+        class="toast-progress"
+        style="animation-duration: {toast.durationMs}ms; animation-play-state: {toast.paused ? 'paused' : 'running'};"
+      ></div>
+    </div>
+  {/key}
 {/if}
 
 <style>
@@ -773,6 +856,23 @@
     min-width: 0;
     min-height: 0;
     overflow: hidden;
+  }
+
+  .stage-view {
+    height: 100%;
+    width: 100%;
+    animation: stage-enter 160ms var(--ease-out-quint) both;
+  }
+
+  @keyframes stage-enter {
+    from {
+      opacity: 0;
+      transform: translateY(4px);
+    }
+    to {
+      opacity: 1;
+      transform: translateY(0);
+    }
   }
 
   .boot-blank {
@@ -828,7 +928,7 @@
   }
 
   .preview-brand-name {
-    font-size: 14px;
+    font-size: var(--text-body);
     color: var(--ink);
   }
 
@@ -843,40 +943,41 @@
     display: flex;
     align-items: center;
     justify-content: center;
-    padding: 24px;
+    padding: var(--space-6);
   }
 
   .preview-card {
     width: 100%;
     max-width: 480px;
-    padding: 26px 28px;
+    padding: var(--space-6);
     border-radius: var(--radius-lg);
     background: var(--surface);
     box-shadow: var(--shadow-modal);
     display: flex;
     flex-direction: column;
-    gap: 14px;
+    gap: var(--space-3);
   }
 
   .preview-status-row {
     display: inline-flex;
     align-items: center;
     gap: 7px;
-    font-size: 12px;
+    font-size: var(--text-sub);
     color: var(--muted);
   }
 
   .preview-card h1 {
     margin: 0;
-    font-size: 18px;
+    font-size: var(--text-title);
+    line-height: var(--leading-title);
     color: var(--ink);
   }
 
   .preview-card p {
     margin: 0;
-    font-size: 12.5px;
+    font-size: var(--text-sub);
     color: var(--muted);
-    line-height: 1.55;
+    line-height: var(--leading-body);
   }
 
   .preview-actions {
@@ -891,7 +992,7 @@
     display: flex;
     flex-direction: column;
     gap: 10px;
-    padding-top: 12px;
+    padding-top: var(--space-3);
     border-top: 1px solid var(--line);
   }
 
@@ -899,36 +1000,78 @@
     display: flex;
     flex-direction: column;
     gap: 5px;
-    font-size: 12px;
+    font-size: var(--text-sub);
     color: var(--ink-2);
   }
 
   .preview-error {
-    padding: 8px 10px;
+    padding: var(--space-2) 10px;
     border-radius: var(--radius-md);
     background: var(--accent-soft);
     color: var(--accent);
     box-shadow: inset 0 0 0 1px var(--accent-line);
-    font-size: 12px;
+    font-size: var(--text-sub);
   }
 
   .toast {
     position: fixed;
-    right: 18px;
-    bottom: 18px;
+    right: var(--space-4);
+    bottom: var(--space-4);
     z-index: 70;
-    display: inline-flex;
-    align-items: center;
-    gap: 8px;
-    padding: 9px 14px;
+    overflow: hidden;
     border-radius: var(--radius-md);
     background: var(--surface);
     color: var(--ink);
-    font-size: 12.5px;
+    font-size: var(--text-sub);
+    font-weight: var(--weight-medium);
     box-shadow: var(--shadow-modal);
+    animation: toast-enter 180ms var(--ease-out-quint) both;
+  }
+
+  .toast-body {
+    display: inline-flex;
+    align-items: center;
+    gap: var(--space-2);
+    padding: 9px var(--space-3);
   }
 
   .toast.error {
     color: var(--accent);
+  }
+
+  .toast-progress {
+    height: 1.5px;
+    width: 100%;
+    background: var(--ink);
+    opacity: 0.45;
+    transform-origin: left center;
+    animation-name: toast-countdown;
+    animation-timing-function: linear;
+    animation-fill-mode: forwards;
+  }
+
+  .toast.error .toast-progress {
+    background: var(--accent);
+    opacity: 0.7;
+  }
+
+  @keyframes toast-enter {
+    from {
+      opacity: 0;
+      transform: translateY(8px) scale(0.98);
+    }
+    to {
+      opacity: 1;
+      transform: translateY(0) scale(1);
+    }
+  }
+
+  @keyframes toast-countdown {
+    from {
+      transform: scaleX(1);
+    }
+    to {
+      transform: scaleX(0);
+    }
   }
 </style>
