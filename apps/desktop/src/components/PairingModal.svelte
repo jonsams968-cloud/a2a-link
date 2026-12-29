@@ -38,7 +38,11 @@
   let qrData = $derived(activeQrCode ? encodeQrSvgData(activeQrCode) : null);
 
   $effect(() => {
-    if (!open) return;
+    if (!open) {
+      modalError = null;
+      copiedKey = null;
+      return;
+    }
     return registerEscapeHandler(60, onClose);
   });
 

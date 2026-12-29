@@ -3279,6 +3279,24 @@ ${JSON.stringify(selectedApproval.params_summary || {}, null, 2)}`}</pre>
     .topo-center-track {
       height: 44px !important;
     }
+    .topo-svg {
+      display: none;
+    }
+    .topo-center-track::before {
+      content: "";
+      position: absolute;
+      left: 50%;
+      top: 0;
+      bottom: 0;
+      width: 1px;
+      background: var(--line-strong);
+      transform: translateX(-50%);
+      pointer-events: none;
+    }
+    .topo-card.paused .topo-center-track::before {
+      background: transparent;
+      border-left: 1px dashed var(--accent);
+    }
     .peers-badge-grid {
       grid-template-columns: 1fr;
     }
