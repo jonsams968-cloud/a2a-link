@@ -89,7 +89,7 @@ USAGE:
   a2a-node [--state-dir <path>] compute remove --id <id>
   a2a-node relay [--listen <addr>] [--org-keys org=hex,...] [--pin-file <path>]
   a2a-node [--state-dir <path>] oracle [--listen <addr>] [--issuer org=state-dir,...] [--issuer-key org=file-or-env:VAR,...] [--network-id <id>] [--proof-ttl-seconds <n>] [--admin-token-env <VAR>] [--allow-non-loopback]
-  a2a-node [--state-dir <path>] serve --relay <url> [--revocation-oracle <url-or-org=url,...> ...] [--with-local-oracle] [--surface-root <dir>] [--surface-worker <path>] [--surface-max-output-bytes <n>] [--surface-timeout-ms <ms>] [--agent <id[,id...]|selected>] [--agent-workdir <dir>] [--agent-timeout-ms <ms>] [--agent-max-output-bytes <n>] [--compute] [--compute-job <id[,id...]>] [--data-scope <scope>] [--attestation-key <org>:<key-id>=<hex-or-file> ...] [--control-listen <loopback-addr>] [--ui [--ui-listen <loopback-addr>] [--no-open]] [--interactive-approval] [--approval-timeout-ms <ms>] [--approval-max-pending <n>] [--allow-insecure-loopback] [--once]
+  a2a-node [--state-dir <path>] serve --relay <url> [--revocation-oracle <url-or-org=url,...> ...] [--with-local-oracle] [--surface-root <dir> ...] [--surface-worker <path>] [--surface-max-output-bytes <n>] [--surface-timeout-ms <ms>] [--agent <id[,id...]|selected>] [--agent-workdir <dir>] [--agent-timeout-ms <ms>] [--agent-max-output-bytes <n>] [--compute] [--compute-job <id[,id...]>] [--data-scope <scope>] [--attestation-key <org>:<key-id>=<hex-or-file> ...] [--control-listen <loopback-addr>] [--ui [--ui-listen <loopback-addr>] [--no-open]] [--interactive-approval] [--approval-timeout-ms <ms>] [--approval-max-pending <n>] [--allow-insecure-loopback] [--once]
 
 All state-loading commands read the private-key passphrase from $A2A_KEY_PASSPHRASE by default.
 Use --passphrase-env <VAR> to select another environment variable; never pass a passphrase on the command line.
@@ -913,12 +913,13 @@ fn run() -> Result<(), (u8, String)> {
                 cache_ttl: oracle_cache_ttl,
                 ..OracleClientConfig::default()
             };
-            let effective_surface_root =
-                options.get("surface-root").map(PathBuf::from).or_else(|| {
-                    profile
-                        .as_ref()
-                        .and_then(|p| p.surface_roots.first().cloned())
-                });
+            let effective_surface_roots: Vec<PathBuf> = match multi_options.get("surface-root") {
+                Some(roots) if !roots.is_empty() => roots.iter().map(PathBuf::from).collect(),
+                _ => profile
+                    .as_ref()
+                    .map(|p| p.surface_roots.clone())
+                    .unwrap_or_default(),
+            };
             let surface_max_output_bytes = positive_u64_option(
                 &options,
                 "surface-max-output-bytes",
@@ -936,40 +937,42 @@ fn run() -> Result<(), (u8, String)> {
                     .unwrap_or(DEFAULT_SURFACE_TIMEOUT_MS),
             )?;
             let surface_worker_override = options.get("surface-worker").map(PathBuf::from);
-            let surface_config = match effective_surface_root {
-                Some(root) => {
-                    let validated_root = validate_surface_root(&root, &state_dir)
+            let surface_config = if !effective_surface_roots.is_empty() {
+                let mut validated_roots = Vec::new();
+                let mut seen_roots = BTreeSet::new();
+                for root in &effective_surface_roots {
+                    let validated_root = validate_surface_root(root, &state_dir)
                         .map_err(|error| (2, error.to_string()))?;
+                    if seen_roots.insert(validated_root.clone()) {
+                        validated_roots.push(validated_root);
+                    }
+                }
+                let current_exe = std::env::current_exe()
+                    .map_err(|error| (1, format!("cannot resolve a2a-node executable: {error}")))?;
+                let env_worker = std::env::var_os(DEFAULT_SURFACE_WORKER_BIN_ENV)
+                    .filter(|value| !value.is_empty())
+                    .map(PathBuf::from);
+                let worker_program = resolve_surface_worker_program(
+                    surface_worker_override.as_deref(),
+                    env_worker.as_deref(),
+                    &current_exe,
+                )
+                .map_err(|error| (2, error.to_string()))?;
+                Some(SurfaceConfig::with_roots(
+                    validated_roots,
+                    surface_max_output_bytes,
+                    surface_timeout,
+                    worker_program,
+                ))
+            } else {
+                if let Some(worker_path) = surface_worker_override.as_deref() {
                     let current_exe = std::env::current_exe().map_err(|error| {
                         (1, format!("cannot resolve a2a-node executable: {error}"))
                     })?;
-                    let env_worker = std::env::var_os(DEFAULT_SURFACE_WORKER_BIN_ENV)
-                        .filter(|value| !value.is_empty())
-                        .map(PathBuf::from);
-                    let worker_program = resolve_surface_worker_program(
-                        surface_worker_override.as_deref(),
-                        env_worker.as_deref(),
-                        &current_exe,
-                    )
-                    .map_err(|error| (2, error.to_string()))?;
-                    Some(SurfaceConfig::new(
-                        validated_root,
-                        surface_max_output_bytes,
-                        surface_timeout,
-                        worker_program,
-                    ))
+                    let _ = resolve_surface_worker_program(Some(worker_path), None, &current_exe)
+                        .map_err(|error| (2, error.to_string()))?;
                 }
-                None => {
-                    if let Some(worker_path) = surface_worker_override.as_deref() {
-                        let current_exe = std::env::current_exe().map_err(|error| {
-                            (1, format!("cannot resolve a2a-node executable: {error}"))
-                        })?;
-                        let _ =
-                            resolve_surface_worker_program(Some(worker_path), None, &current_exe)
-                                .map_err(|error| (2, error.to_string()))?;
-                    }
-                    None
-                }
+                None
             };
             let mut scrubbed_env_vars = Vec::new();
             if let Some(var) = options.get("passphrase-env") {

@@ -2916,7 +2916,9 @@ impl NodeServer {
     ) -> L0Result<Option<a2a_protocol::SurfaceDescriptor>> {
         let new_runtime = match surface_config {
             Some(config) => {
-                crate::storage::pairing::validate_surface_root(&config.root, &self.dir)?;
+                for root in config.effective_roots() {
+                    crate::storage::pairing::validate_surface_root(root, &self.dir)?;
+                }
                 let runtime = SurfaceRuntime::new(&config)
                     .map_err(|error| L0Error::State(error.to_string()))?;
                 Some(Arc::new(runtime))

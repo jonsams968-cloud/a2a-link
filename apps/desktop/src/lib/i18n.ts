@@ -48,7 +48,7 @@ export interface Messages {
   approvalsPendingSuffix: string;
   approvalsEmptyTitle: string;
   approvalsEmptyBody: string;
-  approvalsRecentHeading: string;
+  approvalsProtectionActive: string;
   approvalsViewAllAudit: string;
   colTime: string;
   colStatus: string;
@@ -66,7 +66,6 @@ export interface Messages {
   approvalShortcutsHint: string;
   fieldCaller: string;
   fieldTarget: string;
-  fieldTemplate: string;
   fieldParams: string;
   techPayloadToggle: string;
   selectItemPrompt: string;
@@ -84,13 +83,11 @@ export interface Messages {
   auditFilterControl: string;
   auditReverify: string;
   auditEmpty: string;
-  auditFieldSeq: string;
   auditFieldTime: string;
   auditFieldActor: string;
   auditFieldResult: string;
   auditFieldReason: string;
-  auditFieldHash: string;
-  auditRawEnvelope: string;
+  auditTechDetailsToggle: string;
 
   // Devices workspace
   devicesHeading: string;
@@ -131,6 +128,12 @@ export interface Messages {
   capPolicyApproval: string;
   capPolicyReadOnly: string;
   capDefaultTag: string;
+  capAgentReady: string;
+  capAgentUnverified: string;
+  capAgentMissing: string;
+  capAgentUnavailable: string;
+  capAgentUnavailableHint: string;
+  capFoldersMultiHint: string;
   capNoAgents: string;
   capNoFolders: string;
   capNoCompute: string;
@@ -303,10 +306,10 @@ const ZH: Messages = {
 
   approvalsHeading: "审批队列",
   approvalsPendingSuffix: "项待处理",
-  approvalsEmptyTitle: "当前没有待审批请求",
-  approvalsEmptyBody: "跨设备调用本机算力或高敏能力时，请求会出现在这里等待单次确认。",
-  approvalsRecentHeading: "最近记录",
-  approvalsViewAllAudit: "查看全部审计",
+  approvalsEmptyTitle: "当前没有待确认请求",
+  approvalsEmptyBody: "节点保护已开启。当远端设备请求调用本机 AI 助手或受控算力时，会在这里等待你的单次确认。",
+  approvalsProtectionActive: "节点保护已开启",
+  approvalsViewAllAudit: "查看安全审计",
   colTime: "时间",
   colStatus: "状态",
   colRequest: "请求内容",
@@ -323,9 +326,8 @@ const ZH: Messages = {
   approvalShortcutsHint: "快捷键 Y 允许 · N 拒绝",
   fieldCaller: "来源设备",
   fieldTarget: "执行环境",
-  fieldTemplate: "任务模板",
-  fieldParams: "调用参数",
-  techPayloadToggle: "原始参数与摘要",
+  fieldParams: "涉及资源与参数",
+  techPayloadToggle: "查看技术详情（开发者）",
   selectItemPrompt: "在左侧选择一条记录查看详情。",
 
   auditHeading: "安全审计",
@@ -340,13 +342,11 @@ const ZH: Messages = {
   auditFilterControl: "控制",
   auditReverify: "重新验签",
   auditEmpty: "没有符合条件的审计记录。",
-  auditFieldSeq: "记录序号",
   auditFieldTime: "发生时间",
-  auditFieldActor: "操作来源",
-  auditFieldResult: "处理结果",
-  auditFieldReason: "阻断原因",
-  auditFieldHash: "校验摘要",
-  auditRawEnvelope: "签名原始记录",
+  auditFieldActor: "来源主体",
+  auditFieldResult: "执行结果",
+  auditFieldReason: "拦截原因",
+  auditTechDetailsToggle: "查看技术详情（开发者）",
 
   devicesHeading: "已信设备",
   devicesPairButton: "配对新设备",
@@ -385,6 +385,12 @@ const ZH: Messages = {
   capPolicyApproval: "需单次审批",
   capPolicyReadOnly: "仅只读",
   capDefaultTag: "默认",
+  capAgentReady: "已就绪",
+  capAgentUnverified: "已安装（未验证）",
+  capAgentMissing: "未安装",
+  capAgentUnavailable: "暂不可用",
+  capAgentUnavailableHint: "当前包装脚本或运行环境暂不兼容，无法开启开关",
+  capFoldersMultiHint: "已共享多个目录时，远端将按目录名称隔离访问，无法跨目录读取。",
   capNoAgents: "未检测到已安装的命令行 AI 助手。",
   capNoFolders: "尚未添加只读共享目录。",
   capNoCompute: "尚未注册受控算力模板。",
@@ -553,8 +559,8 @@ const EN: Messages = {
   approvalsHeading: "Approvals",
   approvalsPendingSuffix: "pending",
   approvalsEmptyTitle: "No requests waiting",
-  approvalsEmptyBody: "Remote compute tasks and guarded actions appear here for single-use confirmation.",
-  approvalsRecentHeading: "Recent activity",
+  approvalsEmptyBody: "Node protection is active. Remote requests to run local AI agents or guarded compute tasks will appear here for single-use confirmation.",
+  approvalsProtectionActive: "Node protection active",
   approvalsViewAllAudit: "Open audit log",
   colTime: "Time",
   colStatus: "State",
@@ -572,9 +578,8 @@ const EN: Messages = {
   approvalShortcutsHint: "Press Y to allow, N to deny",
   fieldCaller: "Source device",
   fieldTarget: "Target runner",
-  fieldTemplate: "Task template",
-  fieldParams: "Parameters",
-  techPayloadToggle: "Raw payload & digest",
+  fieldParams: "Resources & parameters",
+  techPayloadToggle: "Technical details (developer)",
   selectItemPrompt: "Select an item on the left to inspect its details.",
 
   auditHeading: "Audit log",
@@ -589,13 +594,11 @@ const EN: Messages = {
   auditFilterControl: "Controls",
   auditReverify: "Verify chain",
   auditEmpty: "No audit entries match the current filter.",
-  auditFieldSeq: "Sequence",
   auditFieldTime: "Timestamp",
   auditFieldActor: "Source",
   auditFieldResult: "Outcome",
   auditFieldReason: "Block reason",
-  auditFieldHash: "Event digest",
-  auditRawEnvelope: "Signed record",
+  auditTechDetailsToggle: "Technical details (developer)",
 
   devicesHeading: "Trusted devices",
   devicesPairButton: "Pair device",
@@ -634,6 +637,12 @@ const EN: Messages = {
   capPolicyApproval: "Requires approval",
   capPolicyReadOnly: "Read-only",
   capDefaultTag: "Default",
+  capAgentReady: "Ready",
+  capAgentUnverified: "Installed (unverified)",
+  capAgentMissing: "Not installed",
+  capAgentUnavailable: "Unavailable",
+  capAgentUnavailableHint: "Wrapper script or runtime is not compatible yet",
+  capFoldersMultiHint: "When multiple folders are shared, remote callers access each folder by name in an isolated sandbox.",
   capNoAgents: "No local CLI agents detected.",
   capNoFolders: "No read-only folders shared yet.",
   capNoCompute: "No compute templates registered.",

@@ -1,24 +1,13 @@
 <script lang="ts">
   import Icon from "./Icon.svelte";
-  import {
-    formatApprovalView,
-    formatClockTime,
-    formatCountdown,
-    humanizeAuditRow,
-  } from "../lib/humanize";
+  import { formatApprovalView, formatCountdown } from "../lib/humanize";
   import type { Messages } from "../lib/i18n";
-  import type {
-    AppLocale,
-    AuditEventRow,
-    NodeStatusResponse,
-    PendingApproval,
-  } from "../types/a2a";
+  import type { AppLocale, NodeStatusResponse, PendingApproval } from "../types/a2a";
 
   interface Props {
     status: NodeStatusResponse;
     approvals: PendingApproval[];
     approvalSyncedAtMs: number;
-    recentAudit: AuditEventRow[];
     locale: AppLocale;
     busyKill: boolean;
     shortcutsDisabled: boolean;
@@ -33,7 +22,6 @@
     status,
     approvals,
     approvalSyncedAtMs,
-    recentAudit,
     locale,
     busyKill,
     shortcutsDisabled,
@@ -45,7 +33,6 @@
   }: Props = $props();
 
   let selectedId = $state<string | null>(null);
-  let selectedAuditSeq = $state<number | null>(null);
   let showTechPayload = $state(false);
   let submittingId = $state<string | null>(null);
   let submitError = $state<string | null>(null);
@@ -69,12 +56,8 @@
         showTechPayload = false;
         submitError = null;
       }
-      selectedAuditSeq = null;
     } else {
       selectedId = null;
-      if (recentAudit.length > 0 && !selectedAuditSeq) {
-        selectedAuditSeq = recentAudit[0].sequence;
-      }
     }
   });
 
@@ -120,14 +103,6 @@
     selectedApproval ? formatApprovalView(selectedApproval, locale) : null,
   );
 
-  let selectedAuditRow = $derived(
-    recentAudit.find((r) => r.sequence === selectedAuditSeq) ?? recentAudit[0] ?? null,
-  );
-
-  let selectedAuditHuman = $derived(
-    selectedAuditRow ? humanizeAuditRow(selectedAuditRow, locale) : null,
-  );
-
   let approvalRows = $derived(
     approvals.map((item) => {
       const rem = remainingMsFor(item);
@@ -143,21 +118,6 @@
       };
     }),
   );
-
-  let recentRows = $derived(
-    recentAudit.slice(0, 6).map((row) => ({
-      row,
-      human: humanizeAuditRow(row, locale),
-      isAuditSel: !selectedApproval && selectedAuditRow?.sequence === row.sequence,
-    })),
-  );
-
-  function dotToneClass(tone: "ok" | "warn" | "danger" | "neutral"): string {
-    if (tone === "ok") return "dot-ok";
-    if (tone === "danger") return "dot-danger";
-    if (tone === "warn") return "dot-warn";
-    return "dot-muted";
-  }
 
   async function handleSubmit(decision: "allow_once" | "deny") {
     if (!selectedApproval || selectedApprovalExpired || submittingId) return;
@@ -197,43 +157,36 @@
 
 <svelte:window onkeydown={onWindowKeydown} />
 
-<div class="workspace-split">
-  <section class="workspace-main" aria-label={m.approvalsHeading}>
-    {#if status.kill_switch.active}
-      <div class="kill-banner">
-        <div class="kill-copy">
-          <strong>{m.killSwitchBannerTitle}</strong>
-          <span>{m.killSwitchBannerDetail}</span>
+{#if approvals.length > 0 && selectedApproval && selectedApprovalView}
+  <div class="workspace-split">
+    <section class="workspace-main" aria-label={m.approvalsHeading}>
+      {#if status.kill_switch.active}
+        <div class="kill-banner">
+          <div class="kill-copy">
+            <strong>{m.killSwitchBannerTitle}</strong>
+            <span>{m.killSwitchBannerDetail}</span>
+          </div>
+          <button
+            type="button"
+            class="btn btn-sm btn-danger-solid"
+            disabled={busyKill}
+            onclick={() => void onResumeNode()}
+          >
+            {m.killSwitchResume}
+          </button>
         </div>
-        <button
-          type="button"
-          class="btn btn-sm btn-danger-solid"
-          disabled={busyKill}
-          onclick={() => void onResumeNode()}
-        >
-          {m.killSwitchResume}
-        </button>
-      </div>
-    {/if}
-
-    <!-- Pending queue section -->
-    <div class="section-head">
-      <div class="section-title-group">
-        <h1 class="ts-title section-h1">{m.approvalsHeading}</h1>
-        <span class="section-meta nums">
-          {#if approvals.length > 0}
-            {approvals.length} {m.approvalsPendingSuffix}
-          {:else}
-            0 {m.approvalsPendingSuffix}
-          {/if}
-        </span>
-      </div>
-      {#if approvals.length > 0}
-        <span class="shortcut-hint">{m.approvalShortcutsHint}</span>
       {/if}
-    </div>
 
-    {#if approvals.length > 0}
+      <div class="section-head">
+        <div class="section-title-group">
+          <h1 class="ts-title section-h1">{m.approvalsHeading}</h1>
+          <span class="section-meta nums">
+            {approvals.length} {m.approvalsPendingSuffix}
+          </span>
+        </div>
+        <span class="shortcut-hint">{m.approvalShortcutsHint}</span>
+      </div>
+
       <div class="table-head queue-cols">
         <span>{m.colRequest}</span>
         <span>{m.colSource}</span>
@@ -270,58 +223,10 @@
           </button>
         {/each}
       </div>
-    {:else}
-      <div class="empty-block">
-        <p class="empty-title">{m.approvalsEmptyTitle}</p>
-        <p class="empty-desc">{m.approvalsEmptyBody}</p>
-      </div>
-    {/if}
+    </section>
 
-    <!-- Recent verified activity directly below so workspace stays alive and useful -->
-    {#if recentAudit.length > 0}
-      <div class="section-head sub-head">
-        <h2 class="section-h2">{m.approvalsRecentHeading}</h2>
-        <button type="button" class="link-btn" onclick={onOpenAudit}>
-          {m.approvalsViewAllAudit}
-        </button>
-      </div>
-
-      <div class="table-head recent-cols">
-        <span>{m.colTime}</span>
-        <span>{m.colStatus}</span>
-        <span>{m.colEvent}</span>
-        <span>{m.colDevice}</span>
-      </div>
-
-      <div class="table-body">
-        {#each recentRows as entry (entry.row.sequence)}
-          <button
-            type="button"
-            class={["table-row", "recent-cols", entry.isAuditSel && "selected-neutral"]}
-            onclick={() => {
-              if (!selectedApproval) {
-                selectedAuditSeq = entry.row.sequence;
-              } else {
-                onOpenAudit();
-              }
-            }}
-          >
-            <span class="cell-muted mono nums">{formatClockTime(entry.row.event.occurred_at)}</span>
-            <span class={["cell-status", entry.human.tone === "danger" && "text-danger"]}>
-              <span class={["dot", dotToneClass(entry.human.tone)]}></span>
-              <span>{entry.human.outcomeLabel}</span>
-            </span>
-            <span class="cell-primary truncate">{entry.human.title}</span>
-            <span class="cell-muted truncate">{entry.human.sourceName}</span>
-          </button>
-        {/each}
-      </div>
-    {/if}
-  </section>
-
-  <!-- Right 364px Inspector -->
-  <aside class="workspace-inspector" aria-label="Inspector">
-    {#if selectedApproval && selectedApprovalView}
+    <!-- Right Decision Inspector -->
+    <aside class="workspace-inspector" aria-label="Inspector">
       <div class="progress-rail">
         <div
           class={["progress-fill", (selectedApprovalUrgent || selectedApprovalExpired) && "danger"]}
@@ -362,8 +267,6 @@
           <dd>{selectedApprovalView.callerName}</dd>
           <dt>{m.fieldTarget}</dt>
           <dd>{selectedApprovalView.targetName}</dd>
-          <dt>{m.fieldTemplate}</dt>
-          <dd class="mono">{selectedApprovalView.templateName}</dd>
         </dl>
 
         {#if selectedApprovalView.paramPairs.length > 0}
@@ -395,6 +298,7 @@
 
           {#if showTechPayload}
             <pre class="code-block" data-selectable="true">{`approval_id:  ${selectedApproval.approval_id}
+template:     ${selectedApprovalView.templateName}
 caller_org:   ${selectedApproval.caller_org_id}
 instance_id:  ${selectedApproval.caller_instance_id || "-"}
 request_hash: ${selectedApproval.request_hash || "-"}
@@ -442,39 +346,60 @@ ${JSON.stringify(selectedApproval.params_summary || {}, null, 2)}`}</pre>
           </div>
         {/if}
       </div>
-    {:else if selectedAuditRow && selectedAuditHuman}
-      <div class="inspector-body">
-        <div class="insp-top-meta">
-          <span class={["insp-state", selectedAuditHuman.tone === "danger" && "danger"]}>
-            <span class={["dot", dotToneClass(selectedAuditHuman.tone)]}></span>
-            <span>{selectedAuditHuman.outcomeLabel}</span>
-          </span>
-          <span class="mono nums insp-timer">#{selectedAuditRow.sequence}</span>
+    </aside>
+  </div>
+{:else}
+  <section class="workspace-main approvals-single" aria-label={m.approvalsHeading}>
+    {#if status.kill_switch.active}
+      <div class="kill-banner">
+        <div class="kill-copy">
+          <strong>{m.killSwitchBannerTitle}</strong>
+          <span>{m.killSwitchBannerDetail}</span>
         </div>
-
-        <div class="insp-heading">
-          <h2 class="ts-title">{selectedAuditHuman.title}</h2>
-          {#if selectedAuditHuman.reasonDetail}
-            <p class="insp-sub text-danger">{selectedAuditHuman.reasonDetail}</p>
-          {/if}
-        </div>
-
-        <dl class="facts-grid">
-          <dt>{m.auditFieldActor}</dt>
-          <dd>{selectedAuditHuman.sourceName}</dd>
-          <dt>{m.auditFieldTime}</dt>
-          <dd class="mono nums">{formatClockTime(selectedAuditRow.event.occurred_at)}</dd>
-          <dt>{m.auditFieldHash}</dt>
-          <dd class="mono truncate" data-selectable="true">{selectedAuditRow.event.event_hash || "-"}</dd>
-        </dl>
+        <button
+          type="button"
+          class="btn btn-sm btn-danger-solid"
+          disabled={busyKill}
+          onclick={() => void onResumeNode()}
+        >
+          {m.killSwitchResume}
+        </button>
       </div>
-    {:else}
-      <div class="inspector-body empty-insp">{m.selectItemPrompt}</div>
     {/if}
-  </aside>
-</div>
+
+    <div class="section-head">
+      <div class="section-title-group">
+        <h1 class="ts-title section-h1">{m.approvalsHeading}</h1>
+        <span class="section-meta nums">0 {m.approvalsPendingSuffix}</span>
+      </div>
+    </div>
+
+    <div class="empty-stage">
+      <div class="empty-card">
+        <div class={["protection-pill", status.kill_switch.active && "paused"]}>
+          <span class={["dot", status.kill_switch.active ? "dot-danger" : "dot-ok"]}></span>
+          <span>
+            {status.kill_switch.active ? m.statusPaused : m.approvalsProtectionActive}
+          </span>
+        </div>
+        <h2 class="ts-title empty-title">{m.approvalsEmptyTitle}</h2>
+        <p class="empty-desc">{m.approvalsEmptyBody}</p>
+        <div class="empty-actions">
+          <button type="button" class="btn btn-secondary btn-sm" onclick={onOpenAudit}>
+            <Icon name="audit" size={13} />
+            <span>{m.approvalsViewAllAudit}</span>
+          </button>
+        </div>
+      </div>
+    </div>
+  </section>
+{/if}
 
 <style>
+  .approvals-single {
+    height: 100%;
+  }
+
   .kill-banner {
     display: flex;
     align-items: center;
@@ -510,12 +435,6 @@ ${JSON.stringify(selectedApproval.params_summary || {}, null, 2)}`}</pre>
     padding: 18px 18px 10px;
   }
 
-  .sub-head {
-    padding-top: 22px;
-    border-top: 1px solid var(--line);
-    margin-top: 8px;
-  }
-
   .section-title-group {
     display: flex;
     align-items: baseline;
@@ -528,13 +447,6 @@ ${JSON.stringify(selectedApproval.params_summary || {}, null, 2)}`}</pre>
     color: var(--ink);
   }
 
-  .section-h2 {
-    margin: 0;
-    font-size: 13px;
-    font-weight: 560;
-    color: var(--ink);
-  }
-
   .section-meta {
     font-size: 12px;
     color: var(--muted);
@@ -543,15 +455,6 @@ ${JSON.stringify(selectedApproval.params_summary || {}, null, 2)}`}</pre>
   .shortcut-hint {
     font-size: 11.5px;
     color: var(--faint);
-  }
-
-  .link-btn {
-    font-size: 12px;
-    color: var(--muted);
-  }
-  .link-btn:hover {
-    color: var(--ink);
-    text-decoration: underline;
   }
 
   .table-head {
@@ -566,11 +469,7 @@ ${JSON.stringify(selectedApproval.params_summary || {}, null, 2)}`}</pre>
   }
 
   .queue-cols {
-    grid-template-columns: minmax(170px, 1.4fr) minmax(110px, 1fr) minmax(110px, 0.9fr) 72px;
-  }
-
-  .recent-cols {
-    grid-template-columns: 76px 86px minmax(160px, 1.4fr) minmax(110px, 0.9fr);
+    grid-template-columns: minmax(120px, 1.4fr) minmax(80px, 1fr) minmax(80px, 0.9fr) 64px;
   }
 
   .table-body {
@@ -610,20 +509,6 @@ ${JSON.stringify(selectedApproval.params_summary || {}, null, 2)}`}</pre>
     background: var(--accent);
   }
 
-  .table-row.selected-neutral {
-    background: var(--selected-neutral);
-  }
-
-  .table-row.selected-neutral::before {
-    content: "";
-    position: absolute;
-    left: 0;
-    top: 0;
-    bottom: 0;
-    width: 2px;
-    background: var(--ink);
-  }
-
   .cell-primary {
     display: inline-flex;
     align-items: center;
@@ -631,15 +516,6 @@ ${JSON.stringify(selectedApproval.params_summary || {}, null, 2)}`}</pre>
     min-width: 0;
     font-weight: 500;
     color: var(--ink);
-  }
-
-  .cell-status {
-    display: inline-flex;
-    align-items: center;
-    gap: 6px;
-    font-size: 12px;
-    color: var(--ink-2);
-    white-space: nowrap;
   }
 
   .cell-muted {
@@ -667,22 +543,56 @@ ${JSON.stringify(selectedApproval.params_summary || {}, null, 2)}`}</pre>
     color: var(--accent) !important;
   }
 
-  .empty-block {
-    padding: 26px 18px;
+  .empty-stage {
+    flex: 1;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: 32px 24px 56px;
+  }
+
+  .empty-card {
+    max-width: 420px;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    text-align: center;
+    gap: 10px;
+  }
+
+  .protection-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 4px 10px;
+    border-radius: 999px;
+    background: var(--ok-soft);
+    color: var(--ok);
+    font-size: 12px;
+    font-weight: 550;
+    margin-bottom: 4px;
+  }
+
+  .protection-pill.paused {
+    background: var(--accent-soft);
+    color: var(--accent);
   }
 
   .empty-title {
     margin: 0;
-    font-size: 13.5px;
-    font-weight: 560;
+    font-size: 15.5px;
     color: var(--ink);
   }
 
   .empty-desc {
-    margin: 4px 0 0;
+    margin: 0;
     font-size: 12.5px;
     color: var(--muted);
-    max-width: 44ch;
+    line-height: 1.55;
+  }
+
+  .empty-actions {
+    margin-top: 6px;
   }
 
   /* Inspector details */
@@ -800,14 +710,16 @@ ${JSON.stringify(selectedApproval.params_summary || {}, null, 2)}`}</pre>
     color: var(--muted);
     align-self: flex-start;
   }
+
   .tech-toggle:hover {
     color: var(--ink);
   }
 
   .chev {
     display: inline-flex;
-    transition: transform 160ms var(--ease-out);
+    transition: transform 150ms var(--ease-out);
   }
+
   .chev.open {
     transform: rotate(180deg);
   }
@@ -827,13 +739,5 @@ ${JSON.stringify(selectedApproval.params_summary || {}, null, 2)}`}</pre>
 
   .flex-1 {
     flex: 1;
-  }
-
-  .empty-insp {
-    color: var(--muted);
-    font-size: 12.5px;
-    justify-content: center;
-    align-items: center;
-    text-align: center;
   }
 </style>

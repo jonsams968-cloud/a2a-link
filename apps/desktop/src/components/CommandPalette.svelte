@@ -179,6 +179,14 @@
     padding: 10px 14px;
     border-bottom: 1px solid var(--line);
     color: var(--muted);
+    transition: border-color 140ms var(--ease-out), box-shadow 140ms var(--ease-out),
+      color 140ms var(--ease-out);
+  }
+
+  .input-row:focus-within {
+    border-bottom-color: var(--focus-border);
+    box-shadow: inset 0 -1px 0 var(--focus-border);
+    color: var(--ink-2);
   }
 
   .palette-input {
@@ -187,6 +195,11 @@
     background: transparent;
     color: var(--ink);
     font-size: 13px;
+  }
+
+  .palette-input:focus,
+  .palette-input:focus-visible {
+    outline: none;
   }
 
   .palette-input::placeholder {

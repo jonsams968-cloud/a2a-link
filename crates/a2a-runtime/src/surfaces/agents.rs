@@ -1200,6 +1200,67 @@ pub fn resolve_direct_execution_target_for_platform(
     })
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ShimTargetKind {
+    NodeScript,
+    ExtensionlessNodeScript,
+    NativeExe,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct NpmShimTarget {
+    rel_path: String,
+    kind: ShimTargetKind,
+}
+
+fn is_under_node_modules(rel_path: &Path) -> bool {
+    matches!(
+        rel_path.components().next(),
+        Some(Component::Normal(first)) if first.to_string_lossy().eq_ignore_ascii_case("node_modules")
+    )
+}
+
+fn has_node_shebang(path: &Path) -> bool {
+    let Ok(file) = fs::File::open(path) else {
+        return false;
+    };
+    let mut buf = Vec::new();
+    if file.take(512).read_to_end(&mut buf).is_err() {
+        return false;
+    }
+    let Ok(text) = std::str::from_utf8(&buf) else {
+        return false;
+    };
+    let first_line = text
+        .lines()
+        .next()
+        .unwrap_or_default()
+        .trim_start_matches('\u{feff}')
+        .trim_end_matches('\r');
+    let Some(rest) = first_line.strip_prefix("#!") else {
+        return false;
+    };
+    let mut parts = rest.split_whitespace();
+    let Some(interp) = parts.next() else {
+        return false;
+    };
+    let interp_name = interp.rsplit(['/', '\\']).next().unwrap_or(interp);
+    if interp_name.eq_ignore_ascii_case("node") || interp_name.eq_ignore_ascii_case("node.exe") {
+        return true;
+    }
+    if interp_name.eq_ignore_ascii_case("env") {
+        for arg in parts {
+            if arg.starts_with('-') || arg.contains('=') {
+                continue;
+            }
+            let cmd_name = arg.rsplit(['/', '\\']).next().unwrap_or(arg);
+            return cmd_name.eq_ignore_ascii_case("node")
+                || cmd_name.eq_ignore_ascii_case("node.exe");
+        }
+    }
+    false
+}
+
 fn resolve_windows_cmd_shim(
     shim_path: &Path,
     ctx: &ProbeContext,
@@ -1230,15 +1291,15 @@ fn resolve_windows_cmd_shim(
             shim_path.display()
         ))
     })?;
-    let rel_script = extract_npm_shim_relative_script(&raw).ok_or_else(|| {
+    let shim_target = extract_npm_shim_target(&raw).ok_or_else(|| {
         AgentSurfaceError::AdapterFailed(format!(
-            "batch script `{}` is not a recognized npm node.js shim and is rejected to avoid cmd.exe execution; configure the direct executable",
+            "batch script `{}` is not a recognized npm shim and is rejected to avoid cmd.exe execution; configure the direct executable",
             shim_path.display()
         ))
     })?;
 
-    let mut script_path = canonical_shim_dir.clone();
-    for segment in rel_script.split(['/', '\\']) {
+    let mut target_path = canonical_shim_dir.clone();
+    for segment in shim_target.rel_path.split(['/', '\\']) {
         if segment.is_empty() || segment == "." {
             continue;
         }
@@ -1248,21 +1309,29 @@ fn resolve_windows_cmd_shim(
             || segment.contains('%')
         {
             return Err(AgentSurfaceError::AdapterFailed(format!(
-                "npm shim `{}` contains unsafe script path `{rel_script}`",
-                shim_path.display()
+                "npm shim `{}` contains unsafe target path `{}`",
+                shim_path.display(),
+                shim_target.rel_path
             )));
         }
-        script_path.push(segment);
+        target_path.push(segment);
     }
-    let canonical_script = fs::canonicalize(&script_path).map_err(|_| {
+    if is_disallowed_shell_wrapper_path(&target_path) || is_batch_script_path(&target_path) {
+        return Err(AgentSurfaceError::AdapterFailed(format!(
+            "npm shim `{}` resolves to a disallowed wrapper `{}`",
+            shim_path.display(),
+            target_path.display()
+        )));
+    }
+    let canonical_target = fs::canonicalize(&target_path).map_err(|_| {
         AgentSurfaceError::AdapterFailed(format!(
             "npm shim `{}` target `{}` does not exist",
             shim_path.display(),
-            script_path.display()
+            target_path.display()
         ))
     })?;
-    if !canonical_script.starts_with(&canonical_shim_dir)
-        || !fs::metadata(&canonical_script)
+    if !canonical_target.starts_with(&canonical_shim_dir)
+        || !fs::metadata(&canonical_target)
             .map(|m| m.is_file())
             .unwrap_or(false)
     {
@@ -1271,24 +1340,87 @@ fn resolve_windows_cmd_shim(
             shim_path.display()
         )));
     }
-
-    let node_exe = find_direct_node_executable(shim_dir, ctx, windows_layout).ok_or_else(|| {
-        AgentSurfaceError::AdapterFailed(format!(
-            "npm shim `{}` requires a direct `node` executable on PATH or beside the shim",
+    if is_disallowed_shell_wrapper_path(&canonical_target)
+        || is_batch_script_path(&canonical_target)
+    {
+        return Err(AgentSurfaceError::AdapterFailed(format!(
+            "npm shim `{}` target resolves to a disallowed shell wrapper",
             shim_path.display()
-        ))
-    })?;
-    let script_arg = normalize_path_for_host(canonical_script, windows_layout)?
-        .to_string_lossy()
-        .into_owned();
-    let program = normalize_path_for_host(node_exe, windows_layout)?;
-    Ok(DirectExecutionTarget {
-        program,
-        prefix_args: vec![script_arg],
-    })
+        )));
+    }
+
+    match shim_target.kind {
+        ShimTargetKind::NativeExe => {
+            if !canonical_target
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("exe"))
+            {
+                return Err(AgentSurfaceError::AdapterFailed(format!(
+                    "npm shim `{}` target `{}` is not a native .exe",
+                    shim_path.display(),
+                    canonical_target.display()
+                )));
+            }
+            let program = normalize_path_for_host(canonical_target, windows_layout)?;
+            Ok(DirectExecutionTarget {
+                program,
+                prefix_args: Vec::new(),
+            })
+        }
+        ShimTargetKind::ExtensionlessNodeScript => {
+            let Ok(rel_canonical) = canonical_target.strip_prefix(&canonical_shim_dir) else {
+                return Err(AgentSurfaceError::AdapterFailed(format!(
+                    "npm shim `{}` target escapes shim directory",
+                    shim_path.display()
+                )));
+            };
+            if canonical_target.extension().is_some()
+                || !is_under_node_modules(rel_canonical)
+                || !has_node_shebang(&canonical_target)
+            {
+                return Err(AgentSurfaceError::AdapterFailed(format!(
+                    "npm shim `{}` extensionless target is not a valid node script under node_modules",
+                    shim_path.display()
+                )));
+            }
+            let node_exe =
+                find_direct_node_executable(shim_dir, ctx, windows_layout).ok_or_else(|| {
+                    AgentSurfaceError::AdapterFailed(format!(
+                        "npm shim `{}` requires a direct `node` executable on PATH or beside the shim",
+                        shim_path.display()
+                    ))
+                })?;
+            let script_arg = normalize_path_for_host(canonical_target, windows_layout)?
+                .to_string_lossy()
+                .into_owned();
+            let program = normalize_path_for_host(node_exe, windows_layout)?;
+            Ok(DirectExecutionTarget {
+                program,
+                prefix_args: vec![script_arg],
+            })
+        }
+        ShimTargetKind::NodeScript => {
+            let node_exe =
+                find_direct_node_executable(shim_dir, ctx, windows_layout).ok_or_else(|| {
+                    AgentSurfaceError::AdapterFailed(format!(
+                        "npm shim `{}` requires a direct `node` executable on PATH or beside the shim",
+                        shim_path.display()
+                    ))
+                })?;
+            let script_arg = normalize_path_for_host(canonical_target, windows_layout)?
+                .to_string_lossy()
+                .into_owned();
+            let program = normalize_path_for_host(node_exe, windows_layout)?;
+            Ok(DirectExecutionTarget {
+                program,
+                prefix_args: vec![script_arg],
+            })
+        }
+    }
 }
 
-fn extract_npm_shim_relative_script(raw: &str) -> Option<String> {
+fn extract_npm_shim_target(raw: &str) -> Option<NpmShimTarget> {
     let mut cursor = raw;
     while let Some(start) = cursor.find('"') {
         let rest = &cursor[start + 1..];
@@ -1299,10 +1431,6 @@ fn extract_npm_shim_relative_script(raw: &str) -> Option<String> {
         let Some(rel) = strip_dp0_prefix(token) else {
             continue;
         };
-        let lower = rel.to_ascii_lowercase();
-        if !(lower.ends_with(".js") || lower.ends_with(".mjs") || lower.ends_with(".cjs")) {
-            continue;
-        }
         if rel.is_empty()
             || rel
                 .chars()
@@ -1310,7 +1438,30 @@ fn extract_npm_shim_relative_script(raw: &str) -> Option<String> {
         {
             return None;
         }
-        return Some(rel.to_string());
+        let lower = rel.to_ascii_lowercase();
+        let file_name = rel.rsplit(['/', '\\']).next().unwrap_or(rel);
+        // Standard npm/pnpm shims probe `%dp0%\node.exe` before invoking the script.
+        if file_name.eq_ignore_ascii_case("node.exe") || file_name.eq_ignore_ascii_case("node") {
+            continue;
+        }
+        let kind = if lower.ends_with(".js") || lower.ends_with(".mjs") || lower.ends_with(".cjs") {
+            ShimTargetKind::NodeScript
+        } else if lower.ends_with(".exe") {
+            ShimTargetKind::NativeExe
+        } else if !file_name.contains('.')
+            && rel
+                .split(['/', '\\'])
+                .find(|seg| !seg.is_empty() && *seg != ".")
+                .is_some_and(|first| first.eq_ignore_ascii_case("node_modules"))
+        {
+            ShimTargetKind::ExtensionlessNodeScript
+        } else {
+            continue;
+        };
+        return Some(NpmShimTarget {
+            rel_path: rel.to_string(),
+            kind,
+        });
     }
     None
 }
@@ -2221,6 +2372,140 @@ mod tests {
                 resolve_direct_execution_target_for_platform(&symlink_shim, &ctx, false).is_err()
             );
         }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn windows_cmd_shim_supports_extensionless_node_and_native_exe_and_rejects_escapes() {
+        let dir = temp_dir("cmd-shim-opencode");
+        let npm_dir = dir.join("npm");
+        let opencode_bin_dir = npm_dir.join("node_modules").join("opencode-ai").join("bin");
+        let native_bin_dir = npm_dir
+            .join("node_modules")
+            .join("opencode-windows-x64")
+            .join("bin");
+        fs::create_dir_all(&opencode_bin_dir).unwrap();
+        fs::create_dir_all(&native_bin_dir).unwrap();
+
+        let node_name = if cfg!(windows) { "node.exe" } else { "node" };
+        let node_path = npm_dir.join(node_name);
+        fs::write(&node_path, "stub-node").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&node_path, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+
+        // 1. Extensionless node entrypoint under node_modules with Node shebang + IF EXIST "%dp0%\node.exe" preamble.
+        let opencode_entry = opencode_bin_dir.join("opencode");
+        fs::write(
+            &opencode_entry,
+            "#!/usr/bin/env node\nconsole.log('opencode');\n",
+        )
+        .unwrap();
+        let opencode_cmd = npm_dir.join("opencode.cmd");
+        fs::write(
+            &opencode_cmd,
+            "@ECHO off\r\nIF EXIST \"%dp0%\\node.exe\" (\r\n  SET \"_prog=%dp0%\\node.exe\"\r\n) ELSE (\r\n  SET \"_prog=node\"\r\n)\r\n\"%_prog%\"  \"%dp0%\\node_modules\\opencode-ai\\bin\\opencode\" %*\r\n",
+        )
+        .unwrap();
+
+        let ctx = ProbeContext {
+            path_env: Some(npm_dir.as_os_str().to_os_string()),
+            extra_dirs: vec![],
+            home_dir: Some(dir.join("home")),
+            appdata_dir: None,
+            local_appdata_dir: None,
+            run_version_check: false,
+            version_timeout: Duration::from_millis(500),
+        };
+        let resolved =
+            resolve_direct_execution_target_for_platform(&opencode_cmd, &ctx, cfg!(windows))
+                .unwrap();
+        assert_eq!(
+            normalize_path_for_host(fs::canonicalize(&resolved.program).unwrap(), cfg!(windows))
+                .unwrap(),
+            normalize_path_for_host(fs::canonicalize(&node_path).unwrap(), cfg!(windows)).unwrap()
+        );
+        assert_eq!(resolved.prefix_args.len(), 1);
+        assert!(resolved.prefix_args[0].ends_with("opencode"));
+
+        // 2. Native .exe inside shim subtree resolves directly without node.exe.
+        let native_exe = native_bin_dir.join("opencode.exe");
+        fs::write(&native_exe, "MZ-stub").unwrap();
+        let native_cmd = npm_dir.join("opencode-native.cmd");
+        fs::write(
+            &native_cmd,
+            "@ECHO off\r\n\"%dp0%\\node_modules\\opencode-windows-x64\\bin\\opencode.exe\" %*\r\n",
+        )
+        .unwrap();
+        let resolved_exe =
+            resolve_direct_execution_target_for_platform(&native_cmd, &ctx, cfg!(windows)).unwrap();
+        assert!(resolved_exe.prefix_args.is_empty());
+        assert_eq!(
+            normalize_path_for_host(
+                fs::canonicalize(&resolved_exe.program).unwrap(),
+                cfg!(windows)
+            )
+            .unwrap(),
+            normalize_path_for_host(fs::canonicalize(&native_exe).unwrap(), cfg!(windows)).unwrap()
+        );
+
+        // 3. Negative: extensionless file with non-node shebang (e.g. #!/bin/sh) must fail closed.
+        let sh_entry = opencode_bin_dir.join("badsh");
+        fs::write(&sh_entry, "#!/bin/sh\necho pwned\n").unwrap();
+        let sh_cmd = npm_dir.join("badsh.cmd");
+        fs::write(
+            &sh_cmd,
+            "@ECHO off\r\n\"%_prog%\" \"%dp0%\\node_modules\\opencode-ai\\bin\\badsh\" %*\r\n",
+        )
+        .unwrap();
+        assert!(
+            resolve_direct_execution_target_for_platform(&sh_cmd, &ctx, cfg!(windows)).is_err()
+        );
+
+        // 4. Negative: extensionless file outside node_modules must fail closed.
+        let bin_dir = npm_dir.join("bin");
+        fs::create_dir_all(&bin_dir).unwrap();
+        fs::write(bin_dir.join("localtool"), "#!/usr/bin/env node\n").unwrap();
+        let outside_nm_cmd = npm_dir.join("localtool.cmd");
+        fs::write(
+            &outside_nm_cmd,
+            "@ECHO off\r\n\"%_prog%\" \"%dp0%\\bin\\localtool\" %*\r\n",
+        )
+        .unwrap();
+        assert!(
+            resolve_direct_execution_target_for_platform(&outside_nm_cmd, &ctx, cfg!(windows))
+                .is_err()
+        );
+
+        // 5. Negative: .exe shim pointing to disallowed shell wrapper (cmd.exe) must fail closed.
+        let fake_cmd_exe = native_bin_dir.join("cmd.exe");
+        fs::write(&fake_cmd_exe, "MZ-cmd").unwrap();
+        let wrapper_cmd = npm_dir.join("wrap-cmd.cmd");
+        fs::write(
+            &wrapper_cmd,
+            "@ECHO off\r\n\"%dp0%\\node_modules\\opencode-windows-x64\\bin\\cmd.exe\" %*\r\n",
+        )
+        .unwrap();
+        assert!(
+            resolve_direct_execution_target_for_platform(&wrapper_cmd, &ctx, cfg!(windows))
+                .is_err()
+        );
+
+        // 6. Negative: .exe path traversal (`..`) out of shim directory must fail closed.
+        fs::write(dir.join("outside.exe"), "MZ-outside").unwrap();
+        let escape_exe_cmd = npm_dir.join("escape-exe.cmd");
+        fs::write(
+            &escape_exe_cmd,
+            "@ECHO off\r\n\"%dp0%\\..\\outside.exe\" %*\r\n",
+        )
+        .unwrap();
+        assert!(
+            resolve_direct_execution_target_for_platform(&escape_exe_cmd, &ctx, cfg!(windows))
+                .is_err()
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }

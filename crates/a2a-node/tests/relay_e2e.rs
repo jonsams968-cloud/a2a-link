@@ -5224,6 +5224,171 @@ fn control_api_e2e_enforces_security_kill_switch_live_surfaces_and_sse_audit_str
         "Hello from live surface\n"
     );
 
+    // 3b. Live-reload multiple surface_roots (e.g. adding Desktop alongside surface_dir) and verify routing + isolation.
+    let desktop_dir = dir_b.parent().unwrap().join(format!(
+        "desktop-multi-{}",
+        dir_b.file_name().unwrap().to_string_lossy()
+    ));
+    fs::create_dir_all(&desktop_dir).unwrap();
+    fs::write(desktop_dir.join("desktop-note.txt"), "Hello from Desktop\n").unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(
+        surface_dir.join("scene.txt"),
+        desktop_dir.join("cross-escape.txt"),
+    )
+    .unwrap();
+
+    let (multi_surf_status, multi_surf_body) = http_control_raw(
+        &ctrl_addr,
+        "PUT",
+        "/api/v1/surfaces",
+        &ctrl_addr,
+        None,
+        None,
+        Some(&token),
+        Some(
+            &serde_json::to_string(&json!({ "surface_roots": [surface_dir, desktop_dir] }))
+                .unwrap(),
+        ),
+    );
+    assert_eq!(multi_surf_status, 200);
+    assert_eq!(multi_surf_body["live_reloaded"], true);
+    assert_eq!(
+        multi_surf_body["surface_roots"].as_array().unwrap().len(),
+        2
+    );
+
+    let list_multi = run_ok(
+        &dir_a,
+        &[
+            "call",
+            "--relay",
+            &ws_url,
+            "--session",
+            "--peer",
+            "org-b",
+            "--capability",
+            "cap-org-b-harness-b",
+            "--operation",
+            "resource.read",
+            "--resource",
+            "a2a://org-b.local",
+            "--params",
+            r#"{"op":"list","path":"."}"#,
+            "--allow-insecure-loopback",
+        ],
+    );
+    let root_entries: Vec<String> = list_multi["result"]["data"]["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|entry| entry["name"].as_str().unwrap().to_string())
+        .collect();
+    let alias_one = surface_dir
+        .file_name()
+        .unwrap()
+        .to_string_lossy()
+        .to_string();
+    let alias_two = desktop_dir
+        .file_name()
+        .unwrap()
+        .to_string_lossy()
+        .to_string();
+    assert!(
+        root_entries.contains(&alias_one),
+        "entries={root_entries:?}"
+    );
+    assert!(
+        root_entries.contains(&alias_two),
+        "entries={root_entries:?}"
+    );
+
+    let read_second_root = run_ok(
+        &dir_a,
+        &[
+            "call",
+            "--relay",
+            &ws_url,
+            "--session",
+            "--peer",
+            "org-b",
+            "--capability",
+            "cap-org-b-harness-b",
+            "--operation",
+            "resource.read",
+            "--resource",
+            "a2a://org-b.local",
+            "--params",
+            &serde_json::to_string(&json!({
+                "op": "read",
+                "path": format!("{alias_two}/desktop-note.txt"),
+            }))
+            .unwrap(),
+            "--allow-insecure-loopback",
+        ],
+    );
+    assert_eq!(
+        read_second_root["result"]["data"]["content"],
+        "Hello from Desktop\n"
+    );
+
+    // Negative: cross-root traversal and symlink escape between mounted roots fail closed.
+    let traversal_err = run(
+        &dir_a,
+        &[
+            "call",
+            "--relay",
+            &ws_url,
+            "--session",
+            "--peer",
+            "org-b",
+            "--capability",
+            "cap-org-b-harness-b",
+            "--operation",
+            "resource.read",
+            "--resource",
+            "a2a://org-b.local",
+            "--params",
+            &serde_json::to_string(&json!({
+                "op": "read",
+                "path": format!("{alias_two}/../{alias_one}/scene.txt"),
+            }))
+            .unwrap(),
+            "--allow-insecure-loopback",
+        ],
+    );
+    assert!(!traversal_err.status.success());
+
+    #[cfg(unix)]
+    {
+        let symlink_escape_err = run(
+            &dir_a,
+            &[
+                "call",
+                "--relay",
+                &ws_url,
+                "--session",
+                "--peer",
+                "org-b",
+                "--capability",
+                "cap-org-b-harness-b",
+                "--operation",
+                "resource.read",
+                "--resource",
+                "a2a://org-b.local",
+                "--params",
+                &serde_json::to_string(&json!({
+                    "op": "read",
+                    "path": format!("{alias_two}/cross-escape.txt"),
+                }))
+                .unwrap(),
+                "--allow-insecure-loopback",
+            ],
+        );
+        assert!(!symlink_escape_err.status.success());
+    }
+    let _ = fs::remove_dir_all(&desktop_dir);
+
     // 4. Live-reload local agent selection via POST /api/v1/agents/select.
     let (agent_status, agent_body) = http_control_raw(
         &ctrl_addr,
