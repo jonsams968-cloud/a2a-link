@@ -72,6 +72,18 @@ pub trait SurfaceExecutor: Send + Sync {
     /// parameter payload.
     fn supports_request(&self, parameters: &Value) -> bool;
 
+    /// For read-only data surfaces, return all mounted root aliases so ACL
+    /// checks and multi-root `list "."` projections stay aligned with real roots.
+    fn data_root_aliases(&self) -> Vec<String> {
+        Vec::new()
+    }
+
+    /// For read-only data surfaces, resolve the canonical mounted root alias
+    /// targeted by `parameters` (returns `None` for multi-root `list "."`).
+    fn resolve_data_acl_target(&self, _parameters: &Value) -> Option<String> {
+        None
+    }
+
     /// Execute a validated A-class `resource.read` surface request and return
     /// the inner `data` JSON object.
     async fn execute_surface(

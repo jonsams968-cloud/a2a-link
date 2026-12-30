@@ -24,6 +24,7 @@ use tokio::sync::{watch, Notify};
 use tokio::task::AbortHandle;
 
 pub const MAX_RETAINED_ASYNC_JOBS: usize = 256;
+pub const MAX_ACTIVE_ASYNC_JOBS: usize = 64;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -141,15 +142,38 @@ impl AsyncJobManager {
         self.notify.notify_waiters();
     }
 
-    /// Create a queued async job and return its signed acceptance receipt plus
-    /// cancellation receiver.
-    pub fn create_job(
+    /// Create a queued async job enforcing bounded active & retained job
+    /// capacity (fail-closed with `ErrorCode::PolicyDenied` when active jobs
+    /// reach `MAX_ACTIVE_ASYNC_JOBS` or no terminal job can be evicted).
+    pub fn try_create_job(
         &self,
         kind: AsyncJobKind,
         trace_id: impl Into<String>,
         caller_org_id: impl Into<String>,
         target_summary: impl Into<String>,
-    ) -> (AsyncJobRecord, watch::Receiver<bool>) {
+    ) -> Result<(AsyncJobRecord, watch::Receiver<bool>), ErrorCode> {
+        let mut guard = self.jobs.lock().expect("async jobs lock");
+        let active_count = guard
+            .values()
+            .filter(|e| !e.record.state.is_terminal())
+            .count();
+        if active_count >= MAX_ACTIVE_ASYNC_JOBS {
+            return Err(ErrorCode::PolicyDenied);
+        }
+        if guard.len() >= MAX_RETAINED_ASYNC_JOBS {
+            // Evict oldest terminal job first; fail closed if none can be evicted.
+            if let Some(evict_id) = guard
+                .iter()
+                .filter(|(_, e)| e.record.state.is_terminal())
+                .min_by(|a, b| a.1.record.created_at.cmp(&b.1.record.created_at))
+                .map(|(k, _)| k.clone())
+            {
+                guard.remove(&evict_id);
+            } else {
+                return Err(ErrorCode::PolicyDenied);
+            }
+        }
+
         let mut rnd = [0u8; 10];
         OsRng.fill_bytes(&mut rnd);
         let job_id = format!("job-{}", hex_encode(&rnd));
@@ -184,18 +208,6 @@ impl AsyncJobManager {
             }
         }
 
-        let mut guard = self.jobs.lock().expect("async jobs lock");
-        if guard.len() >= MAX_RETAINED_ASYNC_JOBS {
-            // Evict oldest terminal job first.
-            if let Some(evict_id) = guard
-                .iter()
-                .filter(|(_, e)| e.record.state.is_terminal())
-                .min_by(|a, b| a.1.record.created_at.cmp(&b.1.record.created_at))
-                .map(|(k, _)| k.clone())
-            {
-                guard.remove(&evict_id);
-            }
-        }
         guard.insert(
             job_id,
             JobEntry {
@@ -206,7 +218,21 @@ impl AsyncJobManager {
         );
         drop(guard);
         self.bump();
-        (record, cancel_rx)
+        Ok((record, cancel_rx))
+    }
+
+    /// Create a queued async job (infallible convenience wrapper for local/test
+    /// callers when capacity is known available; panics only if called past
+    /// `MAX_ACTIVE_ASYNC_JOBS`). Production request paths MUST use [`Self::try_create_job`].
+    pub fn create_job(
+        &self,
+        kind: AsyncJobKind,
+        trace_id: impl Into<String>,
+        caller_org_id: impl Into<String>,
+        target_summary: impl Into<String>,
+    ) -> (AsyncJobRecord, watch::Receiver<bool>) {
+        self.try_create_job(kind, trace_id, caller_org_id, target_summary)
+            .expect("async job capacity exceeded")
     }
 
     pub fn attach_abort_handle(&self, job_id: &str, handle: AbortHandle) {

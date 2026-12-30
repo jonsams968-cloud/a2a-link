@@ -15,9 +15,7 @@
 use crate::storage::l0::{
     empty_signature, hex_decode, hex_encode, load_json, load_state, offset, sign_excluding,
 };
-use crate::storage::l0_net::{
-    import_peer, verify_peer_bundle, write_restricted_state_file, PeerBundle,
-};
+use crate::storage::l0_net::{verify_peer_bundle, write_restricted_state_file, PeerBundle};
 use crate::storage::pairing::{save_peer_metadata, PeerMetadata};
 use crate::storage::trust::{
     normalize_peer_policy, validate_peer_policy, PeerApprovalMode, PeerPolicy, TrustCircle,
@@ -37,6 +35,9 @@ use time::{format_description::well_known::Rfc3339, Duration, OffsetDateTime};
 
 pub const KNOCK_WIRE_MAGIC: &[u8; 4] = b"A2KN";
 pub const MAX_PENDING_KNOCKS: usize = 64;
+pub const MAX_SEEN_KNOCK_IDS: usize = 512;
+pub const MAX_KNOCK_AGE_SECS: i64 = 300;
+pub const MAX_KNOCK_FUTURE_SKEW_SECS: i64 = 60;
 pub const DEFAULT_KNOCK_COOLDOWN_SECS: u64 = 60;
 const DOORBELL_CONFIG_FILE: &str = "doorbell.json";
 const PENDING_KNOCKS_FILE: &str = "knocks.json";
@@ -205,6 +206,8 @@ struct PendingKnockStore {
     knocks: Vec<PendingKnock>,
     #[serde(default)]
     last_seen_by_fingerprint: BTreeMap<String, String>,
+    #[serde(default)]
+    seen_knock_ids: BTreeMap<String, String>,
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -353,6 +356,7 @@ fn load_knocks_store(dir: &Path) -> L0Result<PendingKnockStore> {
             version: DOORBELL_VERSION,
             knocks: Vec::new(),
             last_seen_by_fingerprint: BTreeMap::new(),
+            seen_knock_ids: BTreeMap::new(),
         });
     }
     load_json(&path)
@@ -615,7 +619,23 @@ pub fn receive_knock(dir: &Path, knock: KnockRequest, now: &str) -> L0Result<Kno
 
     let now_dt = OffsetDateTime::parse(now, &Rfc3339)
         .map_err(|_| L0Error::Protocol(ErrorCode::EnvPayloadInvalid))?;
+    let created_dt = OffsetDateTime::parse(&knock.created_at, &Rfc3339)
+        .map_err(|_| L0Error::Protocol(ErrorCode::EnvPayloadInvalid))?;
+    if (now_dt - created_dt) > Duration::seconds(MAX_KNOCK_AGE_SECS)
+        || (created_dt - now_dt) > Duration::seconds(MAX_KNOCK_FUTURE_SKEW_SECS)
+    {
+        return Err(L0Error::Protocol(ErrorCode::EnvExpired));
+    }
+
     let mut store = load_knocks_store(dir)?;
+
+    if store.seen_knock_ids.contains_key(&knock.knock_id)
+        || store.knocks.iter().any(|k| k.knock_id == knock.knock_id)
+    {
+        return Err(L0Error::State(
+            "duplicate or replayed knock_id rejected".into(),
+        ));
+    }
 
     // Per-fingerprint cooldown rate limit.
     if cfg.cooldown_secs > 0 {
@@ -635,11 +655,23 @@ pub fn receive_knock(dir: &Path, knock: KnockRequest, now: &str) -> L0Result<Kno
     if store.knocks.len() >= cap {
         return Ok(KnockReceiveOutcome::QueueFull);
     }
-    if store.knocks.iter().any(|k| k.knock_id == knock.knock_id) {
-        return Err(L0Error::State("duplicate knock_id".into()));
-    }
 
     let knock_id = knock.knock_id.clone();
+    store
+        .seen_knock_ids
+        .insert(knock_id.clone(), now.to_string());
+    while store.seen_knock_ids.len() > MAX_SEEN_KNOCK_IDS {
+        if let Some(oldest_key) = store
+            .seen_knock_ids
+            .iter()
+            .min_by(|a, b| a.1.cmp(b.1))
+            .map(|(k, _)| k.clone())
+        {
+            store.seen_knock_ids.remove(&oldest_key);
+        } else {
+            break;
+        }
+    }
     store
         .last_seen_by_fingerprint
         .insert(knock.sender_key_fingerprint.clone(), now.to_string());
@@ -744,22 +776,21 @@ pub fn decide_knock(
                 },
             );
             validate_peer_policy(TrustCircle::Guest, &policy, now)?;
+            let meta = PeerMetadata {
+                relay_url: None,
+                oracle_url: None,
+                paired_at: Some(now.to_string()),
+                pairing_id: Some(knock.knock_id.clone()),
+                circle: TrustCircle::Guest,
+                label: Some(knock.sender_name),
+                policy: Some(policy),
+            };
             if let Some(ref bundle) = knock.sender_peer_bundle {
-                import_peer(dir, bundle)?;
+                // Zero-grace-window: persist PeerMetadata BEFORE import_peer under ACL lock.
+                crate::storage::trust::install_peer_with_metadata_atomic(dir, bundle, &meta)?;
+            } else {
+                save_peer_metadata(dir, &knock.sender_org_id, &meta)?;
             }
-            save_peer_metadata(
-                dir,
-                &knock.sender_org_id,
-                &PeerMetadata {
-                    relay_url: None,
-                    oracle_url: None,
-                    paired_at: Some(now.to_string()),
-                    pairing_id: Some(knock.knock_id.clone()),
-                    circle: TrustCircle::Guest,
-                    label: Some(knock.sender_name),
-                    policy: Some(policy),
-                },
-            )?;
             KnockDecisionSummary {
                 knock_id: knock.knock_id,
                 sender_org_id: knock.sender_org_id,
@@ -776,22 +807,21 @@ pub fn decide_knock(
             let resolved_label = label
                 .or_else(|| norm.label.clone())
                 .or_else(|| Some(knock.sender_name.clone()));
+            let meta = PeerMetadata {
+                relay_url: None,
+                oracle_url: None,
+                paired_at: Some(now.to_string()),
+                pairing_id: Some(knock.knock_id.clone()),
+                circle: TrustCircle::Friend,
+                label: resolved_label,
+                policy: Some(norm),
+            };
             if let Some(ref bundle) = knock.sender_peer_bundle {
-                import_peer(dir, bundle)?;
+                // Zero-grace-window: persist PeerMetadata BEFORE import_peer under ACL lock.
+                crate::storage::trust::install_peer_with_metadata_atomic(dir, bundle, &meta)?;
+            } else {
+                save_peer_metadata(dir, &knock.sender_org_id, &meta)?;
             }
-            save_peer_metadata(
-                dir,
-                &knock.sender_org_id,
-                &PeerMetadata {
-                    relay_url: None,
-                    oracle_url: None,
-                    paired_at: Some(now.to_string()),
-                    pairing_id: Some(knock.knock_id.clone()),
-                    circle: TrustCircle::Friend,
-                    label: resolved_label,
-                    policy: Some(norm),
-                },
-            )?;
             KnockDecisionSummary {
                 knock_id: knock.knock_id,
                 sender_org_id: knock.sender_org_id,

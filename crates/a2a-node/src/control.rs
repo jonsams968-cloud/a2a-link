@@ -1876,7 +1876,14 @@ fn handle_storage_drop_put(handle: &ControlRuntimeHandle, body: &[u8]) -> (u16, 
                                 Arc::clone(&storage) as Arc<dyn a2a_runtime::DropStorageBackend>
                             ),
                         )));
-                        *handle.drop_storage.lock().expect("drop storage lock") = Some(storage);
+                        let prev = handle
+                            .drop_storage
+                            .lock()
+                            .expect("drop storage lock")
+                            .replace(storage);
+                        if let Some(old) = prev {
+                            old.shutdown();
+                        }
                         live_reloaded = true;
                     }
                     Err(err) => return map_l0_error(err),

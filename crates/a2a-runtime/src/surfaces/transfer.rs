@@ -1056,12 +1056,12 @@ impl SurfaceExecutor for TransferSurfaceExecutor {
             .map_or("local", |c| c.trace_id)
             .to_string();
 
-        let (job_record, cancel_rx) = self.jobs.create_job(
+        let (job_record, cancel_rx) = self.jobs.try_create_job(
             AsyncJobKind::Transfer,
             trace_id,
             caller_org,
             format!("{mode}:{source_url}"),
-        );
+        )?;
         let job_id = job_record.job_id.clone();
 
         if mode == "direct_return" {

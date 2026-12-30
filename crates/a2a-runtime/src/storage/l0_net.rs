@@ -21,16 +21,19 @@ use crate::storage::l0::{
 };
 use crate::storage::pairing::{load_node_profile, load_peer_metadata};
 use crate::storage::trust::{
-    authorize_and_consume_peer_acl, finalize_peer_acl_usage, peer_can_discover_surface, TrustCircle,
+    authorize_and_consume_peer_acl, finalize_peer_acl_usage, peer_can_discover_surface,
+    PeerApprovalMode, TrustCircle,
 };
 use crate::support::{
     restrict_dir, validate_identifier, write_atomic_file_restricted, L0Error, L0Result,
 };
 use crate::surfaces::agents::{load_agent_surface_config, AgentSurfaceRuntime};
+use crate::surfaces::approval::HumanApprovalGate;
 use crate::surfaces::async_jobs::{AsyncJobManager, AsyncJobsSurfaceExecutor};
 use crate::surfaces::compute::{
-    load_compute_surface_config, summarize_compute_job, ComputeApprovalPolicy, ComputeDevice,
-    ComputeSurfaceExecutor, MAX_COMPUTE_OUTPUT_BYTES, MAX_COMPUTE_PARAMS, MAX_COMPUTE_TIMEOUT_MS,
+    load_compute_surface_config, summarize_compute_job, ComputeApprovalGate, ComputeApprovalPolicy,
+    ComputeDevice, ComputeJobSpec, ComputeSurfaceExecutor, MAX_COMPUTE_OUTPUT_BYTES,
+    MAX_COMPUTE_PARAMS, MAX_COMPUTE_TIMEOUT_MS,
 };
 use crate::surfaces::executor::{
     SurfaceCallerContext, SurfaceExecutionRequest, SurfaceExecutor, SurfaceKind,
@@ -2691,6 +2694,7 @@ pub struct NodeServer {
     remote_data_scope: Option<String>,
     kill_switch: AtomicBool,
     knock_notify: Arc<tokio::sync::Notify>,
+    approval_gate: RwLock<Option<Arc<HumanApprovalGate>>>,
 }
 
 #[derive(Clone)]
@@ -2873,6 +2877,7 @@ impl NodeServer {
             remote_data_scope: None,
             kill_switch: AtomicBool::new(false),
             knock_notify: Arc::new(tokio::sync::Notify::new()),
+            approval_gate: RwLock::new(None),
         })
     }
 
@@ -3042,6 +3047,12 @@ impl NodeServer {
 
     pub fn knock_notify(&self) -> &Arc<tokio::sync::Notify> {
         &self.knock_notify
+    }
+
+    /// Attach or replace the human approval gate enforced for per-peer
+    /// `PeerApprovalMode::AlwaysAsk` / `AutoReadOnly` policies across all surfaces.
+    pub fn set_approval_gate(&self, gate: Option<Arc<HumanApprovalGate>>) {
+        *self.approval_gate.write().expect("approval gate lock") = gate;
     }
 
     /// Live-reload or clear the read-only file surface and refresh `surface-descriptor.json`.
@@ -3558,6 +3569,7 @@ impl NodeServer {
             &self.attestation_keys,
             self.remote_data_scope.as_deref(),
             &self.kill_switch,
+            &self.approval_gate,
         )
         .await;
 
@@ -3719,6 +3731,7 @@ impl NodeServer {
             &self.attestation_keys,
             self.remote_data_scope.as_deref(),
             &self.kill_switch,
+            &self.approval_gate,
         )
         .await;
         match executed {
@@ -3920,6 +3933,7 @@ async fn execute_remote_request(
     attestation_keys: &BTreeMap<String, BTreeMap<String, VerifyingKey>>,
     remote_data_scope: Option<&str>,
     kill_switch: &AtomicBool,
+    approval_gate: &RwLock<Option<Arc<HumanApprovalGate>>>,
 ) -> Result<WireRequestOutcome, ErrorCode> {
     let payload: RemoteRequestPayload = match serde_json::from_slice(plaintext) {
         Ok(payload) => payload,
@@ -3953,6 +3967,7 @@ async fn execute_remote_request(
         attestation_keys,
         remote_data_scope,
         kill_switch,
+        approval_gate,
     )
     .await?
     {
@@ -4015,6 +4030,7 @@ async fn execute_remote_payload_core(
     attestation_keys: &BTreeMap<String, BTreeMap<String, VerifyingKey>>,
     remote_data_scope: Option<&str>,
     kill_switch: &AtomicBool,
+    approval_gate: &RwLock<Option<Arc<HumanApprovalGate>>>,
 ) -> Result<PayloadExecution, ErrorCode> {
     if payload.extension != CALLER_GRANT_EXTENSION {
         return Err(ErrorCode::EnvPayloadInvalid);
@@ -4280,9 +4296,47 @@ async fn execute_remote_payload_core(
         .iter()
         .find(|executor| executor.supports_request(&request.parameters))
     {
-        if let Some((std_kind, surface_id)) =
+        let mut allowed_multi_root_aliases: Option<BTreeSet<String>> = None;
+        let acl_target = if executor.kind() == SurfaceKind::ReadOnlyData {
+            let root_aliases = executor.data_root_aliases();
+            if let Some(resolved_alias) = executor.resolve_data_acl_target(&request.parameters) {
+                Some((StandardSurfaceKind::Data, resolved_alias))
+            } else if root_aliases.len() > 1 {
+                // Multi-root `list "."`: authorize if caller can access >=1 mounted root,
+                // and filter the returned `entries` to only caller-authorized root aliases.
+                let meta = load_peer_metadata(dir, &peer.org_id);
+                if meta.circle == TrustCircle::SelfDevice {
+                    Some((StandardSurfaceKind::Data, "data".into()))
+                } else {
+                    let allowed: BTreeSet<String> = root_aliases
+                        .into_iter()
+                        .filter(|alias| {
+                            peer_can_discover_surface(
+                                dir,
+                                &peer.org_id,
+                                StandardSurfaceKind::Data,
+                                alias,
+                                now,
+                            )
+                        })
+                        .collect();
+                    let first_allowed = allowed
+                        .iter()
+                        .next()
+                        .cloned()
+                        .ok_or(ErrorCode::PolicyDenied)?;
+                    allowed_multi_root_aliases = Some(allowed);
+                    Some((StandardSurfaceKind::Data, first_allowed))
+                }
+            } else {
+                extract_surface_acl_target(executor.kind(), &request.parameters)
+            }
+        } else {
             extract_surface_acl_target(executor.kind(), &request.parameters)
-        {
+        };
+
+        let mut peer_decision = None;
+        if let Some((std_kind, surface_id)) = acl_target {
             let decision = authorize_and_consume_peer_acl(
                 dir,
                 &peer.org_id,
@@ -4293,8 +4347,103 @@ async fn execute_remote_payload_core(
             )?;
             reclaim_guest_after_call = decision.guest_reclaim_after_call;
             acl_consumed = true;
+            peer_decision = Some((decision, std_kind, surface_id));
         }
-        let data = executor.execute_surface(&executor_request).await?;
+
+        // Enforce PeerApprovalMode (AlwaysAsk / AutoReadOnly) for friend/guest peers
+        // across all surfaces (ControlledAgent enforces its own gate inside guardrails.rs).
+        let exec_outcome: Result<Value, ErrorCode> = async {
+            if let Some((decision, std_kind, surface_id)) = peer_decision {
+                if decision.circle != TrustCircle::SelfDevice
+                    && executor.kind() != SurfaceKind::ControlledAgent
+                {
+                    let is_read_only_op = match executor.kind() {
+                        SurfaceKind::ReadOnlyData => true,
+                        SurfaceKind::StorageDrop => requested_op == Some("drop.stat"),
+                        SurfaceKind::AsyncJobs => requested_op == Some("job.status"),
+                        _ => false,
+                    };
+                    let needs_approval = match decision.approval_mode {
+                        PeerApprovalMode::AlwaysAsk => true,
+                        PeerApprovalMode::AutoReadOnly => !is_read_only_op,
+                        PeerApprovalMode::BoundedBudget => false,
+                    };
+                    if needs_approval {
+                        let gate = approval_gate
+                            .read()
+                            .map_err(|_| ErrorCode::PolicyDenied)?
+                            .clone()
+                            .ok_or(ErrorCode::PolicyDenied)?;
+                        let mut summary_params = BTreeMap::new();
+                        summary_params.insert(
+                            "surface_kind".into(),
+                            Value::String(std_kind.as_str().into()),
+                        );
+                        summary_params
+                            .insert("surface_id".into(), Value::String(surface_id.clone()));
+                        summary_params.insert(
+                            "caller_circle".into(),
+                            Value::String(decision.circle.as_str().into()),
+                        );
+                        if let Some(op_name) = requested_op {
+                            summary_params.insert("op".into(), Value::String(op_name.into()));
+                        }
+                        let synthetic_job = ComputeJobSpec {
+                            id: format!("{}:{}", std_kind.as_str(), surface_id),
+                            executable: PathBuf::from(std_kind.as_str()),
+                            args_template: Vec::new(),
+                            workdir: dir.to_path_buf(),
+                            device: ComputeDevice::Cpu,
+                            device_label: Some(format!(
+                                "{}:{surface_id}",
+                                decision.circle.as_str()
+                            )),
+                            approval_policy: ComputeApprovalPolicy::RequireApproval,
+                            params: Vec::new(),
+                            env: BTreeMap::new(),
+                            timeout_ms: 60_000,
+                            max_output_bytes: 1_048_576,
+                            description: Some(format!(
+                                "Remote {} call to {} ({})",
+                                decision.circle.as_str(),
+                                std_kind.as_str(),
+                                surface_id
+                            )),
+                        };
+                        gate.authorize_job(
+                            Some(&executor_request),
+                            &synthetic_job,
+                            &summary_params,
+                        )
+                        .await?;
+                    }
+                }
+            }
+            let mut data = executor.execute_surface(&executor_request).await?;
+            if let Some(allowed_aliases) = allowed_multi_root_aliases {
+                if let Some(entries) = data.get_mut("entries").and_then(Value::as_array_mut) {
+                    entries.retain(|entry| {
+                        entry
+                            .get("name")
+                            .and_then(Value::as_str)
+                            .is_some_and(|name| allowed_aliases.contains(name))
+                    });
+                }
+            }
+            Ok(data)
+        }
+        .await;
+
+        let data = match exec_outcome {
+            Ok(d) => d,
+            Err(code) => {
+                // Ensure exhausted single-use guest peers are reclaimed even when execution fails.
+                if acl_consumed && reclaim_guest_after_call {
+                    finalize_peer_acl_usage(dir, &peer.org_id, 0, true);
+                }
+                return Err(code);
+            }
+        };
         Some(json!({
             "status": "ok",
             "capability": response_capability,
@@ -4317,6 +4466,47 @@ async fn execute_remote_payload_core(
             )?;
             reclaim_guest_after_call = decision.guest_reclaim_after_call;
             acl_consumed = true;
+            if decision.approval_mode == PeerApprovalMode::AlwaysAsk {
+                let gate = approval_gate
+                    .read()
+                    .map_err(|_| ErrorCode::PolicyDenied)?
+                    .clone();
+                let Some(gate) = gate else {
+                    if reclaim_guest_after_call {
+                        finalize_peer_acl_usage(dir, &peer.org_id, 0, true);
+                    }
+                    return Err(ErrorCode::PolicyDenied);
+                };
+                let mut summary_params = BTreeMap::new();
+                summary_params.insert("surface_kind".into(), Value::String("data".into()));
+                summary_params.insert(
+                    "caller_circle".into(),
+                    Value::String(decision.circle.as_str().into()),
+                );
+                let synthetic_job = ComputeJobSpec {
+                    id: "data:resource.read".into(),
+                    executable: PathBuf::from("data"),
+                    args_template: Vec::new(),
+                    workdir: dir.to_path_buf(),
+                    device: ComputeDevice::Cpu,
+                    device_label: Some(format!("{}:data", decision.circle.as_str())),
+                    approval_policy: ComputeApprovalPolicy::RequireApproval,
+                    params: Vec::new(),
+                    env: BTreeMap::new(),
+                    timeout_ms: 60_000,
+                    max_output_bytes: 1_048_576,
+                    description: Some("Remote resource.read approval".into()),
+                };
+                if let Err(code) = gate
+                    .authorize_job(Some(&executor_request), &synthetic_job, &summary_params)
+                    .await
+                {
+                    if reclaim_guest_after_call {
+                        finalize_peer_acl_usage(dir, &peer.org_id, 0, true);
+                    }
+                    return Err(code);
+                }
+            }
         }
         None
     };

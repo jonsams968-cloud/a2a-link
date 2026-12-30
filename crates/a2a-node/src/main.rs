@@ -1257,6 +1257,7 @@ fn run() -> Result<(), (u8, String)> {
                     .map_err(to_exit)?
                     .with_execution_precheck(exec_precheck),
                 );
+                shared.set_approval_gate(Some(Arc::clone(&approval_gate)));
                 if let Some(compute_surface) = compute_surface {
                     let gated_compute = compute_surface
                         .with_approval_gate(

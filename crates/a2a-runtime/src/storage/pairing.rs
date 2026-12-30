@@ -6,8 +6,8 @@ use crate::storage::l0::{
     load_json, load_state, offset, sign_excluding, unique_suffix, L0Config, LoadedState,
 };
 use crate::storage::l0_net::{
-    export_peer, import_peer, load_peers, peer_key_fingerprint, peer_path, peer_pin_path,
-    peers_dir, verify_peer_bundle, write_restricted_state_file, PeerAgentSurface, PeerBundle,
+    export_peer, load_peers, peer_key_fingerprint, peer_path, peer_pin_path, peers_dir,
+    verify_peer_bundle, write_restricted_state_file, PeerAgentSurface, PeerBundle,
     PeerComputeSurface,
 };
 use crate::storage::trust::{
@@ -656,6 +656,10 @@ pub fn save_peer_metadata(dir: &Path, org_id: &str, meta: &PeerMetadata) -> L0Re
     write_restricted_state_file(&peer_meta_path(dir, org_id), &bytes)
 }
 
+pub(crate) fn remove_peer_metadata(dir: &Path, org_id: &str) {
+    let _ = fs::remove_file(peer_meta_path(dir, org_id));
+}
+
 pub fn load_peer_metadata(dir: &Path, org_id: &str) -> PeerMetadata {
     let path = peer_meta_path(dir, org_id);
     if !path.exists() {
@@ -969,7 +973,6 @@ fn accept_pairing_code_with_options(
                     "pairing code has already been used (replay rejected)".into(),
                 ));
             }
-            import_peer(dir, &envelope.body.peer)?;
             let offer_circle = envelope
                 .body
                 .scoped_grant
@@ -996,9 +999,11 @@ fn accept_pairing_code_with_options(
                 TrustCircle::SelfDevice => None,
                 TrustCircle::Friend | TrustCircle::Guest => Some(PeerPolicy::default()),
             };
-            save_peer_metadata(
+            // Zero-grace-window: atomically write PeerMetadata BEFORE import_peer
+            // under ACL_MUTATION_LOCK so the peer can never briefly default to SelfDevice.
+            crate::storage::trust::install_peer_with_metadata_atomic(
                 dir,
-                &envelope.body.peer.org_id,
+                &envelope.body.peer,
                 &PeerMetadata {
                     relay_url: envelope.body.endpoints.relay_url.clone(),
                     oracle_url: envelope.body.endpoints.oracle_url.clone(),
@@ -1099,11 +1104,11 @@ fn accept_pairing_code_with_options(
                 .map_or(TrustCircle::SelfDevice, |g| g.circle);
             let assigned_label = record.scoped_grant.as_ref().and_then(|g| g.label.clone());
             let assigned_policy = record.scoped_grant.as_ref().and_then(|g| g.policy.clone());
-            // Atomically write PeerPolicy BEFORE importing peer bundle so there
-            // is zero grace window where a friend/guest could execute as self_device.
-            save_peer_metadata(
+            // Atomically write PeerPolicy BEFORE importing peer bundle under ACL lock
+            // so there is zero grace window where a friend/guest could execute as self_device.
+            crate::storage::trust::install_peer_with_metadata_atomic(
                 dir,
-                &envelope.body.peer.org_id,
+                &envelope.body.peer,
                 &PeerMetadata {
                     relay_url: envelope.body.endpoints.relay_url.clone(),
                     oracle_url: envelope.body.endpoints.oracle_url.clone(),
@@ -1114,7 +1119,6 @@ fn accept_pairing_code_with_options(
                     policy: assigned_policy.clone(),
                 },
             )?;
-            import_peer(dir, &envelope.body.peer)?;
             record.status = PairingStatus::Consumed;
             record.consumed_at = Some(now.to_string());
             record.peer_org_id = Some(envelope.body.peer.org_id.clone());
@@ -1393,7 +1397,7 @@ fn record_local_audit_event_with_state(
 mod tests {
     use super::*;
     use crate::storage::l0::{audit, init};
-    use crate::storage::l0_net::NodeServer;
+    use crate::storage::l0_net::{import_peer, NodeServer};
     use crate::support::TEST_ENV_LOCK;
 
     fn temp_dir(label: &str) -> PathBuf {

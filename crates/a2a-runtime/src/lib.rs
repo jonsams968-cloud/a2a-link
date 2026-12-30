@@ -110,7 +110,7 @@ pub use surfaces::approval::{
 };
 pub use surfaces::async_jobs::{
     AsyncJobKind, AsyncJobManager, AsyncJobProgress, AsyncJobRecord, AsyncJobState,
-    AsyncJobsSurfaceExecutor, MAX_RETAINED_ASYNC_JOBS,
+    AsyncJobsSurfaceExecutor, MAX_ACTIVE_ASYNC_JOBS, MAX_RETAINED_ASYNC_JOBS,
 };
 pub use surfaces::compute::{
     compute_surface_config_path, inspect_compute_jobs, load_compute_surface_config,

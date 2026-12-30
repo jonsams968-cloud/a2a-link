@@ -79,6 +79,11 @@ pub fn is_bare_ip_literal(host: &str) -> bool {
     if trimmed.is_empty() {
         return false;
     }
+    // Any host containing `:` or `%` (including IPv6 literals with Zone IDs
+    // such as `[fe80::1%eth0]` or `fe80::1%25eth0`) is rejected as a bare IP/zone literal.
+    if trimmed.contains(':') || trimmed.contains('%') {
+        return true;
+    }
     let unbracketed = trimmed
         .strip_prefix('[')
         .and_then(|s| s.strip_suffix(']'))
@@ -200,6 +205,22 @@ fn forbidden_ipv6_reason(ip: Ipv6Addr) -> Option<&'static str> {
         if forbidden_ipv4_reason(embedded).is_some() {
             return Some("nat64_embedded_forbidden_ipv4");
         }
+    }
+    // Local-Use NAT64 prefix `64:ff9b:1::/48` (RFC 8215)
+    if segs[0] == 0x0064 && segs[1] == 0xff9b && segs[2] == 0x0001 {
+        return Some("ipv6_local_use_nat64");
+    }
+    // SIIT IPv4-translated `::ffff:0:0:0/96` (RFC 2765)
+    if segs[0..4] == [0, 0, 0, 0] && segs[4] == 0xffff && segs[5] == 0 {
+        return Some("ipv6_siit_ipv4_translated");
+    }
+    // 6to4 transition tunnel `2002::/16` (can embed arbitrary private/loopback IPv4)
+    if segs[0] == 0x2002 {
+        return Some("ipv6_6to4_transition");
+    }
+    // Teredo tunneling `2001:0000::/32` (RFC 4380)
+    if segs[0] == 0x2001 && segs[1] == 0x0000 {
+        return Some("ipv6_teredo_transition");
     }
     // ULA `fc00::/7`
     if (segs[0] & 0xfe00) == 0xfc00 {
@@ -609,6 +630,8 @@ async fn handle_proxy_connection(
 
     let mut proxy_auth: Option<&str> = None;
     let mut other_headers: Vec<(&str, &str)> = Vec::new();
+    let mut content_length_count: usize = 0;
+    let mut has_transfer_encoding = false;
     for line in lines {
         if line.is_empty() {
             continue;
@@ -618,12 +641,25 @@ async fn handle_proxy_connection(
             let v_trim = v.trim();
             if k_trim.eq_ignore_ascii_case("proxy-authorization") {
                 proxy_auth = Some(v_trim);
-            } else if !k_trim.eq_ignore_ascii_case("proxy-connection")
-                && !k_trim.eq_ignore_ascii_case("connection")
+            } else if k_trim.eq_ignore_ascii_case("proxy-connection")
+                || k_trim.eq_ignore_ascii_case("connection")
             {
+                continue;
+            } else {
+                if k_trim.eq_ignore_ascii_case("content-length") {
+                    content_length_count += 1;
+                } else if k_trim.eq_ignore_ascii_case("transfer-encoding") {
+                    has_transfer_encoding = true;
+                }
                 other_headers.push((k_trim, v_trim));
             }
         }
+    }
+
+    // Reject HTTP request smuggling framing ambiguities (CL+TE or duplicate CL).
+    if (content_length_count > 0 && has_transfer_encoding) || content_length_count > 1 {
+        write_proxy_error(&mut client, 400, "Bad Request", "ambiguous_framing_headers").await?;
+        return Ok(());
     }
 
     // Constant-time per-execution Proxy-Authorization verification.
@@ -686,12 +722,16 @@ async fn handle_proxy_connection(
             }
         }
     } else {
-        // Plain HTTP proxy request with absolute-URI target.
+        // Plain HTTP proxy request with absolute-URI target (HTTPS MUST use CONNECT).
         let Ok(parsed_url) = Url::parse(target) else {
             write_proxy_error(&mut client, 400, "Bad Request", "invalid_proxy_url").await?;
             return Ok(());
         };
-        if !matches!(parsed_url.scheme(), "http" | "https") {
+        if parsed_url.scheme() == "https" {
+            write_proxy_error(&mut client, 400, "Bad Request", "https_requires_connect").await?;
+            return Ok(());
+        }
+        if parsed_url.scheme() != "http" {
             write_proxy_error(&mut client, 403, "Forbidden", "unsupported_scheme").await?;
             return Ok(());
         }
@@ -726,23 +766,22 @@ async fn handle_proxy_connection(
                     path_and_query.push('?');
                     path_and_query.push_str(q);
                 }
-                let mut req_head = format!("{method} {path_and_query} HTTP/1.1\r\n");
-                let mut has_host = false;
+                // Always overwrite any client-supplied Host header with the
+                // authoritative validated host[:port] from `parsed_url`.
+                let host_hdr = match parsed_url.port() {
+                    Some(p) => format!("{host}:{p}"),
+                    None => host.to_string(),
+                };
+                let mut req_head =
+                    format!("{method} {path_and_query} HTTP/1.1\r\nHost: {host_hdr}\r\n");
                 for (k, v) in &other_headers {
                     if k.eq_ignore_ascii_case("host") {
-                        has_host = true;
+                        continue;
                     }
                     req_head.push_str(k);
                     req_head.push_str(": ");
                     req_head.push_str(v);
                     req_head.push_str("\r\n");
-                }
-                if !has_host {
-                    let host_hdr = match parsed_url.port() {
-                        Some(p) => format!("{host}:{p}"),
-                        None => host.to_string(),
-                    };
-                    req_head.push_str(&format!("Host: {host_hdr}\r\n"));
                 }
                 req_head.push_str("Connection: close\r\n\r\n");
                 upstream.write_all(req_head.as_bytes()).await?;

@@ -14,6 +14,7 @@ use a2a_runtime::{
     DoorbellConfig, DropSlotStatus, DropStorageBackend, EgressAuditSink, EgressBlockedEvent,
     EgressPolicy, KnockDecision, KnockReceiveOutcome, LocalDropStorage, LocalEgressProxy,
     PairingEndpoints, PeerApprovalMode, PeerPolicy, PublicSurfaceEntry, TrustCircle,
+    MAX_ACTIVE_ASYNC_JOBS,
 };
 use async_trait::async_trait;
 use base64::{engine::general_purpose::STANDARD as BASE64_STD, Engine as _};
@@ -1025,4 +1026,424 @@ async fn async_job_manager_supports_progress_and_bilateral_task_abort() {
         "operate",
     );
     assert!(mgr.cancel_job(&rec2.job_id, Some("org-intruder")).is_err());
+}
+
+// ---------------------------------------------------------------------------
+// 7. Review Regression Guards (P1-1, P1-2, P1-3 & P2)
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn p1_review_regression_guards_egress_redaction_async_cap_knock_replay_and_drop_quota() {
+    // P1-2a: Single-line JSON survives inline header redaction cleanly as valid JSON
+    let json_line = r#"{"url":"https://cdn.example.com/a.bin","note":"Authorization: Bearer super_secret_tok_999","cookie_hdr":"Cookie: sid=999; auth=888","ok":true}"#;
+    let (clean_json, redactions) = redact_sensitive_output(json_line);
+    assert!(redactions >= 2, "expected >=2 redactions, got {redactions}");
+    assert!(!clean_json.contains("super_secret_tok_999"));
+    assert!(!clean_json.contains("sid=999"));
+    let parsed: Value = serde_json::from_str(&clean_json)
+        .unwrap_or_else(|e| panic!("redacted JSON must remain valid: {e} ({clean_json})"));
+    assert_eq!(parsed["url"], "https://cdn.example.com/a.bin");
+    assert_eq!(parsed["ok"], true);
+
+    // P1-2b: IPv6 transition ranges (Local-Use NAT64, SIIT, 6to4, Teredo), Zone IDs,
+    // HTTPS without CONNECT, and CL+TE request smuggling are hard-blocked
+    let mut records: BTreeMap<String, Vec<IpAddr>> = BTreeMap::new();
+    records.insert(
+        "nat64-local.example.com".into(),
+        vec![IpAddr::V6("64:ff9b:1::1".parse().unwrap())],
+    );
+    records.insert(
+        "siit.example.com".into(),
+        vec![IpAddr::V6("::ffff:0:127.0.0.1".parse().unwrap())],
+    );
+    records.insert(
+        "sixtofour.example.com".into(),
+        vec![IpAddr::V6("2002:7f00:0001::1".parse().unwrap())],
+    );
+    records.insert(
+        "teredo.example.com".into(),
+        vec![IpAddr::V6("2001:0000:4136:e378::1".parse().unwrap())],
+    );
+    let resolver: Arc<dyn DnsResolver> = Arc::new(MockDnsResolver { records });
+    let policy =
+        EgressPolicy::strict_allowlist("hardened", vec!["*.example.com".into()], BTreeSet::new());
+    for host in [
+        "nat64-local.example.com",
+        "siit.example.com",
+        "sixtofour.example.com",
+        "teredo.example.com",
+        "[fe80::1%eth0]",
+        "fe80::1%25eth0",
+    ] {
+        assert!(
+            validate_and_resolve_egress(host, 443, &policy, resolver.as_ref())
+                .await
+                .is_err(),
+            "expected egress block for {host}"
+        );
+    }
+
+    let proxy = LocalEgressProxy::start(policy, resolver, None)
+        .await
+        .unwrap();
+    let basic_auth = BASE64_STD.encode(format!("a2a:{}", proxy.auth_token()));
+
+    // Plain HTTP proxy rejects `https://` absolute URI (must use CONNECT)
+    let r_https_plain = send_raw_proxy_request(
+        proxy.addr(),
+        &format!(
+            "GET https://ok.example.com/secret HTTP/1.1\r\nHost: ok.example.com\r\nProxy-Authorization: Basic {basic_auth}\r\n\r\n"
+        ),
+    )
+    .await;
+    assert!(
+        r_https_plain.starts_with("HTTP/1.1 400"),
+        "expected 400 for https absolute URI without CONNECT, got: {r_https_plain}"
+    );
+
+    // Plain HTTP proxy rejects CL + TE request smuggling ambiguity
+    let r_smuggle = send_raw_proxy_request(
+        proxy.addr(),
+        &format!(
+            "POST http://ok.example.com/upload HTTP/1.1\r\nHost: ok.example.com\r\nContent-Length: 4\r\nTransfer-Encoding: chunked\r\nProxy-Authorization: Basic {basic_auth}\r\n\r\n"
+        ),
+    )
+    .await;
+    assert!(
+        r_smuggle.starts_with("HTTP/1.1 400"),
+        "expected 400 for CL+TE smuggling, got: {r_smuggle}"
+    );
+    proxy.shutdown();
+
+    // P1-3: AsyncJobManager enforces bounded active capacity (fail-closed)
+    let mgr = AsyncJobManager::new(None);
+    let mut created_ids = Vec::new();
+    for i in 0..MAX_ACTIVE_ASYNC_JOBS {
+        let (rec, _rx) = mgr
+            .try_create_job(
+                AsyncJobKind::Transfer,
+                format!("trace-{i}"),
+                "org-caller",
+                "transfer",
+            )
+            .expect("within active limit");
+        created_ids.push(rec.job_id);
+    }
+    assert_eq!(
+        mgr.try_create_job(
+            AsyncJobKind::Transfer,
+            "trace-overflow",
+            "org-caller",
+            "transfer"
+        )
+        .unwrap_err(),
+        ErrorCode::PolicyDenied
+    );
+    // Completing 1 job frees an active slot immediately
+    mgr.complete_job(&created_ids[0], json!({"ok": true}), None);
+    assert!(mgr
+        .try_create_job(
+            AsyncJobKind::Transfer,
+            "trace-after-free",
+            "org-caller",
+            "transfer"
+        )
+        .is_ok());
+
+    // P2: Knock replay guard rejects replayed rejected knock_id & stale created_at
+    let now = "2026-12-20T01:00:00Z";
+    let dir_host = init_node("replay-host", "org-rhost", "host");
+    let dir_stranger = init_node("replay-stranger", "org-rstranger", "stranger");
+    save_doorbell_config(
+        &dir_host,
+        DoorbellConfig {
+            version: 1,
+            enabled: true,
+            public_relay_hint: None,
+            cooldown_secs: 10,
+            max_pending: 64,
+            public_surfaces: vec![PublicSurfaceEntry {
+                surface_kind: StandardSurfaceKind::Data,
+                surface_id: "pub".into(),
+                title: "Pub".into(),
+                summary: "Pub".into(),
+                public_discoverable: true,
+            }],
+        },
+    )
+    .unwrap();
+    let knock = create_signed_knock(
+        &dir_stranger,
+        "Replay Tester",
+        "Knock 1",
+        StandardSurfaceKind::Data,
+        "pub",
+        "test",
+        false,
+        now,
+    )
+    .unwrap();
+    let kid = match receive_knock(&dir_host, knock.clone(), now).unwrap() {
+        KnockReceiveOutcome::Accepted { knock_id } => knock_id,
+        other => panic!("expected Accepted, got {other:?}"),
+    };
+    decide_knock(&dir_host, &kid, KnockDecision::Reject { reason: None }, now).unwrap();
+    // Replay the exact same knock after cooldown -> MUST FAIL!
+    assert!(receive_knock(&dir_host, knock, "2026-12-20T01:01:00Z").is_err());
+    // Stale knock (>5 min old) -> MUST FAIL!
+    let stale_knock = create_signed_knock(
+        &dir_stranger,
+        "Replay Tester",
+        "Stale",
+        StandardSurfaceKind::Data,
+        "pub",
+        "test",
+        false,
+        "2026-12-20T00:40:00Z",
+    )
+    .unwrap();
+    assert!(receive_knock(&dir_host, stale_knock, now).is_err());
+
+    // P2: Truncated upload marks slot Deleted and frees quota immediately
+    let drop_dir = fresh_dir("drop-trunc");
+    let storage = Arc::new(LocalDropStorage::new(drop_dir, None, 4096, 2048, 300).unwrap());
+    let bound = storage.start_upload_server("127.0.0.1:0").await.unwrap();
+    let now_live = time::OffsetDateTime::now_utc()
+        .format(&time::format_description::well_known::Rfc3339)
+        .unwrap();
+    let s1 = storage
+        .create_slot("org-owner", 2048, 300, &now_live)
+        .await
+        .unwrap();
+    let mut tcp = TcpStream::connect(bound).await.unwrap();
+    let req = format!(
+        "PUT /drop/{} HTTP/1.1\r\nHost: {bound}\r\nAuthorization: Bearer {}\r\nContent-Length: 500\r\nConnection: close\r\n\r\nhello",
+        s1.claim_id, s1.upload_token
+    );
+    tcp.write_all(req.as_bytes()).await.unwrap();
+    tcp.shutdown().await.unwrap();
+    let mut resp = Vec::new();
+    let _ = tcp.read_to_end(&mut resp).await;
+    let resp_str = String::from_utf8_lossy(&resp);
+    assert!(resp_str.starts_with("HTTP/1.1 400"), "got: {resp_str}");
+    let st = storage
+        .stat_slot(&s1.claim_id, "org-owner", &now_live)
+        .await
+        .unwrap();
+    assert_eq!(st.status, DropSlotStatus::Deleted);
+    storage.shutdown();
+}
+
+#[tokio::test]
+async fn p1_1_peer_approval_mode_and_multi_root_data_acl_enforced_end_to_end() {
+    use a2a_runtime::{
+        complete_remote_call, prepare_remote_call, BoundReferenceOracle, NodeServer,
+        OracleClientConfig, OracleIssuer, ReferenceOracle, ReferenceOracleConfig,
+        RevocationOracleRouter, StorageDropExecutor, SurfaceExecutionRequest, SurfaceExecutor,
+        SurfaceKind,
+    };
+
+    struct MultiRootMockSurface;
+    #[async_trait]
+    impl SurfaceExecutor for MultiRootMockSurface {
+        fn kind(&self) -> SurfaceKind {
+            SurfaceKind::ReadOnlyData
+        }
+        fn supports_request(&self, parameters: &Value) -> bool {
+            matches!(
+                parameters.get("op").and_then(Value::as_str),
+                None | Some("list" | "read")
+            )
+        }
+        fn data_root_aliases(&self) -> Vec<String> {
+            vec!["docs".into(), "secrets".into()]
+        }
+        fn resolve_data_acl_target(&self, parameters: &Value) -> Option<String> {
+            let path = parameters
+                .get("path")
+                .and_then(Value::as_str)
+                .unwrap_or(".");
+            for c in Path::new(path).components() {
+                if let std::path::Component::Normal(s) = c {
+                    if let Some(seg) = s.to_str() {
+                        if !seg.is_empty() {
+                            return Some(seg.to_string());
+                        }
+                    }
+                }
+            }
+            None
+        }
+        async fn execute_surface(
+            &self,
+            request: &SurfaceExecutionRequest<'_>,
+        ) -> Result<Value, ErrorCode> {
+            let path = request
+                .parameters
+                .get("path")
+                .and_then(Value::as_str)
+                .unwrap_or(".");
+            if path == "." {
+                Ok(json!({
+                    "operation": "list",
+                    "path": ".",
+                    "entries": [
+                        {"name": "docs", "kind": "dir"},
+                        {"name": "secrets", "kind": "dir"}
+                    ]
+                }))
+            } else {
+                Ok(json!({"operation": "read", "path": path, "content": "ok"}))
+            }
+        }
+    }
+
+    let now = time::OffsetDateTime::now_utc()
+        .format(&time::format_description::well_known::Rfc3339)
+        .unwrap();
+    let dir_srv = init_node("p11-srv", "org-srv", "srv");
+    let dir_friend = init_node("p11-friend", "org-friend", "friend");
+
+    let peer_srv = export_peer(&dir_srv, &now).unwrap();
+    let peer_friend = export_peer(&dir_friend, &now).unwrap();
+    import_peer(&dir_friend, &peer_srv).unwrap();
+    import_peer(&dir_srv, &peer_friend).unwrap();
+
+    update_peer_policy(
+        &dir_srv,
+        "org-friend",
+        TrustCircle::Friend,
+        Some("Friend".into()),
+        Some(PeerPolicy {
+            allowed_surface_kinds: vec![
+                StandardSurfaceKind::Data,
+                StandardSurfaceKind::StorageDrop,
+            ],
+            allowed_surface_ids: vec!["docs".into(), "storage_drop".into()],
+            approval_mode: PeerApprovalMode::AutoReadOnly,
+            max_calls: None,
+            used_calls: 0,
+            max_bytes: None,
+            used_bytes: 0,
+            expires_at: None,
+            label: Some("Friend".into()),
+        }),
+        &now,
+    )
+    .unwrap();
+    assert_eq!(
+        load_peer_metadata(&dir_srv, "org-friend").circle,
+        TrustCircle::Friend
+    );
+
+    let oracle = ReferenceOracle::new(ReferenceOracleConfig {
+        listen: "127.0.0.1:0".into(),
+        network_id: None,
+        issuers: vec![
+            OracleIssuer::from_state_dir(&dir_srv).unwrap(),
+            OracleIssuer::from_state_dir(&dir_friend).unwrap(),
+        ],
+        proof_ttl_seconds: 60,
+        admin_token: None,
+        allow_non_loopback: false,
+    })
+    .unwrap();
+    let bound_oracle: BoundReferenceOracle = oracle.bind("127.0.0.1:0").await.unwrap();
+    let oracle_url = bound_oracle.query_url();
+    let oracle_task = tokio::spawn(async move {
+        let _ = bound_oracle.run().await;
+    });
+
+    let router = RevocationOracleRouter::from_specs(
+        [oracle_url.as_str()],
+        a2a_runtime::DEFAULT_NETWORK_ID.to_string(),
+        OracleClientConfig {
+            allow_insecure_loopback: true,
+            ..OracleClientConfig::default()
+        },
+    )
+    .unwrap();
+
+    let drop_dir = fresh_dir("p11-drop");
+    let drop_storage =
+        Arc::new(LocalDropStorage::new(drop_dir, None, 65_536, 16_384, 300).unwrap());
+    let server = NodeServer::load_with_executors(
+        &dir_srv,
+        router,
+        vec![
+            Arc::new(MultiRootMockSurface),
+            Arc::new(StorageDropExecutor::new(drop_storage)),
+        ],
+    )
+    .unwrap();
+
+    let send = |params: Value| {
+        let dir_f = dir_friend.clone();
+        let now_s = now.clone();
+        let srv = &server;
+        async move {
+            let params_str = serde_json::to_string(&params).unwrap();
+            let prepared = prepare_remote_call(
+                &dir_f,
+                Some("org-srv"),
+                "cap-org-srv-a2a-node",
+                "resource.read",
+                "a2a://org-srv.local",
+                &params_str,
+                &now_s,
+            )
+            .unwrap();
+            let reply_wire = srv.handle_wire(&prepared.envelope_wire, &now_s).await;
+            complete_remote_call(&dir_f, &prepared, &reply_wire, &now_s)
+        }
+    };
+
+    // 1. Multi-root `list "."` under AutoReadOnly succeeds AND filters out unauthorized `secrets`!
+    let list_res = send(json!({"op": "list", "path": "."})).await.unwrap();
+    let entries = list_res.result["data"]["entries"].as_array().unwrap();
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0]["name"], "docs");
+
+    // 2. Accessing unauthorized root `secrets/key.txt` -> PolicyDenied!
+    assert!(send(json!({"op": "read", "path": "secrets/key.txt"}))
+        .await
+        .is_err());
+
+    // 3. Accessing authorized root `docs/readme.md` -> succeeds!
+    assert!(send(json!({"op": "read", "path": "docs/readme.md"}))
+        .await
+        .is_ok());
+
+    // 4. Side-effecting `drop.create` under AutoReadOnly requires HumanApprovalGate -> fails closed when no gate attached!
+    assert!(
+        send(json!({"op": "drop.create", "max_bytes": 1024, "ttl_secs": 60}))
+            .await
+            .is_err()
+    );
+
+    // 5. Switch friend to AlwaysAsk -> even read-only `docs/readme.md` fails closed without approval gate!
+    update_peer_policy(
+        &dir_srv,
+        "org-friend",
+        TrustCircle::Friend,
+        Some("Friend".into()),
+        Some(PeerPolicy {
+            allowed_surface_kinds: vec![StandardSurfaceKind::Data],
+            allowed_surface_ids: vec!["docs".into()],
+            approval_mode: PeerApprovalMode::AlwaysAsk,
+            max_calls: None,
+            used_calls: 0,
+            max_bytes: None,
+            used_bytes: 0,
+            expires_at: None,
+            label: Some("Friend".into()),
+        }),
+        &now,
+    )
+    .unwrap();
+    assert!(send(json!({"op": "read", "path": "docs/readme.md"}))
+        .await
+        .is_err());
+
+    oracle_task.abort();
 }

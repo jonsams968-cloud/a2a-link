@@ -674,6 +674,7 @@ impl McpServer {
                         "op": "drop.claim",
                         "claim_id": claim_id,
                         "offset": offset,
+                        "max_bytes": 524_288u64,
                         "delete_after_claim": delete_after_claim,
                     });
                     let (org, resp) = self.execute_remote_surface_op(

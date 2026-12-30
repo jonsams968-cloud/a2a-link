@@ -280,6 +280,29 @@ pub fn update_peer_policy(
     Ok(meta)
 }
 
+/// Atomically install a peer bundle with its [`PeerMetadata`] under
+/// `ACL_MUTATION_LOCK`, writing `.meta` BEFORE `.peer` so there is ZERO grace
+/// window where `load_peer_metadata` could fall back to `TrustCircle::SelfDevice`.
+/// If `import_peer` fails, the newly written `.meta` file is rolled back.
+pub(crate) fn install_peer_with_metadata_atomic(
+    dir: &Path,
+    bundle: &crate::storage::l0_net::PeerBundle,
+    meta: &PeerMetadata,
+) -> L0Result<()> {
+    let _guard = ACL_MUTATION_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let had_existing_peer = crate::storage::l0_net::peer_path(dir, &bundle.org_id).exists();
+    save_peer_metadata(dir, &bundle.org_id, meta)?;
+    if let Err(err) = crate::storage::l0_net::import_peer(dir, bundle) {
+        if !had_existing_peer {
+            crate::storage::pairing::remove_peer_metadata(dir, &bundle.org_id);
+        }
+        return Err(err);
+    }
+    Ok(())
+}
+
 /// Read-only check of whether `caller_org_id` is allowed to discover/see a
 /// specific `(surface_kind, surface_id)` at time `now` (fail-closed).
 pub fn peer_can_discover_surface(
@@ -289,6 +312,9 @@ pub fn peer_can_discover_surface(
     surface_id: &str,
     now: &str,
 ) -> bool {
+    if !crate::storage::l0_net::peer_path(dir, caller_org_id).exists() {
+        return false;
+    }
     let meta = load_peer_metadata(dir, caller_org_id);
     check_policy_without_consume(&meta, surface_kind, surface_id, 0, now).is_ok()
 }
@@ -337,7 +363,10 @@ fn check_policy_without_consume(
             if policy.allowed_surface_ids.is_empty() {
                 return Err(ErrorCode::PolicyDenied);
             }
-            if !policy.allowed_surface_ids.iter().any(|id| id == surface_id) {
+            let id_matched = policy.allowed_surface_ids.iter().any(|id| {
+                id == surface_id || (surface_kind == StandardSurfaceKind::Data && id == "data")
+            });
+            if !id_matched {
                 return Err(ErrorCode::PolicyDenied);
             }
             let effective_max_calls = if meta.circle == TrustCircle::Guest {

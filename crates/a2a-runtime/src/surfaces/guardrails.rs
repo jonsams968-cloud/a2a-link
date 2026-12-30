@@ -418,21 +418,47 @@ pub fn redact_json_value(value: &mut Value) -> usize {
 }
 
 fn redact_inline_header(input: &str, needle: &str, count: &mut usize) -> String {
-    let lower_in = input.to_ascii_lowercase();
     let lower_needle = needle.to_ascii_lowercase();
-    if let Some(pos) = lower_in.find(&lower_needle) {
-        // Avoid double-redacting already redacted token
-        let after = &input[pos + needle.len()..];
-        if after.trim_start().starts_with("[REDACTED]") {
-            return input.to_string();
+    let needle_len = needle.len();
+    let mut out = String::with_capacity(input.len());
+    let mut cursor = 0usize;
+
+    while cursor < input.len() {
+        let rest_lower = input[cursor..].to_ascii_lowercase();
+        let Some(rel_pos) = rest_lower.find(&lower_needle) else {
+            out.push_str(&input[cursor..]);
+            break;
+        };
+        let match_end = cursor + rel_pos + needle_len;
+        out.push_str(&input[cursor..match_end]);
+
+        let after = &input[match_end..];
+        let leading_ws = after
+            .bytes()
+            .take_while(|b| *b == b' ' || *b == b'\t')
+            .count();
+        let val_slice = &after[leading_ws..];
+        if val_slice.starts_with("[REDACTED]") {
+            out.push_str(&after[..leading_ws + "[REDACTED]".len()]);
+            cursor = match_end + leading_ws + "[REDACTED]".len();
+            continue;
         }
-        *count += 1;
-        let mut out = String::with_capacity(pos + needle.len() + 12);
-        out.push_str(&input[..pos + needle.len()]);
-        out.push_str(" [REDACTED]");
-        return out;
+        // Consume ONLY the credential value up to a structural delimiter so
+        // single-line JSON (e.g. `{"note":"Authorization: Bearer x","ok":true}`)
+        // remains syntactically valid and trailing fields are never truncated.
+        let val_len = val_slice
+            .bytes()
+            .take_while(|b| !matches!(b, b'"' | b'\'' | b',' | b'}' | b']' | b'\n' | b'\r'))
+            .count();
+        if val_len > 0 {
+            out.push_str(" [REDACTED]");
+            *count += 1;
+            cursor = match_end + leading_ws + val_len;
+        } else {
+            cursor = match_end;
+        }
     }
-    input.to_string()
+    out
 }
 
 fn redact_bearer_tokens(input: &str, count: &mut usize) -> String {

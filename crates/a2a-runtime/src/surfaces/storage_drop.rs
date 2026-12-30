@@ -921,10 +921,20 @@ async fn handle_blind_upload_connection(
         }
     };
 
+    let release_failed_slot = |storage: &LocalDropStorage, claim_id: &str| {
+        let mut guard = storage.slots.lock().expect("drop slots lock");
+        if let Some(slot) = guard.get_mut(claim_id) {
+            slot.status = DropSlotStatus::Deleted;
+            slot.cipher_bytes = 0;
+            slot.upload_consumed = true;
+        }
+    };
+
     // Stream ciphertext to disk while computing sha256_cipher.
     let mut file = match File::create(&file_path) {
         Ok(f) => f,
         Err(_) => {
+            release_failed_slot(&storage, claim_id);
             write_http_json(
                 &mut stream,
                 500,
@@ -944,6 +954,7 @@ async fn handle_blind_upload_connection(
         if written + take as u64 > max_bytes {
             drop(file);
             let _ = fs::remove_file(&file_path);
+            release_failed_slot(&storage, claim_id);
             write_http_json(
                 &mut stream,
                 413,
@@ -953,7 +964,12 @@ async fn handle_blind_upload_connection(
             .await?;
             return Ok(());
         }
-        file.write_all(&initial[..take])?;
+        if let Err(err) = file.write_all(&initial[..take]) {
+            drop(file);
+            let _ = fs::remove_file(&file_path);
+            release_failed_slot(&storage, claim_id);
+            return Err(err);
+        }
         hasher.update(&initial[..take]);
         written += take as u64;
     }
@@ -970,6 +986,7 @@ async fn handle_blind_upload_connection(
                 _ => {
                     drop(file);
                     let _ = fs::remove_file(&file_path);
+                    release_failed_slot(&storage, claim_id);
                     write_http_json(
                         &mut stream,
                         408,
@@ -983,6 +1000,7 @@ async fn handle_blind_upload_connection(
         if n == 0 {
             drop(file);
             let _ = fs::remove_file(&file_path);
+            release_failed_slot(&storage, claim_id);
             write_http_json(
                 &mut stream,
                 400,
@@ -995,6 +1013,7 @@ async fn handle_blind_upload_connection(
         if written + n as u64 > max_bytes {
             drop(file);
             let _ = fs::remove_file(&file_path);
+            release_failed_slot(&storage, claim_id);
             write_http_json(
                 &mut stream,
                 413,
@@ -1004,11 +1023,21 @@ async fn handle_blind_upload_connection(
             .await?;
             return Ok(());
         }
-        file.write_all(&chunk[..n])?;
+        if let Err(err) = file.write_all(&chunk[..n]) {
+            drop(file);
+            let _ = fs::remove_file(&file_path);
+            release_failed_slot(&storage, claim_id);
+            return Err(err);
+        }
         hasher.update(&chunk[..n]);
         written += n as u64;
     }
-    file.sync_all()?;
+    if let Err(err) = file.sync_all() {
+        drop(file);
+        let _ = fs::remove_file(&file_path);
+        release_failed_slot(&storage, claim_id);
+        return Err(err);
+    }
 
     let sha256_cipher = format!("sha256:{}", hex_encode(&hasher.finalize()));
     {
