@@ -404,4 +404,76 @@ export interface BootstrapStatus {
   sidecar_error?: string;
   mcp_sidecar_path?: string;
   mcp_config_json: string;
+  mcp_config_toml?: string;
+}
+
+export interface PairingPeerPreview {
+  kind: string;
+  pairing_id: string;
+  peer_org_id: string;
+  peer_principal_id: string;
+  peer_harness_id: string;
+  peer_org_public_key: string;
+  peer_key_fingerprint: string;
+  cards_count: number;
+  issued_at: string;
+  expires_at: string;
+  endpoints: {
+    relay_url?: string;
+    oracle_url?: string;
+  };
+  sas: string;
+}
+
+export interface PairingStartResponse {
+  ok?: boolean;
+  mode: "relay_one_step" | "offline_only";
+  fallback_reason?: string;
+  pairing_id: string;
+  short_code?: string;
+  formatted_short_code?: string;
+  code: string;
+  issued_at: string;
+  expires_at: string;
+  ttl_seconds: number;
+  endpoints?: {
+    relay_url?: string;
+    oracle_url?: string;
+  };
+  org_id?: string;
+  local_fingerprint?: string;
+}
+
+export interface PairingPollResponse {
+  ok?: boolean;
+  status: "waiting" | "awaiting_confirm" | "completed" | "expired";
+  pairing_id: string;
+  expires_at?: string;
+  peer?: PairingPeerPreview;
+  sas?: string;
+}
+
+export interface PairingLookupResponse {
+  ok?: boolean;
+  pairing_id: string;
+  peer: PairingPeerPreview;
+  sas: string;
+}
+
+export interface PairingRespondResponse {
+  ok?: boolean;
+  pairing_id: string;
+  peer_org_id: string;
+  imported_cards?: number;
+  sas?: string;
+  ack_uploaded?: boolean;
+  ack_upload_error?: string;
+  ack_code?: string;
+}
+
+export interface PairingConfirmResponse {
+  ok?: boolean;
+  pairing_id: string;
+  peer_org_id: string;
+  imported_cards?: number;
 }

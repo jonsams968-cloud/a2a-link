@@ -11,10 +11,15 @@ mod transport;
 pub use a2a_crypto::HPKE_INFO;
 pub use client::{
     decode_routed_frame, encode_routed_frame, flush_outbox, flush_outbox_with_config,
-    relay_register_message, send_envelope, send_envelope_with_config, serve_outbound_relay,
-    serve_outbound_relay_with_heartbeat, serve_outbound_relay_with_shutdown, validate_gateway_url,
-    ClientConfig, ConnectionPool, RelayRegistration, DEFAULT_RELAY_HEARTBEAT_INTERVAL,
-    MAX_ROUTE_ORG_ID_BYTES, RELAY_REGISTER_DOMAIN, ROUTE_HEADER_MAGIC,
+    is_external_https_url, is_loopback_url, query_relay_peer_presence, relay_pairing_ack,
+    relay_pairing_delete, relay_pairing_get, relay_pairing_poll, relay_pairing_put,
+    relay_presence_message, relay_register_message, send_envelope, send_envelope_with_config,
+    send_envelope_with_timeout, serve_outbound_relay, serve_outbound_relay_with_heartbeat,
+    serve_outbound_relay_with_shutdown, validate_gateway_url, ClientConfig, ConnectionPool,
+    RelayPairingOfferBox, RelayPairingPollResult, RelayPairingPutRequest, RelayPairingStored,
+    RelayRegistration, DEFAULT_POOL_IDLE_TTL, DEFAULT_RELAY_HEARTBEAT_INTERVAL,
+    DEFAULT_WS_CONNECT_TIMEOUT, DEFAULT_WS_HANDSHAKE_TIMEOUT, DEFAULT_WS_IO_TIMEOUT,
+    MAX_ROUTE_ORG_ID_BYTES, RELAY_PRESENCE_DOMAIN, RELAY_REGISTER_DOMAIN, ROUTE_HEADER_MAGIC,
 };
 pub use codec::{
     decode_envelope, encode_envelope, open_envelope, parse_envelope, seal_and_sign_envelope,
@@ -26,7 +31,9 @@ pub use delivery::{
 pub use outbox::{EncryptedOutbox, PendingEnvelope, StoredEnvelope};
 pub use relay::{
     bind_blind_relay, bind_blind_relay_with_pins, bind_blind_relay_with_trust, BlindRelay,
-    BoundRelay, RelayPacket,
+    BoundRelay, RelayPacket, MAX_PAIRING_MAILBOX_CIPHERTEXT_BYTES, MAX_PAIRING_MAILBOX_ENTRIES,
+    MAX_PAIRING_MAILBOX_GETS, MAX_PAIRING_MAILBOX_TTL_SECS, MAX_PRESENCE_QUERY_ORGS,
+    MIN_PAIRING_MAILBOX_TTL_SECS,
 };
 pub use session::{
     decode_session_error, decode_session_handshake_request, decode_session_handshake_response,

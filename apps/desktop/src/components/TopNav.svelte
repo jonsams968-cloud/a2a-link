@@ -237,7 +237,7 @@
         aria-expanded={settingsOpen}
         onclick={onOpenSettings}
       >
-        <Icon name="settings" size={14} />
+        <Icon name="more" size={14} />
       </button>
     </Tooltip>
 

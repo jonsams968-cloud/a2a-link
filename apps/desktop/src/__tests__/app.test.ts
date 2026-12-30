@@ -2,13 +2,21 @@ import { beforeEach, afterEach, describe, expect, it, vi } from "vitest";
 import { fireEvent, render, screen, waitFor, within } from "@testing-library/svelte";
 import accessSvelteRaw from "../components/AccessWorkspace.svelte?raw";
 import appSvelteRaw from "../App.svelte?raw";
+import auditDetailRaw from "../components/AuditDetailContent.svelte?raw";
 import auditSvelteRaw from "../components/AuditWorkspace.svelte?raw";
+import cardsTsRaw from "../lib/cards.ts?raw";
 import commandPaletteRaw from "../components/CommandPalette.svelte?raw";
+import computeDetailRaw from "../components/ComputeDetailContent.svelte?raw";
 import detailSheetRaw from "../components/DetailSheet.svelte?raw";
 import onboardingSvelteRaw from "../components/OnboardingView.svelte?raw";
+import overviewCardRaw from "../components/OverviewCard.svelte?raw";
 import overviewSvelteRaw from "../components/OverviewWorkspace.svelte?raw";
+import pairingModalRaw from "../components/PairingModal.svelte?raw";
+import peerDetailRaw from "../components/PeerDetailContent.svelte?raw";
+import relayModeSelectorRaw from "../components/RelayModeSelector.svelte?raw";
 import settingsSheetRaw from "../components/SettingsSheet.svelte?raw";
 import tooltipSvelteRaw from "../components/Tooltip.svelte?raw";
+import topNavRaw from "../components/TopNav.svelte?raw";
 import type {
   AgentsResponse,
   AsyncJobRecord,
@@ -278,8 +286,17 @@ import AccessWorkspace from "../components/AccessWorkspace.svelte";
 import AuditWorkspace from "../components/AuditWorkspace.svelte";
 import OnboardingView from "../components/OnboardingView.svelte";
 import OverviewWorkspace from "../components/OverviewWorkspace.svelte";
+import PairingModal from "../components/PairingModal.svelte";
 import SettingsSheet from "../components/SettingsSheet.svelte";
 import TopNav from "../components/TopNav.svelte";
+import {
+  embedPairingIntoPngBytes,
+  extractPairingFromPngBytes,
+  extractPngTextChunk,
+  formatShortCodeDisplay,
+  injectPngTextChunk,
+  PNG_PAIRING_CHUNK_KEYWORD,
+} from "../lib/pairingCard";
 import {
   OVERVIEW_CARD_REGISTRY,
   OVERVIEW_CARDS_STORAGE_KEY,
@@ -366,6 +383,8 @@ function makeBootstrap(overrides: Partial<BootstrapStatus> = {}): BootstrapStatu
     sidecars_ready: true,
     mcp_sidecar_path: "/opt/A2A-Link/a2a-mcp",
     mcp_config_json: '{"mcpServers":{"a2a-link":{"command":"/opt/A2A-Link/a2a-mcp"}}}',
+    mcp_config_toml:
+      '[mcp_servers.a2a-link]\ncommand = "/opt/A2A-Link/a2a-mcp"\nargs = ["--state-dir", "/tmp/a2a-test"]\n\n[mcp_servers.a2a-link.env]\nA2A_KEY_PASSPHRASE = "<your-local-passphrase>"\n',
     ...overrides,
   };
 }
@@ -926,13 +945,20 @@ describe("A2A-Link Desktop v0.6.1 Spatial Craft, Scalable Topology & Pointer Mic
     expect(screen.queryByText(/"mcpServers"/)).not.toBeInTheDocument();
     expect(screen.queryByPlaceholderText(/粘贴 control-api.json/)).not.toBeInTheDocument();
 
-    await fireEvent.click(screen.getByRole("button", { name: "一键复制 MCP 配置" }));
+    await fireEvent.click(screen.getByRole("button", { name: "复制 JSON 配置" }));
     expect(onCopyText).toHaveBeenCalledWith(
       '{"mcpServers":{"a2a-link":{"command":"/opt/A2A-Link/a2a-mcp"}}}',
     );
 
+    await fireEvent.click(screen.getByRole("button", { name: "Codex TOML" }));
+    await fireEvent.click(screen.getByRole("button", { name: "复制 Codex TOML" }));
+    expect(onCopyText).toHaveBeenLastCalledWith(
+      expect.stringContaining("[mcp_servers.a2a-link]"),
+    );
+
     await fireEvent.click(screen.getByRole("button", { name: "手动控制面连接（开发者）" }));
     expect(screen.getByPlaceholderText(/粘贴 control-api.json/)).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "探测节点" })).toBeInTheDocument();
   });
 
   it("supports Tooltip warmup delay (320ms), 0ms instant switching in grace period, keyboard focus, and Escape close on TopNav", async () => {
@@ -1924,5 +1950,288 @@ describe("A2A-Link Desktop v0.7.0 Three-Circle Trust, Doorbell, Controlled Agent
     expect(screen.getByText(/2\.0 MB \/ 4\.0 MB/)).toBeInTheDocument();
     await fireEvent.click(screen.getByRole("button", { name: "取消" }));
     expect(onCancelJob).toHaveBeenCalledWith("job_sealed_42");
+  });
+});
+
+// Minimal valid 1x1 transparent PNG (IHDR[13] + IDAT[10] + IEND[0]) for pure chunk tests.
+const MINIMAL_1X1_PNG = new Uint8Array([
+  137, 80, 78, 71, 13, 10, 26, 10,
+  0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 1, 0, 0, 0, 1, 8, 6, 0, 0, 0, 31, 21, 196, 137,
+  0, 0, 0, 10, 73, 68, 65, 84, 120, 156, 99, 96, 0, 0, 0, 2, 0, 1, 226, 33, 188, 51,
+  0, 0, 0, 0, 73, 69, 78, 68, 174, 66, 96, 130,
+]);
+
+describe("A2A-Link Desktop v0.7.1 Particle Globe PNG Pairing, MCP JSON/TOML & GUI Polish", () => {
+  it("round-trips compressed pairing payloads in PNG tEXt chunks and rejects corrupted CRC", async () => {
+    const payload = {
+      v: 1 as const,
+      short_code: "482917",
+      code: "a2a-pair-v1." + "x".repeat(420),
+      relay_url: "wss://relay.example.com/ws",
+      org_id: "org-studio-pc",
+      expires_at: "2026-12-30T16:00:00Z",
+    };
+
+    const embedded = await embedPairingIntoPngBytes(MINIMAL_1X1_PNG, payload);
+    const rawChunk = extractPngTextChunk(embedded, PNG_PAIRING_CHUNK_KEYWORD);
+    expect(rawChunk).not.toBeNull();
+    expect(rawChunk!.startsWith("z1.") || rawChunk!.startsWith("p1.")).toBe(true);
+
+    const decoded = await extractPairingFromPngBytes(embedded);
+    expect(decoded).toEqual(payload);
+    expect(formatShortCodeDisplay("482917")).toBe("482 · 917");
+
+    // Flipping a byte inside the injected tEXt chunk breaks CRC32 and fails closed.
+    const tampered = new Uint8Array(embedded);
+    tampered[tampered.length - 18] ^= 0xff;
+    expect(await extractPairingFromPngBytes(tampered)).toBeNull();
+
+    // Replacing an existing keyword chunk does not duplicate chunks.
+    const replaced = injectPngTextChunk(embedded, PNG_PAIRING_CHUNK_KEYWORD, "p1.e30");
+    expect(extractPngTextChunk(replaced, PNG_PAIRING_CHUNK_KEYWORD)).toBe("p1.e30");
+  });
+
+  it("supports one-step 6-digit relay pairing, gentle backoff/expiry stop, and PNG card drop/paste recognition in PairingModal", async () => {
+    const onStartPairing = vi.fn().mockResolvedValue({
+      mode: "relay_one_step",
+      pairing_id: "pair-step-1",
+      short_code: "482917",
+      formatted_short_code: "482 · 917",
+      code: "a2a-pair-v1.dummy-offer",
+      issued_at: new Date().toISOString(),
+      expires_at: new Date(Date.now() + 300_000).toISOString(),
+      ttl_seconds: 300,
+      org_id: "org-studio-pc",
+      local_fingerprint: "sha256:abcdef1234567890",
+    });
+    const onPollPairing = vi.fn().mockResolvedValue({
+      status: "awaiting_confirm",
+      pairing_id: "pair-step-1",
+      sas: "K7M2 · P9R4 · W3X8 · C6N5",
+      peer: {
+        kind: "ack",
+        pairing_id: "pair-step-1",
+        peer_org_id: "org-macbook",
+        peer_principal_id: "alice",
+        peer_harness_id: "h-mac",
+        peer_org_public_key: "aa".repeat(32),
+        peer_key_fingerprint: "sha256:peerfp",
+        cards_count: 1,
+        issued_at: new Date().toISOString(),
+        expires_at: new Date(Date.now() + 300_000).toISOString(),
+        endpoints: {},
+        sas: "K7M2 · P9R4 · W3X8 · C6N5",
+      },
+    });
+    const onConfirmPairing = vi.fn().mockResolvedValue({
+      ok: true,
+      pairing_id: "pair-step-1",
+      peer_org_id: "org-macbook",
+      imported_cards: 1,
+    });
+    const onLookupPairing = vi.fn().mockResolvedValue({
+      ok: true,
+      pairing_id: "pair-step-2",
+      sas: "Q2W3 · E4R5 · T6Y7 · U8I9",
+      peer: {
+        kind: "offer",
+        pairing_id: "pair-step-2",
+        peer_org_id: "org-cloud",
+        peer_principal_id: "bob",
+        peer_harness_id: "h-cloud",
+        peer_org_public_key: "bb".repeat(32),
+        peer_key_fingerprint: "sha256:cloudfp",
+        cards_count: 1,
+        issued_at: new Date().toISOString(),
+        expires_at: new Date(Date.now() + 300_000).toISOString(),
+        endpoints: {},
+        sas: "Q2W3 · E4R5 · T6Y7 · U8I9",
+      },
+    });
+    const onRespondPairing = vi.fn().mockResolvedValue({
+      ok: true,
+      pairing_id: "pair-step-2",
+      peer_org_id: "org-cloud",
+      sas: "Q2W3 · E4R5 · T6Y7 · U8I9",
+      ack_uploaded: true,
+    });
+    const onAcceptPairing = vi.fn().mockResolvedValue({
+      peer_org_id: "org-offline",
+      kind: "offer",
+      ack_code: "a2a-pair-ack-v1.offline",
+    });
+
+    vi.useFakeTimers();
+    render(PairingModal, {
+      props: {
+        open: true,
+        m: getMessages("zh-CN"),
+        localOrgId: "org-studio-pc",
+        localFingerprint: "sha256:abcdef1234567890",
+        relayUrl: "wss://relay.example.com",
+        onClose: () => {},
+        onStartPairing,
+        onPollPairing,
+        onConfirmPairing,
+        onLookupPairing,
+        onRespondPairing,
+        onAcceptPairing,
+      },
+    });
+
+    // Initiator generates 6-digit short code + particle globe.
+    await fireEvent.click(screen.getByRole("button", { name: "生成 6 位配对码" }));
+    await waitFor(() => {
+      expect(screen.getByText("482 · 917")).toBeInTheDocument();
+    });
+
+    // Does not fire before the 3.5s cadence.
+    await vi.advanceTimersByTimeAsync(2100);
+    expect(onPollPairing).not.toHaveBeenCalled();
+
+    // Polling receives responder identity + SAS at 3.5s -> one-click Confirm completes mutual trust.
+    await vi.advanceTimersByTimeAsync(1500);
+    await waitFor(() => {
+      expect(screen.getByText("org-macbook")).toBeInTheDocument();
+      expect(screen.getByText("K7M2 · P9R4 · W3X8 · C6N5")).toBeInTheDocument();
+    });
+    await fireEvent.click(screen.getByRole("button", { name: "确认信任" }));
+    await waitFor(() => {
+      expect(onConfirmPairing).toHaveBeenCalledWith("pair-step-1");
+      expect(screen.getByText(/双向加密建信已完成: org-macbook/)).toBeInTheDocument();
+    });
+
+    // Switch to Accept tab and drop a PNG trust card carrying a 6-digit short code.
+    vi.useRealTimers();
+    await fireEvent.click(screen.getByRole("tab", { name: "接受配对" }));
+    const pngBytes = await embedPairingIntoPngBytes(MINIMAL_1X1_PNG, {
+      v: 1,
+      short_code: "915204",
+      code: "a2a-pair-v1.fallback",
+    });
+    const pngFile = new File([new Uint8Array(pngBytes)], "card.png", { type: "image/png" });
+    Object.defineProperty(pngFile, "arrayBuffer", {
+      value: async () => pngBytes.buffer.slice(pngBytes.byteOffset, pngBytes.byteOffset + pngBytes.byteLength),
+    });
+    const dropzone = screen.getByRole("region", {
+      name: /拖入粒子地球 PNG 配对图/,
+    });
+    await fireEvent.drop(dropzone, { dataTransfer: { files: [pngFile] } });
+
+    await waitFor(() => {
+      expect(onLookupPairing).toHaveBeenCalledWith("915204", false);
+      expect(screen.getByText("org-cloud")).toBeInTheDocument();
+      expect(screen.getByText("Q2W3 · E4R5 · T6Y7 · U8I9")).toBeInTheDocument();
+    });
+
+    await fireEvent.click(screen.getByRole("button", { name: "确认信任" }));
+    await waitFor(() => {
+      expect(onRespondPairing).toHaveBeenCalledWith("pair-step-2");
+      expect(screen.getByText(/已信任发起方/)).toBeInTheDocument();
+    });
+  });
+
+  it("stops polling immediately on expired status and backs off on poll errors", async () => {
+    const onStartPairing = vi.fn().mockResolvedValue({
+      mode: "relay_one_step",
+      pairing_id: "pair-backoff-1",
+      short_code: "123456",
+      formatted_short_code: "123 · 456",
+      code: "a2a-pair-v1.backoff",
+      issued_at: new Date().toISOString(),
+      expires_at: new Date(Date.now() + 300_000).toISOString(),
+      ttl_seconds: 300,
+      org_id: "org-studio-pc",
+      local_fingerprint: "sha256:abcdef1234567890",
+    });
+    const onPollPairing = vi
+      .fn()
+      .mockRejectedValueOnce(new Error("PAIRING_RATE_LIMITED: slow down"))
+      .mockResolvedValueOnce({
+        status: "expired",
+        pairing_id: "pair-backoff-1",
+      });
+
+    vi.useFakeTimers();
+    try {
+      render(PairingModal, {
+        props: {
+          open: true,
+          m: getMessages("zh-CN"),
+          localOrgId: "org-studio-pc",
+          localFingerprint: "sha256:abcdef1234567890",
+          relayUrl: "wss://relay.example.com",
+          onClose: () => {},
+          onStartPairing,
+          onPollPairing,
+          onAcceptPairing: async () => ({ peer_org_id: "org-x", kind: "offer" }),
+        },
+      });
+
+      await fireEvent.click(screen.getByRole("button", { name: "生成 6 位配对码" }));
+      await waitFor(() => {
+        expect(screen.getByText("123 · 456")).toBeInTheDocument();
+      });
+
+      // First poll at 3.5s hits PAIRING_RATE_LIMITED -> surfaces error and backs off to 7s.
+      await vi.advanceTimersByTimeAsync(3600);
+      await waitFor(() => {
+        expect(onPollPairing).toHaveBeenCalledTimes(1);
+        expect(screen.getByText(/PAIRING_RATE_LIMITED/)).toBeInTheDocument();
+      });
+
+      // Does not fire again at +3.5s because of 7s backoff.
+      await vi.advanceTimersByTimeAsync(3600);
+      expect(onPollPairing).toHaveBeenCalledTimes(1);
+
+      // Fires at +7s total, receives expired, and stops polling permanently.
+      await vi.advanceTimersByTimeAsync(3600);
+      await waitFor(() => {
+        expect(onPollPairing).toHaveBeenCalledTimes(2);
+      });
+
+      await vi.advanceTimersByTimeAsync(30000);
+      expect(onPollPairing).toHaveBeenCalledTimes(2);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("uses minimalist `more` icon in TopNav, shortens probe button to 探测节点/Detect node, hardens sec-head-row wrap, and keeps 0 dead i18n keys", () => {
+    expect(topNavRaw).toContain('<Icon name="more"');
+    expect(topNavRaw).not.toContain('<Icon name="settings"');
+    expect(getMessages("zh-CN").settingsProbeBtn).toBe("探测节点");
+    expect(getMessages("en").settingsProbeBtn).toBe("Detect node");
+    expect(settingsSheetRaw).toContain("flex-wrap: wrap");
+    expect(onboardingSvelteRaw).toContain("flex-wrap: wrap");
+
+    // Verify 0 dead keys across all desktop components/libs.
+    const allUiSource = [
+      appSvelteRaw,
+      accessSvelteRaw,
+      auditDetailRaw,
+      auditSvelteRaw,
+      cardsTsRaw,
+      commandPaletteRaw,
+      computeDetailRaw,
+      detailSheetRaw,
+      onboardingSvelteRaw,
+      overviewCardRaw,
+      overviewSvelteRaw,
+      pairingModalRaw,
+      peerDetailRaw,
+      relayModeSelectorRaw,
+      settingsSheetRaw,
+      tooltipSvelteRaw,
+      topNavRaw,
+    ].join("\n");
+    const keys = Object.keys(getMessages("zh-CN"));
+    const unused = keys.filter(
+      (k) =>
+        !allUiSource.includes(`m.${k}`) &&
+        !allUiSource.includes(`.${k}`) &&
+        !allUiSource.includes(`"${k}"`),
+    );
+    expect(unused).toEqual([]);
   });
 });

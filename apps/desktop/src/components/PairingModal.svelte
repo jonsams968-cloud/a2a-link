@@ -1,11 +1,23 @@
 <script lang="ts">
+  import Collapsible from "./Collapsible.svelte";
   import Icon from "./Icon.svelte";
+  import ParticleGlobe from "./ParticleGlobe.svelte";
   import { registerEscapeHandler } from "../lib/escape";
-  import { formatClockTime } from "../lib/humanize";
+  import { formatClockTime, formatRelayHost } from "../lib/humanize";
+  import {
+    extractPairingFromPngBytes,
+    formatShortCodeDisplay,
+    renderPairingCardPng,
+  } from "../lib/pairingCard";
   import { portal } from "../lib/portal";
-  import { encodeQrSvgData } from "../lib/qr";
   import type { Messages } from "../lib/i18n";
   import type {
+    PairingConfirmResponse,
+    PairingLookupResponse,
+    PairingPeerPreview,
+    PairingPollResponse,
+    PairingRespondResponse,
+    PairingStartResponse,
     PeerApprovalMode,
     PeerPolicy,
     StandardSurfaceKind,
@@ -16,8 +28,11 @@
     open: boolean;
     initialCircle?: TrustCircle;
     m: Messages;
+    localOrgId?: string;
+    localFingerprint?: string;
+    relayUrl?: string;
     onClose: () => void;
-    onCreatePairing: (
+    onCreatePairing?: (
       ttl: string,
       allowLoopback: boolean,
       scoped?: {
@@ -26,14 +41,36 @@
         policy?: PeerPolicy;
       },
     ) => Promise<{ pairing_id: string; code: string; expires_at: string }>;
+    onStartPairing?: (ttl: string, allowLoopback: boolean) => Promise<PairingStartResponse>;
+    onPollPairing?: (pairingId: string) => Promise<PairingPollResponse>;
+    onConfirmPairing?: (pairingId: string) => Promise<PairingConfirmResponse>;
+    onLookupPairing?: (
+      shortCode: string,
+      allowLoopback: boolean,
+    ) => Promise<PairingLookupResponse>;
+    onRespondPairing?: (pairingId: string) => Promise<PairingRespondResponse>;
     onAcceptPairing: (
       code: string,
       allowLoopback: boolean,
     ) => Promise<{ peer_org_id: string; kind: string; ack_code?: string }>;
   }
 
-  let { open, initialCircle = "self_device", m, onClose, onCreatePairing, onAcceptPairing }: Props =
-    $props();
+  let {
+    open,
+    initialCircle = "self_device",
+    m,
+    localOrgId = "local-node",
+    localFingerprint = "",
+    relayUrl = "",
+    onClose,
+    onCreatePairing,
+    onStartPairing,
+    onPollPairing,
+    onConfirmPairing,
+    onLookupPairing,
+    onRespondPairing,
+    onAcceptPairing,
+  }: Props = $props();
 
   const SURFACE_OPTIONS: StandardSurfaceKind[] = [
     "data",
@@ -51,22 +88,46 @@
   let allowedIdsText = $state("data");
   let approvalMode = $state<PeerApprovalMode>("always_ask");
   let allowLoopback = $state(false);
-  let offerResult = $state<{ pairing_id: string; code: string; expires_at: string } | null>(null);
+
+  // Initiator state
+  let startResult = $state<PairingStartResponse | null>(null);
+  let initiatorPeerPreview = $state<PairingPeerPreview | null>(null);
+  let initiatorSas = $state<string | null>(null);
+  let initiatorDonePeer = $state<string | null>(null);
+  let showRawCreate = $state(false);
+
+  // Responder state
+  let shortCodeInput = $state("");
+  let lookupResult = $state<PairingLookupResponse | null>(null);
+  let respondResult = $state<PairingRespondResponse | null>(null);
+  let showRawAccept = $state(false);
   let acceptInput = $state("");
   let acceptResult = $state<{ peer_org_id: string; kind: string; ack_code?: string } | null>(null);
+  let dragOver = $state(false);
+
   let copiedKey = $state<string | null>(null);
   let modalBusy = $state(false);
   let modalError = $state<string | null>(null);
+  let fileInputEl = $state<HTMLInputElement | undefined>();
 
-  let activeQrCode = $derived(
-    modalTab === "create" ? offerResult?.code : acceptResult?.ack_code,
+  let globeSeed = $derived(
+    startResult?.local_fingerprint || localFingerprint || startResult?.org_id || localOrgId,
   );
-  let qrData = $derived(activeQrCode ? encodeQrSvgData(activeQrCode) : null);
+  let displayRelayHost = $derived(
+    formatRelayHost(startResult?.endpoints?.relay_url || relayUrl || undefined),
+  );
+  let shortFingerprint = $derived.by(() => {
+    const raw = (startResult?.local_fingerprint || localFingerprint || "")
+      .replace(/^sha256:/i, "")
+      .trim();
+    return raw ? raw.slice(0, 12).toUpperCase() : "";
+  });
 
   $effect(() => {
     if (!open) {
       modalError = null;
       copiedKey = null;
+      dragOver = false;
       return;
     }
     inviteCircle = initialCircle;
@@ -94,13 +155,89 @@
       : [...allowedKinds, kind];
   }
 
+  // Poll relay mailbox while initiator is waiting for peer response.
+  // Uses a gentle 3.5s cadence with exponential backoff on errors and stops
+  // immediately once expired/completed to stay well within relay rate limits.
+  $effect(() => {
+    if (
+      !open ||
+      modalTab !== "create" ||
+      !onPollPairing ||
+      !startResult ||
+      startResult.mode !== "relay_one_step" ||
+      initiatorPeerPreview ||
+      initiatorDonePeer
+    ) {
+      return;
+    }
+    const activePairingId = startResult.pairing_id;
+    const BASE_POLL_MS = 3500;
+    const MAX_POLL_MS = 15000;
+    let cancelled = false;
+    let consecutiveErrors = 0;
+    let timerId: number | null = null;
+
+    const scheduleNext = (delayMs: number) => {
+      if (cancelled) return;
+      timerId = window.setTimeout(() => {
+        void pollOnce();
+      }, delayMs);
+    };
+
+    const pollOnce = async () => {
+      try {
+        const res = await onPollPairing(activePairingId);
+        if (cancelled) return;
+        consecutiveErrors = 0;
+        if (res.status === "awaiting_confirm" && res.peer) {
+          initiatorPeerPreview = res.peer;
+          initiatorSas = res.sas || res.peer.sas;
+          return;
+        }
+        if (res.status === "completed") {
+          initiatorDonePeer = initiatorPeerPreview?.peer_org_id || "peer";
+          return;
+        }
+        if (res.status === "expired") {
+          modalError = m.pairStatusExpired;
+          return;
+        }
+        scheduleNext(BASE_POLL_MS);
+      } catch (err) {
+        if (cancelled) return;
+        consecutiveErrors += 1;
+        const message = err instanceof Error ? err.message : "";
+        if (message.includes("PAIRING_RATE_LIMITED") || consecutiveErrors >= 3) {
+          modalError = message || "Pairing status poll failed";
+        }
+        const backoffMs = Math.min(
+          MAX_POLL_MS,
+          BASE_POLL_MS * 2 ** Math.min(consecutiveErrors, 3),
+        );
+        scheduleNext(backoffMs);
+      }
+    };
+
+    scheduleNext(BASE_POLL_MS);
+    return () => {
+      cancelled = true;
+      if (timerId !== null) {
+        window.clearTimeout(timerId);
+      }
+    };
+  });
+
+  function setCopiedFeedback(key: string) {
+    copiedKey = key;
+    window.setTimeout(() => {
+      if (copiedKey === key) copiedKey = null;
+    }, 1800);
+  }
+
   async function copyText(text: string, key: string) {
     try {
       await navigator.clipboard.writeText(text);
-      copiedKey = key;
-      window.setTimeout(() => {
-        if (copiedKey === key) copiedKey = null;
-      }, 1800);
+      setCopiedFeedback(key);
     } catch {
       modalError = m.toastClipboardError;
     }
@@ -109,24 +246,40 @@
   async function handleGenerate() {
     modalBusy = true;
     modalError = null;
+    initiatorPeerPreview = null;
+    initiatorSas = null;
+    initiatorDonePeer = null;
     try {
-      if (inviteCircle === "self_device") {
-        offerResult = await onCreatePairing(ttl, allowLoopback);
-      } else {
-        const ids = allowedIdsText
-          .split(",")
-          .map((s) => s.trim())
-          .filter(Boolean);
-        offerResult = await onCreatePairing(ttl, allowLoopback, {
-          circle: inviteCircle,
-          label: friendLabel.trim() || undefined,
-          policy: {
-            allowed_surface_kinds: allowedKinds,
-            allowed_surface_ids: ids,
-            approval_mode: approvalMode,
-            label: friendLabel.trim() || undefined,
-          },
-        });
+      if (inviteCircle === "self_device" && onStartPairing) {
+        startResult = await onStartPairing(ttl, allowLoopback);
+      } else if (onCreatePairing) {
+        const scoped =
+          inviteCircle === "self_device"
+            ? undefined
+            : {
+                circle: inviteCircle,
+                label: friendLabel.trim() || undefined,
+                policy: {
+                  allowed_surface_kinds: allowedKinds,
+                  allowed_surface_ids: allowedIdsText
+                    .split(",")
+                    .map((s) => s.trim())
+                    .filter(Boolean),
+                  approval_mode: approvalMode,
+                  label: friendLabel.trim() || undefined,
+                },
+              };
+        const legacy = await onCreatePairing(ttl, allowLoopback, scoped);
+        startResult = {
+          mode: "offline_only",
+          pairing_id: legacy.pairing_id,
+          code: legacy.code,
+          issued_at: new Date().toISOString(),
+          expires_at: legacy.expires_at,
+          ttl_seconds: 300,
+          org_id: localOrgId,
+          local_fingerprint: localFingerprint,
+        };
       }
     } catch (err) {
       modalError = err instanceof Error ? err.message : "Failed";
@@ -135,21 +288,204 @@
     }
   }
 
-  async function handleAccept() {
-    const trimmed = acceptInput.trim();
-    if (!trimmed) return;
+  async function buildCardPng(): Promise<Uint8Array> {
+    if (!startResult) throw new Error("No active pairing offer");
+    const theme =
+      typeof document !== "undefined" && document.documentElement.dataset.theme === "dark"
+        ? "dark"
+        : "light";
+    return renderPairingCardPng({
+      seed: globeSeed,
+      orgId: startResult.org_id || localOrgId,
+      relayHost: displayRelayHost !== "-" ? displayRelayHost : undefined,
+      shortCode: startResult.short_code,
+      fingerprintShort: shortFingerprint || undefined,
+      expiresText: `${m.pairValidUntil} ${formatClockTime(startResult.expires_at)}`,
+      theme,
+      payload: {
+        v: 1,
+        code: startResult.code,
+        short_code: startResult.short_code,
+        relay_url: startResult.endpoints?.relay_url || relayUrl || undefined,
+        org_id: startResult.org_id || localOrgId,
+        expires_at: startResult.expires_at,
+      },
+    });
+  }
+
+  async function handleSaveImage() {
+    if (!startResult) return;
+    modalError = null;
+    try {
+      const pngBytes = await buildCardPng();
+      const blob = new Blob([new Uint8Array(pngBytes)], { type: "image/png" });
+      const url = URL.createObjectURL(blob);
+      const anchor = document.createElement("a");
+      anchor.href = url;
+      anchor.download = `a2a-pair-${startResult.short_code || startResult.pairing_id}.png`;
+      document.body.appendChild(anchor);
+      anchor.click();
+      anchor.remove();
+      window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+      setCopiedFeedback("save-img");
+    } catch {
+      modalError = m.pairImageExportError;
+    }
+  }
+
+  async function handleCopyImage() {
+    if (!startResult) return;
+    modalError = null;
+    try {
+      const pngBytes = await buildCardPng();
+      const blob = new Blob([new Uint8Array(pngBytes)], { type: "image/png" });
+      if (typeof ClipboardItem !== "undefined" && navigator.clipboard?.write) {
+        await navigator.clipboard.write([new ClipboardItem({ "image/png": blob })]);
+        setCopiedFeedback("copy-img");
+        return;
+      }
+      modalError = m.toastClipboardError;
+    } catch {
+      modalError = m.pairImageExportError;
+    }
+  }
+
+  async function handleInitiatorConfirm() {
+    if (!startResult || !onConfirmPairing) return;
     modalBusy = true;
     modalError = null;
     try {
-      acceptResult = await onAcceptPairing(trimmed, allowLoopback);
-      acceptInput = "";
+      const confirmed = await onConfirmPairing(startResult.pairing_id);
+      initiatorDonePeer = confirmed.peer_org_id;
     } catch (err) {
       modalError = err instanceof Error ? err.message : "Failed";
     } finally {
       modalBusy = false;
     }
   }
+
+  async function handleLookupCode(codeOverride?: string) {
+    const raw = (codeOverride ?? shortCodeInput).trim();
+    if (!raw || !onLookupPairing) return;
+    modalBusy = true;
+    modalError = null;
+    lookupResult = null;
+    respondResult = null;
+    acceptResult = null;
+    try {
+      lookupResult = await onLookupPairing(raw, allowLoopback);
+    } catch (err) {
+      modalError = err instanceof Error ? err.message : "Failed";
+    } finally {
+      modalBusy = false;
+    }
+  }
+
+  async function handleResponderConfirm() {
+    if (!lookupResult || !onRespondPairing) return;
+    modalBusy = true;
+    modalError = null;
+    try {
+      respondResult = await onRespondPairing(lookupResult.pairing_id);
+      lookupResult = null;
+      shortCodeInput = "";
+    } catch (err) {
+      modalError = err instanceof Error ? err.message : "Failed";
+    } finally {
+      modalBusy = false;
+    }
+  }
+
+  async function handleAcceptRaw(codeOverride?: string) {
+    const trimmed = (codeOverride ?? acceptInput).trim();
+    if (!trimmed) return;
+    modalBusy = true;
+    modalError = null;
+    lookupResult = null;
+    respondResult = null;
+    try {
+      acceptResult = await onAcceptPairing(trimmed, allowLoopback);
+      if (!codeOverride) acceptInput = "";
+    } catch (err) {
+      modalError = err instanceof Error ? err.message : "Failed";
+    } finally {
+      modalBusy = false;
+    }
+  }
+
+  async function processPngFile(file: File | Blob) {
+    modalBusy = true;
+    modalError = null;
+    try {
+      const bytes = new Uint8Array(await file.arrayBuffer());
+      const decoded = await extractPairingFromPngBytes(bytes);
+      if (!decoded) {
+        modalError = m.pairImageInvalid;
+        return;
+      }
+      if (decoded.short_code && onLookupPairing) {
+        shortCodeInput = formatShortCodeDisplay(decoded.short_code);
+        try {
+          lookupResult = await onLookupPairing(decoded.short_code, allowLoopback);
+          respondResult = null;
+          acceptResult = null;
+          return;
+        } catch (err) {
+          if (!decoded.code) {
+            modalError = err instanceof Error ? err.message : "Failed";
+            return;
+          }
+          // Smooth fallback to embedded offline signed pairing offer.
+        }
+      }
+      if (decoded.code) {
+        acceptResult = await onAcceptPairing(decoded.code, allowLoopback);
+      } else {
+        modalError = m.pairImageInvalid;
+      }
+    } catch (err) {
+      modalError = err instanceof Error ? err.message : m.pairImageInvalid;
+    } finally {
+      modalBusy = false;
+    }
+  }
+
+  function handlePaste(e: ClipboardEvent) {
+    if (!open || modalTab !== "accept") return;
+    const items = e.clipboardData?.items;
+    if (!items) return;
+    for (const item of items) {
+      if (item.type.startsWith("image/")) {
+        const blob = item.getAsFile();
+        if (blob) {
+          e.preventDefault();
+          void processPngFile(blob);
+          return;
+        }
+      }
+    }
+  }
+
+  function handleDrop(e: DragEvent) {
+    e.preventDefault();
+    dragOver = false;
+    const file = e.dataTransfer?.files?.[0];
+    if (file) {
+      void processPngFile(file);
+    }
+  }
+
+  function handleFileChange(e: Event) {
+    const input = e.currentTarget as HTMLInputElement;
+    const file = input.files?.[0];
+    if (file) {
+      void processPngFile(file);
+    }
+    input.value = "";
+  }
 </script>
+
+<svelte:window onpaste={handlePaste} />
 
 {#if open}
   <div
@@ -208,6 +544,16 @@
 
       <div class="modal-body">
         {#if modalTab === "create"}
+          <div class="globe-hero">
+            <ParticleGlobe seed={globeSeed} size={164} label={m.pairGlobeLabel} />
+            <div class="globe-meta">
+              <span class="globe-org">{startResult?.org_id || localOrgId}</span>
+              {#if displayRelayHost !== "-"}
+                <span class="globe-relay mono">{displayRelayHost}</span>
+              {/if}
+            </div>
+          </div>
+
           <div class="ttl-row">
             <span class="ttl-label">{m.pairCircleLabel}</span>
             <div class="ttl-group">
@@ -263,7 +609,7 @@
           <div class="ttl-row">
             <span class="ttl-label">{m.pairTtlLabel}</span>
             <div class="ttl-group">
-              {#each ["5m", "15m", "1h", "24h"] as opt}
+              {#each ["5m", "15m"] as opt}
                 <button
                   type="button"
                   class={["ttl-opt", ttl === opt && "active"]}
@@ -281,58 +627,225 @@
             disabled={modalBusy}
             onclick={() => void handleGenerate()}
           >
-            <Icon name="qr" size={14} />
-            <span>{offerResult ? m.pairRegenerateBtn : m.pairGenerateBtn}</span>
+            <Icon name="globe" size={14} />
+            <span>{startResult ? m.pairRegenerateBtn : m.pairGenerateBtn}</span>
           </button>
 
-          {#if offerResult}
-            <div class="qr-panel">
-              <div class="qr-meta">
-                <span class="nums">
-                  {m.pairValidUntil} {formatClockTime(offerResult.expires_at)}
+          {#if startResult}
+            <div class="offer-panel">
+              {#if startResult.short_code}
+                <div class="short-code-box">
+                  <span class="short-code-label">{m.pairShortCodeLabel}</span>
+                  <div class="short-code-value nums mono" data-selectable="true">
+                    {startResult.formatted_short_code || formatShortCodeDisplay(startResult.short_code)}
+                  </div>
+                  <span class="expiry-note nums">
+                    {m.pairValidUntil} {formatClockTime(startResult.expires_at)}
+                  </span>
+                </div>
+              {:else}
+                <p class="fallback-note">{m.pairOfflineFallbackNotice}</p>
+                <span class="expiry-note nums">
+                  {m.pairValidUntil} {formatClockTime(startResult.expires_at)}
                 </span>
+              {/if}
+
+              <div class="card-actions">
                 <button
                   type="button"
                   class="btn btn-sm btn-secondary"
-                  onclick={() => void copyText(offerResult!.code, "offer")}
+                  onclick={() => void handleSaveImage()}
                 >
-                  <Icon name={copiedKey === "offer" ? "check" : "copy"} size={13} />
-                  <span>{copiedKey === "offer" ? m.pairCopied : m.pairCopyCode}</span>
+                  <Icon name={copiedKey === "save-img" ? "check" : "download"} size={13} />
+                  <span>{copiedKey === "save-img" ? m.pairImageSaved : m.pairSaveImageBtn}</span>
                 </button>
+                <button
+                  type="button"
+                  class="btn btn-sm btn-secondary"
+                  onclick={() => void handleCopyImage()}
+                >
+                  <Icon name={copiedKey === "copy-img" ? "check" : "image"} size={13} />
+                  <span>{copiedKey === "copy-img" ? m.pairImageCopied : m.pairCopyImageBtn}</span>
+                </button>
+                {#if startResult.short_code}
+                  <button
+                    type="button"
+                    class="btn btn-sm btn-secondary"
+                    onclick={() => void copyText(startResult!.short_code!, "short-code")}
+                  >
+                    <Icon name={copiedKey === "short-code" ? "check" : "copy"} size={13} />
+                    <span>{copiedKey === "short-code" ? m.pairCopied : m.pairCopyShortCodeBtn}</span>
+                  </button>
+                {/if}
               </div>
 
-              {#if qrData}
-                <div class="qr-frame">
-                  <svg viewBox={qrData.viewBox} class="qr-svg" role="img" aria-label={m.pairModalTitle}>
-                    <rect width={qrData.size} height={qrData.size} fill="#ffffff" />
-                    <path d={qrData.path} fill="#18191c" />
-                  </svg>
+              {#if initiatorDonePeer}
+                <div class="status-banner ok">
+                  <strong>{m.pairBidirectionalDone}: {initiatorDonePeer}</strong>
+                </div>
+              {:else if initiatorPeerPreview}
+                <div class="sas-confirm-card">
+                  <div class="sas-peer-head">
+                    <strong>{initiatorPeerPreview.peer_org_id}</strong>
+                    <span class="sas-sub mono">{initiatorPeerPreview.peer_principal_id}</span>
+                  </div>
+                  <div class="sas-block">
+                    <span class="sas-label">{m.pairSasLabel}</span>
+                    <code class="sas-code mono nums">{initiatorSas || initiatorPeerPreview.sas}</code>
+                  </div>
+                  <button
+                    type="button"
+                    class="ts-button full-btn"
+                    disabled={modalBusy}
+                    onclick={() => void handleInitiatorConfirm()}
+                  >
+                    <Icon name="check" size={14} />
+                    <span>{m.pairConfirmTrustBtn}</span>
+                  </button>
+                </div>
+              {:else if startResult.mode === "relay_one_step"}
+                <div class="waiting-row">
+                  <span class="dot dot-ok"></span>
+                  <span>{m.pairWaitingPeer}</span>
                 </div>
               {/if}
 
-              <textarea readonly rows="2" value={offerResult.code} class="field mono code-readonly"></textarea>
+              <button
+                type="button"
+                class="raw-toggle"
+                aria-expanded={showRawCreate}
+                onclick={() => (showRawCreate = !showRawCreate)}
+              >
+                <span>{m.pairAdvancedRawToggle}</span>
+                <span class={["chev", showRawCreate && "open"]}>
+                  <Icon name="chevron" size={12} />
+                </span>
+              </button>
+
+              <Collapsible open={showRawCreate}>
+                <div class="raw-box">
+                  <textarea readonly rows="2" value={startResult.code} class="field mono code-readonly"></textarea>
+                  <button
+                    type="button"
+                    class="btn btn-sm btn-secondary"
+                    onclick={() => void copyText(startResult!.code, "offer")}
+                  >
+                    <Icon name={copiedKey === "offer" ? "check" : "copy"} size={13} />
+                    <span>{copiedKey === "offer" ? m.pairCopied : m.pairCopyCode}</span>
+                  </button>
+                </div>
+              </Collapsible>
             </div>
           {/if}
         {:else}
-          <label class="field-col">
-            <span>{m.pairInputLabel}</span>
-            <textarea
-              rows="3"
-              spellcheck="false"
-              bind:value={acceptInput}
-              placeholder={m.pairInputPlaceholder}
-              class="field mono"
-            ></textarea>
-          </label>
-
-          <button
-            type="button"
-            class="ts-button full-btn"
-            disabled={modalBusy}
-            onclick={() => void handleAccept()}
+          <form
+            class="short-input-form"
+            onsubmit={(e) => {
+              e.preventDefault();
+              void handleLookupCode();
+            }}
           >
-            {m.pairAcceptBtn}
-          </button>
+            <label class="field-col">
+              <span>{m.pairShortInputLabel}</span>
+              <div class="short-input-row">
+                <input
+                  type="text"
+                  inputmode="numeric"
+                  autocomplete="off"
+                  spellcheck="false"
+                  bind:value={shortCodeInput}
+                  placeholder={m.pairShortInputPlaceholder}
+                  class="field mono nums short-input-box"
+                  disabled={modalBusy}
+                />
+                <button
+                  type="submit"
+                  class="ts-button lookup-btn"
+                  disabled={modalBusy || !shortCodeInput.trim()}
+                >
+                  {m.pairLookupBtn}
+                </button>
+              </div>
+            </label>
+          </form>
+
+          <!-- Drag & drop / Ctrl+V paste / file picker PNG recognition zone -->
+          <div
+            class={["dropzone", dragOver && "drag-over"]}
+            role="region"
+            aria-label={m.pairDropzoneHint}
+            ondragover={(e) => {
+              e.preventDefault();
+              dragOver = true;
+            }}
+            ondragleave={() => (dragOver = false)}
+            ondrop={handleDrop}
+          >
+            <Icon name="image" size={18} />
+            <p class="dropzone-hint">{m.pairDropzoneHint}</p>
+            <input
+              bind:this={fileInputEl}
+              type="file"
+              accept="image/png"
+              class="sr-only"
+              onchange={handleFileChange}
+            />
+            <button
+              type="button"
+              class="btn btn-sm btn-secondary"
+              disabled={modalBusy}
+              onclick={() => fileInputEl?.click()}
+            >
+              {m.pairChooseImageBtn}
+            </button>
+          </div>
+
+          {#if lookupResult}
+            <div class="sas-confirm-card">
+              <div class="sas-peer-head">
+                <strong>{lookupResult.peer.peer_org_id}</strong>
+                <span class="sas-sub mono">{lookupResult.peer.peer_principal_id}</span>
+              </div>
+              <div class="sas-block">
+                <span class="sas-label">{m.pairSasLabel}</span>
+                <code class="sas-code mono nums">{lookupResult.sas}</code>
+              </div>
+              <button
+                type="button"
+                class="ts-button full-btn"
+                disabled={modalBusy}
+                onclick={() => void handleResponderConfirm()}
+              >
+                <Icon name="check" size={14} />
+                <span>{m.pairConfirmTrustBtn}</span>
+              </button>
+            </div>
+          {/if}
+
+          {#if respondResult}
+            <div class="ack-panel">
+              <strong>{m.pairTrustedSuccess}: {respondResult.peer_org_id}</strong>
+              {#if respondResult.sas}
+                <div class="sas-block compact">
+                  <span class="sas-label">{m.pairSasLabel}</span>
+                  <code class="sas-code mono nums">{respondResult.sas}</code>
+                </div>
+              {/if}
+              {#if respondResult.ack_uploaded}
+                <p>{m.pairResponderDoneHint}</p>
+              {:else if respondResult.ack_code}
+                <p>{m.pairAckHint}</p>
+                <button
+                  type="button"
+                  class="btn btn-sm btn-secondary"
+                  onclick={() => void copyText(respondResult!.ack_code!, "ack")}
+                >
+                  <Icon name={copiedKey === "ack" ? "check" : "copy"} size={13} />
+                  <span>{copiedKey === "ack" ? m.pairCopied : m.pairCopyAck}</span>
+                </button>
+              {/if}
+            </div>
+          {/if}
 
           {#if acceptResult}
             <div class="ack-panel">
@@ -350,6 +863,41 @@
               {/if}
             </div>
           {/if}
+
+          <button
+            type="button"
+            class="raw-toggle"
+            aria-expanded={showRawAccept}
+            onclick={() => (showRawAccept = !showRawAccept)}
+          >
+            <span>{m.pairAdvancedRawToggle}</span>
+            <span class={["chev", showRawAccept && "open"]}>
+              <Icon name="chevron" size={12} />
+            </span>
+          </button>
+
+          <Collapsible open={showRawAccept}>
+            <div class="raw-box">
+              <label class="field-col">
+                <span>{m.pairInputLabel}</span>
+                <textarea
+                  rows="3"
+                  spellcheck="false"
+                  bind:value={acceptInput}
+                  placeholder={m.pairInputPlaceholder}
+                  class="field mono"
+                ></textarea>
+              </label>
+              <button
+                type="button"
+                class="btn btn-secondary full-btn"
+                disabled={modalBusy}
+                onclick={() => void handleAcceptRaw()}
+              >
+                {m.pairAcceptBtn}
+              </button>
+            </div>
+          </Collapsible>
         {/if}
 
         <label class="loopback-opt">
@@ -382,7 +930,10 @@
 
   .modal-card {
     width: 100%;
-    max-width: 424px;
+    max-width: 452px;
+    max-height: calc(100vh - 32px);
+    display: flex;
+    flex-direction: column;
     border-radius: var(--radius-xl);
     background: var(--surface);
     box-shadow: var(--shadow-modal);
@@ -416,6 +967,7 @@
     justify-content: space-between;
     padding: 14px 16px 14px 18px;
     border-bottom: 1px solid var(--line);
+    flex: none;
   }
 
   .modal-head h2 {
@@ -447,6 +999,7 @@
     border-radius: var(--radius-md);
     background: var(--rail);
     box-shadow: inset 0 0 0 1px var(--line);
+    flex: none;
   }
 
   .mtab-pill {
@@ -482,6 +1035,33 @@
     display: flex;
     flex-direction: column;
     gap: 12px;
+    overflow-y: auto;
+  }
+
+  .globe-hero {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 6px;
+    padding: 4px 0 2px;
+  }
+
+  .globe-meta {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 2px;
+  }
+
+  .globe-org {
+    font-size: var(--text-body);
+    font-weight: var(--weight-title);
+    color: var(--ink);
+  }
+
+  .globe-relay {
+    font-size: var(--text-meta);
+    color: var(--muted);
   }
 
   .ttl-row {
@@ -521,15 +1101,7 @@
     width: 100%;
   }
 
-  .field-col {
-    display: flex;
-    flex-direction: column;
-    gap: 5px;
-    font-size: var(--text-meta);
-    color: var(--muted);
-  }
-
-  .qr-panel {
+  .offer-panel {
     display: flex;
     flex-direction: column;
     gap: 10px;
@@ -539,27 +1111,207 @@
     box-shadow: inset 0 0 0 1px var(--line);
   }
 
-  .qr-meta {
+  .short-code-box {
     display: flex;
+    flex-direction: column;
     align-items: center;
-    justify-content: space-between;
-    gap: 8px;
-    font-size: var(--text-sub);
+    gap: 4px;
+    padding: 10px 12px;
+    border-radius: var(--radius-md);
+    background: var(--surface);
+    box-shadow: inset 0 0 0 1px var(--line);
+  }
+
+  .short-code-label {
+    font-size: var(--text-meta);
     color: var(--muted);
   }
 
-  .qr-frame {
-    display: flex;
-    justify-content: center;
-    padding: 10px;
-    border-radius: var(--radius-md);
-    background: #ffffff;
+  .short-code-value {
+    font-size: 28px;
+    font-weight: 700;
+    letter-spacing: 0.08em;
+    color: var(--ink);
+    line-height: 1.2;
   }
 
-  .qr-svg {
-    width: 164px;
-    height: 164px;
-    display: block;
+  .expiry-note {
+    font-size: var(--text-meta);
+    color: var(--muted);
+  }
+
+  .fallback-note {
+    margin: 0;
+    font-size: var(--text-sub);
+    color: var(--ink-2);
+  }
+
+  .card-actions {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+  }
+
+  .card-actions > .btn {
+    flex: 1 1 auto;
+    justify-content: center;
+  }
+
+  .waiting-row {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    font-size: var(--text-sub);
+    color: var(--ink-2);
+    padding: 6px 8px;
+    border-radius: var(--radius-sm);
+    background: var(--surface);
+  }
+
+  .sas-confirm-card {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    padding: 12px;
+    border-radius: var(--radius-md);
+    background: var(--surface);
+    box-shadow: inset 0 0 0 1px var(--line);
+  }
+
+  .sas-peer-head {
+    display: flex;
+    align-items: baseline;
+    justify-content: space-between;
+    gap: 8px;
+  }
+
+  .sas-sub {
+    font-size: var(--text-meta);
+    color: var(--muted);
+  }
+
+  .sas-block {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    padding: 8px 10px;
+    border-radius: var(--radius-sm);
+    background: var(--rail);
+  }
+
+  .sas-block.compact {
+    background: rgba(255, 255, 255, 0.5);
+  }
+
+  .sas-label {
+    font-size: var(--text-meta);
+    color: var(--muted);
+  }
+
+  .sas-code {
+    font-size: 15px;
+    font-weight: 600;
+    letter-spacing: 0.06em;
+    color: var(--ink);
+  }
+
+  .status-banner.ok {
+    padding: 10px 12px;
+    border-radius: var(--radius-md);
+    background: var(--ok-soft);
+    color: var(--ok);
+    font-size: var(--text-sub);
+  }
+
+  .short-input-form {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+
+  .short-input-row {
+    display: flex;
+    gap: 8px;
+    align-items: stretch;
+  }
+
+  .short-input-box {
+    flex: 1;
+    min-width: 0;
+    font-size: 18px;
+    font-weight: 600;
+    letter-spacing: 0.1em;
+    text-align: center;
+    height: 42px;
+  }
+
+  .lookup-btn {
+    flex: none;
+    padding: 0 16px;
+  }
+
+  .dropzone {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 8px;
+    padding: 16px 14px;
+    border-radius: var(--radius-md);
+    border: 1.5px dashed var(--line);
+    background: var(--surface-subtle);
+    color: var(--muted);
+    text-align: center;
+    transition: border-color 140ms var(--ease-out-quint), background-color 140ms var(--ease-out-quint);
+  }
+
+  .dropzone.drag-over {
+    border-color: var(--ink);
+    background: var(--hover);
+    color: var(--ink);
+  }
+
+  .dropzone-hint {
+    margin: 0;
+    font-size: var(--text-sub);
+    line-height: 1.4;
+  }
+
+  .field-col {
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+    font-size: var(--text-meta);
+    color: var(--muted);
+  }
+
+  .raw-toggle {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    font-size: var(--text-meta);
+    color: var(--muted);
+    align-self: flex-start;
+  }
+
+  .raw-toggle:hover {
+    color: var(--ink);
+  }
+
+  .chev {
+    display: inline-flex;
+    transition: transform 180ms var(--ease-out-quart);
+  }
+
+  .chev.open {
+    transform: rotate(180deg);
+  }
+
+  .raw-box {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    padding-top: 4px;
   }
 
   .code-readonly {

@@ -239,6 +239,8 @@ pub struct AgentInvokeResponse {
     pub answer: String,
     pub truncated: bool,
     pub duration_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stderr_notice: Option<String>,
 }
 
 #[derive(Debug)]
@@ -753,7 +755,7 @@ impl SurfaceExecutor for AgentSurfaceRuntime {
             .ask(requested_agent, prompt)
             .await
             .map_err(|error| error.code())?;
-        Ok(json!({
+        let mut out = json!({
             "operation": "ask",
             "agent": reply.agent_id,
             "answer": reply.answer,
@@ -765,7 +767,12 @@ impl SurfaceExecutor for AgentSurfaceRuntime {
                 "direct_exec": true,
                 "workdir_bound": true,
             },
-        }))
+        });
+        if let Some(notice) = reply.stderr_notice {
+            out["stderr_notice"] = Value::String(notice);
+            out["empty_stdout"] = Value::Bool(true);
+        }
+        Ok(out)
     }
 }
 
@@ -1684,6 +1691,46 @@ fn sanitize_version_line(raw: &[u8]) -> Option<String> {
     }
 }
 
+const MAX_STDERR_NOTICE_CHARS: usize = 2048;
+
+fn sanitize_stderr_notice(raw: &[u8]) -> Option<String> {
+    let text = String::from_utf8_lossy(raw);
+    // Strip ANSI escape sequences and non-printable control chars (preserving newlines & tabs).
+    let mut cleaned = String::with_capacity(text.len().min(MAX_STDERR_NOTICE_CHARS + 16));
+    let mut chars = text.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\x1b' {
+            if chars.peek() == Some(&'[') {
+                let _ = chars.next();
+                for c in chars.by_ref() {
+                    if ('@'..='~').contains(&c) {
+                        break;
+                    }
+                }
+            }
+            continue;
+        }
+        if ch == '\r' {
+            continue;
+        }
+        if ch.is_control() && ch != '\n' && ch != '\t' {
+            continue;
+        }
+        cleaned.push(ch);
+    }
+    let trimmed = cleaned.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.chars().count() > MAX_STDERR_NOTICE_CHARS {
+        let mut short: String = trimmed.chars().take(MAX_STDERR_NOTICE_CHARS).collect();
+        short.push('…');
+        Some(short)
+    } else {
+        Some(trimmed.to_string())
+    }
+}
+
 async fn run_agent_async(
     agent_id: &str,
     executable: PathBuf,
@@ -1698,7 +1745,7 @@ async fn run_agent_async(
     let scrubbed = req.scrubbed_env_vars.clone();
     let started = Instant::now();
 
-    let (stdout, _truncated_stderr) = tokio::task::spawn_blocking(move || {
+    let (stdout, stderr) = tokio::task::spawn_blocking(move || {
         run_command_bounded(
             &executable,
             &args,
@@ -1712,12 +1759,23 @@ async fn run_agent_async(
     .await
     .map_err(|_| AgentSurfaceError::AdapterFailed("agent worker task panicked".into()))??;
 
-    let answer = String::from_utf8_lossy(&stdout).trim().to_string();
+    let raw_answer = String::from_utf8_lossy(&stdout).trim().to_string();
+    let (answer, stderr_notice) = if raw_answer.is_empty() {
+        if let Some(notice) = sanitize_stderr_notice(&stderr) {
+            let diagnostic = format!("[{agent_id} produced no stdout; stderr]: {notice}");
+            (diagnostic, Some(notice))
+        } else {
+            (raw_answer, None)
+        }
+    } else {
+        (raw_answer, None)
+    };
     Ok(AgentInvokeResponse {
         agent_id,
         answer,
         truncated: false,
         duration_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+        stderr_notice,
     })
 }
 
@@ -3199,5 +3257,80 @@ fn main() {
 
                 let _ = fs::remove_dir_all(&dir);
             });
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn zero_exit_empty_stdout_passes_through_sanitized_stderr_notice() {
+        let dir = temp_dir("empty-stdout-stderr");
+        let bin_dir = dir.join("bin");
+        let workdir = dir.join("work");
+        let state_dir = dir.join("state");
+        fs::create_dir_all(&bin_dir).unwrap();
+        fs::create_dir_all(&workdir).unwrap();
+        fs::create_dir_all(&state_dir).unwrap();
+
+        let fake_agy = bin_dir.join("agy");
+        write_executable(
+            &fake_agy,
+            "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo \"agy 1.0.0\"; exit 0; fi\nprintf '\\033[31magy: no output produced — a tool required the \"command\" permission\\033[0m\\n' >&2\nexit 0\n",
+        );
+
+        let ctx = ProbeContext {
+            path_env: Some(bin_dir.as_os_str().to_os_string()),
+            extra_dirs: vec![],
+            home_dir: None,
+            appdata_dir: None,
+            local_appdata_dir: None,
+            run_version_check: true,
+            version_timeout: Duration::from_secs(2),
+        };
+        let registry = LocalAgentRegistry::with_builtins(ctx.clone());
+        let runtime = AgentSurfaceRuntime::new(
+            &registry,
+            &["agy".into()],
+            Some("agy"),
+            &workdir,
+            Some(&state_dir),
+            Duration::from_secs(5),
+            4096,
+            vec![],
+            &ctx,
+        )
+        .unwrap();
+
+        let reply = runtime
+            .ask(Some("agy"), "run a shell command")
+            .await
+            .unwrap();
+        assert!(
+            !reply.answer.is_empty(),
+            "answer must not be empty when stderr explains why"
+        );
+        assert!(reply.answer.contains("required the \"command\" permission"));
+        assert!(
+            !reply.answer.contains('\x1b'),
+            "ANSI escape sequences must be stripped"
+        );
+        let notice = reply.stderr_notice.as_deref().unwrap();
+        assert!(notice.contains("agy: no output produced"));
+
+        let params = json!({ "op": "ask", "agent": "agy", "prompt": "run a shell command" });
+        let req = SurfaceExecutionRequest {
+            capability_id: "cap-1",
+            resource: "a2a://local",
+            operation: "resource.read",
+            parameters: &params,
+            caller: None,
+        };
+        let surface_val = runtime.execute_surface(&req).await.unwrap();
+        assert_eq!(surface_val["empty_stdout"], true);
+        assert!(surface_val["stderr_notice"]
+            .as_str()
+            .unwrap()
+            .contains("required the \"command\" permission"));
+        assert!(!surface_val["answer"].as_str().unwrap().is_empty());
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

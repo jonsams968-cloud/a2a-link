@@ -17,6 +17,5 @@ tokio.workspace = true
 zeroize.workspace = true
 
 [dev-dependencies]
-a2a-protocol.workspace = true
 async-trait.workspace = true
 ed25519-dalek.workspace = true

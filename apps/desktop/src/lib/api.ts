@@ -13,7 +13,12 @@ import type {
   DoorbellResponse,
   JobsResponse,
   NodeStatusResponse,
+  PairingConfirmResponse,
+  PairingLookupResponse,
+  PairingPollResponse,
   PairingRecord,
+  PairingRespondResponse,
+  PairingStartResponse,
   PeerPolicy,
   PendingApproval,
   PendingKnock,
@@ -210,6 +215,38 @@ export async function fetchJobs(): Promise<JobsResponse> {
 
 export async function cancelJob(jobId: string): Promise<unknown> {
   return invoke("control_cancel_job", { jobId });
+}
+
+export async function startPairing(
+  ttl: string,
+  allowInsecureLoopback: boolean,
+): Promise<PairingStartResponse> {
+  return invoke<PairingStartResponse>("control_start_pairing", {
+    ttl,
+    allowInsecureLoopback,
+  });
+}
+
+export async function pollPairing(pairingId: string): Promise<PairingPollResponse> {
+  return invoke<PairingPollResponse>("control_poll_pairing", { pairingId });
+}
+
+export async function confirmPairing(pairingId: string): Promise<PairingConfirmResponse> {
+  return invoke<PairingConfirmResponse>("control_confirm_pairing", { pairingId });
+}
+
+export async function lookupPairing(
+  shortCode: string,
+  allowInsecureLoopback: boolean,
+): Promise<PairingLookupResponse> {
+  return invoke<PairingLookupResponse>("control_lookup_pairing", {
+    shortCode,
+    allowInsecureLoopback,
+  });
+}
+
+export async function respondPairing(pairingId: string): Promise<PairingRespondResponse> {
+  return invoke<PairingRespondResponse>("control_respond_pairing", { pairingId });
 }
 
 export async function acceptPairing(

@@ -1,10 +1,11 @@
 #![forbid(unsafe_code)]
 
-//! Thin MCP (Model Context Protocol) stdio server for A2A-Link v0.7.0.
+//! Thin MCP (Model Context Protocol) stdio server for A2A-Link v0.7.1.
 //!
 //! Framing is standard JSON-RPC 2.0 over newline-delimited stdio. Exposes:
 //! - `a2a_find`: verified local + peer discovery with `circle` & `surface_kind` filtering
-//! - `a2a_call`: A-class `resource.read` locally or over blind relay (`a2a-session-aead-v1`)
+//! - `a2a_ask_peer` / `a2a_list_files` / `a2a_read_file`: high-level L0 A-class peer helpers
+//! - `a2a_call`: low-level A-class `resource.read` locally or over blind relay (`a2a-session-aead-v1`)
 //! - `a2a_audit`: local signed audit log verification
 //! - `a2a_operate`: invoke Node A's universal controlled agent surface
 //! - `a2a_drop_create`: request a one-time sealed drop slot on Node C
@@ -15,10 +16,10 @@
 //!   (auto-generating ephemeral `K_data` locally for `sealed_drop`)
 //! - `a2a_job_status` / `a2a_job_cancel`: monitor or cancel cross-node async jobs
 
-use a2a_protocol::StandardSurfaceKind;
+use a2a_protocol::{Action, CapabilityCard, RiskClass, SideEffect, StandardSurfaceKind};
 use a2a_runtime::{
-    audit, call, decrypt_sealed_bytes, find_with_peers_filtered, L0CardFormat, NodeClient,
-    PersistentSessionClient, TrustCircle,
+    audit, call, decrypt_sealed_bytes, find_with_peers_filtered, load_node_profile, load_peers,
+    node_profile_path, L0CardFormat, NodeClient, PeerBundle, PersistentSessionClient, TrustCircle,
 };
 use a2a_transport::{validate_gateway_url, ClientConfig, SESSION_EXTENSION_NAMESPACE};
 use base64::{engine::general_purpose::STANDARD as BASE64_STD, Engine as _};
@@ -29,6 +30,7 @@ use std::fs;
 use std::io::{BufRead, Write};
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
+use std::time::SystemTime;
 use zeroize::Zeroizing;
 
 pub const MCP_PROTOCOL_VERSION: &str = "2024-11-05";
@@ -60,6 +62,10 @@ pub struct McpConfig {
     /// Optional safe root directory restricting where `a2a_drop_claim` may write
     /// decrypted output files. Defaults to `<state_dir>/claimed` when omitted.
     pub claim_output_dir: Option<PathBuf>,
+    /// When `true` (or when `default_relay` is `None`), dynamically reads
+    /// `default_relay_url` and `allow_insecure_loopback` from
+    /// `<state_dir>/node-profile.json` whenever its mtime changes.
+    pub follow_profile: bool,
 }
 
 impl McpConfig {
@@ -73,6 +79,7 @@ impl McpConfig {
             passphrase_env: None,
             pool_size: DEFAULT_MCP_POOL_SIZE,
             claim_output_dir: None,
+            follow_profile: false,
         }
     }
 
@@ -114,6 +121,12 @@ fn validate_relay_url(url: &str, allow_insecure_loopback: bool) -> Result<(), St
     validate_gateway_url(url, config).map_err(|error| error.to_string())
 }
 
+#[derive(Debug, Clone)]
+struct CachedProfileRelay {
+    modified: Option<SystemTime>,
+    relay: Option<(String, bool)>,
+}
+
 /// Stateful stdio MCP server holding a warm [`NodeClient`], pooled
 /// [`PersistentSessionClient`] connections, and in-memory-only ephemeral
 /// `K_data` keys for Sealed Drop decryption (never persisted to disk).
@@ -122,10 +135,11 @@ pub struct McpServer {
     runtime: tokio::runtime::Runtime,
     node_clients: HashMap<PathBuf, Arc<NodeClient>>,
     node_client_order: VecDeque<PathBuf>,
-    session_clients: HashMap<(PathBuf, String), Arc<PersistentSessionClient>>,
-    session_client_order: VecDeque<(PathBuf, String)>,
+    session_clients: HashMap<(PathBuf, String, bool), Arc<PersistentSessionClient>>,
+    session_client_order: VecDeque<(PathBuf, String, bool)>,
     ephemeral_drop_keys: HashMap<String, Zeroizing<[u8; 32]>>,
     ephemeral_drop_key_order: VecDeque<String>,
+    profile_relays: HashMap<PathBuf, CachedProfileRelay>,
 }
 
 impl McpServer {
@@ -145,6 +159,7 @@ impl McpServer {
             session_client_order: VecDeque::new(),
             ephemeral_drop_keys: HashMap::new(),
             ephemeral_drop_key_order: VecDeque::new(),
+            profile_relays: HashMap::new(),
         })
     }
 
@@ -187,13 +202,98 @@ impl McpServer {
         })
     }
 
+    fn read_profile_relay(&mut self, dir: &Path) -> Result<Option<(String, bool)>, String> {
+        let canonical_dir = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+        let profile_path = node_profile_path(dir);
+        let modified = std::fs::metadata(&profile_path)
+            .ok()
+            .and_then(|meta| meta.modified().ok());
+        if let Some(cached) = self.profile_relays.get(&canonical_dir) {
+            if cached.modified == modified {
+                return Ok(cached.relay.clone());
+            }
+        }
+        let relay = if profile_path.exists() {
+            match load_node_profile(dir) {
+                Ok(Some(profile)) => profile
+                    .default_relay_url
+                    .map(|url| url.trim().to_string())
+                    .filter(|url| !url.is_empty())
+                    .map(|url| (url, profile.allow_insecure_loopback)),
+                Ok(None) => None,
+                Err(error) => return Err(format!("invalid node-profile.json: {error}")),
+            }
+        } else {
+            None
+        };
+        if let Some((ref url, allow_lb)) = relay {
+            validate_relay_url(url, allow_lb || self.config.allow_insecure_loopback)?;
+        }
+        self.profile_relays.insert(
+            canonical_dir,
+            CachedProfileRelay {
+                modified,
+                relay: relay.clone(),
+            },
+        );
+        Ok(relay)
+    }
+
+    fn resolve_effective_relay(
+        &mut self,
+        dir: &Path,
+        arguments: &Value,
+        prefer_profile_when_unset: bool,
+    ) -> Result<Option<(String, bool)>, String> {
+        if let Some(raw_relay) = arguments.get("relay").filter(|v| !v.is_null()) {
+            if !self.config.allow_relay_override {
+                return Err(
+                    "relay override is disabled: pass --allow-relay-override to permit per-call relay arguments"
+                        .into(),
+                );
+            }
+            let Some(url) = raw_relay.as_str() else {
+                return Err("relay must be a string".into());
+            };
+            validate_relay_url(url, self.config.allow_insecure_loopback)?;
+            return Ok(Some((url.to_string(), self.config.allow_insecure_loopback)));
+        }
+
+        if self.config.follow_profile {
+            if let Some((url, allow_lb)) = self.read_profile_relay(dir)? {
+                return Ok(Some((url, allow_lb || self.config.allow_insecure_loopback)));
+            }
+        }
+
+        if let Some(ref default_relay) = self.config.default_relay {
+            validate_relay_url(default_relay, self.config.allow_insecure_loopback)?;
+            return Ok(Some((
+                default_relay.clone(),
+                self.config.allow_insecure_loopback,
+            )));
+        }
+
+        if prefer_profile_when_unset {
+            if let Some((url, allow_lb)) = self.read_profile_relay(dir)? {
+                return Ok(Some((url, allow_lb || self.config.allow_insecure_loopback)));
+            }
+        }
+
+        Ok(None)
+    }
+
     fn warm_session_client(
         &mut self,
         dir: &Path,
         relay_url: &str,
+        allow_insecure_loopback: bool,
     ) -> Result<Arc<PersistentSessionClient>, String> {
         let canonical_dir = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
-        let session_key = (canonical_dir.clone(), relay_url.to_string());
+        let session_key = (
+            canonical_dir.clone(),
+            relay_url.to_string(),
+            allow_insecure_loopback,
+        );
         if let Some(existing) = self.session_clients.get(&session_key) {
             return Ok(Arc::clone(existing));
         }
@@ -212,7 +312,7 @@ impl McpServer {
             loaded
         };
         let client_config = ClientConfig {
-            allow_insecure_loopback: self.config.allow_insecure_loopback,
+            allow_insecure_loopback,
         };
         let persistent = Arc::new(
             PersistentSessionClient::new(
@@ -234,10 +334,12 @@ impl McpServer {
         Ok(persistent)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn execute_remote_surface_op(
         &mut self,
         dir: &Path,
         relay_url: &str,
+        allow_insecure_loopback: bool,
         peer: Option<&str>,
         capability: &str,
         resource: &str,
@@ -246,7 +348,7 @@ impl McpServer {
         let now = now_rfc3339()?;
         let params_text =
             serde_json::to_string(params).map_err(|e| format!("invalid params: {e}"))?;
-        let persistent = self.warm_session_client(dir, relay_url)?;
+        let persistent = self.warm_session_client(dir, relay_url, allow_insecure_loopback)?;
         let remote = self
             .runtime
             .block_on(persistent.call(
@@ -257,8 +359,46 @@ impl McpServer {
                 &params_text,
                 &now,
             ))
-            .map_err(|error| error.to_string())?;
+            .map_err(|error| format_remote_call_error(dir, peer, relay_url, &error.to_string()))?;
         Ok((remote.peer_org_id, remote.call.result))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn execute_remote_peer_read(
+        &mut self,
+        dir: &Path,
+        peer: Option<&str>,
+        capability: &str,
+        resource: &str,
+        params_text: &str,
+        relay_url: &str,
+        allow_insecure_loopback: bool,
+        now: &str,
+    ) -> Result<String, String> {
+        let persistent = self.warm_session_client(dir, relay_url, allow_insecure_loopback)?;
+        let remote = self
+            .runtime
+            .block_on(persistent.call(
+                peer,
+                capability,
+                "resource.read",
+                resource,
+                params_text,
+                now,
+            ))
+            .map_err(|error| format_remote_call_error(dir, peer, relay_url, &error.to_string()))?;
+        Ok(serde_json::to_string_pretty(&json!({
+            "relay": relay_url,
+            "session_mode": SESSION_EXTENSION_NAMESPACE,
+            "peer_org_id": remote.peer_org_id,
+            "capability": remote.call.capability_id,
+            "operation": remote.call.operation,
+            "resource": remote.call.resource,
+            "task_id": remote.call.task_id,
+            "receipt": remote.call.receipt,
+            "result": remote.call.result,
+        }))
+        .unwrap_or_else(|_| "{}".into()))
     }
 
     fn tools_call(&mut self, params: &Value) -> Result<Value, Value> {
@@ -352,6 +492,111 @@ impl McpServer {
                 )
                 .map_err(|error| error.to_string())
             }
+            "a2a_ask_peer" => {
+                validate_allowed_keys(
+                    args_obj,
+                    &["peer", "prompt", "agent", "relay", "state_dir"],
+                )?;
+                let dir = resolve_state_dir(&self.config, arguments)?;
+                let peer = required_arg(arguments, "peer")?.trim();
+                let prompt = required_arg(arguments, "prompt")?;
+                let agent = match arguments.get("agent") {
+                    None | Some(Value::Null) => None,
+                    Some(Value::String(s)) if !s.trim().is_empty() => Some(s.trim()),
+                    Some(Value::String(_)) => return Err("agent must not be empty".into()),
+                    Some(_) => return Err("agent must be a string".into()),
+                };
+                let (relay_url, allow_lb) = self
+                    .resolve_effective_relay(&dir, arguments, true)?
+                    .ok_or_else(|| {
+                        "a2a_ask_peer requires a relay: configure node-profile.json (via A2A-Link desktop/CLI) or pass --relay"
+                            .to_string()
+                    })?;
+                let card = resolve_peer_read_card(&dir, peer, &relay_url)?;
+                let mut params = json!({
+                    "op": "ask",
+                    "prompt": prompt,
+                });
+                if let Some(agent_id) = agent {
+                    params["agent"] = Value::String(agent_id.to_string());
+                }
+                let params_text = serde_json::to_string(&params)
+                    .map_err(|error| format!("invalid params: {error}"))?;
+                let now = now_rfc3339()?;
+                self.execute_remote_peer_read(
+                    &dir,
+                    Some(peer),
+                    &card.card_id,
+                    &card.resource,
+                    &params_text,
+                    &relay_url,
+                    allow_lb,
+                    &now,
+                )
+            }
+            "a2a_list_files" => {
+                validate_allowed_keys(args_obj, &["peer", "path", "relay", "state_dir"])?;
+                let dir = resolve_state_dir(&self.config, arguments)?;
+                let peer = required_arg(arguments, "peer")?.trim();
+                let path = match arguments.get("path") {
+                    None | Some(Value::Null) => ".",
+                    Some(Value::String(s)) if !s.trim().is_empty() => s.as_str(),
+                    Some(Value::String(_)) => ".",
+                    Some(_) => return Err("path must be a string".into()),
+                };
+                let (relay_url, allow_lb) = self
+                    .resolve_effective_relay(&dir, arguments, true)?
+                    .ok_or_else(|| {
+                        "a2a_list_files requires a relay: configure node-profile.json (via A2A-Link desktop/CLI) or pass --relay"
+                            .to_string()
+                    })?;
+                let card = resolve_peer_read_card(&dir, peer, &relay_url)?;
+                let params_text = serde_json::to_string(&json!({
+                    "op": "list",
+                    "path": path,
+                }))
+                .map_err(|error| format!("invalid params: {error}"))?;
+                let now = now_rfc3339()?;
+                self.execute_remote_peer_read(
+                    &dir,
+                    Some(peer),
+                    &card.card_id,
+                    &card.resource,
+                    &params_text,
+                    &relay_url,
+                    allow_lb,
+                    &now,
+                )
+            }
+            "a2a_read_file" => {
+                validate_allowed_keys(args_obj, &["peer", "path", "relay", "state_dir"])?;
+                let dir = resolve_state_dir(&self.config, arguments)?;
+                let peer = required_arg(arguments, "peer")?.trim();
+                let path = required_arg(arguments, "path")?;
+                let (relay_url, allow_lb) = self
+                    .resolve_effective_relay(&dir, arguments, true)?
+                    .ok_or_else(|| {
+                        "a2a_read_file requires a relay: configure node-profile.json (via A2A-Link desktop/CLI) or pass --relay"
+                            .to_string()
+                    })?;
+                let card = resolve_peer_read_card(&dir, peer, &relay_url)?;
+                let params_text = serde_json::to_string(&json!({
+                    "op": "read",
+                    "path": path,
+                }))
+                .map_err(|error| format!("invalid params: {error}"))?;
+                let now = now_rfc3339()?;
+                self.execute_remote_peer_read(
+                    &dir,
+                    Some(peer),
+                    &card.card_id,
+                    &card.resource,
+                    &params_text,
+                    &relay_url,
+                    allow_lb,
+                    &now,
+                )
+            }
             "a2a_call" => {
                 validate_allowed_keys(
                     args_obj,
@@ -383,47 +628,47 @@ impl McpServer {
                     }
                 };
                 let peer = optional_peer(arguments)?;
-                let relay = resolve_relay(&self.config, arguments)?;
+                let relay = self.resolve_effective_relay(&dir, arguments, peer.is_some())?;
                 let now = now_rfc3339()?;
 
-                if let Some(relay_url) = relay {
+                if let Some((relay_url, allow_lb)) = relay {
+                    // Enforce L0 A-class gate fail-closed before touching the network.
                     if operation != "resource.read" {
+                        let hint = match operation {
+                            "ask" => " Hint: use `a2a_ask_peer` directly, or pass `operation: \"resource.read\"` with `params: {\"op\":\"ask\",\"prompt\":\"...\"}`.",
+                            "list" => " Hint: use `a2a_list_files` directly, or pass `operation: \"resource.read\"` with `params: {\"op\":\"list\",\"path\":\".\"}`.",
+                            "read" => " Hint: use `a2a_read_file` directly, or pass `operation: \"resource.read\"` with `params: {\"op\":\"read\",\"path\":\"...\"}`.",
+                            _ => " Hint: for agent questions or read-only files, use `a2a_ask_peer`, `a2a_list_files`, `a2a_read_file`, or `operation: \"resource.read\"` with `params.op`.",
+                        };
                         return Err(format!(
-                            "refusing `{operation}` on `{capability}`: L0 only executes A-class `resource.read`. \
+                            "refusing `{operation}` on `{capability}` (relay={relay_url}): L0 only executes A-class `resource.read`. \
                              B/C or side-effecting operations require the L1 dual-human approval path and a \
-                             CapabilityGrant; discovery cards never authorize execution."
+                             CapabilityGrant; discovery cards never authorize execution.{hint}"
                         ));
                     }
-                    let persistent = self.warm_session_client(&dir, &relay_url)?;
-                    let remote = self
-                        .runtime
-                        .block_on(persistent.call(
-                            peer.as_deref(),
-                            capability,
-                            operation,
-                            resource,
-                            &params_text,
-                            &now,
-                        ))
-                        .map_err(|error| error.to_string())?;
-                    Ok(serde_json::to_string_pretty(&json!({
-                        "relay": relay_url,
-                        "session_mode": SESSION_EXTENSION_NAMESPACE,
-                        "peer_org_id": remote.peer_org_id,
-                        "capability": remote.call.capability_id,
-                        "operation": remote.call.operation,
-                        "resource": remote.call.resource,
-                        "task_id": remote.call.task_id,
-                        "receipt": remote.call.receipt,
-                        "result": remote.call.result,
-                    }))
-                    .unwrap_or_else(|_| "{}".into()))
+                    self.execute_remote_peer_read(
+                        &dir,
+                        peer.as_deref(),
+                        capability,
+                        resource,
+                        &params_text,
+                        &relay_url,
+                        allow_lb,
+                        &now,
+                    )
                 } else {
                     if peer.is_some() {
                         return Err(
-                            "remote peer call requires startup --relay or a `relay` argument"
+                            "remote peer call requires startup --relay, node-profile.json default_relay_url, or a `relay` argument"
                                 .into(),
                         );
+                    }
+                    if operation != "resource.read" && matches!(operation, "ask" | "list" | "read")
+                    {
+                        return Err(format!(
+                            "refusing `{operation}` on `{capability}`: L0 only executes A-class `resource.read`. \
+                             Hint: use `a2a_ask_peer` / `a2a_list_files` / `a2a_read_file`, or set `operation: \"resource.read\"` with `params: {{\"op\":\"{operation}\",...}}`."
+                        ));
                     }
                     call(&dir, capability, operation, resource, &params_text, &now)
                         .map_err(|error| error.to_string())
@@ -471,8 +716,12 @@ impl McpServer {
                     ],
                 )?;
                 let dir = resolve_state_dir(&self.config, arguments)?;
-                let relay_url = resolve_relay(&self.config, arguments)?
-                    .ok_or_else(|| "a2a_operate requires startup --relay or `relay`".to_string())?;
+                let (relay_url, allow_lb) = self
+                    .resolve_effective_relay(&dir, arguments, true)?
+                    .ok_or_else(|| {
+                        "a2a_operate requires startup --relay, node-profile.json default_relay_url, or `relay`"
+                            .to_string()
+                    })?;
                 let peer = optional_peer(arguments)?;
                 let capability = required_arg(arguments, "capability")?;
                 let resource = required_arg(arguments, "resource")?;
@@ -489,6 +738,7 @@ impl McpServer {
                 let (peer_org, result) = self.execute_remote_surface_op(
                     &dir,
                     &relay_url,
+                    allow_lb,
                     peer.as_deref(),
                     capability,
                     resource,
@@ -514,9 +764,12 @@ impl McpServer {
                     ],
                 )?;
                 let dir = resolve_state_dir(&self.config, arguments)?;
-                let relay_url = resolve_relay(&self.config, arguments)?.ok_or_else(|| {
-                    "a2a_drop_create requires startup --relay or `relay`".to_string()
-                })?;
+                let (relay_url, allow_lb) = self
+                    .resolve_effective_relay(&dir, arguments, true)?
+                    .ok_or_else(|| {
+                        "a2a_drop_create requires startup --relay, node-profile.json default_relay_url, or `relay`"
+                            .to_string()
+                    })?;
                 let peer = optional_peer(arguments)?;
                 let capability = required_arg(arguments, "capability")?;
                 let resource = required_arg(arguments, "resource")?;
@@ -530,6 +783,7 @@ impl McpServer {
                 let (peer_org, result) = self.execute_remote_surface_op(
                     &dir,
                     &relay_url,
+                    allow_lb,
                     peer.as_deref(),
                     capability,
                     resource,
@@ -561,9 +815,12 @@ impl McpServer {
                     ],
                 )?;
                 let dir = resolve_state_dir(&self.config, arguments)?;
-                let relay_url = resolve_relay(&self.config, arguments)?.ok_or_else(|| {
-                    "a2a_transfer_run requires startup --relay or `relay`".to_string()
-                })?;
+                let (relay_url, allow_lb) = self
+                    .resolve_effective_relay(&dir, arguments, true)?
+                    .ok_or_else(|| {
+                        "a2a_transfer_run requires startup --relay, node-profile.json default_relay_url, or `relay`"
+                            .to_string()
+                    })?;
                 let peer = optional_peer(arguments)?;
                 let capability = required_arg(arguments, "capability")?;
                 let resource = required_arg(arguments, "resource")?;
@@ -612,6 +869,7 @@ impl McpServer {
                 let (peer_org, result) = self.execute_remote_surface_op(
                     &dir,
                     &relay_url,
+                    allow_lb,
                     peer.as_deref(),
                     capability,
                     resource,
@@ -642,9 +900,12 @@ impl McpServer {
                     ],
                 )?;
                 let dir = resolve_state_dir(&self.config, arguments)?;
-                let relay_url = resolve_relay(&self.config, arguments)?.ok_or_else(|| {
-                    "a2a_drop_claim requires startup --relay or `relay`".to_string()
-                })?;
+                let (relay_url, allow_lb) = self
+                    .resolve_effective_relay(&dir, arguments, true)?
+                    .ok_or_else(|| {
+                        "a2a_drop_claim requires startup --relay, node-profile.json default_relay_url, or `relay`"
+                            .to_string()
+                    })?;
                 let peer = optional_peer(arguments)?;
                 let capability = required_arg(arguments, "capability")?;
                 let resource = required_arg(arguments, "resource")?;
@@ -680,6 +941,7 @@ impl McpServer {
                     let (org, resp) = self.execute_remote_surface_op(
                         &dir,
                         &relay_url,
+                        allow_lb,
                         peer.as_deref(),
                         capability,
                         resource,
@@ -789,8 +1051,13 @@ impl McpServer {
                     ],
                 )?;
                 let dir = resolve_state_dir(&self.config, arguments)?;
-                let relay_url = resolve_relay(&self.config, arguments)?
-                    .ok_or_else(|| format!("{name} requires startup --relay or `relay`"))?;
+                let (relay_url, allow_lb) = self
+                    .resolve_effective_relay(&dir, arguments, true)?
+                    .ok_or_else(|| {
+                        format!(
+                            "{name} requires startup --relay, node-profile.json default_relay_url, or `relay`"
+                        )
+                    })?;
                 let peer = optional_peer(arguments)?;
                 let capability = required_arg(arguments, "capability")?;
                 let resource = required_arg(arguments, "resource")?;
@@ -803,6 +1070,7 @@ impl McpServer {
                 let (peer_org, result) = self.execute_remote_surface_op(
                     &dir,
                     &relay_url,
+                    allow_lb,
                     peer.as_deref(),
                     capability,
                     resource,
@@ -962,28 +1230,121 @@ pub fn tool_defs_for_config(config: &McpConfig) -> Value {
     ]);
     let mut call_props = serde_json::Map::from_iter([
         (
+            "capability".into(),
+            json!({
+                "type": "string",
+                "description": "Target capability `card_id` discovered via `a2a_find` (e.g. `cap-org-peer-harness`). For most peer tasks prefer `a2a_ask_peer`, `a2a_list_files`, or `a2a_read_file`."
+            }),
+        ),
+        (
             "operation".into(),
-            json!({ "type": "string", "default": "resource.read" }),
+            json!({
+                "type": "string",
+                "default": "resource.read",
+                "enum": ["resource.read"],
+                "description": "Must be `resource.read` for L0 A-class calls. Pass the surface sub-operation (`ask`, `list`, `read`) inside `params.op`, NOT here."
+            }),
+        ),
+        (
+            "resource".into(),
+            json!({
+                "type": "string",
+                "description": "Exact resource URI bound to the target capability card (e.g. `a2a://org-peer.local`)."
+            }),
         ),
         (
             "params".into(),
             json!({
-                "description": "JSON object parameters, e.g. {\"op\":\"list\",\"path\":\".\"}, {\"op\":\"read\",\"path\":\"...\"}, or {\"op\":\"ask\",\"prompt\":\"...\",\"agent\":\"...\"}."
+                "description": "JSON object parameters specifying the L0 surface sub-operation, e.g. {\"op\":\"list\",\"path\":\".\"}, {\"op\":\"read\",\"path\":\"README.md\"}, or {\"op\":\"ask\",\"prompt\":\"...\",\"agent\":\"codex\"}."
+            }),
+        ),
+        (
+            "peer".into(),
+            json!({
+                "type": "string",
+                "description": "Optional imported peer `org_id` for cross-device Relay calls."
             }),
         ),
     ]);
-    add_common_remote_props(&mut call_props);
-
+    let mut ask_props = serde_json::Map::from_iter([
+        (
+            "peer".into(),
+            json!({
+                "type": "string",
+                "description": "Trusted peer `org_id` (discoverable via `a2a_find` with `include_peers: true`)."
+            }),
+        ),
+        (
+            "prompt".into(),
+            json!({
+                "type": "string",
+                "description": "Question or task prompt to send to the remote peer's allowlisted CLI agent."
+            }),
+        ),
+        (
+            "agent".into(),
+            json!({
+                "type": "string",
+                "description": "Optional allowlisted agent ID on the peer (e.g. `codex`, `agy`, `gemini`, `claude`). Defaults to the peer's default agent."
+            }),
+        ),
+    ]);
+    let mut list_props = serde_json::Map::from_iter([
+        (
+            "peer".into(),
+            json!({
+                "type": "string",
+                "description": "Trusted peer `org_id`."
+            }),
+        ),
+        (
+            "path".into(),
+            json!({
+                "type": "string",
+                "default": ".",
+                "description": "Relative directory path inside the peer's read-only shared folders (defaults to `.`)."
+            }),
+        ),
+    ]);
+    let mut read_props = serde_json::Map::from_iter([
+        (
+            "peer".into(),
+            json!({
+                "type": "string",
+                "description": "Trusted peer `org_id`."
+            }),
+        ),
+        (
+            "path".into(),
+            json!({
+                "type": "string",
+                "description": "Relative file path inside the peer's read-only shared folders."
+            }),
+        ),
+    ]);
+    if config.allow_relay_override {
+        let relay_schema = json!({
+            "type": "string",
+            "description": "Blind relay WebSocket URL (wss:// required; ws:// loopback IP literals only when --allow-insecure-loopback is enabled)."
+        });
+        call_props.insert("relay".into(), relay_schema.clone());
+        ask_props.insert("relay".into(), relay_schema.clone());
+        list_props.insert("relay".into(), relay_schema.clone());
+        read_props.insert("relay".into(), relay_schema);
+    }
     let mut audit_props = serde_json::Map::from_iter([(
         "verify".into(),
         json!({ "type": "boolean", "default": true }),
     )]);
     if config.allow_state_dir_override {
-        find_props.insert(
-            "state_dir".into(),
-            json!({ "type": "string", "description": "Override the L0 state directory." }),
-        );
-        audit_props.insert("state_dir".into(), json!({ "type": "string" }));
+        let sd_schema =
+            json!({ "type": "string", "description": "Override the L0 state directory." });
+        find_props.insert("state_dir".into(), sd_schema.clone());
+        call_props.insert("state_dir".into(), sd_schema.clone());
+        ask_props.insert("state_dir".into(), sd_schema.clone());
+        list_props.insert("state_dir".into(), sd_schema.clone());
+        read_props.insert("state_dir".into(), sd_schema.clone());
+        audit_props.insert("state_dir".into(), sd_schema);
     }
 
     let mut operate_props = serde_json::Map::from_iter([
@@ -1068,8 +1429,38 @@ pub fn tool_defs_for_config(config: &McpConfig) -> Value {
             }
         },
         {
+            "name": "a2a_ask_peer",
+            "description": "Ask a trusted remote peer's allowlisted local CLI agent over the encrypted blind Relay (L0 A-class resource.read). Automatically resolves the peer's capability card and resource.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["peer", "prompt"],
+                "properties": ask_props,
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "a2a_list_files",
+            "description": "List files in a trusted remote peer's read-only shared folders over the encrypted blind Relay (L0 A-class resource.read). Automatically resolves the peer's capability card and resource.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["peer"],
+                "properties": list_props,
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "a2a_read_file",
+            "description": "Read a file from a trusted remote peer's read-only shared folders over the encrypted blind Relay (L0 A-class resource.read). Automatically resolves the peer's capability card and resource.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["peer", "path"],
+                "properties": read_props,
+                "additionalProperties": false
+            }
+        },
+        {
             "name": "a2a_call",
-            "description": "Execute an A-class resource.read locally or across a blind Relay through the signed lightweight gateway. B/C operations fail closed.",
+            "description": "Low-level L0 A-class resource.read invocation (local or across a blind Relay). For asking a peer agent or browsing/reading peer files, prefer `a2a_ask_peer`, `a2a_list_files`, or `a2a_read_file`. B/C operations fail closed.",
             "inputSchema": {
                 "type": "object",
                 "required": ["capability", "resource"],
@@ -1149,6 +1540,78 @@ pub fn tool_defs_for_config(config: &McpConfig) -> Value {
     ])
 }
 
+fn resolve_peer_read_card(
+    dir: &Path,
+    peer_org: &str,
+    relay_url: &str,
+) -> Result<CapabilityCard, String> {
+    let peers = load_peers(dir).map_err(|error| error.to_string())?;
+    let Some(bundle) = peers.iter().find(|p| p.org_id == peer_org) else {
+        let known: Vec<&str> = peers.iter().map(|p| p.org_id.as_str()).collect();
+        return Err(format!(
+            "unknown peer `{peer_org}` (relay={relay_url}); paired peers: [{}]. Call `a2a_find` with `include_peers: true` to inspect trusted peers.",
+            known.join(", ")
+        ));
+    };
+    bundle
+        .cards
+        .iter()
+        .find(|card| {
+            card.risk_class == RiskClass::A
+                && card.side_effect == SideEffect::None
+                && !card.requires_human_approval
+                && card.actions.contains(&Action::Read)
+        })
+        .cloned()
+        .ok_or_else(|| {
+            let cards_desc = format_peer_cards(bundle);
+            format!(
+                "peer `{peer_org}` (relay={relay_url}) has no A-class `resource.read` capability card; available cards: [{cards_desc}]"
+            )
+        })
+}
+
+fn format_peer_cards(bundle: &PeerBundle) -> String {
+    bundle
+        .cards
+        .iter()
+        .map(|c| format!("{} ({})", c.card_id, c.resource))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+fn format_remote_call_error(
+    dir: &Path,
+    peer_org: Option<&str>,
+    relay_url: &str,
+    raw_error: &str,
+) -> String {
+    let Ok(peers) = load_peers(dir) else {
+        return format!("{raw_error} [relay={relay_url}]");
+    };
+    if let Some(target) = peer_org {
+        if let Some(bundle) = peers.iter().find(|p| p.org_id == target) {
+            return format!(
+                "{raw_error} [relay={relay_url}; peer `{target}` cards: [{}]]",
+                format_peer_cards(bundle)
+            );
+        }
+        let known: Vec<&str> = peers.iter().map(|p| p.org_id.as_str()).collect();
+        return format!(
+            "{raw_error} [relay={relay_url}; known peers: [{}]]",
+            known.join(", ")
+        );
+    }
+    let summary: Vec<String> = peers
+        .iter()
+        .map(|p| format!("{}: [{}]", p.org_id, format_peer_cards(p)))
+        .collect();
+    format!(
+        "{raw_error} [relay={relay_url}; available peer cards: {}]",
+        summary.join("; ")
+    )
+}
+
 fn validate_allowed_keys(
     args_obj: &serde_json::Map<String, Value>,
     allowed: &[&str],
@@ -1172,28 +1635,6 @@ fn resolve_state_dir(config: &McpConfig, arguments: &Value) -> Result<PathBuf, S
         Some(Value::String(path)) if !path.trim().is_empty() => Ok(PathBuf::from(path)),
         Some(Value::String(_)) => Err("state_dir must not be empty".into()),
         Some(_) => Err("state_dir must be a string".into()),
-    }
-}
-
-fn resolve_relay(config: &McpConfig, arguments: &Value) -> Result<Option<String>, String> {
-    match arguments.get("relay") {
-        None | Some(Value::Null) => {
-            if let Some(ref default_relay) = config.default_relay {
-                validate_relay_url(default_relay, config.allow_insecure_loopback)?;
-                Ok(Some(default_relay.clone()))
-            } else {
-                Ok(None)
-            }
-        }
-        Some(_) if !config.allow_relay_override => Err(
-            "relay override is disabled: pass --allow-relay-override to permit per-call relay arguments"
-                .into(),
-        ),
-        Some(Value::String(url)) => {
-            validate_relay_url(url, config.allow_insecure_loopback)?;
-            Ok(Some(url.clone()))
-        }
-        Some(_) => Err("relay must be a string".into()),
     }
 }
 

@@ -43,6 +43,9 @@ fn main() -> ExitCode {
             "--allow-relay-override" => {
                 config.allow_relay_override = true;
             }
+            "--follow-profile" => {
+                config.follow_profile = true;
+            }
             "--allow-insecure-loopback" => {
                 config.allow_insecure_loopback = true;
             }
@@ -68,9 +71,10 @@ fn main() -> ExitCode {
             "--help" | "-h" => {
                 println!(
                     "a2a-mcp {}\n\nUSAGE: a2a-mcp [--state-dir <path>] [--allow-state-dir-override] \
-                     [--passphrase-env <VAR>] [--relay <url>] [--allow-relay-override] \
+                     [--passphrase-env <VAR>] [--relay <url>] [--follow-profile] [--allow-relay-override] \
                      [--allow-insecure-loopback] [--pool-size <n>]\n\n\
-                     Newline-delimited JSON-RPC 2.0 over stdio; exposes a2a_find, a2a_call, a2a_audit.\n\
+                     Newline-delimited JSON-RPC 2.0 over stdio; exposes a2a_find, a2a_ask_peer, a2a_list_files, a2a_read_file, a2a_call, a2a_audit.\n\
+                     When --relay is omitted (or --follow-profile is passed), dynamically tracks default_relay_url and allow_insecure_loopback from <state-dir>/node-profile.json.\n\
                      --state-dir is locked by default; pass --allow-state-dir-override to permit tool state_dir arguments.\n\
                      Per-call relay arguments are disabled by default; pass --allow-relay-override to permit them.\n\
                      --relay requires wss:// unless --allow-insecure-loopback is passed for ws://127.0.0.1 / [::1].\n\

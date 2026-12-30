@@ -14,6 +14,7 @@
   import {
     acceptPairing,
     cancelJob,
+    confirmPairing,
     connectManual,
     createPairing,
     decideApproval,
@@ -37,7 +38,10 @@
     getBootstrapStatus,
     getMinimizeToTray,
     isTauriRuntime,
+    lookupPairing,
+    pollPairing,
     probeLocalNode,
+    respondPairing,
     resumeNode,
     revokePairing,
     revokePeer,
@@ -45,6 +49,7 @@
     setAutostartEnabled,
     setMinimizeToTray,
     setupAndStartNode,
+    startPairing,
     stopManagedNode,
     subscribeDesktopEvents,
     syncTrayState,
@@ -694,6 +699,32 @@
     }
   }
 
+  async function handleStartPairing(ttl: string, allowLoopback: boolean) {
+    const res = await startPairing(ttl, allowLoopback);
+    await refreshLive();
+    return res;
+  }
+
+  async function handlePollPairing(pairingId: string) {
+    return pollPairing(pairingId);
+  }
+
+  async function handleConfirmPairing(pairingId: string) {
+    const res = await confirmPairing(pairingId);
+    await refreshLive();
+    return res;
+  }
+
+  async function handleLookupPairing(shortCode: string, allowLoopback: boolean) {
+    return lookupPairing(shortCode, allowLoopback);
+  }
+
+  async function handleRespondPairing(pairingId: string) {
+    const res = await respondPairing(pairingId);
+    await refreshLive();
+    return res;
+  }
+
   async function handleAcceptPairing(code: string, allowLoopback: boolean) {
     const res = await acceptPairing(code, allowLoopback);
     await refreshLive();
@@ -884,6 +915,9 @@
               transfer={liveTransfer}
               storageDrop={liveStorageDrop}
               {pairModalOpen}
+              localOrgId={liveStatus.node.org_id}
+              localFingerprint={liveStatus.node.org_key_fingerprint}
+              relayUrl={liveStatus.relay.relay_url || bootstrap?.configured_relay_url}
               {locale}
               {m}
               onOpenPairModal={() => (pairModalOpen = true)}
@@ -891,6 +925,11 @@
               onRevokePeer={handleRevokePeer}
               onUpdatePeerPolicy={handleUpdatePeerPolicy}
               onCreatePairing={handleCreatePairing}
+              onStartPairing={handleStartPairing}
+              onPollPairing={handlePollPairing}
+              onConfirmPairing={handleConfirmPairing}
+              onLookupPairing={handleLookupPairing}
+              onRespondPairing={handleRespondPairing}
               onAcceptPairing={handleAcceptPairing}
               onRevokePairing={handleRevokePairing}
               onSaveAgents={handleSaveAgents}
@@ -940,8 +979,16 @@
     <PairingModal
       open={pairModalOpen}
       {m}
+      localOrgId={liveStatus.node.org_id}
+      localFingerprint={liveStatus.node.org_key_fingerprint}
+      relayUrl={liveStatus.relay.relay_url || bootstrap?.configured_relay_url}
       onClose={() => (pairModalOpen = false)}
       onCreatePairing={handleCreatePairing}
+      onStartPairing={handleStartPairing}
+      onPollPairing={handlePollPairing}
+      onConfirmPairing={handleConfirmPairing}
+      onLookupPairing={handleLookupPairing}
+      onRespondPairing={handleRespondPairing}
       onAcceptPairing={handleAcceptPairing}
     />
   {/if}

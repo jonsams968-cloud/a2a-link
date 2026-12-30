@@ -193,6 +193,8 @@ struct RemoteRequestPayload {
     proof_provenance: Option<ProofProvenance>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     caller_revocation_proof: Option<RevocationProof>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    caller_instance_lease: Option<InstanceLease>,
 }
 
 /// Single-use in-band revocation challenge returned by a `--with-local-oracle`
@@ -1428,12 +1430,20 @@ fn build_remote_call_draft(
             Ok::<_, L0Error>(provenance)
         })
         .transpose()?;
+    let lease_issued_at = offset(now, -60)?;
+    let lease_expires_at = offset(now, 24 * 60 * 60)?;
+    let caller_instance_lease = Some(build_signed_lease(
+        state,
+        &lease_issued_at,
+        &lease_expires_at,
+    )?);
     let payload = RemoteRequestPayload {
         extension: CALLER_GRANT_EXTENSION.into(),
         request,
         capability_grant,
         proof_provenance,
         caller_revocation_proof,
+        caller_instance_lease,
     };
 
     let envelope = Envelope {
@@ -3550,6 +3560,7 @@ impl NodeServer {
 
         let executed = execute_remote_payload_core(
             &self.dir,
+            &self.peers,
             &self.gateway,
             &self.state,
             &cached.bundle,
@@ -3712,6 +3723,7 @@ impl NodeServer {
         };
         let executed = execute_remote_request(
             &self.dir,
+            &self.peers,
             &self.gateway,
             &self.state,
             &peer,
@@ -3911,9 +3923,86 @@ fn validate_inband_proof_metadata(
     Ok(())
 }
 
+fn validate_fresh_caller_lease(
+    fresh: &InstanceLease,
+    peer: &PeerBundle,
+    pinned_instance_key: &VerifyingKey,
+    now: &str,
+) -> Result<(), ErrorCode> {
+    if fresh.record_type != "InstanceLease"
+        || fresh.harness_id != peer.harness_id
+        || fresh.instance_id != peer.instance_id
+        || fresh.lease_epoch == 0
+    {
+        return Err(ErrorCode::IdInstanceLeaseExpired);
+    }
+    let lease_key =
+        verifying_key(&fresh.instance_public_key).map_err(|_| ErrorCode::IdInstanceLeaseExpired)?;
+    if lease_key != *pinned_instance_key {
+        return Err(ErrorCode::IdInstanceLeaseExpired);
+    }
+    let now_ts =
+        OffsetDateTime::parse(now, &Rfc3339).map_err(|_| ErrorCode::IdInstanceLeaseExpired)?;
+    let issued_ts = OffsetDateTime::parse(&fresh.issued_at, &Rfc3339)
+        .map_err(|_| ErrorCode::IdInstanceLeaseExpired)?;
+    let expires_ts = OffsetDateTime::parse(&fresh.expires_at, &Rfc3339)
+        .map_err(|_| ErrorCode::IdInstanceLeaseExpired)?;
+    if expires_ts <= issued_ts || now_ts < issued_ts || now_ts >= expires_ts {
+        return Err(ErrorCode::IdInstanceLeaseExpired);
+    }
+    verify_record(
+        fresh,
+        &fresh.harness_signature,
+        &["harness_signature"],
+        pinned_instance_key,
+    )
+    .map_err(|_| ErrorCode::IdInstanceLeaseExpired)?;
+    Ok(())
+}
+
+fn refresh_peer_lease_if_newer(
+    dir: &Path,
+    peers_cache: &RwLock<BTreeMap<String, CachedPeer>>,
+    org_id: &str,
+    fresh_lease: &InstanceLease,
+) {
+    let Ok(fresh_exp) = OffsetDateTime::parse(&fresh_lease.expires_at, &Rfc3339) else {
+        return;
+    };
+    let path = peer_path(dir, org_id);
+    if !path.exists() {
+        return;
+    }
+    let Ok(mut disk_bundle) = load_peer_by_org(dir, org_id) else {
+        return;
+    };
+    if let Ok(current_exp) = OffsetDateTime::parse(&disk_bundle.lease.expires_at, &Rfc3339) {
+        if fresh_exp <= current_exp {
+            return;
+        }
+    }
+    disk_bundle.lease = fresh_lease.clone();
+    if verify_peer_bundle(&disk_bundle).is_err() {
+        return;
+    }
+    if write_json_atomic(&path, &disk_bundle).is_err() {
+        return;
+    }
+    let modified = fs::metadata(&path)
+        .ok()
+        .and_then(|meta| meta.modified().ok());
+    if let Ok(mut cache) = peers_cache.write() {
+        if let Some(entry) = cache.get_mut(org_id) {
+            entry.bundle.lease = fresh_lease.clone();
+            entry.modified = modified;
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn execute_remote_request(
     dir: &Path,
+    peers_cache: &RwLock<BTreeMap<String, CachedPeer>>,
     gateway: &Mutex<LightweightGateway>,
     state: &LoadedState,
     peer: &PeerBundle,
@@ -3948,6 +4037,7 @@ async fn execute_remote_request(
     };
     match execute_remote_payload_core(
         dir,
+        peers_cache,
         gateway,
         state,
         peer,
@@ -4011,6 +4101,7 @@ async fn execute_remote_request(
 #[allow(clippy::too_many_arguments)]
 async fn execute_remote_payload_core(
     dir: &Path,
+    peers_cache: &RwLock<BTreeMap<String, CachedPeer>>,
     gateway: &Mutex<LightweightGateway>,
     state: &LoadedState,
     peer: &PeerBundle,
@@ -4148,6 +4239,15 @@ async fn execute_remote_payload_core(
         }
     }
 
+    let fresh_caller_lease = payload.caller_instance_lease.as_ref();
+    let active_lease = match fresh_caller_lease {
+        Some(fresh) => {
+            validate_fresh_caller_lease(fresh, peer, peer_instance_key, now)?;
+            fresh
+        }
+        None => &peer.lease,
+    };
+
     let execution = LightweightExecution {
         wire,
         preverified: Some(VerifiedRequest {
@@ -4161,7 +4261,7 @@ async fn execute_remote_payload_core(
         ownership: OwnershipContext {
             principal: &peer.principal,
             harness: &peer.harness,
-            lease: &peer.lease,
+            lease: active_lease,
         },
         resource_signing_key: &state.org_key,
         resource_key_id: &state.config.org_key_id,
@@ -4180,6 +4280,9 @@ async fn execute_remote_payload_core(
         .lock()
         .map_err(|_| ErrorCode::PolicyDenied)?
         .prepare_local(&execution)?;
+    if let Some(fresh) = fresh_caller_lease {
+        refresh_peer_lease_if_newer(dir, peers_cache, &peer.org_id, fresh);
+    }
     if kill_switch.load(Ordering::SeqCst) {
         return Err(ErrorCode::PolicyDenied);
     }
@@ -5415,6 +5518,246 @@ mod tests {
         assert!(
             strict_err.contains("IdRevocationStateStale"),
             "{strict_err}"
+        );
+
+        oracle_task.abort();
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn instance_lease_auto_renews_past_24h_and_rejects_forged_or_expired_leases() {
+        use crate::storage::l0::init;
+        use crate::storage::oracle::{OracleIssuer, ReferenceOracle, ReferenceOracleConfig};
+
+        let base = std::env::temp_dir().join(format!(
+            "a2a-lease-renewal-{}-{}",
+            std::process::id(),
+            rand08::random::<u64>()
+        ));
+        let dir_a = base.join("node-a");
+        let dir_b = base.join("node-b");
+        fs::create_dir_all(&dir_a).unwrap();
+        fs::create_dir_all(&dir_b).unwrap();
+
+        let now_dt = OffsetDateTime::now_utc();
+        let t_future = now_dt.format(&Rfc3339).unwrap();
+        // Pair 72h in the past so the static peer lease (24h TTL) has been expired for 48 hours.
+        let t0 = (now_dt - time::Duration::hours(72))
+            .format(&Rfc3339)
+            .unwrap();
+
+        let (state_a, client_a, ref_oracle) = {
+            let _lock = crate::support::TEST_ENV_LOCK.lock().unwrap();
+            std::env::set_var("A2A_KEY_PASSPHRASE", "test-passphrase-lease-renew");
+            init(&dir_a, "org-a", "alice", "harness-a", &t0).unwrap();
+            init(&dir_b, "org-b", "bob", "harness-b", &t0).unwrap();
+            let bundle_a = export_peer(&dir_a, &t0).unwrap();
+            let bundle_b = export_peer(&dir_b, &t0).unwrap();
+            import_peer(&dir_a, &bundle_b).unwrap();
+            import_peer(&dir_b, &bundle_a).unwrap();
+            let state_a = load_state(&dir_a).unwrap();
+            let client_a = NodeClient::load(&dir_a).unwrap();
+            let issuer_a = OracleIssuer::from_state_dir(&dir_a).unwrap();
+            let issuer_b = OracleIssuer::from_state_dir(&dir_b).unwrap();
+            let ref_oracle = ReferenceOracle::new(ReferenceOracleConfig {
+                listen: "127.0.0.1:0".into(),
+                network_id: Some(crate::storage::l0::DEFAULT_NETWORK_ID.into()),
+                issuers: vec![issuer_a, issuer_b],
+                proof_ttl_seconds: 60,
+                admin_token: None,
+                allow_non_loopback: false,
+            })
+            .unwrap();
+            (state_a, client_a, ref_oracle)
+        };
+        let oracle = ref_oracle.bind("127.0.0.1:0").await.unwrap();
+        let oracle_url = oracle.query_url();
+        let oracle_task = tokio::spawn(async move {
+            let _ = oracle.run().await;
+        });
+
+        let server = {
+            let _lock = crate::support::TEST_ENV_LOCK.lock().unwrap();
+            std::env::set_var("A2A_KEY_PASSPHRASE", "test-passphrase-lease-renew");
+            NodeServer::load_with_revocation(
+                &dir_b,
+                &oracle_url,
+                OracleClientConfig {
+                    allow_insecure_loopback: true,
+                    ..OracleClientConfig::default()
+                },
+            )
+            .unwrap()
+        };
+
+        // 1. Legacy client (no caller_instance_lease attached) fails closed with IdInstanceLeaseExpired at T0+72h.
+        let mut legacy_draft = build_remote_call_draft(
+            &dir_a,
+            &state_a,
+            None,
+            Some("org-b"),
+            "cap-org-b-harness-b",
+            "resource.read",
+            "a2a://org-b.local",
+            "{}",
+            &t_future,
+            1,
+            1,
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        legacy_draft.payload.caller_instance_lease = None;
+        let legacy_req = finalize_hpke_remote_call(&state_a, legacy_draft).unwrap();
+        let legacy_resp = server
+            .handle_wire(&legacy_req.envelope_wire, &t_future)
+            .await;
+        let legacy_err = client_a
+            .complete_remote_call(&legacy_req, &legacy_resp, &t_future)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            legacy_err.contains("IdInstanceLeaseExpired"),
+            "expected IdInstanceLeaseExpired for legacy client without fresh lease, got: {legacy_err}"
+        );
+
+        // 2. Forged signature on fresh lease fails closed with IdInstanceLeaseExpired.
+        let mut bad_sig_draft = build_remote_call_draft(
+            &dir_a,
+            &state_a,
+            None,
+            Some("org-b"),
+            "cap-org-b-harness-b",
+            "resource.read",
+            "a2a://org-b.local",
+            "{}",
+            &t_future,
+            1,
+            1,
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        bad_sig_draft
+            .payload
+            .caller_instance_lease
+            .as_mut()
+            .unwrap()
+            .harness_signature
+            .value = "AAAA".into();
+        let bad_sig_req = finalize_hpke_remote_call(&state_a, bad_sig_draft).unwrap();
+        let bad_sig_resp = server
+            .handle_wire(&bad_sig_req.envelope_wire, &t_future)
+            .await;
+        let bad_sig_err = client_a
+            .complete_remote_call(&bad_sig_req, &bad_sig_resp, &t_future)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            bad_sig_err.contains("IdInstanceLeaseExpired"),
+            "expected IdInstanceLeaseExpired for forged lease signature, got: {bad_sig_err}"
+        );
+
+        // 3. Expired fresh lease fails closed with IdInstanceLeaseExpired.
+        let mut expired_fresh_draft = build_remote_call_draft(
+            &dir_a,
+            &state_a,
+            None,
+            Some("org-b"),
+            "cap-org-b-harness-b",
+            "resource.read",
+            "a2a://org-b.local",
+            "{}",
+            &t_future,
+            1,
+            1,
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        expired_fresh_draft.payload.caller_instance_lease = Some(
+            build_signed_lease(
+                &state_a,
+                &offset(&t0, -60).unwrap(),
+                &offset(&t0, 24 * 60 * 60).unwrap(),
+            )
+            .unwrap(),
+        );
+        let expired_fresh_req = finalize_hpke_remote_call(&state_a, expired_fresh_draft).unwrap();
+        let expired_fresh_resp = server
+            .handle_wire(&expired_fresh_req.envelope_wire, &t_future)
+            .await;
+        let expired_fresh_err = client_a
+            .complete_remote_call(&expired_fresh_req, &expired_fresh_resp, &t_future)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            expired_fresh_err.contains("IdInstanceLeaseExpired"),
+            "expected IdInstanceLeaseExpired for expired fresh lease, got: {expired_fresh_err}"
+        );
+
+        // 4. Valid client call carrying fresh dynamically signed lease succeeds at T0+72h
+        //    and refreshes peers/org-a.json on disk and in memory!
+        let fresh_req = client_a
+            .prepare_remote_call(
+                Some("org-b"),
+                "cap-org-b-harness-b",
+                "resource.read",
+                "a2a://org-b.local",
+                r#"{"check":"post-24h"}"#,
+                &t_future,
+            )
+            .unwrap();
+        let fresh_resp = server
+            .handle_wire(&fresh_req.envelope_wire, &t_future)
+            .await;
+        let summary = client_a
+            .complete_remote_call(&fresh_req, &fresh_resp, &t_future)
+            .expect("call with fresh dynamically signed lease must succeed 72h after pairing");
+        assert_eq!(summary.receipt.task_state, TaskState::Succeeded);
+
+        let refreshed_disk = load_peer_by_org(&dir_b, "org-a").unwrap();
+        assert_eq!(
+            refreshed_disk.lease.expires_at,
+            offset(&t_future, 24 * 60 * 60).unwrap()
+        );
+
+        // 5. After disk refresh, even a legacy client (no fresh lease) now succeeds at t_future!
+        let mut legacy_after = build_remote_call_draft(
+            &dir_a,
+            &state_a,
+            None,
+            Some("org-b"),
+            "cap-org-b-harness-b",
+            "resource.read",
+            "a2a://org-b.local",
+            "{}",
+            &t_future,
+            1,
+            1,
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        legacy_after.payload.caller_instance_lease = None;
+        let legacy_after_req = finalize_hpke_remote_call(&state_a, legacy_after).unwrap();
+        let legacy_after_resp = server
+            .handle_wire(&legacy_after_req.envelope_wire, &t_future)
+            .await;
+        let legacy_after_summary = client_a
+            .complete_remote_call(&legacy_after_req, &legacy_after_resp, &t_future)
+            .expect("refreshed peer lease on disk should also allow subsequent calls");
+        assert_eq!(
+            legacy_after_summary.receipt.task_state,
+            TaskState::Succeeded
         );
 
         oracle_task.abort();

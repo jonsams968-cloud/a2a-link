@@ -5,6 +5,7 @@
     | "audit"
     | "devices"
     | "settings"
+    | "more"
     | "search"
     | "refresh"
     | "pause"
@@ -21,6 +22,8 @@
     | "sun"
     | "moon"
     | "qr"
+    | "download"
+    | "image"
     | "trash"
     | "globe"
     | "layout"
@@ -60,6 +63,10 @@
   {:else if name === "settings"}
     <circle cx="8" cy="8" r="2.2" />
     <path d="M8 2.2v1.6M8 12.2v1.6M2.2 8h1.6M12.2 8h1.6M3.9 3.9l1.1 1.1M11 11l1.1 1.1M12.1 3.9L11 5M5 11l-1.1 1.1" />
+  {:else if name === "more"}
+    <circle cx="3.5" cy="8" r="1.15" fill="currentColor" stroke="none" />
+    <circle cx="8" cy="8" r="1.15" fill="currentColor" stroke="none" />
+    <circle cx="12.5" cy="8" r="1.15" fill="currentColor" stroke="none" />
   {:else if name === "search"}
     <circle cx="7" cy="7" r="4.2" />
     <path d="M10.2 10.2L13.5 13.5" />
@@ -101,6 +108,12 @@
     <rect x="9.5" y="2.5" width="4" height="4" rx="0.6" />
     <rect x="2.5" y="9.5" width="4" height="4" rx="0.6" />
     <path d="M9.5 9.5h1.5v1.5M13.5 9.5v4h-4" />
+  {:else if name === "download"}
+    <path d="M8 2.5v7.2M5.2 7.2L8 10l2.8-2.8M2.8 12.8h10.4" />
+  {:else if name === "image"}
+    <rect x="2.2" y="3" width="11.6" height="10" rx="1.6" />
+    <circle cx="5.6" cy="6.2" r="1" fill="currentColor" stroke="none" />
+    <path d="M3.2 11.4l3-2.9 2.2 2.1 1.8-1.7 2.6 2.5" />
   {:else if name === "trash"}
     <path d="M3 4.5h10M6 4.5V3h4v1.5M4.5 4.5l.6 8.5h5.8l.6-8.5" />
   {:else if name === "globe"}

@@ -1321,6 +1321,12 @@ fn run() -> Result<(), (u8, String)> {
                         knock_notify: Arc::clone(shared.knock_notify()),
                         drop_storage: std::sync::Mutex::new(None),
                         control_api_port: std::sync::atomic::AtomicU16::new(0),
+                        allow_insecure_loopback: config.allow_insecure_loopback,
+                        pairing_sessions: std::sync::Mutex::new(std::collections::HashMap::new()),
+                        responder_previews: std::sync::Mutex::new(std::collections::HashMap::new()),
+                        peer_presence_cache: std::sync::Mutex::new(
+                            control::PeerPresenceCache::default(),
+                        ),
                     });
                     let mut bound_ctrl = control::BoundControlServer::bind_with_options(
                         &listen_addr,
