@@ -639,13 +639,16 @@ impl DropStorageBackend for LocalDropStorage {
             )
         };
 
-        // Defense-in-depth: refuse symlinks before reading.
+        // Defense-in-depth: refuse symlinks before reading, and compare both
+        // canonicalized paths so Windows verbatim `\\?\` prefixes match cleanly.
         let meta = fs::symlink_metadata(&file_path).map_err(|_| ErrorCode::PolicyDenied)?;
         if meta.file_type().is_symlink() {
             return Err(ErrorCode::PolicyDenied);
         }
+        let canonical_root =
+            fs::canonicalize(&self.root_dir).map_err(|_| ErrorCode::PolicyDenied)?;
         let canonical = fs::canonicalize(&file_path).map_err(|_| ErrorCode::PolicyDenied)?;
-        if !canonical.starts_with(&self.root_dir) {
+        if !canonical.starts_with(&canonical_root) {
             return Err(ErrorCode::PolicyDenied);
         }
 
@@ -661,6 +664,8 @@ impl DropStorageBackend for LocalDropStorage {
         let mut buf = vec![0u8; read_limit.min((cipher_bytes - offset) as usize)];
         file.read_exact(&mut buf)
             .map_err(|_| ErrorCode::PolicyDenied)?;
+        // Explicitly close the file handle before unlinking (required on Windows).
+        drop(file);
 
         let eof = offset.saturating_add(buf.len() as u64) >= cipher_bytes;
         let mut deleted = false;
