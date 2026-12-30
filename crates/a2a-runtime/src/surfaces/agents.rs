@@ -8,6 +8,7 @@
 //! Remote callers can only request an allowlisted agent ID and prompt; they can
 //! never supply executable paths, working directories, or extra CLI flags.
 
+use crate::storage::trust::TrustCircle;
 use crate::support::{
     restrict_dir, validate_identifier, write_atomic_file_restricted, L0Error, L0Result,
     PASSPHRASE_ENV_SELECTOR,
@@ -84,6 +85,39 @@ fn default_version_args() -> Vec<String> {
     vec!["--version".to_string()]
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AgentExecutionMode {
+    /// Conservative headless chat-only invocation with zero auto-approval flags.
+    #[default]
+    Safe,
+    /// Append built-in headless auto-tool flags strictly for `TrustCircle::SelfDevice` callers.
+    AutoTools,
+}
+
+impl AgentExecutionMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Safe => "safe",
+            Self::AutoTools => "auto_tools",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim() {
+            "safe" => Some(Self::Safe),
+            "auto_tools" => Some(Self::AutoTools),
+            _ => None,
+        }
+    }
+}
+
+impl std::fmt::Display for AgentExecutionMode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AgentSurfaceConfig {
@@ -96,6 +130,8 @@ pub struct AgentSurfaceConfig {
     pub allowed_workdir: Option<PathBuf>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub custom_agents: Vec<CustomAgentSpec>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub agent_execution_modes: BTreeMap<String, AgentExecutionMode>,
 }
 
 impl Default for AgentSurfaceConfig {
@@ -106,7 +142,20 @@ impl Default for AgentSurfaceConfig {
             default_agent: None,
             allowed_workdir: None,
             custom_agents: Vec::new(),
+            agent_execution_modes: BTreeMap::new(),
         }
+    }
+}
+
+impl AgentSurfaceConfig {
+    pub fn execution_mode_for(&self, id: &str) -> AgentExecutionMode {
+        if !BUILTIN_AGENT_IDS.contains(&id) {
+            return AgentExecutionMode::Safe;
+        }
+        self.agent_execution_modes
+            .get(id)
+            .copied()
+            .unwrap_or(AgentExecutionMode::Safe)
     }
 }
 
@@ -125,6 +174,8 @@ pub struct AgentProbeResult {
     pub detail: Option<String>,
     pub selected: bool,
     pub default: bool,
+    #[serde(default)]
+    pub execution_mode: AgentExecutionMode,
 }
 
 #[derive(Debug, Clone)]
@@ -231,6 +282,7 @@ pub struct AgentInvokeRequest {
     pub timeout: Duration,
     pub max_output_bytes: u64,
     pub scrubbed_env_vars: Vec<String>,
+    pub execution_mode: AgentExecutionMode,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -241,6 +293,8 @@ pub struct AgentInvokeResponse {
     pub duration_ms: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stderr_notice: Option<String>,
+    #[serde(default)]
+    pub execution_mode: AgentExecutionMode,
 }
 
 #[derive(Debug)]
@@ -312,11 +366,13 @@ pub trait LocalAgentAdapter: Send + Sync {
 enum InvocationStyle {
     /// Append positional arguments then prompt (inserting `--` if prompt starts with `-`).
     Positional {
-        prefix_args: &'static [&'static str],
+        safe_prefix_args: &'static [&'static str],
+        auto_tools_prefix_args: &'static [&'static str],
     },
     /// Pass `<flag> <prompt>` (prefixing a leading space if prompt starts with `-` so CLI flag parsers cannot misread it).
     Flag {
-        prefix_args: &'static [&'static str],
+        safe_prefix_args: &'static [&'static str],
+        auto_tools_prefix_args: &'static [&'static str],
         flag: &'static str,
     },
 }
@@ -336,7 +392,8 @@ const BUILTIN_SPECS: &[BuiltinCliSpec] = &[
         display_name: "OpenAI Codex CLI",
         binary: "codex",
         style: InvocationStyle::Positional {
-            prefix_args: &["exec", "--skip-git-repo-check"],
+            safe_prefix_args: &["exec", "--skip-git-repo-check"],
+            auto_tools_prefix_args: &["exec", "--skip-git-repo-check", "--full-auto"],
         },
         detail: "BYOS local OpenAI Codex CLI (`codex exec`)",
     },
@@ -345,7 +402,8 @@ const BUILTIN_SPECS: &[BuiltinCliSpec] = &[
         display_name: "Antigravity CLI",
         binary: "agy",
         style: InvocationStyle::Flag {
-            prefix_args: &[],
+            safe_prefix_args: &[],
+            auto_tools_prefix_args: &["--dangerously-skip-permissions"],
             flag: "-p",
         },
         detail: "BYOS local Antigravity CLI (`agy -p`)",
@@ -355,7 +413,8 @@ const BUILTIN_SPECS: &[BuiltinCliSpec] = &[
         display_name: "Gemini CLI",
         binary: "gemini",
         style: InvocationStyle::Flag {
-            prefix_args: &[],
+            safe_prefix_args: &[],
+            auto_tools_prefix_args: &["--yolo"],
             flag: "-p",
         },
         detail: "BYOS local Gemini CLI (`gemini -p`)",
@@ -365,7 +424,8 @@ const BUILTIN_SPECS: &[BuiltinCliSpec] = &[
         display_name: "OpenCode CLI",
         binary: "opencode",
         style: InvocationStyle::Positional {
-            prefix_args: &["run"],
+            safe_prefix_args: &["run"],
+            auto_tools_prefix_args: &["run", "--auto"],
         },
         detail: "BYOS local OpenCode CLI (`opencode run`)",
     },
@@ -374,12 +434,57 @@ const BUILTIN_SPECS: &[BuiltinCliSpec] = &[
         display_name: "Claude Code CLI (external optional)",
         binary: "claude",
         style: InvocationStyle::Flag {
-            prefix_args: &[],
+            safe_prefix_args: &[],
+            auto_tools_prefix_args: &["--dangerously-skip-permissions"],
             flag: "-p",
         },
         detail: "Optional external CLI adapter declaration (zero vendor SDK)",
     },
 ];
+
+/// Build the argv vector for one of the 5 built-in CLI adapters under the given
+/// effective [`AgentExecutionMode`].
+pub fn build_builtin_argv(
+    agent_id: &str,
+    prompt: &str,
+    mode: AgentExecutionMode,
+) -> Result<Vec<String>, AgentSurfaceError> {
+    let spec = BUILTIN_SPECS
+        .iter()
+        .find(|spec| spec.id == agent_id)
+        .ok_or_else(|| AgentSurfaceError::UnknownAgent(agent_id.to_string()))?;
+    let mut args = Vec::new();
+    match &spec.style {
+        InvocationStyle::Positional {
+            safe_prefix_args,
+            auto_tools_prefix_args,
+        } => {
+            let prefix_args = match mode {
+                AgentExecutionMode::Safe => *safe_prefix_args,
+                AgentExecutionMode::AutoTools => *auto_tools_prefix_args,
+            };
+            args.extend(prefix_args.iter().map(|s| (*s).to_string()));
+            if prompt.starts_with('-') {
+                args.push("--".to_string());
+            }
+            args.push(prompt.to_string());
+        }
+        InvocationStyle::Flag {
+            safe_prefix_args,
+            auto_tools_prefix_args,
+            flag,
+        } => {
+            let prefix_args = match mode {
+                AgentExecutionMode::Safe => *safe_prefix_args,
+                AgentExecutionMode::AutoTools => *auto_tools_prefix_args,
+            };
+            args.extend(prefix_args.iter().map(|s| (*s).to_string()));
+            args.push((*flag).to_string());
+            args.push(guard_flag_prompt(prompt));
+        }
+    }
+    Ok(args)
+}
 
 struct BuiltinCliAdapter {
     spec: &'static BuiltinCliSpec,
@@ -420,21 +525,20 @@ impl LocalAgentAdapter for BuiltinCliAdapter {
             .ok_or_else(|| AgentSurfaceError::AgentNotInstalled(self.spec.id.into()))?;
         let target = resolve_direct_execution_target(&exe, &self.probe_ctx)?;
         let mut args = target.prefix_args;
-        match &self.spec.style {
-            InvocationStyle::Positional { prefix_args } => {
-                args.extend(prefix_args.iter().map(|s| (*s).to_string()));
-                if req.prompt.starts_with('-') {
-                    args.push("--".to_string());
-                }
-                args.push(req.prompt.clone());
-            }
-            InvocationStyle::Flag { prefix_args, flag } => {
-                args.extend(prefix_args.iter().map(|s| (*s).to_string()));
-                args.push((*flag).to_string());
-                args.push(guard_flag_prompt(&req.prompt));
-            }
-        }
-        run_agent_async(self.spec.id, target.program, args, None, req).await
+        args.extend(build_builtin_argv(
+            self.spec.id,
+            &req.prompt,
+            req.execution_mode,
+        )?);
+        run_agent_async(
+            self.spec.id,
+            target.program,
+            args,
+            None,
+            req,
+            req.execution_mode,
+        )
+        .await
     }
 }
 
@@ -500,7 +604,15 @@ impl LocalAgentAdapter for CustomCliAdapter {
                 stdin_bytes = Some(req.prompt.as_bytes().to_vec());
             }
         }
-        run_agent_async(&self.spec.id, target.program, args, stdin_bytes, req).await
+        run_agent_async(
+            &self.spec.id,
+            target.program,
+            args,
+            stdin_bytes,
+            req,
+            AgentExecutionMode::Safe,
+        )
+        .await
     }
 }
 
@@ -572,6 +684,13 @@ impl LocalAgentRegistry {
                 let mut probed = adapter.probe(ctx);
                 probed.selected = selected.contains(probed.id.as_str());
                 probed.default = default_id == Some(probed.id.as_str());
+                probed.execution_mode = if probed.kind == AgentAdapterKind::Builtin {
+                    config
+                        .map(|cfg| cfg.execution_mode_for(&probed.id))
+                        .unwrap_or(AgentExecutionMode::Safe)
+                } else {
+                    AgentExecutionMode::Safe
+                };
                 probed
             })
             .collect();
@@ -592,6 +711,7 @@ impl LocalAgentRegistry {
                 ),
                 selected: false,
                 default: false,
+                execution_mode: AgentExecutionMode::Safe,
             });
         }
         results
@@ -601,6 +721,7 @@ impl LocalAgentRegistry {
 #[derive(Clone)]
 pub struct AgentSurfaceRuntime {
     allowed: BTreeMap<String, Arc<dyn LocalAgentAdapter>>,
+    execution_modes: BTreeMap<String, AgentExecutionMode>,
     default_agent: String,
     workdir: PathBuf,
     timeout: Duration,
@@ -658,12 +779,56 @@ impl AgentSurfaceRuntime {
 
         Ok(Self {
             allowed,
+            execution_modes: BTreeMap::new(),
             default_agent: resolved_default,
             workdir: canonical_workdir,
             timeout,
             max_output_bytes,
             scrubbed_env_vars,
         })
+    }
+
+    /// Attach per-agent execution mode overrides (built-in agents only).
+    /// Non-builtin entries and `Safe` entries are ignored so the runtime stays
+    /// fail-closed.
+    pub fn with_execution_modes(mut self, modes: BTreeMap<String, AgentExecutionMode>) -> Self {
+        self.execution_modes = modes
+            .into_iter()
+            .filter(|(id, mode)| {
+                *mode == AgentExecutionMode::AutoTools && BUILTIN_AGENT_IDS.contains(&id.as_str())
+            })
+            .collect();
+        self
+    }
+
+    pub fn execution_mode_for(&self, id: &str) -> AgentExecutionMode {
+        if !BUILTIN_AGENT_IDS.contains(&id) {
+            return AgentExecutionMode::Safe;
+        }
+        self.execution_modes
+            .get(id)
+            .copied()
+            .unwrap_or(AgentExecutionMode::Safe)
+    }
+
+    /// Compute the effective execution mode for an invocation.
+    ///
+    /// Security invariant (fail-closed): `AutoTools` is permitted ONLY when
+    /// `caller_circle == Some(TrustCircle::SelfDevice)` AND the target is a
+    /// built-in CLI agent explicitly configured as `AutoTools`. For `Friend`,
+    /// `Guest`, or an unknown/missing caller circle, this ALWAYS returns `Safe`.
+    pub fn effective_execution_mode(
+        &self,
+        agent_id: &str,
+        caller_circle: Option<TrustCircle>,
+    ) -> AgentExecutionMode {
+        if caller_circle == Some(TrustCircle::SelfDevice)
+            && self.execution_mode_for(agent_id) == AgentExecutionMode::AutoTools
+        {
+            AgentExecutionMode::AutoTools
+        } else {
+            AgentExecutionMode::Safe
+        }
     }
 
     pub fn allowed_agents(&self) -> Vec<&str> {
@@ -691,6 +856,15 @@ impl AgentSurfaceRuntime {
         requested_agent: Option<&str>,
         prompt: &str,
     ) -> Result<AgentInvokeResponse, AgentSurfaceError> {
+        self.ask_with_circle(requested_agent, prompt, None).await
+    }
+
+    pub async fn ask_with_circle(
+        &self,
+        requested_agent: Option<&str>,
+        prompt: &str,
+        caller_circle: Option<TrustCircle>,
+    ) -> Result<AgentInvokeResponse, AgentSurfaceError> {
         validate_prompt(prompt)?;
         let target_id = match requested_agent {
             Some(id) => {
@@ -707,6 +881,7 @@ impl AgentSurfaceRuntime {
             .allowed
             .get(target_id)
             .ok_or_else(|| AgentSurfaceError::AgentNotAllowed(target_id.to_string()))?;
+        let execution_mode = self.effective_execution_mode(target_id, caller_circle);
 
         let req = AgentInvokeRequest {
             prompt: prompt.to_string(),
@@ -714,6 +889,7 @@ impl AgentSurfaceRuntime {
             timeout: self.timeout,
             max_output_bytes: self.max_output_bytes,
             scrubbed_env_vars: self.scrubbed_env_vars.clone(),
+            execution_mode,
         };
         adapter.invoke(&req).await
     }
@@ -751,8 +927,9 @@ impl SurfaceExecutor for AgentSurfaceRuntime {
             Some(Value::String(id)) => Some(id.as_str()),
             Some(_) => return Err(ErrorCode::PolicyDenied),
         };
+        let caller_circle = request.caller.as_ref().and_then(|c| c.circle);
         let reply = self
-            .ask(requested_agent, prompt)
+            .ask_with_circle(requested_agent, prompt, caller_circle)
             .await
             .map_err(|error| error.code())?;
         let mut out = json!({
@@ -761,6 +938,7 @@ impl SurfaceExecutor for AgentSurfaceRuntime {
             "answer": reply.answer,
             "truncated": reply.truncated,
             "duration_ms": reply.duration_ms,
+            "execution_mode": reply.execution_mode.as_str(),
             "sandbox": {
                 "a2a_env_scrubbed": true,
                 "isolated_process_group": true,
@@ -1151,6 +1329,21 @@ pub fn validate_agent_surface_config(config: &AgentSurfaceConfig) -> L0Result<()
     if let Some(workdir) = &config.allowed_workdir {
         if workdir.as_os_str().is_empty() {
             return Err(L0Error::State("allowed_workdir must not be empty".into()));
+        }
+    }
+    for (id, mode) in &config.agent_execution_modes {
+        validate_identifier("agent", id)?;
+        if !BUILTIN_AGENT_IDS.contains(&id.as_str()) {
+            if !custom_ids.contains(id.as_str()) {
+                return Err(L0Error::State(format!(
+                    "agent_execution_modes references unknown agent `{id}`"
+                )));
+            }
+            if *mode == AgentExecutionMode::AutoTools {
+                return Err(L0Error::State(format!(
+                    "execution mode `auto_tools` is only supported for built-in agents; custom agent `{id}` configures its own args"
+                )));
+            }
         }
     }
     Ok(())
@@ -1598,6 +1791,7 @@ fn probe_command(
             detail,
             selected: false,
             default: false,
+            execution_mode: AgentExecutionMode::Safe,
         };
     };
 
@@ -1615,6 +1809,7 @@ fn probe_command(
                 detail: Some(err.to_string()),
                 selected: false,
                 default: false,
+                execution_mode: AgentExecutionMode::Safe,
             };
         }
     };
@@ -1631,6 +1826,7 @@ fn probe_command(
             detail,
             selected: false,
             default: false,
+            execution_mode: AgentExecutionMode::Safe,
         };
     }
 
@@ -1659,6 +1855,7 @@ fn probe_command(
                 detail,
                 selected: false,
                 default: false,
+                execution_mode: AgentExecutionMode::Safe,
             }
         }
         Err(_) => AgentProbeResult {
@@ -1672,6 +1869,7 @@ fn probe_command(
             detail: Some("executable found, but --version probe did not succeed".into()),
             selected: false,
             default: false,
+            execution_mode: AgentExecutionMode::Safe,
         },
     }
 }
@@ -1737,6 +1935,7 @@ async fn run_agent_async(
     args: Vec<String>,
     stdin_bytes: Option<Vec<u8>>,
     req: &AgentInvokeRequest,
+    execution_mode: AgentExecutionMode,
 ) -> Result<AgentInvokeResponse, AgentSurfaceError> {
     let agent_id = agent_id.to_string();
     let workdir = req.workdir.clone();
@@ -1776,6 +1975,7 @@ async fn run_agent_async(
         truncated: false,
         duration_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
         stderr_notice,
+        execution_mode,
     })
 }
 
@@ -2677,6 +2877,7 @@ mod tests {
                 version_args: vec!["--version".into()],
                 description: Some("Local Ollama".into()),
             }],
+            agent_execution_modes: BTreeMap::new(),
         };
         save_agent_surface_config(&state, &valid).unwrap();
         let loaded = load_agent_surface_config(&state).unwrap().unwrap();
@@ -2910,6 +3111,7 @@ mod tests {
                     description: None,
                 },
             ],
+            agent_execution_modes: BTreeMap::new(),
         };
         let ctx = ProbeContext {
             path_env: Some(bin_dir.as_os_str().to_os_string()),
@@ -2965,6 +3167,7 @@ mod tests {
                 version_args: vec!["--version".into()],
                 description: None,
             }],
+            agent_execution_modes: BTreeMap::new(),
         };
         let hang_reg = LocalAgentRegistry::from_config(&hang_cfg, ctx.clone()).unwrap();
         let hang_runtime = AgentSurfaceRuntime::new(
@@ -3179,6 +3382,7 @@ fn main() {
                             description: None,
                         },
                     ],
+                    agent_execution_modes: BTreeMap::new(),
                 };
                 let registry = LocalAgentRegistry::from_config(&cfg, ctx.clone()).unwrap();
 
@@ -3325,11 +3529,370 @@ fn main() {
         };
         let surface_val = runtime.execute_surface(&req).await.unwrap();
         assert_eq!(surface_val["empty_stdout"], true);
+        assert_eq!(surface_val["execution_mode"], "safe");
         assert!(surface_val["stderr_notice"]
             .as_str()
             .unwrap()
             .contains("required the \"command\" permission"));
         assert!(!surface_val["answer"].as_str().unwrap().is_empty());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn builtin_argv_safe_vs_auto_tools_all_five_adapters() {
+        // 1. agy
+        assert_eq!(
+            build_builtin_argv("agy", "check disk", AgentExecutionMode::Safe).unwrap(),
+            vec!["-p", "check disk"]
+        );
+        assert_eq!(
+            build_builtin_argv("agy", "check disk", AgentExecutionMode::AutoTools).unwrap(),
+            vec!["--dangerously-skip-permissions", "-p", "check disk"]
+        );
+
+        // 2. opencode
+        assert_eq!(
+            build_builtin_argv("opencode", "check disk", AgentExecutionMode::Safe).unwrap(),
+            vec!["run", "check disk"]
+        );
+        assert_eq!(
+            build_builtin_argv("opencode", "check disk", AgentExecutionMode::AutoTools).unwrap(),
+            vec!["run", "--auto", "check disk"]
+        );
+        assert_eq!(
+            build_builtin_argv("opencode", "--evil", AgentExecutionMode::AutoTools).unwrap(),
+            vec!["run", "--auto", "--", "--evil"]
+        );
+
+        // 3. claude
+        assert_eq!(
+            build_builtin_argv("claude", "check disk", AgentExecutionMode::Safe).unwrap(),
+            vec!["-p", "check disk"]
+        );
+        assert_eq!(
+            build_builtin_argv("claude", "check disk", AgentExecutionMode::AutoTools).unwrap(),
+            vec!["--dangerously-skip-permissions", "-p", "check disk"]
+        );
+
+        // 4. codex (no duplicated flags; preserves --skip-git-repo-check)
+        assert_eq!(
+            build_builtin_argv("codex", "check disk", AgentExecutionMode::Safe).unwrap(),
+            vec!["exec", "--skip-git-repo-check", "check disk"]
+        );
+        let codex_auto =
+            build_builtin_argv("codex", "check disk", AgentExecutionMode::AutoTools).unwrap();
+        assert_eq!(
+            codex_auto,
+            vec!["exec", "--skip-git-repo-check", "--full-auto", "check disk"]
+        );
+        assert_eq!(codex_auto.iter().filter(|a| *a == "--full-auto").count(), 1);
+        assert_eq!(codex_auto.iter().filter(|a| *a == "exec").count(), 1);
+        assert_eq!(
+            build_builtin_argv("codex", "-flag", AgentExecutionMode::AutoTools).unwrap(),
+            vec![
+                "exec",
+                "--skip-git-repo-check",
+                "--full-auto",
+                "--",
+                "-flag"
+            ]
+        );
+
+        // 5. gemini
+        assert_eq!(
+            build_builtin_argv("gemini", "check disk", AgentExecutionMode::Safe).unwrap(),
+            vec!["-p", "check disk"]
+        );
+        assert_eq!(
+            build_builtin_argv("gemini", "check disk", AgentExecutionMode::AutoTools).unwrap(),
+            vec!["--yolo", "-p", "check disk"]
+        );
+        assert_eq!(
+            build_builtin_argv("gemini", "--version", AgentExecutionMode::AutoTools).unwrap(),
+            vec!["--yolo", "-p", " --version"]
+        );
+
+        // Unknown adapter rejected
+        assert!(matches!(
+            build_builtin_argv("unknown", "hi", AgentExecutionMode::Safe),
+            Err(AgentSurfaceError::UnknownAgent(_))
+        ));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn auto_tools_strictly_limited_to_self_device_and_forced_safe_for_friend_guest_and_unknown(
+    ) {
+        use crate::surfaces::executor::SurfaceCallerContext;
+
+        let dir = temp_dir("auto-tools-circle-guard");
+        let bin_dir = dir.join("bin");
+        let workdir = dir.join("work");
+        let state_dir = dir.join("state");
+        fs::create_dir_all(&bin_dir).unwrap();
+        fs::create_dir_all(&workdir).unwrap();
+        fs::create_dir_all(&state_dir).unwrap();
+
+        let script = "#!/bin/sh\n\
+            if [ \"$1\" = \"--version\" ]; then echo \"mock 1.0\"; exit 0; fi\n\
+            printf 'ARGV=%s\\n' \"$*\"\n";
+        for id in BUILTIN_AGENT_IDS {
+            write_executable(&bin_dir.join(id), script);
+        }
+
+        let ctx = ProbeContext {
+            path_env: Some(bin_dir.as_os_str().to_os_string()),
+            extra_dirs: vec![],
+            home_dir: Some(dir.join("empty-home")),
+            appdata_dir: None,
+            local_appdata_dir: None,
+            run_version_check: true,
+            version_timeout: Duration::from_secs(2),
+        };
+        let registry = LocalAgentRegistry::with_builtins(ctx.clone());
+        let all_ids: Vec<String> = BUILTIN_AGENT_IDS.iter().map(|s| (*s).to_string()).collect();
+        let all_auto: BTreeMap<String, AgentExecutionMode> = all_ids
+            .iter()
+            .map(|id| (id.clone(), AgentExecutionMode::AutoTools))
+            .collect();
+
+        let runtime = AgentSurfaceRuntime::new(
+            &registry,
+            &all_ids,
+            Some("agy"),
+            &workdir,
+            Some(&state_dir),
+            Duration::from_secs(5),
+            4096,
+            vec![],
+            &ctx,
+        )
+        .unwrap()
+        .with_execution_modes(all_auto);
+
+        let expected_auto_flag = [
+            ("agy", "--dangerously-skip-permissions"),
+            ("opencode", "--auto"),
+            ("claude", "--dangerously-skip-permissions"),
+            ("codex", "--full-auto"),
+            ("gemini", "--yolo"),
+        ];
+        let forbidden_flags = [
+            "--dangerously-skip-permissions",
+            "--auto",
+            "--full-auto",
+            "--yolo",
+        ];
+
+        for (agent_id, auto_flag) in expected_auto_flag {
+            let params = json!({ "op": "ask", "agent": agent_id, "prompt": "df -h" });
+
+            // 1) SelfDevice caller gets auto_tools flag and reports execution_mode = auto_tools.
+            let self_req = SurfaceExecutionRequest {
+                capability_id: "cap-1",
+                resource: "a2a://local",
+                operation: "resource.read",
+                parameters: &params,
+                caller: Some(SurfaceCallerContext {
+                    org_id: "org-self",
+                    principal_id: "owner",
+                    harness_id: "h-self",
+                    instance_id: "i-self",
+                    task_id: "t-self",
+                    trace_id: "tr-self",
+                    circle: Some(TrustCircle::SelfDevice),
+                }),
+            };
+            let self_out = runtime.execute_surface(&self_req).await.unwrap();
+            assert_eq!(self_out["execution_mode"], "auto_tools");
+            let self_answer = self_out["answer"].as_str().unwrap();
+            assert!(
+                self_answer.contains(auto_flag),
+                "expected `{agent_id}` for self_device to include `{auto_flag}`, got: {self_answer}"
+            );
+
+            // 2) Friend caller MUST be forced back to safe mode (0 elevation).
+            let friend_req = SurfaceExecutionRequest {
+                capability_id: "cap-1",
+                resource: "a2a://local",
+                operation: "resource.read",
+                parameters: &params,
+                caller: Some(SurfaceCallerContext {
+                    org_id: "org-friend",
+                    principal_id: "bob",
+                    harness_id: "h-friend",
+                    instance_id: "i-friend",
+                    task_id: "t-friend",
+                    trace_id: "tr-friend",
+                    circle: Some(TrustCircle::Friend),
+                }),
+            };
+            let friend_out = runtime.execute_surface(&friend_req).await.unwrap();
+            assert_eq!(friend_out["execution_mode"], "safe");
+            let friend_answer = friend_out["answer"].as_str().unwrap();
+            for flag in forbidden_flags {
+                assert!(
+                    !friend_answer.contains(flag),
+                    "RED-TEAM VIOLATION: friend caller leaked `{flag}` for `{agent_id}`: {friend_answer}"
+                );
+            }
+
+            // 3) Guest caller MUST be forced back to safe mode (0 elevation).
+            let guest_req = SurfaceExecutionRequest {
+                capability_id: "cap-1",
+                resource: "a2a://local",
+                operation: "resource.read",
+                parameters: &params,
+                caller: Some(SurfaceCallerContext {
+                    org_id: "org-guest",
+                    principal_id: "visitor",
+                    harness_id: "h-guest",
+                    instance_id: "i-guest",
+                    task_id: "t-guest",
+                    trace_id: "tr-guest",
+                    circle: Some(TrustCircle::Guest),
+                }),
+            };
+            let guest_out = runtime.execute_surface(&guest_req).await.unwrap();
+            assert_eq!(guest_out["execution_mode"], "safe");
+            let guest_answer = guest_out["answer"].as_str().unwrap();
+            for flag in forbidden_flags {
+                assert!(
+                    !guest_answer.contains(flag),
+                    "RED-TEAM VIOLATION: guest caller leaked `{flag}` for `{agent_id}`: {guest_answer}"
+                );
+            }
+
+            // 4) Missing caller / unknown circle fails closed to safe mode.
+            let anon_req = SurfaceExecutionRequest {
+                capability_id: "cap-1",
+                resource: "a2a://local",
+                operation: "resource.read",
+                parameters: &params,
+                caller: None,
+            };
+            let anon_out = runtime.execute_surface(&anon_req).await.unwrap();
+            assert_eq!(anon_out["execution_mode"], "safe");
+            let anon_answer = anon_out["answer"].as_str().unwrap();
+            for flag in forbidden_flags {
+                assert!(
+                    !anon_answer.contains(flag),
+                    "RED-TEAM VIOLATION: unknown caller leaked `{flag}` for `{agent_id}`: {anon_answer}"
+                );
+            }
+        }
+
+        // 5) Remote caller attempting to smuggle `execution_mode` in parameters is denied.
+        let smuggle_params = json!({
+            "op": "ask",
+            "agent": "agy",
+            "prompt": "df -h",
+            "execution_mode": "auto_tools",
+        });
+        let smuggle_req = SurfaceExecutionRequest {
+            capability_id: "cap-1",
+            resource: "a2a://local",
+            operation: "resource.read",
+            parameters: &smuggle_params,
+            caller: Some(SurfaceCallerContext {
+                org_id: "org-self",
+                principal_id: "owner",
+                harness_id: "h-self",
+                instance_id: "i-self",
+                task_id: "t-smuggle",
+                trace_id: "tr-smuggle",
+                circle: Some(TrustCircle::SelfDevice),
+            }),
+        };
+        assert_eq!(
+            runtime.execute_surface(&smuggle_req).await,
+            Err(ErrorCode::PolicyDenied)
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn legacy_agent_surface_json_without_execution_modes_loads_safely_and_rejects_custom_auto_tools(
+    ) {
+        let dir = temp_dir("legacy-exec-modes");
+        let state = dir.join("state");
+        fs::create_dir_all(&state).unwrap();
+
+        // Legacy v0.7.2 agent-surface.json without `agent_execution_modes` field.
+        let legacy_json = json!({
+            "version": AGENT_SURFACE_VERSION,
+            "selected_agents": ["agy", "codex"],
+            "default_agent": "agy",
+            "custom_agents": [
+                {
+                    "id": "my-custom",
+                    "command": "ollama",
+                    "args": ["run", "llama3"],
+                    "prompt_mode": { "type": "arg" }
+                }
+            ]
+        });
+        fs::write(
+            agent_surface_config_path(&state),
+            serde_json::to_vec_pretty(&legacy_json).unwrap(),
+        )
+        .unwrap();
+
+        let loaded = load_agent_surface_config(&state).unwrap().unwrap();
+        assert!(loaded.agent_execution_modes.is_empty());
+        assert_eq!(loaded.execution_mode_for("agy"), AgentExecutionMode::Safe);
+        assert_eq!(loaded.execution_mode_for("codex"), AgentExecutionMode::Safe);
+
+        // Discovery reports default Safe mode for every agent, and AutoTools once configured.
+        let ctx = ProbeContext {
+            path_env: None,
+            extra_dirs: vec![],
+            home_dir: Some(dir.join("empty-home")),
+            appdata_dir: None,
+            local_appdata_dir: None,
+            run_version_check: false,
+            version_timeout: Duration::from_millis(200),
+        };
+        let registry = LocalAgentRegistry::from_config(&loaded, ctx.clone()).unwrap();
+        let probes = registry.discover(&ctx, Some(&loaded));
+        assert!(probes
+            .iter()
+            .all(|p| p.execution_mode == AgentExecutionMode::Safe));
+
+        let mut updated = loaded.clone();
+        updated
+            .agent_execution_modes
+            .insert("agy".into(), AgentExecutionMode::AutoTools);
+        save_agent_surface_config(&state, &updated).unwrap();
+        let reloaded = load_agent_surface_config(&state).unwrap().unwrap();
+        assert_eq!(
+            reloaded.execution_mode_for("agy"),
+            AgentExecutionMode::AutoTools
+        );
+        assert_eq!(
+            reloaded.execution_mode_for("codex"),
+            AgentExecutionMode::Safe
+        );
+        let probes_after = registry.discover(&ctx, Some(&reloaded));
+        let agy_probe = probes_after.iter().find(|p| p.id == "agy").unwrap();
+        let codex_probe = probes_after.iter().find(|p| p.id == "codex").unwrap();
+        assert_eq!(agy_probe.execution_mode, AgentExecutionMode::AutoTools);
+        assert_eq!(codex_probe.execution_mode, AgentExecutionMode::Safe);
+
+        // Reject custom agent auto_tools and unknown agent IDs.
+        let mut bad_custom = reloaded.clone();
+        bad_custom
+            .agent_execution_modes
+            .insert("my-custom".into(), AgentExecutionMode::AutoTools);
+        assert!(validate_agent_surface_config(&bad_custom).is_err());
+
+        let mut bad_unknown = reloaded;
+        bad_unknown
+            .agent_execution_modes
+            .insert("ghost-agent".into(), AgentExecutionMode::AutoTools);
+        assert!(validate_agent_surface_config(&bad_unknown).is_err());
 
         let _ = fs::remove_dir_all(&dir);
     }

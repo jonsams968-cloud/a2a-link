@@ -24,15 +24,16 @@ use a2a_runtime::{
     save_agent_surface_config, save_controlled_agents_config, save_doorbell_config,
     save_storage_drop_config, save_transfer_config, summarize_compute_job, unblock_peer,
     update_peer_policy, update_surface_roots, validate_controlled_workdir, validate_surface_root,
-    write_restricted_state_file, AgentSurfaceRuntime, ApprovalDecideError, ApprovalDecisionKind,
-    AsyncJobManager, ControlledAgentExecutor, ControlledAgentProfile, ControlledAgentsConfig,
-    DoorbellConfig, EgressAuditSink, EgressBlockedEvent, HumanApprovalGate, KnockDecision, L0Error,
-    LocalAgentRegistry, LocalAuditSigner, LocalDropStorage, NativeHttpTransferEngine, NodeServer,
-    PairingEndpoints, PairingPreview, PeerPolicy, ProbeContext, PublicSurfaceEntry,
-    StorageDropConfig, StorageDropExecutor, SurfaceConfig, SurfaceKind, SurfaceRuntime,
-    TransferConfig, TransferSurfaceExecutor, TrustCircle, AGENT_SURFACE_VERSION,
-    DEFAULT_AGENT_MAX_OUTPUT_BYTES, DEFAULT_AGENT_TIMEOUT_MS, DEFAULT_APPROVAL_TTL_SECONDS,
-    DEFAULT_MAX_PENDING_APPROVALS, DEFAULT_PAIRING_TTL_SECONDS, DEFAULT_SURFACE_WORKER_BIN_ENV,
+    write_restricted_state_file, AgentExecutionMode, AgentSurfaceRuntime, ApprovalDecideError,
+    ApprovalDecisionKind, AsyncJobManager, ControlledAgentExecutor, ControlledAgentProfile,
+    ControlledAgentsConfig, DoorbellConfig, EgressAuditSink, EgressBlockedEvent, HumanApprovalGate,
+    KnockDecision, L0Error, LocalAgentRegistry, LocalAuditSigner, LocalDropStorage,
+    NativeHttpTransferEngine, NodeServer, PairingEndpoints, PairingPreview, PeerPolicy,
+    ProbeContext, PublicSurfaceEntry, StorageDropConfig, StorageDropExecutor, SurfaceConfig,
+    SurfaceKind, SurfaceRuntime, TransferConfig, TransferSurfaceExecutor, TrustCircle,
+    AGENT_SURFACE_VERSION, BUILTIN_AGENT_IDS, DEFAULT_AGENT_MAX_OUTPUT_BYTES,
+    DEFAULT_AGENT_TIMEOUT_MS, DEFAULT_APPROVAL_TTL_SECONDS, DEFAULT_MAX_PENDING_APPROVALS,
+    DEFAULT_PAIRING_TTL_SECONDS, DEFAULT_SURFACE_WORKER_BIN_ENV,
 };
 use a2a_transport::{
     query_relay_peer_presence, relay_pairing_ack, relay_pairing_delete, relay_pairing_get,
@@ -1247,7 +1248,7 @@ fn route_control_request(
             handle_pairing_revoke(handle, &req.body)
         }
         ("GET", "/api/v1/agents") => handle_agents_list(handle),
-        ("POST", "/api/v1/agents/select") => {
+        ("PUT", "/api/v1/agents") | ("POST", "/api/v1/agents/select") => {
             if let Err(err) = require_json_body(req) {
                 return err;
             }
@@ -3232,6 +3233,7 @@ fn handle_agents_list(handle: &ControlRuntimeHandle) -> (u16, Value) {
             "default_agent": existing.as_ref().and_then(|c| c.default_agent.clone()),
             "allowed_workdir": existing.as_ref().and_then(|c| c.allowed_workdir.clone()),
             "custom_agents": existing.as_ref().map(|c| c.custom_agents.clone()).unwrap_or_default(),
+            "agent_execution_modes": existing.as_ref().map(|c| c.agent_execution_modes.clone()).unwrap_or_default(),
             "agents": agents,
         }),
     )
@@ -3246,6 +3248,8 @@ struct AgentsSelectRequest {
     default_agent: Option<String>,
     #[serde(default)]
     allowed_workdir: Option<String>,
+    #[serde(default)]
+    agent_execution_modes: Option<BTreeMap<String, AgentExecutionMode>>,
     #[serde(default)]
     clear: bool,
 }
@@ -3312,6 +3316,42 @@ fn handle_agents_select(handle: &ControlRuntimeHandle, body: &[u8]) -> (u16, Val
         }
     }
 
+    if let Some(modes) = req.agent_execution_modes {
+        for (raw_id, mode) in modes {
+            let trimmed = raw_id.trim();
+            if trimmed.is_empty() || registry.get(trimmed).is_none() {
+                return (
+                    400,
+                    json!({ "error": format!("unknown or invalid agent `{raw_id}` in agent_execution_modes") }),
+                );
+            }
+            if !BUILTIN_AGENT_IDS.contains(&trimmed) {
+                if mode == AgentExecutionMode::AutoTools {
+                    return (
+                        400,
+                        json!({
+                            "error": format!(
+                                "execution mode `auto_tools` is only supported for built-in agents ({BUILTIN_AGENT_IDS:?}); `{trimmed}` is custom"
+                            )
+                        }),
+                    );
+                }
+                config.agent_execution_modes.remove(trimmed);
+                continue;
+            }
+            match mode {
+                AgentExecutionMode::AutoTools => {
+                    config
+                        .agent_execution_modes
+                        .insert(trimmed.to_string(), AgentExecutionMode::AutoTools);
+                }
+                AgentExecutionMode::Safe => {
+                    config.agent_execution_modes.remove(trimmed);
+                }
+            }
+        }
+    }
+
     config.version = AGENT_SURFACE_VERSION.into();
 
     // Construct live runtime BEFORE persisting to disk so a validation error
@@ -3339,7 +3379,9 @@ fn handle_agents_select(handle: &ControlRuntimeHandle, body: &[u8]) -> (u16, Val
                 handle.agent_scrubbed_env_vars.clone(),
                 &ctx,
             ) {
-                Ok(runtime) => Some(Some(runtime)),
+                Ok(runtime) => Some(Some(
+                    runtime.with_execution_modes(config.agent_execution_modes.clone()),
+                )),
                 Err(err) => return (400, json!({ "error": err.to_string() })),
             }
         }
@@ -3363,6 +3405,7 @@ fn handle_agents_select(handle: &ControlRuntimeHandle, body: &[u8]) -> (u16, Val
         &json!({
             "selected_agents": config.selected_agents,
             "default_agent": config.default_agent,
+            "agent_execution_modes": config.agent_execution_modes,
             "live_reloaded": live_reloaded,
         }),
         &now,
@@ -3377,6 +3420,7 @@ fn handle_agents_select(handle: &ControlRuntimeHandle, body: &[u8]) -> (u16, Val
             "selected_agents": config.selected_agents,
             "default_agent": config.default_agent,
             "allowed_workdir": config.allowed_workdir,
+            "agent_execution_modes": config.agent_execution_modes,
             "live_reloaded": live_reloaded,
         }),
     )
@@ -4731,6 +4775,7 @@ mod tests {
                     instance_id: "i-a",
                     task_id: "t-1",
                     trace_id: "tr-1",
+                    circle: None,
                 }),
             };
             gate_allow
@@ -4821,6 +4866,7 @@ mod tests {
                 instance_id: "i-a",
                 task_id: "t-2",
                 trace_id: "tr-2",
+                circle: None,
             }),
         };
         assert_eq!(
@@ -5385,5 +5431,216 @@ mod tests {
         oracle_task.abort();
         let _ = fs::remove_dir_all(&dir_a);
         let _ = fs::remove_dir_all(&dir_b);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn put_agents_hot_reloads_execution_modes_preserves_legacy_omission_and_audits() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!(
+            "a2a-control-agent-modes-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let state_dir = dir.join("state");
+        let workdir = dir.join("work");
+        let bin_dir = dir.join("bin");
+        fs::create_dir_all(&state_dir).unwrap();
+        fs::create_dir_all(&workdir).unwrap();
+        fs::create_dir_all(&bin_dir).unwrap();
+
+        let fake_agy = bin_dir.join("agy");
+        fs::write(
+            &fake_agy,
+            "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo \"agy 1.2.3\"; exit 0; fi\nprintf 'ARGV=%s\\n' \"$*\"\n",
+        )
+        .unwrap();
+        let mut perms = fs::metadata(&fake_agy).unwrap().permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&fake_agy, perms).unwrap();
+
+        // Save legacy agent-surface.json without `agent_execution_modes`.
+        fs::write(
+            a2a_runtime::agent_surface_config_path(&state_dir),
+            serde_json::to_vec_pretty(&json!({
+                "version": AGENT_SURFACE_VERSION,
+                "selected_agents": ["agy"],
+                "default_agent": "agy",
+                "allowed_workdir": workdir,
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        std::env::set_var("A2A_KEY_PASSPHRASE", "test-passphrase-for-control");
+        let _ = a2a_runtime::init(
+            &state_dir,
+            "org-modes",
+            "owner",
+            "harness-modes",
+            "2026-12-30T12:00:00Z",
+        )
+        .unwrap();
+        let node_server = Arc::new(
+            NodeServer::load_with_revocation(
+                &state_dir,
+                "http://127.0.0.1:9",
+                a2a_runtime::OracleClientConfig {
+                    allow_insecure_loopback: true,
+                    ..a2a_runtime::OracleClientConfig::default()
+                },
+            )
+            .unwrap(),
+        );
+        let audit_signer = LocalAuditSigner::load(&state_dir).unwrap();
+        let handle = Arc::new(ControlRuntimeHandle {
+            state_dir: state_dir.clone(),
+            node_server: Some(Arc::clone(&node_server)),
+            session_client: None,
+            audit_signer: Some(audit_signer),
+            plane_state: Mutex::new(ControlPlaneState::default()),
+            oracle_status: Mutex::new(OracleStatusSnapshot::default()),
+            kill_switch_tx: None,
+            mutation_lock: Mutex::new(()),
+            surface_worker_override: None,
+            surface_max_output_bytes: 262_144,
+            surface_timeout_ms: 15_000,
+            agent_scrubbed_env_vars: Vec::new(),
+            agent_timeout_ms: DEFAULT_AGENT_TIMEOUT_MS,
+            agent_max_output_bytes: DEFAULT_AGENT_MAX_OUTPUT_BYTES,
+            audit_notify: Arc::new(Notify::new()),
+            approval_gate: None,
+            async_jobs: Arc::new(AsyncJobManager::default()),
+            knock_notify: Arc::new(Notify::new()),
+            drop_storage: Mutex::new(None),
+            control_api_port: std::sync::atomic::AtomicU16::new(0),
+            allow_insecure_loopback: true,
+            pairing_sessions: Mutex::new(HashMap::new()),
+            responder_previews: Mutex::new(HashMap::new()),
+            peer_presence_cache: Mutex::new(PeerPresenceCache::default()),
+        });
+
+        let make_req = |method: &str, path: &str, body: Vec<u8>| ParsedControlRequest {
+            method: method.into(),
+            path: path.into(),
+            query: None,
+            host: Some("127.0.0.1:41234".into()),
+            origin: None,
+            sec_fetch_site: None,
+            auth_header: None,
+            content_type: (!body.is_empty()).then(|| "application/json".into()),
+            body,
+        };
+
+        // Temporarily point A2A_AGENT_SEARCH_PATH to our mock bin_dir so ProbeContext::from_env finds `agy`.
+        let prev_search = std::env::var_os("A2A_AGENT_SEARCH_PATH");
+        std::env::set_var("A2A_AGENT_SEARCH_PATH", &bin_dir);
+
+        // 1. GET /api/v1/agents returns default execution_mode = "safe".
+        let (st, list_before) =
+            route_control_request(&handle, &make_req("GET", "/api/v1/agents", Vec::new()));
+        assert_eq!(st, 200);
+        let agy_before = list_before["agents"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|a| a["id"] == "agy")
+            .unwrap();
+        assert_eq!(agy_before["execution_mode"], "safe");
+
+        // 2. PUT /api/v1/agents switches `agy` to `auto_tools`, hot-reloads runtime, persists, and audits.
+        let put_body = serde_json::to_vec(&json!({
+            "agent_execution_modes": { "agy": "auto_tools" }
+        }))
+        .unwrap();
+        let (st, put_resp) =
+            route_control_request(&handle, &make_req("PUT", "/api/v1/agents", put_body));
+        assert_eq!(st, 200, "PUT /api/v1/agents failed: {put_resp}");
+        assert_eq!(put_resp["live_reloaded"], true);
+        assert_eq!(put_resp["agent_execution_modes"]["agy"], "auto_tools");
+
+        // Disk config persisted atomically.
+        let saved = load_agent_surface_config(&state_dir).unwrap().unwrap();
+        assert_eq!(
+            saved.execution_mode_for("agy"),
+            AgentExecutionMode::AutoTools
+        );
+
+        // GET /api/v1/agents now reports execution_mode = "auto_tools".
+        let (st, list_after) = handle_agents_list(&handle);
+        assert_eq!(st, 200);
+        let agy_after = list_after["agents"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|a| a["id"] == "agy")
+            .unwrap();
+        assert_eq!(agy_after["execution_mode"], "auto_tools");
+
+        // 3. Legacy request body omitting `agent_execution_modes` MUST preserve existing modes.
+        let legacy_body = serde_json::to_vec(&json!({
+            "selected_agents": ["agy"],
+            "default_agent": "agy",
+            "allowed_workdir": workdir,
+        }))
+        .unwrap();
+        let (st, legacy_resp) =
+            route_control_request(&handle, &make_req("PUT", "/api/v1/agents", legacy_body));
+        assert_eq!(st, 200, "legacy PUT failed: {legacy_resp}");
+        assert_eq!(legacy_resp["agent_execution_modes"]["agy"], "auto_tools");
+
+        // 4. Reject unknown agent ID in agent_execution_modes with 400.
+        let bad_body = serde_json::to_vec(&json!({
+            "agent_execution_modes": { "nonexistent-cli": "auto_tools" }
+        }))
+        .unwrap();
+        let (st, _) = route_control_request(&handle, &make_req("PUT", "/api/v1/agents", bad_body));
+        assert_eq!(st, 400);
+
+        // 5. Switch back to `safe` removes override cleanly.
+        let safe_body = serde_json::to_vec(&json!({
+            "agent_execution_modes": { "agy": "safe" }
+        }))
+        .unwrap();
+        let (st, safe_resp) =
+            route_control_request(&handle, &make_req("PUT", "/api/v1/agents", safe_body));
+        assert_eq!(st, 200);
+        assert_eq!(safe_resp["live_reloaded"], true);
+        let saved_safe = load_agent_surface_config(&state_dir).unwrap().unwrap();
+        assert_eq!(
+            saved_safe.execution_mode_for("agy"),
+            AgentExecutionMode::Safe
+        );
+
+        // Audit chain includes control.agents_updated events (3 successful PUTs) and remains verified.
+        let (st, audit_resp) = handle_audit_get(&handle, Some("verify=true&limit=20&order=desc"));
+        assert_eq!(st, 200);
+        assert_eq!(audit_resp["verified"], true);
+        let agent_update_events: Vec<&Value> = audit_resp["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|row| row["event"]["event_name"] == "control.agents_updated")
+            .collect();
+        assert_eq!(agent_update_events.len(), 3);
+        let payload_hashes: BTreeSet<&str> = agent_update_events
+            .iter()
+            .filter_map(|row| row["event"]["event_payload_hash"].as_str())
+            .collect();
+        assert!(
+            payload_hashes.len() >= 2,
+            "expected distinct payload hashes for auto_tools vs safe updates"
+        );
+
+        if let Some(prev) = prev_search {
+            std::env::set_var("A2A_AGENT_SEARCH_PATH", prev);
+        } else {
+            std::env::remove_var("A2A_AGENT_SEARCH_PATH");
+        }
+        let _ = fs::remove_dir_all(&dir);
     }
 }

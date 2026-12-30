@@ -909,7 +909,7 @@ async fn control_select_agents(
     state: State<'_, Arc<DesktopState>>,
 ) -> Result<Value, String> {
     let client = current_client(&state).await?;
-    client.select_agents(payload).await.map_err(map_control_err)
+    client.put_agents(payload).await.map_err(map_control_err)
 }
 
 #[tauri::command]

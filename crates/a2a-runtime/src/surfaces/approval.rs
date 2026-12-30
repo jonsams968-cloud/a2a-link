@@ -1423,6 +1423,7 @@ mod tests {
                 instance_id: "inst-a",
                 task_id: "task-1",
                 trace_id: "trace-1",
+                circle: None,
             }),
         };
 
@@ -1444,6 +1445,7 @@ mod tests {
                     instance_id: "inst-a",
                     task_id: "task-1",
                     trace_id: "trace-1",
+                    circle: None,
                 }),
             };
             gate_allow
@@ -1639,6 +1641,7 @@ mod tests {
                     instance_id: "i-a",
                     task_id: "t-a",
                     trace_id: "tr-a",
+                    circle: None,
                 }),
             };
             gate_a.authorize_job(Some(&req), &job_a, &val_a).await
@@ -1661,6 +1664,7 @@ mod tests {
                     instance_id: "i-c",
                     task_id: "t-c",
                     trace_id: "tr-c",
+                    circle: None,
                 }),
             };
             gate_c.authorize_job(Some(&req), &job_c, &val_c).await
@@ -1702,6 +1706,7 @@ mod tests {
                 instance_id: "i-c",
                 task_id: "t-c2",
                 trace_id: "tr-c2",
+                circle: None,
             }),
         };
         assert_eq!(

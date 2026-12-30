@@ -10,6 +10,7 @@
   import { pointerSurface } from "../lib/pointer";
   import type { Messages } from "../lib/i18n";
   import type {
+    AgentExecutionMode,
     AgentsResponse,
     AppLocale,
     ComputeJobSummary,
@@ -79,7 +80,12 @@
       allowLoopback: boolean,
     ) => Promise<{ peer_org_id: string; kind: string; ack_code?: string }>;
     onRevokePairing: (pairingId: string) => Promise<void>;
-    onSaveAgents: (selectedIds: string[], defaultAgent: string, workdir: string) => Promise<void>;
+    onSaveAgents: (
+      selectedIds: string[],
+      defaultAgent: string,
+      workdir: string,
+      executionModes?: Record<string, AgentExecutionMode>,
+    ) => Promise<void>;
     onSaveSurfaces: (roots: string[], maxOutputBytes?: number, timeoutMs?: number) => Promise<void>;
     onSaveDoorbell?: (payload: Record<string, unknown>) => Promise<void>;
     onSaveControlledAgents?: (profiles: ControlledAgentProfile[]) => Promise<void>;
@@ -184,10 +190,27 @@
     }
   });
 
+  const BUILTIN_AGENT_IDS = new Set(["codex", "agy", "gemini", "opencode", "claude"]);
+
+  function isBuiltinAgent(agent: DiscoveredAgent): boolean {
+    return agent.kind ? agent.kind === "builtin" : BUILTIN_AGENT_IDS.has(agent.id);
+  }
+
+  function snapshotExecutionModes(source: AgentsResponse): Record<string, AgentExecutionMode> {
+    const modes: Record<string, AgentExecutionMode> = {};
+    for (const agent of source.agents) {
+      if (!isBuiltinAgent(agent)) continue;
+      modes[agent.id] =
+        agent.execution_mode ?? source.agent_execution_modes?.[agent.id] ?? "safe";
+    }
+    return modes;
+  }
+
   // Capability drafts
   let selectedIds = $state<string[]>([]);
   let defaultAgent = $state("");
   let workdir = $state("");
+  let executionModes = $state<Record<string, AgentExecutionMode>>({});
   let roots = $state<string[]>([]);
   let newRoot = $state("");
   let maxBytes = $state<string | number>("262144");
@@ -199,6 +222,7 @@
     selectedIds = agents.agents.filter((a) => a.selected).map((a) => a.id);
     defaultAgent = agents.default_agent || "";
     workdir = agents.allowed_workdir || "";
+    executionModes = snapshotExecutionModes(agents);
   });
 
   $effect(() => {
@@ -337,11 +361,19 @@
     agents.agents.map((agent) => {
       const checked = selectedIds.includes(agent.id);
       const unavailable = !agent.installed && agent.readiness === "unavailable";
+      const showModeToggle = isBuiltinAgent(agent) && (checked || agent.installed);
+      const executionMode: AgentExecutionMode =
+        executionModes[agent.id] ??
+        agent.execution_mode ??
+        agents.agent_execution_modes?.[agent.id] ??
+        "safe";
       return {
         agent,
         checked,
         unavailable,
         toggleDisabled: !agent.installed && !checked,
+        showModeToggle,
+        executionMode,
       };
     }),
   );
@@ -387,6 +419,7 @@
     selectedIds = agents.agents.filter((a) => a.selected).map((a) => a.id);
     defaultAgent = agents.default_agent || "";
     workdir = agents.allowed_workdir || "";
+    executionModes = snapshotExecutionModes(agents);
   }
 
   function revertSurfaces() {
@@ -416,6 +449,23 @@
     saving = "agents";
     try {
       await onSaveAgents(selectedIds, defaultAgent, workdir);
+    } catch {
+      revertAgents();
+    } finally {
+      saving = null;
+    }
+  }
+
+  async function setAgentExecutionMode(agentId: string, nextMode: AgentExecutionMode) {
+    if ((executionModes[agentId] ?? "safe") === nextMode) return;
+    const nextModes: Record<string, AgentExecutionMode> = {
+      ...executionModes,
+      [agentId]: nextMode,
+    };
+    executionModes = nextModes;
+    saving = "agents";
+    try {
+      await onSaveAgents(selectedIds, defaultAgent, workdir, nextModes);
     } catch {
       revertAgents();
     } finally {
@@ -668,10 +718,10 @@
           <div class="empty-line">{m.capNoAgents}</div>
         {:else}
           {#each agentRows as entry (entry.agent.id)}
-            <div class="list-row">
+            <div class="list-row agent-list-row">
               <div class="agent-info">
                 <div class="agent-title-line">
-                  <span class="row-title">{entry.agent.display_name || entry.agent.id}</span>
+                  <span class="row-title truncate">{entry.agent.display_name || entry.agent.id}</span>
                   {#if defaultAgent === entry.agent.id && entry.checked}
                     <span class="micro-tag">{m.capDefaultTag}</span>
                   {/if}
@@ -689,23 +739,58 @@
                 {/if}
               </div>
 
-              <Tooltip
-                text={entry.unavailable ? m.capAgentUnavailableHint : ""}
-                placement="left"
-                disabled={!entry.unavailable}
-              >
-                <button
-                  type="button"
-                  role="switch"
-                  aria-checked={entry.checked}
-                  aria-label={entry.agent.display_name || entry.agent.id}
-                  disabled={entry.toggleDisabled}
-                  class="switch"
-                  onclick={() => void toggleAgent(entry.agent.id, !entry.checked)}
+              <div class="agent-row-controls">
+                {#if entry.showModeToggle}
+                  <Tooltip text={m.tooltipAgentExecMode} placement="top">
+                    <div
+                      class="exec-mode-seg"
+                      role="group"
+                      aria-label={`${entry.agent.display_name || entry.agent.id} ${m.capAgentModeGroupLabel}`}
+                      data-testid={`agent-mode-toggle-${entry.agent.id}`}
+                    >
+                      <button
+                        type="button"
+                        class={["exec-mode-btn", entry.executionMode === "safe" && "active"]}
+                        aria-pressed={entry.executionMode === "safe"}
+                        disabled={saving === "agents"}
+                        onclick={() => void setAgentExecutionMode(entry.agent.id, "safe")}
+                      >
+                        {m.capAgentModeSafe}
+                      </button>
+                      <button
+                        type="button"
+                        class={[
+                          "exec-mode-btn",
+                          entry.executionMode === "auto_tools" && "active auto-tools",
+                        ]}
+                        aria-pressed={entry.executionMode === "auto_tools"}
+                        disabled={saving === "agents"}
+                        onclick={() => void setAgentExecutionMode(entry.agent.id, "auto_tools")}
+                      >
+                        {m.capAgentModeAutoTools}
+                      </button>
+                    </div>
+                  </Tooltip>
+                {/if}
+
+                <Tooltip
+                  text={entry.unavailable ? m.capAgentUnavailableHint : ""}
+                  placement="left"
+                  disabled={!entry.unavailable}
                 >
-                  <span class="switch-thumb"></span>
-                </button>
-              </Tooltip>
+                  <button
+                    type="button"
+                    role="switch"
+                    aria-checked={entry.checked}
+                    aria-label={entry.agent.display_name || entry.agent.id}
+                    disabled={entry.toggleDisabled}
+                    class="switch"
+                    onclick={() => void toggleAgent(entry.agent.id, !entry.checked)}
+                  >
+                    <span class="switch-thumb"></span>
+                  </button>
+                </Tooltip>
+              </div>
             </div>
           {/each}
         {/if}
@@ -1333,6 +1418,11 @@
     transform: translateX(2px);
   }
 
+  .agent-list-row {
+    flex-wrap: wrap;
+    row-gap: 8px;
+  }
+
   .agent-info {
     display: flex;
     flex-direction: column;
@@ -1341,11 +1431,68 @@
     min-width: 0;
   }
 
+  .agent-row-controls {
+    display: inline-flex;
+    align-items: center;
+    gap: 10px;
+    flex: none;
+    margin-left: auto;
+    max-width: 100%;
+  }
+
+  .exec-mode-seg {
+    display: inline-flex;
+    align-items: center;
+    padding: 2px;
+    border-radius: var(--radius-sm);
+    background: var(--rail);
+    box-shadow: inset 0 0 0 1px var(--line);
+    gap: 2px;
+    flex: none;
+  }
+
+  .exec-mode-btn {
+    height: 22px;
+    padding: 0 8px;
+    border-radius: calc(var(--radius-sm) - 2px);
+    font-size: var(--text-meta);
+    line-height: 1;
+    color: var(--muted);
+    white-space: nowrap;
+    transition:
+      background-color 150ms var(--ease-spring-snappy),
+      color 140ms var(--ease-out-quint),
+      box-shadow 140ms var(--ease-out-quint);
+  }
+
+  .exec-mode-btn:hover:not(:disabled):not(.active) {
+    color: var(--ink-2);
+  }
+
+  .exec-mode-btn.active {
+    background: var(--surface);
+    color: var(--ink);
+    font-weight: var(--weight-medium);
+    box-shadow: var(--shadow-active-nav);
+  }
+
+  .exec-mode-btn.active.auto-tools {
+    background: var(--warn-soft);
+    color: var(--warn);
+    box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--warn) 32%, transparent);
+  }
+
+  .exec-mode-btn:disabled {
+    opacity: 0.6;
+    cursor: not-allowed;
+  }
+
   .agent-title-line {
     display: flex;
     align-items: center;
     gap: 7px;
     flex-wrap: wrap;
+    min-width: 0;
   }
 
   .row-warn-hint {

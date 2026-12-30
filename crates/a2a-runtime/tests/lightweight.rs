@@ -1033,6 +1033,7 @@ fn peer_agent_surface_and_descriptor_signature_binding_reject_tamper_and_transpl
             default_agent: Some("codex".into()),
             allowed_workdir: None,
             custom_agents: vec![],
+            agent_execution_modes: Default::default(),
         },
     )
     .unwrap();
@@ -1044,6 +1045,7 @@ fn peer_agent_surface_and_descriptor_signature_binding_reject_tamper_and_transpl
             default_agent: Some("claude".into()),
             allowed_workdir: None,
             custom_agents: vec![],
+            agent_execution_modes: Default::default(),
         },
     )
     .unwrap();

@@ -4364,7 +4364,8 @@ async fn execute_remote_payload_core(
         Some(Value::String(op)) => Some(op.as_str()),
         Some(_) => return Err(ErrorCode::PolicyDenied),
     };
-    let executor_request = SurfaceExecutionRequest {
+    let caller_circle = load_peer_metadata(dir, &peer.org_id).circle;
+    let mut executor_request = SurfaceExecutionRequest {
         capability_id: &response_capability,
         resource: &response_resource,
         operation: "resource.read",
@@ -4376,6 +4377,7 @@ async fn execute_remote_payload_core(
             instance_id: &peer.instance_id,
             task_id: &request.task_id,
             trace_id: &request.trace_id,
+            circle: Some(caller_circle),
         }),
     };
     let executor_snapshot = surface_executors
@@ -4448,6 +4450,9 @@ async fn execute_remote_payload_core(
                 req_bytes,
                 now,
             )?;
+            if let Some(ref mut caller) = executor_request.caller {
+                caller.circle = Some(decision.circle);
+            }
             reclaim_guest_after_call = decision.guest_reclaim_after_call;
             acl_consumed = true;
             peer_decision = Some((decision, std_kind, surface_id));

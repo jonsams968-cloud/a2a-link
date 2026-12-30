@@ -352,6 +352,7 @@ fn four_node_star_multihop_controlled_agent_sealed_drop_and_direct_return_e2e() 
                     default_agent: Some("codex".into()),
                     allowed_workdir: Some(agent_workdir.clone()),
                     custom_agents: vec![],
+                    agent_execution_modes: Default::default(),
                 },
             )
             .unwrap();

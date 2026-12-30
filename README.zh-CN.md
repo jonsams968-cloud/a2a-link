@@ -1,7 +1,7 @@
 # A2A-Link
 
 [![CI](https://github.com/jonsams968-cloud/a2a-link/actions/workflows/ci.yml/badge.svg)](https://github.com/jonsams968-cloud/a2a-link/actions/workflows/ci.yml)
-[![Release](https://img.shields.io/badge/release-v0.7.2-blue.svg)](https://github.com/jonsams968-cloud/a2a-link/releases/tag/v0.7.2)
+[![Release](https://img.shields.io/badge/release-v0.7.3-blue.svg)](https://github.com/jonsams968-cloud/a2a-link/releases/tag/v0.7.3)
 [![License: MITNC-1.0](https://img.shields.io/badge/License-MITNC--1.0-red.svg)](LICENSE)
 
 [English](README.md) | **简体中文**
@@ -24,26 +24,26 @@
 - **可控本地算力/GPU 执行面与单次密码学人工审批闸门**：通过 `a2a-node compute` 在 `<state-dir>/compute-surface.json` 显式登记白名单 CPU/GPU/NPU 任务模板（严禁任意 shell 执行，强制类型化参数白名单、绑定工作目录、剥离 `A2A_*` 环境变量与超时/输出配额）；跨节点触发高敏算力或 B/C 操作须经单次密码学绑定票据 `ApprovalTicket`（`x-a2a-link.approval_ticket/v1`，绑定 JCS `request_hash` + 128-bit 一次性 `nonce` + ≤60s TTL，超时/断连严格 fail-closed），支持在 `a2a-node ui`、桌面客户端或 `serve --interactive-approval` 实时放行或拒绝。
 - **三圈信任体系、Fail-Closed Per-Peer ACL 与陌生人门铃（`Knock`）**：原生区分 `self_device`（我的设备）、`friend`（朋友）与 `guest`（一次性访客）三圈边界，支持签名限定权限邀请码、按对端精细化面/配额/过期 ACL 与访客单次自动回收；提供零隐私泄露公开名片（`PublicAgentCard`）及默认关闭的反滥用门铃（持久化拉黑静默丢弃、冷却限频、64 条队列上限、机主四向处置）。
 - **通用受控操控面 + 内置本地受控出站代理 + 星型 4 节点 Sealed Drop**：通过 `SurfaceDescriptor v0.2` 统一五类标准能力面（`data` / `controlled_agent` / `transfer` / `storage_drop` / `compute`），内置零外部依赖本地出站策略代理（防 SSRF / 防 LAN / 防 DNS Rebinding / 防 Control API 端口访问 + `egress.blocked` 审计）、强制隔离浏览器 Profile 校验与响应凭据确定性脱敏；支持纯星型控制面异步作业与流式 ChaCha20-Poly1305 AEAD 盲投递闭环（`LocalDropStorage` + `NativeHttpTransferEngine`）。
-- **跨设备 `a2a-mcp` 网关 & 零依赖 TypeScript SDK**：内置暖态 `PersistentSessionClient` 连接池的 stdio MCP 网关 `a2a-mcp`（默认锁定 `--state-dir`、动态跟随 `node-profile.json` 中继配置，提供 `a2a_ask_peer` / `a2a_list_files` / `a2a_read_file` 高层工具、支持 `circle`/`surface_kind` 过滤及 4 节点星型编排工具 `a2a_operate` / `a2a_drop_create` / `a2a_transfer_run` / `a2a_drop_claim` / `a2a_job_status` / `a2a_job_cancel`），以及基于 Node 22+ 原生能力的 `@a2a-link/sdk` `0.7.2`。
+- **跨设备 `a2a-mcp` 网关 & 零依赖 TypeScript SDK**：内置暖态 `PersistentSessionClient` 连接池的 stdio MCP 网关 `a2a-mcp`（默认锁定 `--state-dir`、动态跟随 `node-profile.json` 中继配置，提供 `a2a_ask_peer` / `a2a_list_files` / `a2a_read_file` 高层工具、支持 `circle`/`surface_kind` 过滤及 4 节点星型编排工具 `a2a_operate` / `a2a_drop_create` / `a2a_transfer_run` / `a2a_drop_claim` / `a2a_job_status` / `a2a_job_cancel`），以及基于 Node 22+ 原生能力的 `@a2a-link/sdk` `0.7.3`。
 
 ## 安装与 3 分钟快速体验
 
 ### 1. 下载桌面客户端安装包或 5 平台预编译 CLI（推荐）
 
-从 [GitHub Releases (`v0.7.2`)](https://github.com/jonsams968-cloud/a2a-link/releases/tag/v0.7.2) 下载：
+从 [GitHub Releases (`v0.7.3`)](https://github.com/jonsams968-cloud/a2a-link/releases/tag/v0.7.3) 下载：
 
 - **独立桌面客户端安装程序（Rust Tauri v2 + Svelte 5，已内嵌 `a2a-node` + `a2a-surface-worker` + `a2a-mcp` Sidecar，附 `SHA256SUMS-desktop.txt`）**：
-  - **Windows (`x64`)**：`A2A-Link_0.7.2_x64_en-US.msi` / `A2A-Link_0.7.2_x64-setup.exe`
-  - **macOS (`arm64`)**：`A2A-Link_0.7.2_aarch64.dmg`
-  - **Linux (`x64`)**：`A2A-Link_0.7.2_amd64.AppImage` / `A2A-Link_0.7.2_amd64.deb`
+  - **Windows (`x64`)**：`A2A-Link_0.7.3_x64_en-US.msi` / `A2A-Link_0.7.3_x64-setup.exe`
+  - **macOS (`arm64`)**：`A2A-Link_0.7.3_aarch64.dmg`
+  - **Linux (`x64`)**：`A2A-Link_0.7.3_amd64.AppImage` / `A2A-Link_0.7.3_amd64.deb`
   - **全程零命令行开箱即联**：下载单个桌面安装包即可直接完成首次 2 步引导（设置本地密钥口令 + 选择「本机快速中继」或「跨设备公网中继」），后台自动拉起内置节点进入真实工作台；已初始化设备可直接输口令解锁（并支持启动前切换中继模式），或自动静默接入已在运行的本机 `a2a-node`。
 - **5 平台预编译 CLI 归档（`linux-x86_64`、`linux-aarch64`、`windows-x86_64`、`macos-arm64`、`macos-x86_64`，附 `SHA256SUMS.txt`）**：每个压缩包均随附 `a2a-node`、`a2a-mcp`、`a2a-surface-worker`（Windows 为 `.exe`）、`README.md` 与 `LICENSE`：
 
 ```bash
-tar -xzf a2a-link-v0.7.2-linux-x86_64.tar.gz
-export PATH="$PWD/a2a-link-v0.7.2-linux-x86_64:$PATH"
-a2a-node --version             # a2a-node 0.7.2 (protocol 0.2.1)
-a2a-surface-worker --version   # a2a-surface-worker 0.7.2
+tar -xzf a2a-link-v0.7.3-linux-x86_64.tar.gz
+export PATH="$PWD/a2a-link-v0.7.3-linux-x86_64:$PATH"
+a2a-node --version             # a2a-node 0.7.3 (protocol 0.2.1)
+a2a-surface-worker --version   # a2a-surface-worker 0.7.3
 ```
 
 或在 Linux / macOS / Windows 上直接原生源码构建（无需额外交叉环境变量）：
@@ -272,7 +272,7 @@ printf '%s\n' \
       --relay wss://relay.example.com
 ```
 
-- **TypeScript SDK（`sdk/typescript`）**：`@a2a-link/sdk` `0.7.2` 基于 Node 22+ 原生 `node:crypto` 与 `WebSocket`，零第三方运行时依赖，21/21 测试通过；`npm pack --dry-run` 严格包含编译产物、完整 `.d.ts` 类型声明、`README.md` 与 `LICENSE`（符合 `MITNC-1.0` §1），详见 [`sdk/typescript/README.md`](sdk/typescript/README.md)。
+- **TypeScript SDK（`sdk/typescript`）**：`@a2a-link/sdk` `0.7.3` 基于 Node 22+ 原生 `node:crypto` 与 `WebSocket`，零第三方运行时依赖，21/21 测试通过；`npm pack --dry-run` 严格包含编译产物、完整 `.d.ts` 类型声明、`README.md` 与 `LICENSE`（符合 `MITNC-1.0` §1），详见 [`sdk/typescript/README.md`](sdk/typescript/README.md)。
 
 ## 本地开发与全量验证（Development & Verification）
 

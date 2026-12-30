@@ -343,9 +343,13 @@ impl ControlClient {
         self.request_json(Method::GET, "/api/v1/agents", None).await
     }
 
-    pub async fn select_agents(&self, payload: Value) -> Result<Value, ControlError> {
-        self.request_json(Method::POST, "/api/v1/agents/select", Some(payload))
+    pub async fn put_agents(&self, payload: Value) -> Result<Value, ControlError> {
+        self.request_json(Method::PUT, "/api/v1/agents", Some(payload))
             .await
+    }
+
+    pub async fn select_agents(&self, payload: Value) -> Result<Value, ControlError> {
+        self.put_agents(payload).await
     }
 
     pub async fn get_surfaces(&self) -> Result<Value, ControlError> {
@@ -564,5 +568,38 @@ mod tests {
             }
             other => panic!("unexpected event: {other:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn put_agents_sends_put_method_and_forwards_execution_modes() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = vec![0u8; 4096];
+            let n = sock.read(&mut buf).await.unwrap();
+            let req = String::from_utf8_lossy(&buf[..n]).to_string();
+            let resp = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 29\r\n\r\n{\"ok\":true,\"live_reloaded\":1}";
+            sock.write_all(resp.as_bytes()).await.unwrap();
+            req
+        });
+
+        let url = validate_loopback_control_url(&format!("http://{addr}")).unwrap();
+        let tok = ControlToken::parse("agents-token-123").unwrap();
+        let client = ControlClient::new(url, tok).unwrap();
+        let val = client
+            .put_agents(json!({
+                "selected_agents": ["agy"],
+                "agent_execution_modes": { "agy": "auto_tools" }
+            }))
+            .await
+            .unwrap();
+        assert_eq!(val["ok"], true);
+
+        let raw_req = server.await.unwrap();
+        assert!(raw_req.starts_with("PUT /api/v1/agents HTTP/1.1"));
+        assert!(raw_req.contains("\"agent_execution_modes\""));
+        assert!(raw_req.contains("\"auto_tools\""));
     }
 }

@@ -117,15 +117,30 @@ vi.mock("@tauri-apps/api/core", () => ({
       case "control_agents":
         return mockTauri.agents;
       case "control_select_agents": {
-        const payload = (args as { payload?: { selected_agents?: string[]; default_agent?: string; allowed_workdir?: string } })?.payload;
-        if (payload?.selected_agents) {
+        const payload = (args as {
+          payload?: {
+            selected_agents?: string[];
+            default_agent?: string;
+            allowed_workdir?: string;
+            agent_execution_modes?: Record<string, "safe" | "auto_tools">;
+          };
+        })?.payload;
+        if (payload) {
+          const mergedModes = {
+            ...(mockTauri.agents.agent_execution_modes ?? {}),
+            ...(payload.agent_execution_modes ?? {}),
+          };
           mockTauri.agents = {
             ...mockTauri.agents,
             default_agent: payload.default_agent ?? mockTauri.agents.default_agent,
             allowed_workdir: payload.allowed_workdir ?? mockTauri.agents.allowed_workdir,
+            agent_execution_modes: mergedModes,
             agents: mockTauri.agents.agents.map((a) => ({
               ...a,
-              selected: payload.selected_agents!.includes(a.id),
+              selected: payload.selected_agents
+                ? payload.selected_agents.includes(a.id)
+                : a.selected,
+              execution_mode: mergedModes[a.id] ?? a.execution_mode ?? "safe",
             })),
           };
         }
@@ -2233,5 +2248,125 @@ describe("A2A-Link Desktop v0.7.1 Particle Globe PNG Pairing, MCP JSON/TOML & GU
         !allUiSource.includes(`"${k}"`),
     );
     expect(unused).toEqual([]);
+  });
+
+  it("renders built-in CLI execution mode toggle in AccessWorkspace with self_device-only tooltip and persists via control_select_agents (PUT /api/v1/agents)", async () => {
+    const onSaveAgents = vi.fn().mockResolvedValue(undefined);
+    const sampleAgents = {
+      allowed_workdir: "/tmp/work",
+      default_agent: "agy",
+      agent_execution_modes: { agy: "safe" as const, codex: "auto_tools" as const },
+      agents: [
+        {
+          id: "agy",
+          display_name: "Antigravity CLI",
+          kind: "builtin" as const,
+          installed: true,
+          selected: true,
+          default: true,
+          execution_mode: "safe" as const,
+        },
+        {
+          id: "codex",
+          display_name: "OpenAI Codex CLI",
+          kind: "builtin" as const,
+          installed: true,
+          selected: false,
+          execution_mode: "auto_tools" as const,
+        },
+        {
+          id: "gemini",
+          display_name: "Gemini CLI",
+          kind: "builtin" as const,
+          installed: false,
+          selected: false,
+          execution_mode: "safe" as const,
+        },
+        {
+          id: "ollama-local",
+          display_name: "Custom Ollama",
+          kind: "custom" as const,
+          installed: true,
+          selected: true,
+          execution_mode: "safe" as const,
+        },
+      ],
+    };
+
+    const { unmount } = render(AccessWorkspace, {
+      props: {
+        peers: [],
+        pairings: [],
+        agents: sampleAgents,
+        surfaces: { surface_roots: [], worker_available: true },
+        compute: { configured: false, active_on_node: false, jobs: [] },
+        pairModalOpen: false,
+        locale: "zh-CN",
+        m: getMessages("zh-CN"),
+        onOpenPairModal: () => {},
+        onClosePairModal: () => {},
+        onRevokePeer: async () => {},
+        onCreatePairing: async () => ({ pairing_id: "p1", code: "c", expires_at: "" }),
+        onAcceptPairing: async () => ({ peer_org_id: "o", kind: "offer" }),
+        onRevokePairing: async () => {},
+        onSaveAgents,
+        onSaveSurfaces: async () => {},
+      },
+    });
+
+    // Built-in installed/enabled agents show the dual-state toggle; missing built-ins and custom agents do not.
+    const agyToggle = screen.getByTestId("agent-mode-toggle-agy");
+    const codexToggle = screen.getByTestId("agent-mode-toggle-codex");
+    expect(screen.queryByTestId("agent-mode-toggle-gemini")).toBeNull();
+    expect(screen.queryByTestId("agent-mode-toggle-ollama-local")).toBeNull();
+
+    const agySafeBtn = within(agyToggle).getByRole("button", { name: "纯对话" });
+    const agyAutoBtn = within(agyToggle).getByRole("button", { name: "允许执行" });
+    expect(agySafeBtn).toHaveAttribute("aria-pressed", "true");
+    expect(agyAutoBtn).toHaveAttribute("aria-pressed", "false");
+
+    const codexAutoBtn = within(codexToggle).getByRole("button", { name: "允许执行" });
+    expect(codexAutoBtn).toHaveAttribute("aria-pressed", "true");
+
+    // Switching agy from safe -> auto_tools calls onSaveAgents with agent_execution_modes map.
+    await fireEvent.click(agyAutoBtn);
+    await waitFor(() => {
+      expect(onSaveAgents).toHaveBeenCalledWith(["agy", "ollama-local"], "agy", "/tmp/work", {
+        agy: "auto_tools",
+        codex: "auto_tools",
+        gemini: "safe",
+      });
+    });
+
+    // Verify bilingual Tooltip copy explicitly states self_device-only and friend/guest safe fallback.
+    expect(getMessages("zh-CN").tooltipAgentExecMode).toContain("self_device");
+    expect(getMessages("zh-CN").tooltipAgentExecMode).toContain("朋友与访客圈始终限制为安全模式");
+    expect(getMessages("en").capAgentModeSafe).toBe("Chat only");
+    expect(getMessages("en").capAgentModeAutoTools).toBe("Allow tools");
+    expect(getMessages("en").tooltipAgentExecMode).toContain("self_device");
+    expect(getMessages("en").tooltipAgentExecMode).toContain("Friends and Guests");
+    expect(Object.keys(getMessages("zh-CN")).sort()).toEqual(
+      Object.keys(getMessages("en")).sort(),
+    );
+
+    unmount();
+
+    // End-to-end through App.svelte -> invoke("control_select_agents") with agent_execution_modes.
+    (window as unknown as { __TAURI_INTERNALS__?: object }).__TAURI_INTERNALS__ = {};
+    mockTauri.status = makeLiveStatus("wss://relay.example.com");
+    mockTauri.agents = sampleAgents;
+    mockTauri.calls = [];
+    render(App);
+    const navAccess = await screen.findByRole("button", { name: "权限" });
+    await fireEvent.click(navAccess);
+    const appAgyToggle = await screen.findByTestId("agent-mode-toggle-agy");
+    await fireEvent.click(within(appAgyToggle).getByRole("button", { name: "允许执行" }));
+    await waitFor(() => {
+      const saveCall = mockTauri.calls.find((c) => c.cmd === "control_select_agents");
+      expect(saveCall).toBeDefined();
+      const payload = (saveCall?.args as { payload?: Record<string, unknown> })?.payload;
+      expect(payload?.agent_execution_modes).toMatchObject({ agy: "auto_tools" });
+    });
+    delete (window as unknown as { __TAURI_INTERNALS__?: object }).__TAURI_INTERNALS__;
   });
 });

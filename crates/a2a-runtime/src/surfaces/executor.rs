@@ -2,6 +2,7 @@
 //! concrete execution backends (read-only data surface, local CLI agent
 //! surface, and future v0.5 compute/GPU surfaces).
 
+use crate::storage::trust::TrustCircle;
 use a2a_protocol::{ErrorCode, StandardSurfaceKind, SurfaceMode};
 use async_trait::async_trait;
 use serde_json::Value;
@@ -39,6 +40,7 @@ pub struct SurfaceCallerContext<'a> {
     pub instance_id: &'a str,
     pub task_id: &'a str,
     pub trace_id: &'a str,
+    pub circle: Option<TrustCircle>,
 }
 
 #[derive(Debug, Clone)]
