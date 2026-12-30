@@ -26,7 +26,9 @@
     | "layout"
     | "terminal"
     | "activity"
-    | "layers";
+    | "layers"
+    | "bell"
+    | "shield";
 
   let { name, size = 15 }: { name: IconName; size?: number } = $props();
 </script>
@@ -117,5 +119,10 @@
   {:else if name === "layers"}
     <path d="M8 2.6L13.6 5.6 8 8.6 2.4 5.6 8 2.6z" />
     <path d="M2.4 8.6L8 11.6l5.6-3M2.4 11.2L8 14.2l5.6-3" />
+  {:else if name === "bell"}
+    <path d="M4.2 6.8a3.8 3.8 0 117.6 0c0 2.5.9 3.6 1.4 4.2H2.8c.5-.6 1.4-1.7 1.4-4.2z" />
+    <path d="M6.7 13.2a1.4 1.4 0 002.6 0" />
+  {:else if name === "shield"}
+    <path d="M8 2.2l4.8 1.9v3.6c0 3-2 5-4.8 6.1-2.8-1.1-4.8-3.1-4.8-6.1V4.1L8 2.2z" />
   {/if}
 </svg>

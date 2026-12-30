@@ -5,14 +5,26 @@
   import { portal } from "../lib/portal";
   import { encodeQrSvgData } from "../lib/qr";
   import type { Messages } from "../lib/i18n";
+  import type {
+    PeerApprovalMode,
+    PeerPolicy,
+    StandardSurfaceKind,
+    TrustCircle,
+  } from "../types/a2a";
 
   interface Props {
     open: boolean;
+    initialCircle?: TrustCircle;
     m: Messages;
     onClose: () => void;
     onCreatePairing: (
       ttl: string,
       allowLoopback: boolean,
+      scoped?: {
+        circle?: TrustCircle;
+        label?: string;
+        policy?: PeerPolicy;
+      },
     ) => Promise<{ pairing_id: string; code: string; expires_at: string }>;
     onAcceptPairing: (
       code: string,
@@ -20,10 +32,24 @@
     ) => Promise<{ peer_org_id: string; kind: string; ack_code?: string }>;
   }
 
-  let { open, m, onClose, onCreatePairing, onAcceptPairing }: Props = $props();
+  let { open, initialCircle = "self_device", m, onClose, onCreatePairing, onAcceptPairing }: Props =
+    $props();
+
+  const SURFACE_OPTIONS: StandardSurfaceKind[] = [
+    "data",
+    "controlled_agent",
+    "transfer",
+    "storage_drop",
+    "compute",
+  ];
 
   let modalTab = $state<"create" | "accept">("create");
   let ttl = $state("5m");
+  let inviteCircle = $state<TrustCircle>("self_device");
+  let friendLabel = $state("");
+  let allowedKinds = $state<StandardSurfaceKind[]>(["data"]);
+  let allowedIdsText = $state("data");
+  let approvalMode = $state<PeerApprovalMode>("always_ask");
   let allowLoopback = $state(false);
   let offerResult = $state<{ pairing_id: string; code: string; expires_at: string } | null>(null);
   let acceptInput = $state("");
@@ -43,8 +69,30 @@
       copiedKey = null;
       return;
     }
+    inviteCircle = initialCircle;
     return registerEscapeHandler(60, onClose);
   });
+
+  function surfaceLabel(kind: StandardSurfaceKind): string {
+    switch (kind) {
+      case "data":
+        return m.surfaceKindData;
+      case "controlled_agent":
+        return m.surfaceKindControlledAgent;
+      case "transfer":
+        return m.surfaceKindTransfer;
+      case "storage_drop":
+        return m.surfaceKindStorageDrop;
+      case "compute":
+        return m.surfaceKindCompute;
+    }
+  }
+
+  function toggleInviteKind(kind: StandardSurfaceKind) {
+    allowedKinds = allowedKinds.includes(kind)
+      ? allowedKinds.filter((k) => k !== kind)
+      : [...allowedKinds, kind];
+  }
 
   async function copyText(text: string, key: string) {
     try {
@@ -62,7 +110,24 @@
     modalBusy = true;
     modalError = null;
     try {
-      offerResult = await onCreatePairing(ttl, allowLoopback);
+      if (inviteCircle === "self_device") {
+        offerResult = await onCreatePairing(ttl, allowLoopback);
+      } else {
+        const ids = allowedIdsText
+          .split(",")
+          .map((s) => s.trim())
+          .filter(Boolean);
+        offerResult = await onCreatePairing(ttl, allowLoopback, {
+          circle: inviteCircle,
+          label: friendLabel.trim() || undefined,
+          policy: {
+            allowed_surface_kinds: allowedKinds,
+            allowed_surface_ids: ids,
+            approval_mode: approvalMode,
+            label: friendLabel.trim() || undefined,
+          },
+        });
+      }
     } catch (err) {
       modalError = err instanceof Error ? err.message : "Failed";
     } finally {
@@ -143,6 +208,58 @@
 
       <div class="modal-body">
         {#if modalTab === "create"}
+          <div class="ttl-row">
+            <span class="ttl-label">{m.pairCircleLabel}</span>
+            <div class="ttl-group">
+              <button
+                type="button"
+                class={["ttl-opt", inviteCircle === "self_device" && "active"]}
+                onclick={() => (inviteCircle = "self_device")}
+              >
+                {m.circleSelfDevice}
+              </button>
+              <button
+                type="button"
+                class={["ttl-opt", inviteCircle === "friend" && "active"]}
+                onclick={() => (inviteCircle = "friend")}
+              >
+                {m.circleFriend}
+              </button>
+            </div>
+          </div>
+
+          {#if inviteCircle === "friend"}
+            <div class="scoped-box" data-testid="scoped-invite-wizard">
+              <input
+                bind:value={friendLabel}
+                placeholder={m.pairFriendLabelPlaceholder}
+                class="field"
+              />
+              <div class="scoped-checks">
+                {#each SURFACE_OPTIONS as kind (kind)}
+                  <label class="scoped-chip">
+                    <input
+                      type="checkbox"
+                      checked={allowedKinds.includes(kind)}
+                      onchange={() => toggleInviteKind(kind)}
+                    />
+                    <span>{surfaceLabel(kind)}</span>
+                  </label>
+                {/each}
+              </div>
+              <input
+                bind:value={allowedIdsText}
+                placeholder={m.peerAclIdsLabel}
+                class="field mono"
+              />
+              <select bind:value={approvalMode} class="field" aria-label={m.peerAclApprovalLabel}>
+                <option value="always_ask">{m.peerAclApprovalAlwaysAsk}</option>
+                <option value="auto_read_only">{m.peerAclApprovalAutoReadOnly}</option>
+                <option value="bounded_budget">{m.peerAclApprovalBoundedBudget}</option>
+              </select>
+            </div>
+          {/if}
+
           <div class="ttl-row">
             <span class="ttl-label">{m.pairTtlLabel}</span>
             <div class="ttl-group">
@@ -471,6 +588,34 @@
     gap: 7px;
     font-size: var(--text-meta);
     color: var(--muted);
+  }
+
+  .scoped-box {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    padding: 10px;
+    border-radius: var(--radius-md);
+    background: var(--surface-subtle);
+    box-shadow: inset 0 0 0 1px var(--line);
+  }
+
+  .scoped-checks {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+  }
+
+  .scoped-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    padding: 3px 7px;
+    border-radius: var(--radius-sm);
+    background: var(--surface);
+    box-shadow: inset 0 0 0 1px var(--line);
+    font-size: var(--text-meta);
+    color: var(--ink-2);
   }
 
   .modal-err {

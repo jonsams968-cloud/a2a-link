@@ -144,7 +144,20 @@ fn stdio_initialize_list_and_l0_tool_roundtrip() {
         .iter()
         .map(|tool| tool["name"].as_str().unwrap())
         .collect();
-    assert_eq!(names, vec!["a2a_find", "a2a_call", "a2a_audit"]);
+    assert_eq!(
+        names,
+        vec![
+            "a2a_find",
+            "a2a_call",
+            "a2a_audit",
+            "a2a_operate",
+            "a2a_drop_create",
+            "a2a_drop_claim",
+            "a2a_transfer_run",
+            "a2a_job_status",
+            "a2a_job_cancel",
+        ]
+    );
 
     let card: Value = serde_json::from_str(text_of(&responses[2])).unwrap();
     assert_eq!(card["x-a2a-link"]["discoveryOnly"], true);

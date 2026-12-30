@@ -2,7 +2,7 @@
 //! concrete execution backends (read-only data surface, local CLI agent
 //! surface, and future v0.5 compute/GPU surfaces).
 
-use a2a_protocol::{ErrorCode, SurfaceMode};
+use a2a_protocol::{ErrorCode, StandardSurfaceKind, SurfaceMode};
 use async_trait::async_trait;
 use serde_json::Value;
 
@@ -10,8 +10,25 @@ use serde_json::Value;
 pub enum SurfaceKind {
     ReadOnlyData,
     LocalAgent,
+    ControlledAgent,
+    Transfer,
+    StorageDrop,
     Compute,
+    AsyncJobs,
     Custom(&'static str),
+}
+
+impl SurfaceKind {
+    pub fn standard_kind(self) -> Option<StandardSurfaceKind> {
+        match self {
+            Self::ReadOnlyData => Some(StandardSurfaceKind::Data),
+            Self::LocalAgent | Self::ControlledAgent => Some(StandardSurfaceKind::ControlledAgent),
+            Self::Transfer => Some(StandardSurfaceKind::Transfer),
+            Self::StorageDrop => Some(StandardSurfaceKind::StorageDrop),
+            Self::Compute => Some(StandardSurfaceKind::Compute),
+            Self::AsyncJobs | Self::Custom(_) => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -54,6 +71,18 @@ pub trait SurfaceExecutor: Send + Sync {
     /// Return `true` if this executor handles the incoming `resource.read`
     /// parameter payload.
     fn supports_request(&self, parameters: &Value) -> bool;
+
+    /// For read-only data surfaces, return all mounted root aliases so ACL
+    /// checks and multi-root `list "."` projections stay aligned with real roots.
+    fn data_root_aliases(&self) -> Vec<String> {
+        Vec::new()
+    }
+
+    /// For read-only data surfaces, resolve the canonical mounted root alias
+    /// targeted by `parameters` (returns `None` for multi-root `list "."`).
+    fn resolve_data_acl_target(&self, _parameters: &Value) -> Option<String> {
+        None
+    }
 
     /// Execute a validated A-class `resource.read` surface request and return
     /// the inner `data` JSON object.

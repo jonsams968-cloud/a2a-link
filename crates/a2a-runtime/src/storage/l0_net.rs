@@ -10,19 +10,30 @@ use crate::kernel::recovery::{
     authorize_concurrent, OnlineRevocationOracle, PrecommitRevocationGuard,
 };
 use crate::kernel::revocation::{OracleClientConfig, RevocationOracleRouter};
+use crate::storage::doorbell::{
+    decode_knock_wire, receive_knock, KnockReceiveOutcome, KNOCK_WIRE_MAGIC,
+};
 use crate::storage::l0::{
     append_audit_event, append_line, audit_resume, build_signed_lease, default_a_constraints,
     empty_signature, harness_path, hex_decode, hex_encode, load_json, load_state, offset,
     parse_action, principal_path, receipts_path, sign_excluding, unique_suffix, L0CallSummary,
     L0CardFormat, LoadedState,
 };
+use crate::storage::pairing::{load_node_profile, load_peer_metadata};
+use crate::storage::trust::{
+    authorize_and_consume_peer_acl, finalize_peer_acl_usage, peer_can_discover_surface,
+    PeerApprovalMode, TrustCircle,
+};
 use crate::support::{
     restrict_dir, validate_identifier, write_atomic_file_restricted, L0Error, L0Result,
 };
 use crate::surfaces::agents::{load_agent_surface_config, AgentSurfaceRuntime};
+use crate::surfaces::approval::HumanApprovalGate;
+use crate::surfaces::async_jobs::{AsyncJobManager, AsyncJobsSurfaceExecutor};
 use crate::surfaces::compute::{
-    load_compute_surface_config, summarize_compute_job, ComputeApprovalPolicy, ComputeDevice,
-    ComputeSurfaceExecutor, MAX_COMPUTE_OUTPUT_BYTES, MAX_COMPUTE_PARAMS, MAX_COMPUTE_TIMEOUT_MS,
+    load_compute_surface_config, summarize_compute_job, ComputeApprovalGate, ComputeApprovalPolicy,
+    ComputeDevice, ComputeJobSpec, ComputeSurfaceExecutor, MAX_COMPUTE_OUTPUT_BYTES,
+    MAX_COMPUTE_PARAMS, MAX_COMPUTE_TIMEOUT_MS,
 };
 use crate::surfaces::executor::{
     SurfaceCallerContext, SurfaceExecutionRequest, SurfaceExecutor, SurfaceKind,
@@ -31,6 +42,9 @@ use crate::surfaces::files::{
     load_surface_descriptor, new_surface_descriptor, persist_surface_descriptor, SurfaceConfig,
     SurfaceRuntime,
 };
+use crate::surfaces::guardrails::{load_controlled_agents_config, ControlledAgentExecutor};
+use crate::surfaces::storage_drop::{load_storage_drop_config, StorageDropExecutor};
+use crate::surfaces::transfer::{load_transfer_config, TransferSurfaceExecutor};
 use a2a_crypto::{operation_digest, sha256_jcs};
 use a2a_identity_policy::{
     public_key_bytes, sign_surface_descriptor, validate_key_rotation, verify_record,
@@ -43,8 +57,8 @@ use a2a_protocol::{
     ErrorCode, HarnessRecord, Hop, HpkeEncryption, InstanceLease, KeyRotation,
     OperationDigestInput, PrincipalRecord, ProofAttestation, ProofGrade, ProofProvenance,
     RevocationEpoch, RevocationEpochPair, RevocationProof, RevocationSubjectType, RiskClass,
-    SideEffect, Signature, SubjectStatus, TaskReceipt, TaskState, TraceBudget, DIGEST_DOMAIN,
-    PROOF_SPEC_VERSION, SPEC_PACKAGE_VERSION, SPEC_VERSION,
+    SideEffect, Signature, StandardSurfaceKind, SubjectStatus, TaskReceipt, TaskState, TraceBudget,
+    DIGEST_DOMAIN, PROOF_SPEC_VERSION, SPEC_PACKAGE_VERSION, SPEC_VERSION,
 };
 use a2a_transport::{
     decode_envelope, decode_session_handshake_request, decode_session_record, encode_envelope,
@@ -920,6 +934,18 @@ fn load_peer_by_org(dir: &Path, org_id: &str) -> L0Result<PeerBundle> {
 
 /// Verify and render local discovery cards, optionally including imported peer cards.
 pub fn find_with_peers(dir: &Path, format: L0CardFormat, include_peers: bool) -> L0Result<String> {
+    find_with_peers_filtered(dir, format, include_peers, None, None)
+}
+
+/// Verify and render discovery cards with optional three-circle (`circle_filter`)
+/// and standard surface kind (`surface_kind_filter`) filtering.
+pub fn find_with_peers_filtered(
+    dir: &Path,
+    format: L0CardFormat,
+    include_peers: bool,
+    circle_filter: Option<TrustCircle>,
+    surface_kind_filter: Option<StandardSurfaceKind>,
+) -> L0Result<String> {
     let state = load_state(dir)?;
     let org_verifying = state.org_key.verifying_key();
     let now = OffsetDateTime::now_utc()
@@ -938,6 +964,15 @@ pub fn find_with_peers(dir: &Path, format: L0CardFormat, include_peers: bool) ->
     let local_compute = load_compute_surface_config(dir)?
         .filter(|cfg| !cfg.jobs.is_empty())
         .map(|cfg| compute_jobs_to_discovery(&peer_compute_jobs_from_config(&cfg)));
+    let local_has_controlled = load_controlled_agents_config(dir)
+        .map(|c| !c.profiles.is_empty())
+        .unwrap_or(false);
+    let local_has_transfer = load_transfer_config(dir)
+        .map(|c| c.enabled)
+        .unwrap_or(false);
+    let local_has_drop = load_storage_drop_config(dir)
+        .map(|c| c.enabled)
+        .unwrap_or(false);
 
     struct DiscoveryCardEntry {
         card: CapabilityCard,
@@ -946,23 +981,57 @@ pub fn find_with_peers(dir: &Path, format: L0CardFormat, include_peers: bool) ->
         compute: Option<Vec<A2aComputeJobDiscovery>>,
     }
 
+    let matches_surface_kind = |kind: StandardSurfaceKind,
+                                has_data: bool,
+                                has_agent: bool,
+                                has_compute: bool,
+                                has_transfer: bool,
+                                has_drop: bool| {
+        match kind {
+            StandardSurfaceKind::Data => has_data,
+            StandardSurfaceKind::ControlledAgent => has_agent,
+            StandardSurfaceKind::Compute => has_compute,
+            StandardSurfaceKind::Transfer => has_transfer,
+            StandardSurfaceKind::StorageDrop => has_drop,
+        }
+    };
+
     let mut entries: Vec<DiscoveryCardEntry> = Vec::new();
-    for card in &state.cards {
-        verify_record(
-            card,
-            &card.card_signature,
-            &["card_signature"],
-            &org_verifying,
-        )?;
-        entries.push(DiscoveryCardEntry {
-            card: card.clone(),
-            surface: local_surface.clone(),
-            agents: local_agents.clone(),
-            compute: local_compute.clone(),
-        });
+    let include_local = circle_filter.is_none() || circle_filter == Some(TrustCircle::SelfDevice);
+    let local_kind_ok = surface_kind_filter.is_none_or(|kind| {
+        matches_surface_kind(
+            kind,
+            local_surface.is_some(),
+            local_agents.is_some() || local_has_controlled,
+            local_compute.is_some(),
+            local_has_transfer,
+            local_has_drop,
+        )
+    });
+    if include_local && local_kind_ok {
+        for card in &state.cards {
+            verify_record(
+                card,
+                &card.card_signature,
+                &["card_signature"],
+                &org_verifying,
+            )?;
+            entries.push(DiscoveryCardEntry {
+                card: card.clone(),
+                surface: local_surface.clone(),
+                agents: local_agents.clone(),
+                compute: local_compute.clone(),
+            });
+        }
     }
     if include_peers {
         for peer in load_peers(dir)? {
+            let meta = load_peer_metadata(dir, &peer.org_id);
+            if let Some(target_circle) = circle_filter {
+                if meta.circle != target_circle {
+                    continue;
+                }
+            }
             let (peer_org_key, _, _, _) = verify_peer_bundle(&peer)?;
             let peer_surface = match peer.surface_descriptor {
                 Some(descriptor) => {
@@ -1005,6 +1074,23 @@ pub fn find_with_peers(dir: &Path, format: L0CardFormat, include_peers: bool) ->
                 }
                 None => None,
             };
+            if let Some(target_kind) = surface_kind_filter {
+                let policy_allows = meta
+                    .policy
+                    .as_ref()
+                    .is_some_and(|p| p.allowed_surface_kinds.contains(&target_kind));
+                let bundle_advertises = matches_surface_kind(
+                    target_kind,
+                    peer_surface.is_some(),
+                    peer_agents.is_some(),
+                    peer_compute.is_some(),
+                    false,
+                    false,
+                );
+                if !bundle_advertises && !policy_allows {
+                    continue;
+                }
+            }
             for card in peer.cards {
                 entries.push(DiscoveryCardEntry {
                     card,
@@ -2607,6 +2693,8 @@ pub struct NodeServer {
     attestation_keys: BTreeMap<String, BTreeMap<String, VerifyingKey>>,
     remote_data_scope: Option<String>,
     kill_switch: AtomicBool,
+    knock_notify: Arc<tokio::sync::Notify>,
+    approval_gate: RwLock<Option<Arc<HumanApprovalGate>>>,
 }
 
 #[derive(Clone)]
@@ -2788,6 +2876,8 @@ impl NodeServer {
             attestation_keys: BTreeMap::new(),
             remote_data_scope: None,
             kill_switch: AtomicBool::new(false),
+            knock_notify: Arc::new(tokio::sync::Notify::new()),
+            approval_gate: RwLock::new(None),
         })
     }
 
@@ -2907,6 +2997,62 @@ impl NodeServer {
         if let Some(surface) = compute_surface {
             guard.push(Arc::new(surface));
         }
+    }
+
+    /// Live-reload or clear the universal controlled agent surface.
+    pub fn update_controlled_agent_surface(&self, executor: Option<Arc<ControlledAgentExecutor>>) {
+        let mut guard = self
+            .surface_executors
+            .write()
+            .expect("surface executors lock");
+        guard.retain(|e| e.kind() != SurfaceKind::ControlledAgent);
+        if let Some(exec) = executor {
+            guard.push(exec);
+        }
+    }
+
+    /// Live-reload or clear the high-speed transfer surface.
+    pub fn update_transfer_surface(&self, executor: Option<Arc<TransferSurfaceExecutor>>) {
+        let mut guard = self
+            .surface_executors
+            .write()
+            .expect("surface executors lock");
+        guard.retain(|e| e.kind() != SurfaceKind::Transfer);
+        if let Some(exec) = executor {
+            guard.push(exec);
+        }
+    }
+
+    /// Live-reload or clear the local isolated storage drop surface.
+    pub fn update_storage_drop_surface(&self, executor: Option<Arc<StorageDropExecutor>>) {
+        let mut guard = self
+            .surface_executors
+            .write()
+            .expect("surface executors lock");
+        guard.retain(|e| e.kind() != SurfaceKind::StorageDrop);
+        if let Some(exec) = executor {
+            guard.push(exec);
+        }
+    }
+
+    /// Attach or replace the star-control async job query/cancel surface.
+    pub fn update_async_jobs_surface(&self, manager: Arc<AsyncJobManager>) {
+        let mut guard = self
+            .surface_executors
+            .write()
+            .expect("surface executors lock");
+        guard.retain(|e| e.kind() != SurfaceKind::AsyncJobs);
+        guard.push(Arc::new(AsyncJobsSurfaceExecutor::new(manager)));
+    }
+
+    pub fn knock_notify(&self) -> &Arc<tokio::sync::Notify> {
+        &self.knock_notify
+    }
+
+    /// Attach or replace the human approval gate enforced for per-peer
+    /// `PeerApprovalMode::AlwaysAsk` / `AutoReadOnly` policies across all surfaces.
+    pub fn set_approval_gate(&self, gate: Option<Arc<HumanApprovalGate>>) {
+        *self.approval_gate.write().expect("approval gate lock") = gate;
     }
 
     /// Live-reload or clear the read-only file surface and refresh `surface-descriptor.json`.
@@ -3076,6 +3222,9 @@ impl NodeServer {
             }))
             .unwrap_or_else(|_| br#"{"error":"PolicyDenied"}"#.to_vec());
         }
+        if wire.starts_with(KNOCK_WIRE_MAGIC) {
+            return self.handle_knock_wire(wire, now);
+        }
         if wire.starts_with(SESSION_HANDSHAKE_MAGIC) {
             return self.handle_session_handshake(wire);
         }
@@ -3103,6 +3252,65 @@ impl NodeServer {
                 }))
                 .unwrap_or_else(|_| br#"{"error":"INTERNAL"}"#.to_vec())
             }
+        }
+    }
+
+    fn handle_knock_wire(&self, wire: &[u8], now: &str) -> Vec<u8> {
+        let knock = match decode_knock_wire(wire) {
+            Ok(req) => req,
+            Err(_) => {
+                return serde_json::to_vec(&json!({
+                    "status": "rejected",
+                    "error": "malformed knock frame",
+                }))
+                .unwrap_or_else(|_| br#"{"status":"rejected"}"#.to_vec());
+            }
+        };
+        let sender_org = knock.sender_org_id.clone();
+        let sender_fp = knock.sender_key_fingerprint.clone();
+        let surface_kind = knock.requested_surface_kind.as_str().to_string();
+        let surface_id = knock.requested_surface_id.clone();
+        match receive_knock(&self.dir, knock, now) {
+            Ok(KnockReceiveOutcome::Accepted { knock_id }) => {
+                let _ = self.record_control_audit_event(
+                    "knock.received",
+                    &json!({
+                        "knock_id": knock_id,
+                        "sender_org_id": sender_org,
+                        "sender_key_fingerprint": sender_fp,
+                        "requested_surface_kind": surface_kind,
+                        "requested_surface_id": surface_id,
+                    }),
+                    now,
+                );
+                self.knock_notify.notify_waiters();
+                serde_json::to_vec(&json!({
+                    "status": "accepted",
+                    "knock_id": knock_id,
+                }))
+                .unwrap_or_else(|_| br#"{"status":"accepted"}"#.to_vec())
+            }
+            Ok(KnockReceiveOutcome::SilentlyBlocked) => serde_json::to_vec(&json!({
+                "status": "rejected",
+            }))
+            .unwrap_or_else(|_| br#"{"status":"rejected"}"#.to_vec()),
+            Ok(outcome) => {
+                let _ = self.record_control_audit_event(
+                    "knock.rejected",
+                    &json!({
+                        "sender_org_id": sender_org,
+                        "outcome": outcome,
+                    }),
+                    now,
+                );
+                serde_json::to_vec(&outcome)
+                    .unwrap_or_else(|_| br#"{"status":"rejected"}"#.to_vec())
+            }
+            Err(err) => serde_json::to_vec(&json!({
+                "status": "rejected",
+                "error": err.to_string(),
+            }))
+            .unwrap_or_else(|_| br#"{"status":"rejected"}"#.to_vec()),
         }
     }
 
@@ -3361,6 +3569,7 @@ impl NodeServer {
             &self.attestation_keys,
             self.remote_data_scope.as_deref(),
             &self.kill_switch,
+            &self.approval_gate,
         )
         .await;
 
@@ -3522,6 +3731,7 @@ impl NodeServer {
             &self.attestation_keys,
             self.remote_data_scope.as_deref(),
             &self.kill_switch,
+            &self.approval_gate,
         )
         .await;
         match executed {
@@ -3723,6 +3933,7 @@ async fn execute_remote_request(
     attestation_keys: &BTreeMap<String, BTreeMap<String, VerifyingKey>>,
     remote_data_scope: Option<&str>,
     kill_switch: &AtomicBool,
+    approval_gate: &RwLock<Option<Arc<HumanApprovalGate>>>,
 ) -> Result<WireRequestOutcome, ErrorCode> {
     let payload: RemoteRequestPayload = match serde_json::from_slice(plaintext) {
         Ok(payload) => payload,
@@ -3756,6 +3967,7 @@ async fn execute_remote_request(
         attestation_keys,
         remote_data_scope,
         kill_switch,
+        approval_gate,
     )
     .await?
     {
@@ -3818,6 +4030,7 @@ async fn execute_remote_payload_core(
     attestation_keys: &BTreeMap<String, BTreeMap<String, VerifyingKey>>,
     remote_data_scope: Option<&str>,
     kill_switch: &AtomicBool,
+    approval_gate: &RwLock<Option<Arc<HumanApprovalGate>>>,
 ) -> Result<PayloadExecution, ErrorCode> {
     if payload.extension != CALLER_GRANT_EXTENSION {
         return Err(ErrorCode::EnvPayloadInvalid);
@@ -4066,11 +4279,171 @@ async fn execute_remote_payload_core(
         .read()
         .map_err(|_| ErrorCode::PolicyDenied)?
         .clone();
-    let surface_result = if let Some(executor) = executor_snapshot
+    let req_bytes = plaintext.len() as u64;
+    let mut reclaim_guest_after_call = false;
+    let mut acl_consumed = false;
+
+    let surface_result = if requested_op == Some("surfaces.discover") {
+        let projection = build_acl_filtered_discovery_projection(dir, &peer.org_id, now);
+        Some(json!({
+            "status": "ok",
+            "capability": response_capability,
+            "operation": "resource.read",
+            "resource": response_resource,
+            "data": projection,
+        }))
+    } else if let Some(executor) = executor_snapshot
         .iter()
         .find(|executor| executor.supports_request(&request.parameters))
     {
-        let data = executor.execute_surface(&executor_request).await?;
+        let mut allowed_multi_root_aliases: Option<BTreeSet<String>> = None;
+        let acl_target = if executor.kind() == SurfaceKind::ReadOnlyData {
+            let root_aliases = executor.data_root_aliases();
+            if let Some(resolved_alias) = executor.resolve_data_acl_target(&request.parameters) {
+                Some((StandardSurfaceKind::Data, resolved_alias))
+            } else if root_aliases.len() > 1 {
+                // Multi-root `list "."`: authorize if caller can access >=1 mounted root,
+                // and filter the returned `entries` to only caller-authorized root aliases.
+                let meta = load_peer_metadata(dir, &peer.org_id);
+                if meta.circle == TrustCircle::SelfDevice {
+                    Some((StandardSurfaceKind::Data, "data".into()))
+                } else {
+                    let allowed: BTreeSet<String> = root_aliases
+                        .into_iter()
+                        .filter(|alias| {
+                            peer_can_discover_surface(
+                                dir,
+                                &peer.org_id,
+                                StandardSurfaceKind::Data,
+                                alias,
+                                now,
+                            )
+                        })
+                        .collect();
+                    let first_allowed = allowed
+                        .iter()
+                        .next()
+                        .cloned()
+                        .ok_or(ErrorCode::PolicyDenied)?;
+                    allowed_multi_root_aliases = Some(allowed);
+                    Some((StandardSurfaceKind::Data, first_allowed))
+                }
+            } else {
+                extract_surface_acl_target(executor.kind(), &request.parameters)
+            }
+        } else {
+            extract_surface_acl_target(executor.kind(), &request.parameters)
+        };
+
+        let mut peer_decision = None;
+        if let Some((std_kind, surface_id)) = acl_target {
+            let decision = authorize_and_consume_peer_acl(
+                dir,
+                &peer.org_id,
+                std_kind,
+                &surface_id,
+                req_bytes,
+                now,
+            )?;
+            reclaim_guest_after_call = decision.guest_reclaim_after_call;
+            acl_consumed = true;
+            peer_decision = Some((decision, std_kind, surface_id));
+        }
+
+        // Enforce PeerApprovalMode (AlwaysAsk / AutoReadOnly) for friend/guest peers
+        // across all surfaces (ControlledAgent enforces its own gate inside guardrails.rs).
+        let exec_outcome: Result<Value, ErrorCode> = async {
+            if let Some((decision, std_kind, surface_id)) = peer_decision {
+                if decision.circle != TrustCircle::SelfDevice
+                    && executor.kind() != SurfaceKind::ControlledAgent
+                {
+                    let is_read_only_op = match executor.kind() {
+                        SurfaceKind::ReadOnlyData => true,
+                        SurfaceKind::StorageDrop => requested_op == Some("drop.stat"),
+                        SurfaceKind::AsyncJobs => requested_op == Some("job.status"),
+                        _ => false,
+                    };
+                    let needs_approval = match decision.approval_mode {
+                        PeerApprovalMode::AlwaysAsk => true,
+                        PeerApprovalMode::AutoReadOnly => !is_read_only_op,
+                        PeerApprovalMode::BoundedBudget => false,
+                    };
+                    if needs_approval {
+                        let gate = approval_gate
+                            .read()
+                            .map_err(|_| ErrorCode::PolicyDenied)?
+                            .clone()
+                            .ok_or(ErrorCode::PolicyDenied)?;
+                        let mut summary_params = BTreeMap::new();
+                        summary_params.insert(
+                            "surface_kind".into(),
+                            Value::String(std_kind.as_str().into()),
+                        );
+                        summary_params
+                            .insert("surface_id".into(), Value::String(surface_id.clone()));
+                        summary_params.insert(
+                            "caller_circle".into(),
+                            Value::String(decision.circle.as_str().into()),
+                        );
+                        if let Some(op_name) = requested_op {
+                            summary_params.insert("op".into(), Value::String(op_name.into()));
+                        }
+                        let synthetic_job = ComputeJobSpec {
+                            id: format!("{}:{}", std_kind.as_str(), surface_id),
+                            executable: PathBuf::from(std_kind.as_str()),
+                            args_template: Vec::new(),
+                            workdir: dir.to_path_buf(),
+                            device: ComputeDevice::Cpu,
+                            device_label: Some(format!(
+                                "{}:{surface_id}",
+                                decision.circle.as_str()
+                            )),
+                            approval_policy: ComputeApprovalPolicy::RequireApproval,
+                            params: Vec::new(),
+                            env: BTreeMap::new(),
+                            timeout_ms: 60_000,
+                            max_output_bytes: 1_048_576,
+                            description: Some(format!(
+                                "Remote {} call to {} ({})",
+                                decision.circle.as_str(),
+                                std_kind.as_str(),
+                                surface_id
+                            )),
+                        };
+                        gate.authorize_job(
+                            Some(&executor_request),
+                            &synthetic_job,
+                            &summary_params,
+                        )
+                        .await?;
+                    }
+                }
+            }
+            let mut data = executor.execute_surface(&executor_request).await?;
+            if let Some(allowed_aliases) = allowed_multi_root_aliases {
+                if let Some(entries) = data.get_mut("entries").and_then(Value::as_array_mut) {
+                    entries.retain(|entry| {
+                        entry
+                            .get("name")
+                            .and_then(Value::as_str)
+                            .is_some_and(|name| allowed_aliases.contains(name))
+                    });
+                }
+            }
+            Ok(data)
+        }
+        .await;
+
+        let data = match exec_outcome {
+            Ok(d) => d,
+            Err(code) => {
+                // Ensure exhausted single-use guest peers are reclaimed even when execution fails.
+                if acl_consumed && reclaim_guest_after_call {
+                    finalize_peer_acl_usage(dir, &peer.org_id, 0, true);
+                }
+                return Err(code);
+            }
+        };
         Some(json!({
             "status": "ok",
             "capability": response_capability,
@@ -4081,6 +4454,60 @@ async fn execute_remote_payload_core(
     } else if requested_op.is_some() {
         return Err(ErrorCode::PolicyDenied);
     } else {
+        let meta = load_peer_metadata(dir, &peer.org_id);
+        if meta.circle != TrustCircle::SelfDevice {
+            let decision = authorize_and_consume_peer_acl(
+                dir,
+                &peer.org_id,
+                StandardSurfaceKind::Data,
+                "data",
+                req_bytes,
+                now,
+            )?;
+            reclaim_guest_after_call = decision.guest_reclaim_after_call;
+            acl_consumed = true;
+            if decision.approval_mode == PeerApprovalMode::AlwaysAsk {
+                let gate = approval_gate
+                    .read()
+                    .map_err(|_| ErrorCode::PolicyDenied)?
+                    .clone();
+                let Some(gate) = gate else {
+                    if reclaim_guest_after_call {
+                        finalize_peer_acl_usage(dir, &peer.org_id, 0, true);
+                    }
+                    return Err(ErrorCode::PolicyDenied);
+                };
+                let mut summary_params = BTreeMap::new();
+                summary_params.insert("surface_kind".into(), Value::String("data".into()));
+                summary_params.insert(
+                    "caller_circle".into(),
+                    Value::String(decision.circle.as_str().into()),
+                );
+                let synthetic_job = ComputeJobSpec {
+                    id: "data:resource.read".into(),
+                    executable: PathBuf::from("data"),
+                    args_template: Vec::new(),
+                    workdir: dir.to_path_buf(),
+                    device: ComputeDevice::Cpu,
+                    device_label: Some(format!("{}:data", decision.circle.as_str())),
+                    approval_policy: ComputeApprovalPolicy::RequireApproval,
+                    params: Vec::new(),
+                    env: BTreeMap::new(),
+                    timeout_ms: 60_000,
+                    max_output_bytes: 1_048_576,
+                    description: Some("Remote resource.read approval".into()),
+                };
+                if let Err(code) = gate
+                    .authorize_job(Some(&executor_request), &synthetic_job, &summary_params)
+                    .await
+                {
+                    if reclaim_guest_after_call {
+                        finalize_peer_acl_usage(dir, &peer.org_id, 0, true);
+                    }
+                    return Err(code);
+                }
+            }
+        }
         None
     };
     let outcome = {
@@ -4113,11 +4540,183 @@ async fn execute_remote_payload_core(
         }
         outcome
     };
+    if acl_consumed {
+        let resp_bytes = serde_json::to_vec(&outcome.result)
+            .map(|b| b.len() as u64)
+            .unwrap_or(0);
+        finalize_peer_acl_usage(dir, &peer.org_id, resp_bytes, reclaim_guest_after_call);
+    }
 
     Ok(PayloadExecution::Completed(Box::new((
         outcome.receipt,
         outcome.result,
     ))))
+}
+
+fn extract_surface_acl_target(
+    kind: SurfaceKind,
+    parameters: &Value,
+) -> Option<(StandardSurfaceKind, String)> {
+    match kind {
+        SurfaceKind::ReadOnlyData => {
+            let path = parameters
+                .get("path")
+                .and_then(Value::as_str)
+                .unwrap_or(".")
+                .trim();
+            let first = path
+                .trim_start_matches(['/', '\\'])
+                .split(['/', '\\'])
+                .next()
+                .filter(|seg| !seg.is_empty() && *seg != ".");
+            Some((
+                StandardSurfaceKind::Data,
+                first.unwrap_or("data").to_string(),
+            ))
+        }
+        SurfaceKind::LocalAgent => {
+            let agent = parameters
+                .get("agent")
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or("default");
+            Some((StandardSurfaceKind::ControlledAgent, agent.to_string()))
+        }
+        SurfaceKind::ControlledAgent => {
+            let profile_id = parameters
+                .get("profile_id")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            Some((StandardSurfaceKind::ControlledAgent, profile_id.to_string()))
+        }
+        SurfaceKind::Compute => {
+            let job_id = parameters
+                .get("job_id")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            Some((StandardSurfaceKind::Compute, job_id.to_string()))
+        }
+        SurfaceKind::Transfer => Some((StandardSurfaceKind::Transfer, "transfer".into())),
+        SurfaceKind::StorageDrop => Some((StandardSurfaceKind::StorageDrop, "storage_drop".into())),
+        SurfaceKind::AsyncJobs | SurfaceKind::Custom(_) => None,
+    }
+}
+
+/// Project only the local surfaces authorized for `caller_org_id` under its
+/// [`TrustCircle`] and [`PeerPolicy`].
+pub fn build_acl_filtered_discovery_projection(
+    dir: &Path,
+    caller_org_id: &str,
+    now: &str,
+) -> Value {
+    let mut visible_surfaces: Vec<Value> = Vec::new();
+    if let Ok(Some(profile)) = load_node_profile(dir) {
+        for root in &profile.surface_roots {
+            let alias = root.file_name().and_then(|n| n.to_str()).unwrap_or("data");
+            if peer_can_discover_surface(dir, caller_org_id, StandardSurfaceKind::Data, alias, now)
+                || peer_can_discover_surface(
+                    dir,
+                    caller_org_id,
+                    StandardSurfaceKind::Data,
+                    "data",
+                    now,
+                )
+            {
+                visible_surfaces.push(json!({
+                    "surface_kind": "data",
+                    "surface_id": alias,
+                }));
+            }
+        }
+    }
+    if let Ok(Some(agents_cfg)) = load_agent_surface_config(dir) {
+        for agent_id in &agents_cfg.selected_agents {
+            if peer_can_discover_surface(
+                dir,
+                caller_org_id,
+                StandardSurfaceKind::ControlledAgent,
+                agent_id,
+                now,
+            ) {
+                visible_surfaces.push(json!({
+                    "surface_kind": "controlled_agent",
+                    "surface_id": agent_id,
+                }));
+            }
+        }
+    }
+    if let Ok(ctrl_cfg) = load_controlled_agents_config(dir) {
+        for prof in &ctrl_cfg.profiles {
+            if peer_can_discover_surface(
+                dir,
+                caller_org_id,
+                StandardSurfaceKind::ControlledAgent,
+                &prof.id,
+                now,
+            ) {
+                visible_surfaces.push(json!({
+                    "surface_kind": "controlled_agent",
+                    "surface_id": prof.id,
+                    "allowed_domains": prof.allowed_domains,
+                }));
+            }
+        }
+    }
+    if let Ok(Some(comp_cfg)) = load_compute_surface_config(dir) {
+        for job in &comp_cfg.jobs {
+            if peer_can_discover_surface(
+                dir,
+                caller_org_id,
+                StandardSurfaceKind::Compute,
+                &job.id,
+                now,
+            ) {
+                visible_surfaces.push(json!({
+                    "surface_kind": "compute",
+                    "surface_id": job.id,
+                }));
+            }
+        }
+    }
+    if load_transfer_config(dir)
+        .map(|c| c.enabled)
+        .unwrap_or(false)
+        && peer_can_discover_surface(
+            dir,
+            caller_org_id,
+            StandardSurfaceKind::Transfer,
+            "transfer",
+            now,
+        )
+    {
+        visible_surfaces.push(json!({
+            "surface_kind": "transfer",
+            "surface_id": "transfer",
+        }));
+    }
+    if load_storage_drop_config(dir)
+        .map(|c| c.enabled)
+        .unwrap_or(false)
+        && peer_can_discover_surface(
+            dir,
+            caller_org_id,
+            StandardSurfaceKind::StorageDrop,
+            "storage_drop",
+            now,
+        )
+    {
+        visible_surfaces.push(json!({
+            "surface_kind": "storage_drop",
+            "surface_id": "storage_drop",
+        }));
+    }
+
+    let meta = load_peer_metadata(dir, caller_org_id);
+    json!({
+        "caller_org_id": caller_org_id,
+        "circle": meta.circle.as_str(),
+        "surfaces": visible_surfaces,
+    })
 }
 
 fn build_error_envelope(

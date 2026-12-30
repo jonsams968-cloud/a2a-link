@@ -23,8 +23,9 @@ pub use json::{parse_strict_ijson, StrictJsonError};
 pub use records::*;
 pub use state::{DispatchState, EffectState, ReconciliationState, TaskState};
 pub use surface::{
-    SurfaceDescriptor, SurfaceMode, DEFAULT_SURFACE_MAX_OUTPUT_BYTES, DEFAULT_SURFACE_TIMEOUT_MS,
-    SURFACE_SPEC_VERSION,
+    StandardSurfaceKind, SurfaceDescriptor, SurfaceDescriptorV2, SurfaceMode,
+    DEFAULT_SURFACE_MAX_OUTPUT_BYTES, DEFAULT_SURFACE_TIMEOUT_MS, SURFACE_SPEC_VERSION,
+    SURFACE_SPEC_VERSION_V2,
 };
 pub use types::{
     validate_ijson, Action, CompensationKind, CompensationPlan, DecimalString,

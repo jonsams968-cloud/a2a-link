@@ -12,14 +12,21 @@
 use a2a_protocol::{AuditEvent, ErrorCode, SurfaceDescriptor, TaskReceipt};
 use a2a_runtime::{
     accept_pairing_code_deferred_audit, audit_verify_incremental, audit_with_verifying_key,
-    create_pairing_offer, inspect_compute_jobs, list_pairings, list_peers,
-    load_agent_surface_config, load_compute_surface_config, load_local_node_summary_with_key,
-    load_node_profile, parse_ttl_seconds, resolve_surface_worker_program, revoke_pairing,
-    revoke_peer_deferred_audit, save_agent_surface_config, summarize_compute_job,
-    update_surface_roots, validate_controlled_workdir, validate_surface_root,
-    write_restricted_state_file, AgentSurfaceRuntime, ApprovalDecideError, ApprovalDecisionKind,
-    HumanApprovalGate, L0Error, LocalAgentRegistry, LocalAuditSigner, NodeServer, PairingEndpoints,
-    ProbeContext, SurfaceConfig, SurfaceKind, SurfaceRuntime, AGENT_SURFACE_VERSION,
+    create_scoped_pairing_offer, decide_knock, export_public_agent_card, inspect_compute_jobs,
+    list_blocked_peers, list_pairings, list_peers, list_pending_knocks, load_agent_surface_config,
+    load_compute_surface_config, load_controlled_agents_config, load_doorbell_config,
+    load_local_node_summary_with_key, load_node_profile, load_storage_drop_config,
+    load_transfer_config, parse_ttl_seconds, resolve_surface_worker_program, revoke_pairing,
+    revoke_peer_deferred_audit, save_agent_surface_config, save_controlled_agents_config,
+    save_doorbell_config, save_storage_drop_config, save_transfer_config, summarize_compute_job,
+    unblock_peer, update_peer_policy, update_surface_roots, validate_controlled_workdir,
+    validate_surface_root, write_restricted_state_file, AgentSurfaceRuntime, ApprovalDecideError,
+    ApprovalDecisionKind, AsyncJobManager, ControlledAgentExecutor, ControlledAgentProfile,
+    ControlledAgentsConfig, DoorbellConfig, EgressAuditSink, EgressBlockedEvent, HumanApprovalGate,
+    KnockDecision, L0Error, LocalAgentRegistry, LocalAuditSigner, LocalDropStorage,
+    NativeHttpTransferEngine, NodeServer, PairingEndpoints, PeerPolicy, ProbeContext,
+    PublicSurfaceEntry, StorageDropConfig, StorageDropExecutor, SurfaceConfig, SurfaceKind,
+    SurfaceRuntime, TransferConfig, TransferSurfaceExecutor, TrustCircle, AGENT_SURFACE_VERSION,
     DEFAULT_AGENT_MAX_OUTPUT_BYTES, DEFAULT_AGENT_TIMEOUT_MS, DEFAULT_APPROVAL_TTL_SECONDS,
     DEFAULT_MAX_PENDING_APPROVALS, DEFAULT_PAIRING_TTL_SECONDS, DEFAULT_SURFACE_WORKER_BIN_ENV,
 };
@@ -129,6 +136,35 @@ pub struct ControlRuntimeHandle {
     pub agent_max_output_bytes: u64,
     pub audit_notify: Arc<Notify>,
     pub approval_gate: Option<Arc<HumanApprovalGate>>,
+    pub async_jobs: Arc<AsyncJobManager>,
+    pub knock_notify: Arc<Notify>,
+    pub drop_storage: Mutex<Option<Arc<LocalDropStorage>>>,
+    pub control_api_port: std::sync::atomic::AtomicU16,
+}
+
+struct ControlEgressAuditSink {
+    node_server: std::sync::Weak<NodeServer>,
+    audit_notify: Arc<Notify>,
+}
+
+impl EgressAuditSink for ControlEgressAuditSink {
+    fn record_egress_blocked(&self, event: EgressBlockedEvent) {
+        if let Some(server) = self.node_server.upgrade() {
+            let now = now_rfc3339();
+            let _ = server.record_control_audit_event(
+                "egress.blocked",
+                &json!({
+                    "profile_id": event.profile_id,
+                    "target_host": event.target_host,
+                    "target_port": event.target_port,
+                    "reason": event.reason,
+                    "resolved_ips": event.resolved_ips,
+                }),
+                &now,
+            );
+            self.audit_notify.notify_waiters();
+        }
+    }
 }
 
 impl ControlRuntimeHandle {
@@ -185,6 +221,10 @@ impl ControlRuntimeHandle {
             agent_max_output_bytes: DEFAULT_AGENT_MAX_OUTPUT_BYTES,
             audit_notify: Arc::new(Notify::new()),
             approval_gate: None,
+            async_jobs: Arc::new(AsyncJobManager::default()),
+            knock_notify: Arc::new(Notify::new()),
+            drop_storage: Mutex::new(None),
+            control_api_port: std::sync::atomic::AtomicU16::new(0),
         })
     }
 
@@ -300,6 +340,9 @@ impl BoundControlServer {
         }
 
         let token = generate_control_token_hex();
+        handle
+            .control_api_port
+            .store(bound_addr.port(), std::sync::atomic::Ordering::SeqCst);
         let url = format!("http://{bound_addr}");
         let info = ControlApiInfo {
             url,
@@ -1019,11 +1062,59 @@ fn route_control_request(
             handle_resume(handle)
         }
         ("GET", "/api/v1/peers") => handle_peers_list(handle),
+        ("PUT", "/api/v1/peers/policy") => {
+            if let Err(err) = require_json_body(req) {
+                return err;
+            }
+            handle_peer_policy_put(handle, &req.body)
+        }
         ("POST", "/api/v1/peers/revoke") => {
             if let Err(err) = require_json_body(req) {
                 return err;
             }
             handle_peer_revoke(handle, &req.body)
+        }
+        ("GET", "/api/v1/knocks") => handle_knocks_get(handle),
+        ("POST", "/api/v1/knocks/decide") => {
+            if let Err(err) = require_json_body(req) {
+                return err;
+            }
+            handle_knocks_decide(handle, &req.body)
+        }
+        ("GET", "/api/v1/doorbell") => handle_doorbell_get(handle),
+        ("PUT", "/api/v1/doorbell") => {
+            if let Err(err) = require_json_body(req) {
+                return err;
+            }
+            handle_doorbell_put(handle, &req.body)
+        }
+        ("GET", "/api/v1/controlled-agents") => handle_controlled_agents_get(handle),
+        ("PUT", "/api/v1/controlled-agents") => {
+            if let Err(err) = require_json_body(req) {
+                return err;
+            }
+            handle_controlled_agents_put(handle, &req.body)
+        }
+        ("GET", "/api/v1/transfer") => handle_transfer_get(handle),
+        ("PUT", "/api/v1/transfer") => {
+            if let Err(err) = require_json_body(req) {
+                return err;
+            }
+            handle_transfer_put(handle, &req.body)
+        }
+        ("GET", "/api/v1/storage-drop") => handle_storage_drop_get(handle),
+        ("PUT", "/api/v1/storage-drop") => {
+            if let Err(err) = require_json_body(req) {
+                return err;
+            }
+            handle_storage_drop_put(handle, &req.body)
+        }
+        ("GET", "/api/v1/jobs") => handle_jobs_get(handle),
+        ("POST", "/api/v1/jobs/cancel") => {
+            if let Err(err) = require_json_body(req) {
+                return err;
+            }
+            handle_jobs_cancel(handle, &req.body)
         }
         ("GET", "/api/v1/pairings") => handle_pairings_list(handle),
         ("POST", "/api/v1/pairings/create") => {
@@ -1073,7 +1164,16 @@ fn route_control_request(
             | "/api/v1/control/kill"
             | "/api/v1/control/resume"
             | "/api/v1/peers"
+            | "/api/v1/peers/policy"
             | "/api/v1/peers/revoke"
+            | "/api/v1/knocks"
+            | "/api/v1/knocks/decide"
+            | "/api/v1/doorbell"
+            | "/api/v1/controlled-agents"
+            | "/api/v1/transfer"
+            | "/api/v1/storage-drop"
+            | "/api/v1/jobs"
+            | "/api/v1/jobs/cancel"
             | "/api/v1/pairings"
             | "/api/v1/pairings/create"
             | "/api/v1/pairings/accept"
@@ -1137,6 +1237,13 @@ fn handle_status(handle: &ControlRuntimeHandle) -> (u16, Value) {
         .approval_gate
         .as_ref()
         .map_or(0, |g| g.pending_approvals().len());
+    let pending_knocks_count = list_pending_knocks(&handle.state_dir)
+        .map(|k| k.len())
+        .unwrap_or(0);
+    let active_jobs_count = handle.async_jobs.active_count();
+    let controlled_profiles_count = load_controlled_agents_config(&handle.state_dir)
+        .map(|c| c.profiles.len())
+        .unwrap_or(0);
 
     (
         200,
@@ -1154,6 +1261,9 @@ fn handle_status(handle: &ControlRuntimeHandle) -> (u16, Value) {
                 "surface_roots": surface_roots_count,
                 "compute_jobs": compute_jobs_count,
                 "pending_approvals": pending_approvals_count,
+                "pending_knocks": pending_knocks_count,
+                "active_jobs": active_jobs_count,
+                "controlled_agent_profiles": controlled_profiles_count,
             }
         }),
     )
@@ -1319,6 +1429,548 @@ fn handle_peer_revoke(handle: &ControlRuntimeHandle, body: &[u8]) -> (u16, Value
     )
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PeerPolicyPutRequest {
+    org_id: String,
+    circle: TrustCircle,
+    #[serde(default)]
+    label: Option<String>,
+    #[serde(default)]
+    policy: Option<PeerPolicy>,
+}
+
+fn handle_peer_policy_put(handle: &ControlRuntimeHandle, body: &[u8]) -> (u16, Value) {
+    let req: PeerPolicyPutRequest = match serde_json::from_slice(body) {
+        Ok(v) => v,
+        Err(err) => return (400, json!({ "error": format!("invalid JSON: {err}") })),
+    };
+    let _mutation = handle.mutation_lock.lock().expect("control mutation lock");
+    let now = now_rfc3339();
+    let updated = match update_peer_policy(
+        &handle.state_dir,
+        &req.org_id,
+        req.circle,
+        req.label,
+        req.policy,
+        &now,
+    ) {
+        Ok(meta) => meta,
+        Err(err) => return map_l0_error(err),
+    };
+    if let Some(ref server) = handle.node_server {
+        let _ = server.invalidate_peer(&req.org_id);
+    }
+    if let Err(err) = handle.record_audit(
+        "peer.policy_updated",
+        &json!({
+            "org_id": req.org_id,
+            "circle": updated.circle.as_str(),
+            "label": updated.label,
+        }),
+        &now,
+    ) {
+        return map_l0_error(err);
+    }
+    (
+        200,
+        json!({
+            "ok": true,
+            "org_id": req.org_id,
+            "metadata": updated,
+        }),
+    )
+}
+
+fn handle_knocks_get(handle: &ControlRuntimeHandle) -> (u16, Value) {
+    match list_pending_knocks(&handle.state_dir) {
+        Ok(knocks) => (200, json!({ "knocks": knocks })),
+        Err(err) => map_l0_error(err),
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct KnockDecideRequest {
+    knock_id: String,
+    #[serde(flatten)]
+    decision: KnockDecision,
+}
+
+fn handle_knocks_decide(handle: &ControlRuntimeHandle, body: &[u8]) -> (u16, Value) {
+    let req: KnockDecideRequest = match serde_json::from_slice(body) {
+        Ok(v) => v,
+        Err(err) => return (400, json!({ "error": format!("invalid JSON: {err}") })),
+    };
+    let _mutation = handle.mutation_lock.lock().expect("control mutation lock");
+    let now = now_rfc3339();
+    let summary = match decide_knock(&handle.state_dir, &req.knock_id, req.decision, &now) {
+        Ok(s) => s,
+        Err(err) => return map_l0_error(err),
+    };
+    let event_name = format!("knock.{}", summary.action);
+    if let Err(err) = handle.record_audit(
+        &event_name,
+        &json!({
+            "knock_id": summary.knock_id,
+            "sender_org_id": summary.sender_org_id,
+            "sender_key_fingerprint": summary.sender_key_fingerprint,
+            "action": summary.action,
+            "assigned_circle": summary.assigned_circle,
+            "expires_at": summary.expires_at,
+        }),
+        &now,
+    ) {
+        return map_l0_error(err);
+    }
+    handle.knock_notify.notify_waiters();
+    (200, json!({ "ok": true, "decision": summary }))
+}
+
+fn handle_doorbell_get(handle: &ControlRuntimeHandle) -> (u16, Value) {
+    let config = match load_doorbell_config(&handle.state_dir) {
+        Ok(c) => c,
+        Err(err) => return map_l0_error(err),
+    };
+    let blocked_peers = list_blocked_peers(&handle.state_dir).unwrap_or_default();
+    let now = now_rfc3339();
+    let public_card = if config.enabled {
+        export_public_agent_card(&handle.state_dir, &now).ok()
+    } else {
+        None
+    };
+    (
+        200,
+        json!({
+            "config": config,
+            "blocked_peers": blocked_peers,
+            "public_card": public_card,
+        }),
+    )
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DoorbellPutRequest {
+    #[serde(default)]
+    enabled: Option<bool>,
+    #[serde(default)]
+    public_relay_hint: Option<String>,
+    #[serde(default)]
+    cooldown_secs: Option<u64>,
+    #[serde(default)]
+    max_pending: Option<usize>,
+    #[serde(default)]
+    public_surfaces: Option<Vec<PublicSurfaceEntry>>,
+    #[serde(default)]
+    unblock: Option<String>,
+}
+
+fn handle_doorbell_put(handle: &ControlRuntimeHandle, body: &[u8]) -> (u16, Value) {
+    let req: DoorbellPutRequest = match serde_json::from_slice(body) {
+        Ok(v) => v,
+        Err(err) => return (400, json!({ "error": format!("invalid JSON: {err}") })),
+    };
+    let _mutation = handle.mutation_lock.lock().expect("control mutation lock");
+    if let Some(ref target) = req.unblock {
+        if let Err(err) = unblock_peer(&handle.state_dir, target) {
+            return map_l0_error(err);
+        }
+    }
+    let mut cfg: DoorbellConfig = match load_doorbell_config(&handle.state_dir) {
+        Ok(c) => c,
+        Err(err) => return map_l0_error(err),
+    };
+    if let Some(enabled) = req.enabled {
+        cfg.enabled = enabled;
+    }
+    if let Some(hint) = req.public_relay_hint {
+        cfg.public_relay_hint = if hint.trim().is_empty() {
+            None
+        } else {
+            Some(hint)
+        };
+    }
+    if let Some(cd) = req.cooldown_secs {
+        cfg.cooldown_secs = cd;
+    }
+    if let Some(mp) = req.max_pending {
+        cfg.max_pending = mp;
+    }
+    if let Some(surfaces) = req.public_surfaces {
+        cfg.public_surfaces = surfaces;
+    }
+    let saved = match save_doorbell_config(&handle.state_dir, cfg) {
+        Ok(s) => s,
+        Err(err) => return map_l0_error(err),
+    };
+    let now = now_rfc3339();
+    if let Err(err) = handle.record_audit(
+        "control.doorbell_updated",
+        &json!({
+            "enabled": saved.enabled,
+            "public_surfaces": saved.public_surfaces.len(),
+        }),
+        &now,
+    ) {
+        return map_l0_error(err);
+    }
+    let blocked_peers = list_blocked_peers(&handle.state_dir).unwrap_or_default();
+    let public_card = if saved.enabled {
+        export_public_agent_card(&handle.state_dir, &now).ok()
+    } else {
+        None
+    };
+    (
+        200,
+        json!({
+            "ok": true,
+            "config": saved,
+            "blocked_peers": blocked_peers,
+            "public_card": public_card,
+        }),
+    )
+}
+
+fn handle_controlled_agents_get(handle: &ControlRuntimeHandle) -> (u16, Value) {
+    let config = match load_controlled_agents_config(&handle.state_dir) {
+        Ok(c) => c,
+        Err(err) => return map_l0_error(err),
+    };
+    let active_on_node = handle.node_server.as_ref().is_some_and(|s| {
+        s.surface_executors()
+            .iter()
+            .any(|e| e.kind() == SurfaceKind::ControlledAgent)
+    });
+    (
+        200,
+        json!({
+            "version": config.version,
+            "profiles": config.profiles,
+            "active_on_node": active_on_node,
+            "egress_proxy_enforced": true,
+        }),
+    )
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ControlledAgentsPutRequest {
+    profiles: Vec<ControlledAgentProfile>,
+}
+
+fn handle_controlled_agents_put(handle: &ControlRuntimeHandle, body: &[u8]) -> (u16, Value) {
+    let req: ControlledAgentsPutRequest = match serde_json::from_slice(body) {
+        Ok(v) => v,
+        Err(err) => return (400, json!({ "error": format!("invalid JSON: {err}") })),
+    };
+    let _mutation = handle.mutation_lock.lock().expect("control mutation lock");
+    let cfg = ControlledAgentsConfig {
+        version: a2a_runtime::CONTROLLED_AGENTS_VERSION.into(),
+        profiles: req.profiles,
+    };
+    let saved = match save_controlled_agents_config(&handle.state_dir, cfg) {
+        Ok(c) => c,
+        Err(err) => return map_l0_error(err),
+    };
+    let mut live_reloaded = false;
+    if let Some(ref server) = handle.node_server {
+        if saved.profiles.is_empty() {
+            server.update_controlled_agent_surface(None);
+            live_reloaded = true;
+        } else {
+            let mut forbidden_ports = BTreeSet::new();
+            let port = handle
+                .control_api_port
+                .load(std::sync::atomic::Ordering::SeqCst);
+            if port > 0 {
+                forbidden_ports.insert(port);
+            }
+            let audit_sink: Arc<dyn EgressAuditSink> = Arc::new(ControlEgressAuditSink {
+                node_server: Arc::downgrade(server),
+                audit_notify: Arc::clone(&handle.audit_notify),
+            });
+            match ControlledAgentExecutor::new(
+                handle.state_dir.clone(),
+                saved.clone(),
+                ProbeContext::from_env(),
+                forbidden_ports,
+                Some(audit_sink),
+                handle.approval_gate.clone(),
+            ) {
+                Ok(exec) => {
+                    server.update_controlled_agent_surface(Some(Arc::new(exec)));
+                    live_reloaded = true;
+                }
+                Err(err) => return map_l0_error(err),
+            }
+        }
+    }
+    let now = now_rfc3339();
+    if let Err(err) = handle.record_audit(
+        "control.controlled_agents_updated",
+        &json!({
+            "profiles_count": saved.profiles.len(),
+            "live_reloaded": live_reloaded,
+        }),
+        &now,
+    ) {
+        return map_l0_error(err);
+    }
+    (
+        200,
+        json!({
+            "ok": true,
+            "profiles": saved.profiles,
+            "live_reloaded": live_reloaded,
+            "egress_proxy_enforced": true,
+        }),
+    )
+}
+
+fn handle_transfer_get(handle: &ControlRuntimeHandle) -> (u16, Value) {
+    let config = match load_transfer_config(&handle.state_dir) {
+        Ok(c) => c,
+        Err(err) => return map_l0_error(err),
+    };
+    let active_on_node = handle.node_server.as_ref().is_some_and(|s| {
+        s.surface_executors()
+            .iter()
+            .any(|e| e.kind() == SurfaceKind::Transfer)
+    });
+    (
+        200,
+        json!({
+            "config": config,
+            "active_on_node": active_on_node,
+            "engine": "native_rust_http_aead",
+        }),
+    )
+}
+
+fn handle_transfer_put(handle: &ControlRuntimeHandle, body: &[u8]) -> (u16, Value) {
+    let cfg: TransferConfig = match serde_json::from_slice(body) {
+        Ok(v) => v,
+        Err(err) => return (400, json!({ "error": format!("invalid JSON: {err}") })),
+    };
+    let _mutation = handle.mutation_lock.lock().expect("control mutation lock");
+    let saved = match save_transfer_config(&handle.state_dir, cfg) {
+        Ok(c) => c,
+        Err(err) => return map_l0_error(err),
+    };
+    let mut live_reloaded = false;
+    if let Some(ref server) = handle.node_server {
+        if saved.enabled {
+            let mut forbidden_ports = BTreeSet::new();
+            let port = handle
+                .control_api_port
+                .load(std::sync::atomic::Ordering::SeqCst);
+            if port > 0 {
+                forbidden_ports.insert(port);
+            }
+            let engine = Arc::new(NativeHttpTransferEngine::new(
+                forbidden_ports,
+                saved.allow_loopback_for_test,
+            ));
+            match TransferSurfaceExecutor::new(
+                engine,
+                saved.clone(),
+                Arc::clone(&handle.async_jobs),
+            ) {
+                Ok(exec) => {
+                    server.update_transfer_surface(Some(Arc::new(exec)));
+                    live_reloaded = true;
+                }
+                Err(err) => return map_l0_error(err),
+            }
+        } else {
+            server.update_transfer_surface(None);
+            live_reloaded = true;
+        }
+    }
+    let now = now_rfc3339();
+    if let Err(err) = handle.record_audit(
+        "control.transfer_updated",
+        &json!({
+            "enabled": saved.enabled,
+            "max_bytes": saved.max_bytes,
+            "max_concurrent": saved.max_concurrent,
+            "live_reloaded": live_reloaded,
+        }),
+        &now,
+    ) {
+        return map_l0_error(err);
+    }
+    (
+        200,
+        json!({
+            "ok": true,
+            "config": saved,
+            "live_reloaded": live_reloaded,
+        }),
+    )
+}
+
+fn handle_storage_drop_get(handle: &ControlRuntimeHandle) -> (u16, Value) {
+    let config = match load_storage_drop_config(&handle.state_dir) {
+        Ok(c) => c,
+        Err(err) => return map_l0_error(err),
+    };
+    let active_on_node = handle.node_server.as_ref().is_some_and(|s| {
+        s.surface_executors()
+            .iter()
+            .any(|e| e.kind() == SurfaceKind::StorageDrop)
+    });
+    let (used_bytes, slots, upload_base_url) = {
+        let guard = handle.drop_storage.lock().expect("drop storage lock");
+        match guard.as_ref() {
+            Some(st) => (st.used_bytes(), st.list_slots(), Some(st.upload_base_url())),
+            None => (0, Vec::new(), None),
+        }
+    };
+    (
+        200,
+        json!({
+            "config": config,
+            "active_on_node": active_on_node,
+            "backend": "local_drop_storage",
+            "used_bytes": used_bytes,
+            "upload_base_url": upload_base_url,
+            "slots": slots,
+        }),
+    )
+}
+
+fn handle_storage_drop_put(handle: &ControlRuntimeHandle, body: &[u8]) -> (u16, Value) {
+    let cfg: StorageDropConfig = match serde_json::from_slice(body) {
+        Ok(v) => v,
+        Err(err) => return (400, json!({ "error": format!("invalid JSON: {err}") })),
+    };
+    let _mutation = handle.mutation_lock.lock().expect("control mutation lock");
+    let saved = match save_storage_drop_config(&handle.state_dir, cfg) {
+        Ok(c) => c,
+        Err(err) => return map_l0_error(err),
+    };
+    let mut live_reloaded = false;
+    if let Some(ref server) = handle.node_server {
+        if saved.enabled {
+            if let Some(ref root_dir) = saved.root_dir {
+                match LocalDropStorage::new(
+                    root_dir.clone(),
+                    Some(&handle.state_dir),
+                    saved.max_total_bytes,
+                    saved.max_slot_bytes,
+                    saved.default_ttl_secs,
+                ) {
+                    Ok(storage) => {
+                        let storage = Arc::new(storage);
+                        if let Ok(rt) = tokio::runtime::Handle::try_current() {
+                            let st_clone = Arc::clone(&storage);
+                            let listen = saved.listen_addr.clone();
+                            rt.block_on(async move {
+                                let _ = st_clone.start_upload_server(&listen).await;
+                            });
+                        }
+                        server.update_storage_drop_surface(Some(Arc::new(
+                            StorageDropExecutor::new(
+                                Arc::clone(&storage) as Arc<dyn a2a_runtime::DropStorageBackend>
+                            ),
+                        )));
+                        let prev = handle
+                            .drop_storage
+                            .lock()
+                            .expect("drop storage lock")
+                            .replace(storage);
+                        if let Some(old) = prev {
+                            old.shutdown();
+                        }
+                        live_reloaded = true;
+                    }
+                    Err(err) => return map_l0_error(err),
+                }
+            }
+        } else {
+            if let Some(prev) = handle
+                .drop_storage
+                .lock()
+                .expect("drop storage lock")
+                .take()
+            {
+                prev.shutdown();
+            }
+            server.update_storage_drop_surface(None);
+            live_reloaded = true;
+        }
+    }
+    let now = now_rfc3339();
+    if let Err(err) = handle.record_audit(
+        "control.storage_drop_updated",
+        &json!({
+            "enabled": saved.enabled,
+            "max_total_bytes": saved.max_total_bytes,
+            "max_slot_bytes": saved.max_slot_bytes,
+            "default_ttl_secs": saved.default_ttl_secs,
+            "live_reloaded": live_reloaded,
+        }),
+        &now,
+    ) {
+        return map_l0_error(err);
+    }
+    (
+        200,
+        json!({
+            "ok": true,
+            "config": saved,
+            "live_reloaded": live_reloaded,
+        }),
+    )
+}
+
+fn handle_jobs_get(handle: &ControlRuntimeHandle) -> (u16, Value) {
+    let jobs = handle.async_jobs.list_jobs();
+    (
+        200,
+        json!({
+            "jobs": jobs,
+            "active_count": handle.async_jobs.active_count(),
+        }),
+    )
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct JobCancelRequest {
+    job_id: String,
+}
+
+fn handle_jobs_cancel(handle: &ControlRuntimeHandle, body: &[u8]) -> (u16, Value) {
+    let req: JobCancelRequest = match serde_json::from_slice(body) {
+        Ok(v) => v,
+        Err(err) => return (400, json!({ "error": format!("invalid JSON: {err}") })),
+    };
+    let _mutation = handle.mutation_lock.lock().expect("control mutation lock");
+    let record = match handle.async_jobs.cancel_job(&req.job_id, None) {
+        Ok(rec) => rec,
+        Err(code) => {
+            return (
+                404,
+                json!({ "error": format!("job cancel failed: {code:?}") }),
+            )
+        }
+    };
+    let now = now_rfc3339();
+    let _ = handle.record_audit(
+        "job.cancelled",
+        &json!({
+            "job_id": record.job_id,
+            "trace_id": record.trace_id,
+            "kind": record.kind.as_str(),
+        }),
+        &now,
+    );
+    (200, json!({ "ok": true, "job": record }))
+}
+
 fn handle_pairings_list(handle: &ControlRuntimeHandle) -> (u16, Value) {
     let now = now_rfc3339();
     match list_pairings(&handle.state_dir, &now) {
@@ -1340,6 +1992,12 @@ struct PairingCreateRequest {
     oracle_url: Option<String>,
     #[serde(default)]
     allow_insecure_loopback: bool,
+    #[serde(default)]
+    circle: Option<TrustCircle>,
+    #[serde(default)]
+    label: Option<String>,
+    #[serde(default)]
+    policy: Option<PeerPolicy>,
 }
 
 fn handle_pairing_create(handle: &ControlRuntimeHandle, body: &[u8]) -> (u16, Value) {
@@ -1378,7 +2036,8 @@ fn handle_pairing_create(handle: &ControlRuntimeHandle, body: &[u8]) -> (u16, Va
             .or_else(|| guard.local_oracle_url.clone())
     });
     let now = now_rfc3339();
-    match create_pairing_offer(
+    let circle = req.circle.unwrap_or(TrustCircle::SelfDevice);
+    match create_scoped_pairing_offer(
         &handle.state_dir,
         ttl_seconds,
         PairingEndpoints {
@@ -1386,6 +2045,9 @@ fn handle_pairing_create(handle: &ControlRuntimeHandle, body: &[u8]) -> (u16, Va
             oracle_url,
         },
         req.allow_insecure_loopback,
+        circle,
+        req.label,
+        req.policy,
         &now,
     ) {
         Ok(created) => (
@@ -1398,6 +2060,9 @@ fn handle_pairing_create(handle: &ControlRuntimeHandle, body: &[u8]) -> (u16, Va
                 "expires_at": created.expires_at,
                 "ttl_seconds": created.ttl_seconds,
                 "endpoints": created.endpoints,
+                "circle": created.circle,
+                "label": created.label,
+                "policy": created.policy,
             }),
         ),
         Err(err) => map_l0_error(err),
@@ -2074,10 +2739,17 @@ async fn handle_audit_sse_stream(
     let mut prev_hash: Option<String> = None;
     let mut prev_seq: usize = 0;
     let mut last_approval_version: Option<u64> = None;
+    let mut last_job_version: Option<u64> = None;
+    let mut last_knock_digest: Option<String> = None;
     let approval_notify = handle
         .approval_gate
         .as_ref()
         .map(|gate| Arc::clone(gate.notify()));
+    let job_notify = Arc::clone(handle.async_jobs.notify());
+    let server_knock_notify = handle
+        .node_server
+        .as_ref()
+        .map(|s| Arc::clone(s.knock_notify()));
 
     loop {
         if let Some(ref gate) = handle.approval_gate {
@@ -2098,6 +2770,43 @@ async fn handle_audit_sse_stream(
                     return Ok(());
                 }
                 last_approval_version = Some(current_version);
+            }
+        }
+
+        // Push real-time job.progress snapshot whenever async job state changes.
+        let current_job_ver = handle.async_jobs.state_version();
+        if last_job_version != Some(current_job_ver) {
+            let jobs = handle.async_jobs.list_jobs();
+            let snapshot = serde_json::to_string(&json!({
+                "version": current_job_ver,
+                "jobs": jobs,
+            }))
+            .unwrap_or_else(|_| "{\"jobs\":[]}".into());
+            let frame = format!("event: job\ndata: {snapshot}\n\n");
+            if tokio::time::timeout(Duration::from_secs(5), stream.write_all(frame.as_bytes()))
+                .await
+                .is_err()
+                || stream.flush().await.is_err()
+            {
+                return Ok(());
+            }
+            last_job_version = Some(current_job_ver);
+        }
+
+        // Push real-time knock snapshot whenever pending doorbell knocks change.
+        if let Ok(knocks) = list_pending_knocks(&handle.state_dir) {
+            let snapshot = serde_json::to_string(&json!({ "pending": knocks }))
+                .unwrap_or_else(|_| "{\"pending\":[]}".into());
+            if last_knock_digest.as_deref() != Some(snapshot.as_str()) {
+                let frame = format!("event: knock\ndata: {snapshot}\n\n");
+                if tokio::time::timeout(Duration::from_secs(5), stream.write_all(frame.as_bytes()))
+                    .await
+                    .is_err()
+                    || stream.flush().await.is_err()
+                {
+                    return Ok(());
+                }
+                last_knock_digest = Some(snapshot);
             }
         }
 
@@ -2167,6 +2876,15 @@ async fn handle_audit_sse_stream(
 
         tokio::select! {
             _ = handle.audit_notify.notified() => {}
+            _ = handle.knock_notify.notified() => {}
+            _ = job_notify.notified() => {}
+            _ = async {
+                if let Some(ref notify) = server_knock_notify {
+                    notify.notified().await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            } => {}
             _ = async {
                 if let Some(ref notify) = approval_notify {
                     notify.notified().await;
@@ -2187,7 +2905,7 @@ async fn handle_audit_sse_stream(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use a2a_runtime::init;
+    use a2a_runtime::{create_pairing_offer, init};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     fn test_state_dir(label: &str) -> PathBuf {

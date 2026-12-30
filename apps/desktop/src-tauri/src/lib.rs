@@ -283,6 +283,12 @@ fn start_sse_stream(app: AppHandle<Wry>, state: Arc<DesktopState>, client: Contr
                             }
                             let _ = app_ref.emit("a2a://sse-approval", payload);
                         }
+                        SseEvent::Knock(payload) => {
+                            let _ = app_ref.emit("a2a://sse-knock", payload);
+                        }
+                        SseEvent::Job(payload) => {
+                            let _ = app_ref.emit("a2a://sse-job", payload);
+                        }
                         SseEvent::Error(payload) => {
                             let _ = app_ref.emit("a2a://sse-error", payload);
                         }
@@ -663,6 +669,129 @@ async fn control_revoke_peer(
 }
 
 #[tauri::command]
+async fn control_update_peer_policy(
+    payload: Value,
+    state: State<'_, Arc<DesktopState>>,
+) -> Result<Value, String> {
+    let client = current_client(&state).await?;
+    client
+        .update_peer_policy(payload)
+        .await
+        .map_err(map_control_err)
+}
+
+#[tauri::command]
+async fn control_create_scoped_pairing(
+    payload: Value,
+    state: State<'_, Arc<DesktopState>>,
+) -> Result<Value, String> {
+    let client = current_client(&state).await?;
+    client
+        .create_scoped_pairing(payload)
+        .await
+        .map_err(map_control_err)
+}
+
+#[tauri::command]
+async fn control_knocks(state: State<'_, Arc<DesktopState>>) -> Result<Value, String> {
+    let client = current_client(&state).await?;
+    client.get_knocks().await.map_err(map_control_err)
+}
+
+#[tauri::command]
+async fn control_decide_knock(
+    payload: Value,
+    state: State<'_, Arc<DesktopState>>,
+) -> Result<Value, String> {
+    let client = current_client(&state).await?;
+    client.decide_knock(payload).await.map_err(map_control_err)
+}
+
+#[tauri::command]
+async fn control_doorbell(state: State<'_, Arc<DesktopState>>) -> Result<Value, String> {
+    let client = current_client(&state).await?;
+    client.get_doorbell().await.map_err(map_control_err)
+}
+
+#[tauri::command]
+async fn control_put_doorbell(
+    payload: Value,
+    state: State<'_, Arc<DesktopState>>,
+) -> Result<Value, String> {
+    let client = current_client(&state).await?;
+    client.put_doorbell(payload).await.map_err(map_control_err)
+}
+
+#[tauri::command]
+async fn control_controlled_agents(state: State<'_, Arc<DesktopState>>) -> Result<Value, String> {
+    let client = current_client(&state).await?;
+    client
+        .get_controlled_agents()
+        .await
+        .map_err(map_control_err)
+}
+
+#[tauri::command]
+async fn control_put_controlled_agents(
+    payload: Value,
+    state: State<'_, Arc<DesktopState>>,
+) -> Result<Value, String> {
+    let client = current_client(&state).await?;
+    client
+        .put_controlled_agents(payload)
+        .await
+        .map_err(map_control_err)
+}
+
+#[tauri::command]
+async fn control_transfer(state: State<'_, Arc<DesktopState>>) -> Result<Value, String> {
+    let client = current_client(&state).await?;
+    client.get_transfer().await.map_err(map_control_err)
+}
+
+#[tauri::command]
+async fn control_put_transfer(
+    payload: Value,
+    state: State<'_, Arc<DesktopState>>,
+) -> Result<Value, String> {
+    let client = current_client(&state).await?;
+    client.put_transfer(payload).await.map_err(map_control_err)
+}
+
+#[tauri::command]
+async fn control_storage_drop(state: State<'_, Arc<DesktopState>>) -> Result<Value, String> {
+    let client = current_client(&state).await?;
+    client.get_storage_drop().await.map_err(map_control_err)
+}
+
+#[tauri::command]
+async fn control_put_storage_drop(
+    payload: Value,
+    state: State<'_, Arc<DesktopState>>,
+) -> Result<Value, String> {
+    let client = current_client(&state).await?;
+    client
+        .put_storage_drop(payload)
+        .await
+        .map_err(map_control_err)
+}
+
+#[tauri::command]
+async fn control_jobs(state: State<'_, Arc<DesktopState>>) -> Result<Value, String> {
+    let client = current_client(&state).await?;
+    client.get_jobs().await.map_err(map_control_err)
+}
+
+#[tauri::command]
+async fn control_cancel_job(
+    job_id: String,
+    state: State<'_, Arc<DesktopState>>,
+) -> Result<Value, String> {
+    let client = current_client(&state).await?;
+    client.cancel_job(&job_id).await.map_err(map_control_err)
+}
+
+#[tauri::command]
 async fn control_pairings(state: State<'_, Arc<DesktopState>>) -> Result<Value, String> {
     let client = current_client(&state).await?;
     client.list_pairings().await.map_err(map_control_err)
@@ -990,15 +1119,29 @@ pub fn run() {
             control_resume,
             control_peers,
             control_revoke_peer,
+            control_update_peer_policy,
             control_pairings,
             control_create_pairing,
+            control_create_scoped_pairing,
             control_accept_pairing,
             control_revoke_pairing,
+            control_knocks,
+            control_decide_knock,
+            control_doorbell,
+            control_put_doorbell,
             control_agents,
             control_select_agents,
+            control_controlled_agents,
+            control_put_controlled_agents,
             control_surfaces,
             control_put_surfaces,
+            control_transfer,
+            control_put_transfer,
+            control_storage_drop,
+            control_put_storage_drop,
             control_compute,
+            control_jobs,
+            control_cancel_job,
             control_approvals,
             control_decide_approval,
             control_audit,

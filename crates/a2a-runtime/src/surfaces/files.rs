@@ -371,6 +371,38 @@ impl SurfaceExecutor for SurfaceRuntime {
         }
     }
 
+    fn data_root_aliases(&self) -> Vec<String> {
+        self.roots.iter().map(|r| r.alias.clone()).collect()
+    }
+
+    fn resolve_data_acl_target(&self, parameters: &Value) -> Option<String> {
+        if self.roots.is_empty() {
+            return Some("data".into());
+        }
+        // Single-root mode: every `list`/`read` targets that single mounted root alias
+        // (never treat a filename like `readme.txt` as a surface_id).
+        if self.roots.len() == 1 {
+            return Some(self.roots[0].alias.clone());
+        }
+        // Multi-root mode: extract the first normal segment as root alias;
+        // `.` or empty path (`list "."`) returns `None` so the caller-scoped
+        // root-list filter runs in `NodeServer`.
+        let path = parameters
+            .get("path")
+            .and_then(Value::as_str)
+            .unwrap_or(".");
+        for component in Path::new(path).components() {
+            if let Component::Normal(seg) = component {
+                if let Some(s) = seg.to_str() {
+                    if !s.is_empty() {
+                        return Some(s.to_string());
+                    }
+                }
+            }
+        }
+        None
+    }
+
     async fn execute_surface(
         &self,
         request: &SurfaceExecutionRequest<'_>,

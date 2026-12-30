@@ -9,9 +9,10 @@
     row: AuditEventRow;
     locale: AppLocale;
     m: Messages;
+    onSelectTrace?: (traceId: string) => void;
   }
 
-  let { row, locale, m }: Props = $props();
+  let { row, locale, m, onSelectTrace }: Props = $props();
 
   let showTechDetails = $state(false);
 
@@ -66,6 +67,17 @@
     <dt>{m.auditFieldTime}</dt>
     <dd class="mono nums">{formatDateTime(row.event.occurred_at, locale)}</dd>
   </dl>
+
+  {#if row.event.trace_id && onSelectTrace}
+    <button
+      type="button"
+      class="btn btn-sm btn-secondary"
+      data-testid="audit-trace-link-btn"
+      onclick={() => onSelectTrace?.(row.event.trace_id!)}
+    >
+      <span>{m.auditViewTraceBtn}: {row.event.trace_id}</span>
+    </button>
+  {/if}
 
   <div class="tech-wrap">
     <button

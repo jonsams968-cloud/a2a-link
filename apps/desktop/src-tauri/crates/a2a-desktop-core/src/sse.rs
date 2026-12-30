@@ -9,6 +9,8 @@ const MAX_SSE_DATA_BYTES: usize = 2 * 1024 * 1024;
 pub enum SseEvent {
     Audit(Value),
     Approval(Value),
+    Knock(Value),
+    Job(Value),
     Error(Value),
 }
 
@@ -75,6 +77,8 @@ impl SseParser {
             return match event_name.as_str() {
                 "audit" => Some(SseEvent::Audit(parsed)),
                 "approval" => Some(SseEvent::Approval(parsed)),
+                "knock" => Some(SseEvent::Knock(parsed)),
+                "job" => Some(SseEvent::Job(parsed)),
                 "error" => Some(SseEvent::Error(parsed)),
                 _ => None,
             };
@@ -129,6 +133,18 @@ mod tests {
         let events2 = parser.push_chunk(audit_crlf);
         assert_eq!(events2.len(), 1);
         assert!(matches!(events2[0], SseEvent::Audit(_)));
+
+        let knock_and_job = "event: knock\ndata: {\"pending\":[{\"knock_id\":\"kn-1\"}]}\n\nevent: job\ndata: {\"jobs\":[{\"job_id\":\"job-1\",\"state\":\"running\"}]}\n\n";
+        let events3 = parser.push_chunk(knock_and_job);
+        assert_eq!(events3.len(), 2);
+        match &events3[0] {
+            SseEvent::Knock(v) => assert_eq!(v["pending"][0]["knock_id"], "kn-1"),
+            other => panic!("expected Knock event, got {other:?}"),
+        }
+        match &events3[1] {
+            SseEvent::Job(v) => assert_eq!(v["jobs"][0]["job_id"], "job-1"),
+            other => panic!("expected Job event, got {other:?}"),
+        }
     }
 
     #[test]

@@ -11,14 +11,20 @@ import settingsSheetRaw from "../components/SettingsSheet.svelte?raw";
 import tooltipSvelteRaw from "../components/Tooltip.svelte?raw";
 import type {
   AgentsResponse,
+  AsyncJobRecord,
   AuditResponse,
   BootstrapStatus,
   ComputeResponse,
+  ControlledAgentsResponse,
+  DoorbellResponse,
   NodeStatusResponse,
   PairingRecord,
   PendingApproval,
+  PendingKnock,
   StartupMode,
+  StorageDropResponse,
   SurfacesResponse,
+  TransferResponse,
   TrustedPeer,
 } from "../types/a2a";
 
@@ -33,6 +39,51 @@ const mockTauri = vi.hoisted(() => ({
   surfaces: { surface_roots: ["/tmp/docs"], worker_available: true } as SurfacesResponse,
   compute: { configured: true, active_on_node: true, jobs: [] } as ComputeResponse,
   audit: { verified: true, total_events: 0, events: [] } as AuditResponse,
+  knocks: [] as PendingKnock[],
+  doorbell: {
+    config: {
+      version: 1,
+      enabled: false,
+      cooldown_secs: 60,
+      max_pending: 64,
+      public_surfaces: [],
+    },
+    blocked_peers: [],
+    public_card: null,
+  } as DoorbellResponse,
+  controlledAgents: {
+    profiles: [],
+    active_on_node: false,
+    egress_proxy_enforced: true,
+  } as ControlledAgentsResponse,
+  transfer: {
+    config: {
+      version: "0.7.0",
+      enabled: false,
+      max_bytes: 536_870_912,
+      max_concurrent: 2,
+      timeout_ms: 120_000,
+      default_chunk_size: 1_048_576,
+    },
+    active_on_node: false,
+    engine: "native_http",
+  } as TransferResponse,
+  storageDrop: {
+    config: {
+      version: "0.7.0",
+      enabled: false,
+      root_dir: "/tmp/a2a-drop",
+      max_total_bytes: 1_073_741_824,
+      max_slot_bytes: 268_435_456,
+      default_ttl_secs: 600,
+      listen_addr: "127.0.0.1:0",
+    },
+    active_on_node: false,
+    backend: "local",
+    used_bytes: 0,
+    slots: [],
+  } as StorageDropResponse,
+  jobs: [] as AsyncJobRecord[],
   calls: [] as Array<{ cmd: string; args: unknown }>,
   unlockError: null as string | null,
 }));
@@ -90,6 +141,54 @@ vi.mock("@tauri-apps/api/core", () => ({
         return mockTauri.compute;
       case "control_audit":
         return mockTauri.audit;
+      case "control_knocks":
+        return { pending: mockTauri.knocks };
+      case "control_decide_knock": {
+        const a = args as { knockId: string };
+        mockTauri.knocks = mockTauri.knocks.filter((k) => k.knock_id !== a.knockId);
+        return { ok: true };
+      }
+      case "control_doorbell":
+        return mockTauri.doorbell;
+      case "control_put_doorbell": {
+        const payload = (args as { payload?: DoorbellResponse["config"] })?.payload;
+        if (payload) mockTauri.doorbell = { ...mockTauri.doorbell, config: payload };
+        return { live_reloaded: true, config: mockTauri.doorbell.config };
+      }
+      case "control_update_peer_policy":
+        return { ok: true };
+      case "control_controlled_agents":
+        return mockTauri.controlledAgents;
+      case "control_put_controlled_agents": {
+        const payload = (args as { payload?: { profiles?: ControlledAgentsResponse["profiles"] } })?.payload;
+        if (payload?.profiles) {
+          mockTauri.controlledAgents = { ...mockTauri.controlledAgents, profiles: payload.profiles };
+        }
+        return { live_reloaded: true };
+      }
+      case "control_transfer":
+        return mockTauri.transfer;
+      case "control_put_transfer": {
+        const payload = (args as { payload?: TransferResponse["config"] })?.payload;
+        if (payload) mockTauri.transfer = { ...mockTauri.transfer, config: payload };
+        return { live_reloaded: true };
+      }
+      case "control_storage_drop":
+        return mockTauri.storageDrop;
+      case "control_put_storage_drop": {
+        const payload = (args as { payload?: StorageDropResponse["config"] })?.payload;
+        if (payload) mockTauri.storageDrop = { ...mockTauri.storageDrop, config: payload };
+        return { live_reloaded: true };
+      }
+      case "control_jobs":
+        return { jobs: mockTauri.jobs, active_count: mockTauri.jobs.filter((j) => j.state === "running").length };
+      case "control_cancel_job": {
+        const a = args as { jobId: string };
+        mockTauri.jobs = mockTauri.jobs.map((j) =>
+          j.job_id === a.jobId ? { ...j, state: "cancelled" } : j,
+        );
+        return { ok: true };
+      }
       case "control_decide_approval": {
         const a = args as { approvalId: string };
         mockTauri.approvals = mockTauri.approvals.filter((x) => x.approval_id !== a.approvalId);
@@ -196,9 +295,11 @@ import {
 } from "../lib/tooltip";
 import {
   formatAgentVersion,
+  formatBytes,
   formatCountdown,
   formatFutureExpiry,
   formatRelayHost,
+  formatSpeed,
   humanizeAuditRow,
   inferRelayMode,
 } from "../lib/humanize";
@@ -284,6 +385,51 @@ beforeEach(() => {
   mockTauri.surfaces = { surface_roots: ["/tmp/docs"], worker_available: true };
   mockTauri.compute = { configured: true, active_on_node: true, jobs: [] };
   mockTauri.audit = { verified: true, total_events: 0, events: [] };
+  mockTauri.knocks = [];
+  mockTauri.doorbell = {
+    config: {
+      version: 1,
+      enabled: false,
+      cooldown_secs: 60,
+      max_pending: 64,
+      public_surfaces: [],
+    },
+    blocked_peers: [],
+    public_card: null,
+  };
+  mockTauri.controlledAgents = {
+    profiles: [],
+    active_on_node: false,
+    egress_proxy_enforced: true,
+  };
+  mockTauri.transfer = {
+    config: {
+      version: "0.7.0",
+      enabled: false,
+      max_bytes: 536_870_912,
+      max_concurrent: 2,
+      timeout_ms: 120_000,
+      default_chunk_size: 1_048_576,
+    },
+    active_on_node: false,
+    engine: "native_http",
+  };
+  mockTauri.storageDrop = {
+    config: {
+      version: "0.7.0",
+      enabled: false,
+      root_dir: "/tmp/a2a-drop",
+      max_total_bytes: 1_073_741_824,
+      max_slot_bytes: 268_435_456,
+      default_ttl_secs: 600,
+      listen_addr: "127.0.0.1:0",
+    },
+    active_on_node: false,
+    backend: "local",
+    used_bytes: 0,
+    slots: [],
+  };
+  mockTauri.jobs = [];
   mockTauri.calls = [];
   mockTauri.unlockError = null;
   resetTooltipGroupForTest();
@@ -579,7 +725,7 @@ describe("A2A-Link Desktop v0.6.1 Spatial Craft, Scalable Topology & Pointer Mic
     await fireEvent.keyDown(window, { key: "2" });
     expect(await screen.findByRole("heading", { name: "权限" })).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "权限" })).toHaveAttribute("aria-current", "page");
-    expect(screen.getByText("信任设备与配对")).toBeInTheDocument();
+    expect(screen.getByText("三圈连接与门铃")).toBeInTheDocument();
     expect(screen.getByText("本机能力边界")).toBeInTheDocument();
     expect(screen.getByText(/已共享多个目录时/)).toBeInTheDocument();
 
@@ -1218,8 +1364,8 @@ describe("A2A-Link Desktop v0.6.1 Spatial Craft, Scalable Topology & Pointer Mic
     expect(within(fleetPeerDialog).getByText("Epsilon-Edge")).toBeInTheDocument();
   });
 
-  it("supports Modular Spatial Card Deck: 5-card registry, customize visibility/span/reorder/reset, and localStorage persistence with whitelist validation", async () => {
-    expect(OVERVIEW_CARD_REGISTRY).toHaveLength(5);
+  it("supports Modular Spatial Card Deck: 7-card registry, customize visibility/span/reorder/reset, and localStorage persistence with whitelist validation", async () => {
+    expect(OVERVIEW_CARD_REGISTRY).toHaveLength(7);
 
     // Corrupted / unknown card IDs in localStorage are safely stripped and missing defaults appended
     const sanitized = sanitizeCardLayout([
@@ -1232,6 +1378,8 @@ describe("A2A-Link Desktop v0.6.1 Spatial Craft, Scalable Topology & Pointer Mic
       "agents-deck",
       "boundary-bay",
       "peers-dock",
+      "knock-doorbell",
+      "async-transfers",
       "node-telemetry",
     ]);
     expect(sanitized[0].span).toBe("compact");
@@ -1435,5 +1583,346 @@ describe("A2A-Link Desktop v0.6.1 Spatial Craft, Scalable Topology & Pointer Mic
     } finally {
       window.matchMedia = origMatchMedia;
     }
+  });
+});
+
+describe("A2A-Link Desktop v0.7.0 Three-Circle Trust, Doorbell, Controlled Agents, Sealed Drop & Trace Correlation", () => {
+  it("localizes all v0.7.0 audit events in zh-CN & en, formats bytes/speed, and filters AuditWorkspace by trace_id", async () => {
+    const v070Events = [
+      "knock.received",
+      "knock.accepted",
+      "knock.rejected",
+      "knock.blocked",
+      "peer.policy_updated",
+      "egress.blocked",
+      "drop.created",
+      "drop.uploaded",
+      "drop.claimed",
+      "drop.deleted",
+      "transfer.started",
+      "transfer.completed",
+      "job.started",
+      "job.completed",
+      "job.cancelled",
+      "job.failed",
+    ];
+    for (const eventName of v070Events) {
+      const zh = humanizeAuditRow(
+        { sequence: 1, event: { event_name: eventName, occurred_at: new Date().toISOString() } },
+        "zh-CN",
+      );
+      const en = humanizeAuditRow(
+        { sequence: 1, event: { event_name: eventName, occurred_at: new Date().toISOString() } },
+        "en",
+      );
+      expect(zh.title).not.toContain(eventName);
+      expect(en.title).not.toContain(eventName);
+      expect(zh.description.length).toBeGreaterThan(4);
+      expect(en.description.length).toBeGreaterThan(4);
+    }
+
+    expect(formatBytes(1_536)).toBe("1.5 KB");
+    expect(formatBytes(5 * 1024 * 1024)).toBe("5.0 MB");
+    expect(formatSpeed(2_097_152)).toBe("2.0 MB/s");
+
+    render(AuditWorkspace, {
+      props: {
+        audit: {
+          verified: true,
+          total_events: 2,
+          events: [
+            {
+              sequence: 10,
+              event: {
+                event_name: "transfer.completed",
+                occurred_at: new Date().toISOString(),
+                actor: { org_id: "org:node-b" },
+                trace_id: "trace-multihop-777",
+              },
+            },
+            {
+              sequence: 11,
+              event: {
+                event_name: "egress.blocked",
+                occurred_at: new Date().toISOString(),
+                actor: { org_id: "org:node-a" },
+                trace_id: "trace-other-111",
+              },
+              receipt: { task_state: "failed", error_code: "PolicyDenied" },
+            },
+          ],
+        },
+        locale: "zh-CN",
+        m: getMessages("zh-CN"),
+        onReload: async () => {},
+      },
+    });
+
+    // Open event #10 and click correlate trace_id
+    await fireEvent.click(screen.getByRole("button", { name: /完成跨节点高速传输/ }));
+    await fireEvent.click(screen.getByTestId("audit-trace-link-btn"));
+    expect(screen.getByText(/trace-multihop-777/)).toBeInTheDocument();
+    expect(screen.queryByText(/出站代理拦截非法网络访问/)).not.toBeInTheDocument();
+
+    // Clear trace filter -> both events reappear
+    await fireEvent.click(screen.getByRole("button", { name: /清除链路过滤/ }));
+    expect(screen.getByText(/出站代理拦截非法网络访问/)).toBeInTheDocument();
+  });
+
+  it("supports 3-circle peer filter, live Per-Peer ACL editor, Scoped Friend Invite wizard, Doorbell 4-way actions, and v0.7.0 surface configs", async () => {
+    const onUpdatePeerPolicy = vi.fn().mockResolvedValue(undefined);
+    const onCreatePairing = vi.fn().mockResolvedValue({
+      pairing_id: "pair_scoped_1",
+      code: "a2a-pair-v1.scoped.1",
+      expires_at: new Date(Date.now() + 300_000).toISOString(),
+    });
+    const onSaveDoorbell = vi.fn().mockResolvedValue(undefined);
+    const onSaveControlledAgents = vi.fn().mockResolvedValue(undefined);
+    const onSaveTransfer = vi.fn().mockResolvedValue(undefined);
+    const onSaveStorageDrop = vi.fn().mockResolvedValue(undefined);
+
+    const peers: TrustedPeer[] = [
+      {
+        org_id: "org:self-mac",
+        principal_id: "My-MacBook",
+        online: true,
+        metadata: { circle: "self_device" },
+      },
+      {
+        org_id: "org:friend-bob",
+        principal_id: "Bob-Node",
+        online: true,
+        metadata: {
+          circle: "friend",
+          policy: {
+            allowed_surface_kinds: ["data", "transfer"],
+            allowed_surface_ids: [],
+            approval_mode: "always_ask",
+          },
+        },
+      },
+      {
+        org_id: "org:guest-stranger",
+        principal_id: "Guest-OneShot",
+        online: true,
+        metadata: {
+          circle: "guest",
+          policy: {
+            allowed_surface_kinds: ["data"],
+            allowed_surface_ids: [],
+            approval_mode: "always_ask",
+            max_calls: 1,
+            used_calls: 0,
+          },
+        },
+      },
+    ];
+
+    render(AccessWorkspace, {
+      props: {
+        peers,
+        pairings: [],
+        agents: { agents: [] },
+        surfaces: { surface_roots: ["/tmp/docs"], worker_available: true },
+        compute: { configured: false, active_on_node: false, jobs: [] },
+        doorbell: {
+          config: {
+            version: 1,
+            enabled: true,
+            cooldown_secs: 60,
+            max_pending: 64,
+            public_surfaces: [],
+          },
+          blocked_peers: [],
+          public_card: null,
+        },
+        controlledAgents: {
+          profiles: [],
+          active_on_node: false,
+          egress_proxy_enforced: true,
+        },
+        transfer: {
+          config: {
+            version: "0.7.0",
+            enabled: false,
+            max_bytes: 536_870_912,
+            max_concurrent: 2,
+            timeout_ms: 120_000,
+            default_chunk_size: 1_048_576,
+          },
+          active_on_node: false,
+          engine: "native_http",
+        },
+        storageDrop: {
+          config: {
+            version: "0.7.0",
+            enabled: false,
+            root_dir: "/tmp/a2a-drop",
+            max_total_bytes: 1_073_741_824,
+            max_slot_bytes: 268_435_456,
+            default_ttl_secs: 600,
+            listen_addr: "127.0.0.1:0",
+          },
+          active_on_node: false,
+          backend: "local",
+          used_bytes: 0,
+          slots: [],
+        },
+        pairModalOpen: false,
+        locale: "zh-CN",
+        m: getMessages("zh-CN"),
+        onOpenPairModal: () => {},
+        onClosePairModal: () => {},
+        onRevokePeer: async () => {},
+        onUpdatePeerPolicy,
+        onCreatePairing,
+        onAcceptPairing: async () => ({ peer_org_id: "org:x", kind: "k" }),
+        onRevokePairing: async () => {},
+        onSaveAgents: async () => {},
+        onSaveSurfaces: async () => {},
+        onSaveDoorbell,
+        onSaveControlledAgents,
+        onSaveTransfer,
+        onSaveStorageDrop,
+      },
+    });
+
+    // Three-circle filter tabs
+    const circleTabs = screen.getByTestId("circle-filter-tabs");
+    await fireEvent.click(within(circleTabs).getByRole("tab", { name: /^朋友/ }));
+    expect(screen.getByText("Bob-Node")).toBeInTheDocument();
+    expect(screen.queryByText("My-MacBook")).not.toBeInTheDocument();
+
+    // Click Bob-Node -> opens PeerDetailContent with live ACL editor -> save policy
+    await fireEvent.click(screen.getByRole("button", { name: /Bob-Node/ }));
+    const peerDialog = await screen.findByRole("dialog", { name: "设备详单" });
+    await fireEvent.click(within(peerDialog).getByTestId("peer-acl-save-btn"));
+    await waitFor(() => {
+      expect(onUpdatePeerPolicy).toHaveBeenCalledWith(
+        expect.objectContaining({ org_id: "org:friend-bob", circle: "friend" }),
+      );
+    });
+    await fireEvent.keyDown(window, { key: "Escape" });
+
+    // Controlled agent panel -> add isolated profile with allowlisted domain
+    const ctrlPanel = screen.getByTestId("controlled-agents-panel");
+    await fireEvent.input(within(ctrlPanel).getByPlaceholderText(/Profile ID/), {
+      target: { value: "browser-scrape" },
+    });
+    await fireEvent.input(within(ctrlPanel).getByPlaceholderText(/隔离工作目录/), {
+      target: { value: "/tmp/a2a-work" },
+    });
+    await fireEvent.input(within(ctrlPanel).getByPlaceholderText(/隔离浏览器 Profile/), {
+      target: { value: "/tmp/a2a-iso-profile" },
+    });
+    await fireEvent.input(within(ctrlPanel).getByPlaceholderText(/允许域名白名单/), {
+      target: { value: "api.example.com" },
+    });
+    await fireEvent.click(within(ctrlPanel).getByTestId("save-controlled-profile-btn"));
+    await waitFor(() => {
+      expect(onSaveControlledAgents).toHaveBeenCalledWith(
+        expect.arrayContaining([
+          expect.objectContaining({
+            id: "browser-scrape",
+            allowed_domains: ["api.example.com"],
+          }),
+        ]),
+      );
+    });
+
+    // Transfer & Storage Drop saves
+    await fireEvent.click(screen.getByTestId("save-transfer-btn"));
+    expect(onSaveTransfer).toHaveBeenCalledTimes(1);
+    await fireEvent.click(screen.getByTestId("save-drop-btn"));
+    expect(onSaveStorageDrop).toHaveBeenCalledTimes(1);
+  });
+
+  it("renders knock-doorbell and async-transfers overview cards and supports 4-way knock actions + job cancellation", async () => {
+    const onCancelJob = vi.fn().mockResolvedValue(undefined);
+    const onDecideKnock = vi.fn().mockResolvedValue(undefined);
+
+    render(OverviewWorkspace, {
+      props: {
+        status: makeLiveStatus("wss://relay.example.com"),
+        nodeLabel: "BIGBOX",
+        approvals: [],
+        approvalSyncedAtMs: Date.now(),
+        peers: [],
+        agents: { agents: [] },
+        surfaces: { surface_roots: [], worker_available: true },
+        compute: { configured: false, active_on_node: false, jobs: [] },
+        audit: { verified: true, total_events: 0, events: [] },
+        knocks: [
+          {
+            knock_id: "knock_ov_1",
+            sender_org_id: "org:guest-1",
+            sender_key_fingerprint: "SHA256:guest_fp",
+            sender_name: "Guest-Bot",
+            requested_surface_kind: "storage_drop",
+            requested_surface_id: "drop",
+            requested_purpose: "sealed drop",
+            message: "Drop request",
+            received_at: new Date().toISOString(),
+          },
+        ],
+        jobs: [
+          {
+            job_id: "job_sealed_42",
+            trace_id: "trace_sealed_42",
+            kind: "transfer",
+            state: "running",
+            caller_org_id: "org:initiator",
+            target_summary: "sealed_drop -> node-c",
+            progress: {
+              bytes_done: 2 * 1024 * 1024,
+              total_bytes: 4 * 1024 * 1024,
+              speed_bps: 1024 * 1024,
+              stage: "uploading",
+            },
+            created_at: new Date().toISOString(),
+            updated_at: new Date().toISOString(),
+          },
+        ],
+        auditPulseSeq: 0,
+        sseState: "connected",
+        relayUrl: "wss://relay.example.com",
+        managedRelayRunning: false,
+        configuredRelayMode: "cross_device",
+        locale: "zh-CN",
+        busyKill: false,
+        shortcutsDisabled: false,
+        m: getMessages("zh-CN"),
+        onDecide: async () => {},
+        onDecideKnock,
+        onCancelJob,
+        onDismissExpired: () => {},
+        onResumeNode: async () => {},
+        onReloadAudit: async () => {},
+        onSaveAgents: async () => {},
+        onRevokePeer: async () => {},
+        onOpenPairModal: () => {},
+        onOpenAccess: () => {},
+        onOpenAudit: () => {},
+      },
+    });
+
+    // Enable optional knock-doorbell and async-transfers cards
+    await fireEvent.click(screen.getByTestId("deck-customize-btn"));
+    await fireEvent.click(screen.getByTestId("library-toggle-knock-doorbell"));
+    await fireEvent.click(screen.getByTestId("library-toggle-async-transfers"));
+    await fireEvent.click(screen.getByTestId("deck-done-btn"));
+
+    expect(screen.getByText("Guest-Bot")).toBeInTheDocument();
+    await fireEvent.click(screen.getByRole("button", { name: "拉黑" }));
+    expect(onDecideKnock).toHaveBeenCalledWith(
+      "knock_ov_1",
+      "block",
+      expect.objectContaining({ knock_id: "knock_ov_1" }),
+    );
+
+    expect(screen.getByText("sealed_drop -> node-c")).toBeInTheDocument();
+    expect(screen.getByText(/2\.0 MB \/ 4\.0 MB/)).toBeInTheDocument();
+    await fireEvent.click(screen.getByRole("button", { name: "取消" }));
+    expect(onCancelJob).toHaveBeenCalledWith("job_sealed_42");
   });
 });

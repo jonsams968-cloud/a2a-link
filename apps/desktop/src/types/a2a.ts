@@ -2,6 +2,9 @@ export type NavSection = "overview" | "access" | "audit";
 export type AppTheme = "light" | "dark";
 export type AppLocale = "zh-CN" | "en";
 export type SseConnectionState = "connected" | "reconnecting" | "offline" | "unauthorized";
+export type TrustCircle = "self_device" | "friend" | "guest";
+export type StandardSurfaceKind = "data" | "controlled_agent" | "transfer" | "storage_drop" | "compute";
+export type PeerApprovalMode = "always_ask" | "auto_read_only" | "bounded_budget";
 
 export interface NodeSummary {
   org_id: string;
@@ -49,6 +52,9 @@ export interface NodeStatusResponse {
     surface_roots: number;
     compute_jobs: number;
     pending_approvals: number;
+    pending_knocks?: number;
+    active_jobs?: number;
+    controlled_agent_profiles?: number;
   };
 }
 
@@ -69,6 +75,28 @@ export interface PendingApproval {
   total_ttl_ms?: number;
 }
 
+export interface PeerPolicy {
+  allowed_surface_kinds: StandardSurfaceKind[];
+  allowed_surface_ids: string[];
+  approval_mode: PeerApprovalMode;
+  max_calls?: number;
+  used_calls?: number;
+  max_bytes?: number;
+  used_bytes?: number;
+  expires_at?: string;
+  label?: string;
+}
+
+export interface PeerMetadata {
+  relay_url?: string;
+  oracle_url?: string;
+  paired_at?: string;
+  pairing_id?: string;
+  circle?: TrustCircle;
+  label?: string;
+  policy?: PeerPolicy;
+}
+
 export interface TrustedPeer {
   org_id: string;
   principal_id?: string;
@@ -79,6 +107,7 @@ export interface TrustedPeer {
   key_fingerprint?: string;
   cards_count?: number;
   online?: boolean;
+  metadata?: PeerMetadata;
   surface_descriptor?: unknown;
   agent_surface?: {
     selected_agents?: string[];
@@ -86,6 +115,155 @@ export interface TrustedPeer {
   compute_surface?: {
     jobs?: unknown[];
   };
+}
+
+export interface PendingKnock {
+  knock_id: string;
+  sender_org_id: string;
+  sender_key_fingerprint: string;
+  sender_name: string;
+  message: string;
+  requested_surface_kind: StandardSurfaceKind;
+  requested_surface_id: string;
+  requested_purpose: string;
+  received_at: string;
+  has_peer_bundle?: boolean;
+}
+
+export interface PublicSurfaceEntry {
+  surface_kind: StandardSurfaceKind;
+  surface_id: string;
+  title: string;
+  summary: string;
+  public_discoverable: boolean;
+}
+
+export interface DoorbellConfig {
+  version: number;
+  enabled: boolean;
+  public_relay_hint?: string;
+  cooldown_secs: number;
+  max_pending: number;
+  public_surfaces: PublicSurfaceEntry[];
+}
+
+export interface BlockedPeerEntry {
+  key_fingerprint: string;
+  org_id: string;
+  blocked_at: string;
+  reason?: string;
+}
+
+export interface PublicAgentCard {
+  org_id: string;
+  key_fingerprint: string;
+  public_relay_hint?: string;
+  public_surfaces: PublicSurfaceEntry[];
+  expires_at: string;
+}
+
+export interface DoorbellResponse {
+  config: DoorbellConfig;
+  blocked_peers: BlockedPeerEntry[];
+  public_card?: PublicAgentCard | null;
+}
+
+export interface ControlledAgentProfile {
+  id: string;
+  agent_id: string;
+  workdir: string;
+  isolated_profile_dir?: string;
+  allowed_domains: string[];
+  require_approval: boolean;
+  public_discoverable?: boolean;
+  timeout_ms: number;
+  max_output_bytes: number;
+  description?: string;
+}
+
+export interface ControlledAgentsResponse {
+  profiles: ControlledAgentProfile[];
+  active_on_node: boolean;
+  egress_proxy_enforced: boolean;
+}
+
+export interface TransferConfig {
+  version: string;
+  enabled: boolean;
+  max_bytes: number;
+  max_concurrent: number;
+  timeout_ms: number;
+  default_chunk_size: number;
+  allow_loopback_for_test?: boolean;
+  public_discoverable?: boolean;
+}
+
+export interface TransferResponse {
+  config: TransferConfig;
+  active_on_node: boolean;
+  engine: string;
+}
+
+export interface StorageDropConfig {
+  version: string;
+  enabled: boolean;
+  root_dir?: string;
+  max_total_bytes: number;
+  max_slot_bytes: number;
+  default_ttl_secs: number;
+  listen_addr: string;
+  public_discoverable?: boolean;
+}
+
+export interface StorageDropResponse {
+  config: StorageDropConfig;
+  active_on_node: boolean;
+  backend: string;
+  used_bytes: number;
+  upload_base_url?: string;
+  slots: Array<{
+    claim_id: string;
+    owner_org_id: string;
+    cipher_bytes: number;
+    max_bytes: number;
+    status: string;
+    expires_at: string;
+  }>;
+}
+
+export interface AsyncJobProgress {
+  bytes_done: number;
+  total_bytes?: number;
+  speed_bps: number;
+  stage: string;
+  sha256?: string;
+}
+
+export interface AsyncJobRecord {
+  job_id: string;
+  trace_id: string;
+  kind: "controlled_agent" | "transfer" | "compute";
+  caller_org_id: string;
+  target_summary: string;
+  state:
+    | "queued"
+    | "waiting_approval"
+    | "running"
+    | "verifying"
+    | "completed"
+    | "failed"
+    | "cancelled"
+    | "expired";
+  progress: AsyncJobProgress;
+  error?: string;
+  created_at: string;
+  updated_at: string;
+  completed_at?: string;
+}
+
+export interface JobsResponse {
+  jobs: AsyncJobRecord[];
+  active_count: number;
 }
 
 export interface PairingRecord {

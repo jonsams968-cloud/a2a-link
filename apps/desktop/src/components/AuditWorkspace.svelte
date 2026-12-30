@@ -18,6 +18,7 @@
   let { audit, locale, m, onReload }: Props = $props();
 
   let filterCategory = $state<"all" | "approval" | "policy" | "pairing" | "control">("all");
+  let traceFilter = $state<string | null>(null);
   let search = $state("");
   let selectedSeq = $state<number | null>(null);
   let reloading = $state(false);
@@ -27,6 +28,7 @@
   let filtered = $derived.by(() => {
     const q = search.trim().toLowerCase();
     return audit.events.filter((row) => {
+      if (traceFilter && row.event.trace_id !== traceFilter) return false;
       const h = humanizeAuditRow(row, locale);
       if (filterCategory !== "all" && h.category !== filterCategory) return false;
       if (!q) return true;
@@ -175,6 +177,20 @@
       </div>
     </div>
 
+    <!-- Active multi-hop trace_id correlation pill -->
+    {#if traceFilter}
+      <div class="trace-banner" data-testid="audit-trace-banner">
+        <span class="mono">{m.auditTraceFilterPrefix}: {traceFilter}</span>
+        <button
+          type="button"
+          class="btn btn-sm btn-ghost"
+          onclick={() => (traceFilter = null)}
+        >
+          {m.auditTraceClear}
+        </button>
+      </div>
+    {/if}
+
     <!-- Full-Width Immersive Event List -->
     <div class="audit-list-card">
       {#if auditRows.length === 0}
@@ -218,7 +234,15 @@
   onClose={() => (selectedSeq = null)}
 >
   {#if selectedRow}
-    <AuditDetailContent row={selectedRow} {locale} {m} />
+    <AuditDetailContent
+      row={selectedRow}
+      {locale}
+      {m}
+      onSelectTrace={(tid) => {
+        traceFilter = tid;
+        selectedSeq = null;
+      }}
+    />
   {/if}
 </DetailSheet>
 
@@ -527,5 +551,18 @@
     text-align: center;
     color: var(--muted);
     font-size: var(--text-sub);
+  }
+
+  .trace-banner {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    padding: 8px 14px;
+    border-radius: var(--radius-md);
+    background: var(--surface);
+    box-shadow: var(--shadow-card);
+    font-size: var(--text-sub);
+    color: var(--ink);
   }
 </style>

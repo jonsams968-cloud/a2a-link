@@ -23,10 +23,13 @@
   import {
     formatAgentVersion,
     formatApprovalView,
+    formatBytes,
     formatClockTime,
     formatCountdown,
+    formatFutureExpiry,
     formatPeerDisplayName,
     formatRelayHost,
+    formatSpeed,
     humanizeAuditRow,
     inferRelayMode,
   } from "../lib/humanize";
@@ -35,15 +38,19 @@
   import type {
     AgentsResponse,
     AppLocale,
+    AsyncJobRecord,
     AuditEventRow,
     AuditResponse,
     ComputeJobSummary,
     ComputeResponse,
     NodeStatusResponse,
+    PeerPolicy,
     PendingApproval,
+    PendingKnock,
     SseConnectionState,
     StartupMode,
     SurfacesResponse,
+    TrustCircle,
     TrustedPeer,
   } from "../types/a2a";
 
@@ -53,6 +60,8 @@
     approvals: PendingApproval[];
     approvalSyncedAtMs: number;
     peers: TrustedPeer[];
+    knocks?: PendingKnock[];
+    jobs?: AsyncJobRecord[];
     agents: AgentsResponse;
     surfaces: SurfacesResponse;
     compute: ComputeResponse;
@@ -67,6 +76,18 @@
     shortcutsDisabled: boolean;
     m: Messages;
     onDecide: (approvalId: string, decision: "allow_once" | "deny") => Promise<void>;
+    onDecideKnock?: (
+      knockId: string,
+      action: "reject" | "block" | "allow_guest_once" | "promote_friend",
+      knock: PendingKnock,
+    ) => Promise<void>;
+    onCancelJob?: (jobId: string) => Promise<void>;
+    onUpdatePeerPolicy?: (payload: {
+      org_id: string;
+      circle: TrustCircle;
+      label?: string;
+      policy?: PeerPolicy;
+    }) => Promise<void>;
     onDismissExpired: (approvalId: string) => void;
     onResumeNode: () => Promise<void>;
     onReloadAudit?: () => Promise<void>;
@@ -83,6 +104,8 @@
     approvals,
     approvalSyncedAtMs,
     peers,
+    knocks = [],
+    jobs = [],
     agents,
     surfaces,
     compute,
@@ -97,6 +120,9 @@
     shortcutsDisabled,
     m,
     onDecide,
+    onDecideKnock,
+    onCancelJob,
+    onUpdatePeerPolicy,
     onDismissExpired,
     onResumeNode,
     onReloadAudit,
@@ -298,6 +324,36 @@
 
   let onlinePeersCount = $derived(peers.filter((p) => p.online === true).length);
   let selectedAgentsCount = $derived(agents.agents.filter((a) => a.selected).length);
+  let activeJobs = $derived(
+    jobs.filter((j) =>
+      j.state === "queued" ||
+      j.state === "waiting_approval" ||
+      j.state === "running" ||
+      j.state === "verifying",
+    ),
+  );
+
+  function peerCircle(peer: TrustedPeer): TrustCircle {
+    return peer.metadata?.circle ?? "self_device";
+  }
+
+  function peerCircleBadge(peer: TrustedPeer): string | null {
+    const c = peerCircle(peer);
+    if (c === "friend") return m.circleFriend;
+    if (c === "guest") {
+      const exp = peer.metadata?.policy?.expires_at;
+      return exp ? `${m.circleGuest} · ${formatFutureExpiry(exp, locale)}` : m.circleGuest;
+    }
+    return null;
+  }
+
+  function jobPercent(job: AsyncJobRecord): number {
+    if (job.state === "completed") return 100;
+    if (job.progress.total_bytes && job.progress.total_bytes > 0) {
+      return Math.min(100, Math.round((job.progress.bytes_done / job.progress.total_bytes) * 100));
+    }
+    return job.state === "verifying" ? 90 : job.state === "running" ? 45 : 10;
+  }
 
   function commitLayout(next: OverviewCardLayoutItem[]) {
     cardLayout = next;
@@ -574,6 +630,10 @@
         return surfaces.surface_roots.length + compute.jobs.length;
       case "peers-dock":
         return peers.length;
+      case "knock-doorbell":
+        return knocks.length > 0 ? knocks.length : undefined;
+      case "async-transfers":
+        return activeJobs.length > 0 ? activeJobs.length : jobs.length || undefined;
       case "node-telemetry":
         return audit.verified ? "OK" : "!";
     }
@@ -698,7 +758,14 @@
               >
                 <span class={["dot", track.peer.online === true ? "dot-ok" : "dot-muted"]}></span>
                 <span class="node-copy">
-                  <span class="node-title">{track.name}</span>
+                  <span class="node-title">
+                    {track.name}
+                    {#if peerCircleBadge(track.peer)}
+                      <span class={["circle-micro", peerCircle(track.peer)]}>
+                        {peerCircleBadge(track.peer)}
+                      </span>
+                    {/if}
+                  </span>
                   <span class="node-sub nums">{track.capMeta}</span>
                 </span>
                 <span class="node-chevron" aria-hidden="true">
@@ -759,6 +826,8 @@
                   d={track.path}
                   class={[
                     "topo-path",
+                    peerCircle(track.peer) === "friend" && "circle-friend",
+                    peerCircle(track.peer) === "guest" && "circle-guest",
                     killActive && "paused",
                     !killActive &&
                       track.isActive &&
@@ -799,7 +868,7 @@
                 y1={stageCenterY}
                 x2="358"
                 y2={stageCenterY}
-                class="topo-flow-pulse"
+                class={["topo-flow-pulse", activeJobs.length > 0 && "transfer-active"]}
               />
               {#if auditPulseSeq > 0}
                 {#key auditPulseSeq}
@@ -1105,6 +1174,35 @@ ${JSON.stringify(selectedApproval.params_summary || {}, null, 2)}`}</pre>
               </button>
             </div>
           {/if}
+        </div>
+      </article>
+    {/if}
+
+    <!-- Stranger Doorbell Live Card (surfaces quietly only when knocks arrive) -->
+    {#if knocks.length > 0 && !visibleCardMap.get("knock-doorbell")}
+      <article class="knock-live-card sheen-surface" {@attach pointerSurface} data-testid="overview-knock-banner">
+        <div class="knock-live-head">
+          <span class="knock-live-title">
+            <Icon name="bell" size={14} />
+            <span>{m.cardKnockTitle}</span>
+            <span class="micro-tag warn nums">{knocks.length}</span>
+          </span>
+        </div>
+        <div class="knock-list">
+          {#each knocks as k (k.knock_id)}
+            <div class="knock-row">
+              <div class="knock-info">
+                <span class="knock-sender">{k.sender_name} <code class="mono">({k.sender_org_id})</code></span>
+                <span class="knock-meta">{k.requested_surface_kind}:{k.requested_surface_id} · {k.requested_purpose}</span>
+              </div>
+              <div class="knock-actions">
+                <button type="button" class="btn btn-sm btn-ghost" onclick={() => void onDecideKnock?.(k.knock_id, "reject", k)}>{m.cardKnockReject}</button>
+                <button type="button" class="btn btn-sm btn-danger-outline" onclick={() => void onDecideKnock?.(k.knock_id, "block", k)}>{m.cardKnockBlock}</button>
+                <button type="button" class="btn btn-sm btn-secondary" onclick={() => void onDecideKnock?.(k.knock_id, "allow_guest_once", k)}>{m.cardKnockAllowOnce}</button>
+                <button type="button" class="btn btn-sm btn-primary" onclick={() => void onDecideKnock?.(k.knock_id, "promote_friend", k)}>{m.cardKnockPromoteFriend}</button>
+              </div>
+            </div>
+          {/each}
         </div>
       </article>
     {/if}
@@ -1516,7 +1614,66 @@ ${JSON.stringify(selectedApproval.params_summary || {}, null, 2)}`}</pre>
                   </div>
                 {/if}
 
-              <!-- Card 5: Tamper-Evident Audit Chain & Node Telemetry (library opt-in card) -->
+              <!-- Card 5: Stranger Doorbell Knock Card -->
+              {:else if entry.item.id === "knock-doorbell"}
+                {#if knocks.length === 0}
+                  <div class="card-empty">
+                    <p>{m.cardKnockEmpty}</p>
+                  </div>
+                {:else}
+                  <div class="knock-list" data-testid="knock-doorbell-list">
+                    {#each knocks as k (k.knock_id)}
+                      <div class="knock-row">
+                        <div class="knock-info">
+                          <span class="knock-sender">{k.sender_name} <code class="mono">({k.sender_org_id})</code></span>
+                          <span class="knock-meta">{k.requested_surface_kind}:{k.requested_surface_id} · {k.requested_purpose}</span>
+                        </div>
+                        <div class="knock-actions">
+                          <button type="button" class="btn btn-sm btn-ghost" onclick={() => void onDecideKnock?.(k.knock_id, "reject", k)}>{m.cardKnockReject}</button>
+                          <button type="button" class="btn btn-sm btn-danger-outline" onclick={() => void onDecideKnock?.(k.knock_id, "block", k)}>{m.cardKnockBlock}</button>
+                          <button type="button" class="btn btn-sm btn-secondary" onclick={() => void onDecideKnock?.(k.knock_id, "allow_guest_once", k)}>{m.cardKnockAllowOnce}</button>
+                          <button type="button" class="btn btn-sm btn-primary" onclick={() => void onDecideKnock?.(k.knock_id, "promote_friend", k)}>{m.cardKnockPromoteFriend}</button>
+                        </div>
+                      </div>
+                    {/each}
+                  </div>
+                {/if}
+
+              <!-- Card 6: Cross-Node Async Transfers & Jobs Progress Card -->
+              {:else if entry.item.id === "async-transfers"}
+                {#if jobs.length === 0}
+                  <div class="card-empty">
+                    <p>{m.cardTransfersEmpty}</p>
+                  </div>
+                {:else}
+                  <div class="jobs-list" data-testid="async-transfers-list">
+                    {#each jobs.slice(0, 6) as job (job.job_id)}
+                      <div class="job-item">
+                        <div class="job-top">
+                          <span class="job-target truncate">{job.target_summary}</span>
+                          <span class="job-nums mono nums">
+                            {job.progress.total_bytes
+                              ? `${formatBytes(job.progress.bytes_done)} / ${formatBytes(job.progress.total_bytes)}`
+                              : formatBytes(job.progress.bytes_done)}{job.progress.speed_bps > 0 ? ` · ${formatSpeed(job.progress.speed_bps)}` : ""}
+                          </span>
+                        </div>
+                        <div class="job-bar">
+                          <div class={["job-bar-fill", job.state === "completed" && "ok", (job.state === "failed" || job.state === "cancelled") && "danger"]} style="width: {jobPercent(job)}%"></div>
+                        </div>
+                        <div class="job-foot">
+                          <span class="job-stage mono">{job.state} · {job.progress.stage}{#if job.progress.sha256} · {job.progress.sha256.slice(0, 19)}…{/if}</span>
+                          {#if job.state === "queued" || job.state === "running" || job.state === "waiting_approval" || job.state === "verifying"}
+                            <button type="button" class="btn btn-sm btn-ghost" onclick={() => void onCancelJob?.(job.job_id)}>
+                              {m.cardTransfersCancel}
+                            </button>
+                          {/if}
+                        </div>
+                      </div>
+                    {/each}
+                  </div>
+                {/if}
+
+              <!-- Card 7: Tamper-Evident Audit Chain & Node Telemetry (library opt-in card) -->
               {:else if entry.item.id === "node-telemetry"}
                 <div class={["telemetry-layout", entry.item.span === "wide" && "wide"]}>
                   <div class="telemetry-hero">
@@ -1591,7 +1748,12 @@ ${JSON.stringify(selectedApproval.params_summary || {}, null, 2)}`}</pre>
   onClose={() => (selectedPeerOrgId = null)}
 >
   {#if activePeer}
-    <PeerDetailContent peer={activePeer} {locale} {m} />
+    <PeerDetailContent
+      peer={activePeer}
+      {locale}
+      {m}
+      onUpdatePolicy={onUpdatePeerPolicy}
+    />
   {/if}
 
   {#snippet footer()}
@@ -1666,6 +1828,161 @@ ${JSON.stringify(selectedApproval.params_summary || {}, null, 2)}`}</pre>
     white-space: nowrap;
     overflow: hidden;
     text-overflow: ellipsis;
+  }
+
+  .circle-micro {
+    margin-left: 6px;
+    padding: 1px 6px;
+    border-radius: 999px;
+    font-size: 10px;
+    font-weight: 500;
+    background: var(--rail);
+    color: var(--ink-2);
+  }
+
+  .circle-micro.guest {
+    background: var(--warn-soft);
+    color: var(--warn);
+  }
+
+  :global(.topo-path.circle-friend) {
+    stroke-width: 1.15;
+  }
+
+  :global(.topo-path.circle-guest) {
+    stroke-width: 1.1;
+    stroke-dasharray: 4 3;
+  }
+
+  :global(.topo-flow-pulse.transfer-active) {
+    stroke: var(--ok);
+    stroke-width: 2;
+  }
+
+  .knock-live-card {
+    border-radius: var(--radius-xl);
+    background: var(--surface);
+    box-shadow: 0 0 0 1px var(--warn-soft), var(--shadow-card);
+    padding: 14px 16px;
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+  }
+
+  .knock-live-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+  }
+
+  .knock-live-title {
+    display: inline-flex;
+    align-items: center;
+    gap: 7px;
+    font-size: var(--text-body);
+    font-weight: var(--weight-title);
+    color: var(--ink);
+  }
+
+  .knock-list {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+
+  .knock-row {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 10px 12px;
+    border-radius: var(--radius-md);
+    background: var(--surface-subtle);
+    box-shadow: inset 0 0 0 1px var(--line);
+  }
+
+  .knock-info {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    min-width: 0;
+  }
+
+  .knock-sender {
+    font-size: var(--text-sub);
+    font-weight: var(--weight-medium);
+    color: var(--ink);
+  }
+
+  .knock-meta {
+    font-size: var(--text-meta);
+    color: var(--muted);
+  }
+
+  .knock-actions {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+  }
+
+  .jobs-list {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+  }
+
+  .job-item {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    padding: 10px 12px;
+    border-radius: var(--radius-md);
+    background: var(--surface-subtle);
+    box-shadow: inset 0 0 0 1px var(--line);
+  }
+
+  .job-top,
+  .job-foot {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+  }
+
+  .job-target {
+    font-size: var(--text-sub);
+    font-weight: var(--weight-medium);
+    color: var(--ink);
+    min-width: 0;
+  }
+
+  .job-nums,
+  .job-stage {
+    font-size: var(--text-meta);
+    color: var(--muted);
+  }
+
+  .job-bar {
+    height: 4px;
+    border-radius: 999px;
+    background: var(--rail);
+    overflow: hidden;
+  }
+
+  .job-bar-fill {
+    height: 100%;
+    border-radius: 999px;
+    background: var(--ink);
+    transition: width 180ms var(--ease-out-quint);
+  }
+
+  .job-bar-fill.ok {
+    background: var(--ok);
+  }
+
+  .job-bar-fill.danger {
+    background: var(--accent);
   }
 
   .topo-eyebrow-actions {

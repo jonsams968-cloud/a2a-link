@@ -6,9 +6,12 @@ use crate::storage::l0::{
     load_json, load_state, offset, sign_excluding, unique_suffix, L0Config, LoadedState,
 };
 use crate::storage::l0_net::{
-    export_peer, import_peer, load_peers, peer_key_fingerprint, peer_path, peer_pin_path,
-    peers_dir, verify_peer_bundle, write_restricted_state_file, PeerAgentSurface, PeerBundle,
+    export_peer, load_peers, peer_key_fingerprint, peer_path, peer_pin_path, peers_dir,
+    verify_peer_bundle, write_restricted_state_file, PeerAgentSurface, PeerBundle,
     PeerComputeSurface,
+};
+use crate::storage::trust::{
+    normalize_peer_policy, validate_peer_policy, PeerPolicy, ScopedInviteGrant, TrustCircle,
 };
 use crate::support::{restrict_dir, validate_identifier, L0Error, L0Result};
 use crate::surfaces::agents::validate_controlled_workdir;
@@ -122,6 +125,8 @@ struct PairingBody {
     expires_at: String,
     endpoints: PairingEndpoints,
     peer: PeerBundle,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    scoped_grant: Option<ScopedInviteGrant>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -155,6 +160,8 @@ pub struct PairingRecord {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub peer_org_id: Option<String>,
     pub endpoints: PairingEndpoints,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scoped_grant: Option<ScopedInviteGrant>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -169,6 +176,12 @@ pub struct PairingPublicView {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub peer_org_id: Option<String>,
     pub endpoints: PairingEndpoints,
+    #[serde(default)]
+    pub circle: TrustCircle,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub policy: Option<PeerPolicy>,
     pub expired: bool,
 }
 
@@ -180,6 +193,12 @@ pub struct PairingCreateSummary {
     pub expires_at: String,
     pub ttl_seconds: u64,
     pub endpoints: PairingEndpoints,
+    #[serde(default)]
+    pub circle: TrustCircle,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub policy: Option<PeerPolicy>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -191,6 +210,12 @@ pub struct PairingAcceptSummary {
     pub endpoints: PairingEndpoints,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ack_code: Option<String>,
+    #[serde(default)]
+    pub circle: TrustCircle,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub policy: Option<PeerPolicy>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -204,6 +229,12 @@ pub struct PeerMetadata {
     pub paired_at: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pairing_id: Option<String>,
+    #[serde(default)]
+    pub circle: TrustCircle,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub policy: Option<PeerPolicy>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -617,7 +648,7 @@ fn save_consumed_store(dir: &Path, store: &mut ConsumedPairingStore, now: &str) 
     write_restricted_state_file(&consumed_pairings_path(dir), &bytes)
 }
 
-fn save_peer_metadata(dir: &Path, org_id: &str, meta: &PeerMetadata) -> L0Result<()> {
+pub fn save_peer_metadata(dir: &Path, org_id: &str, meta: &PeerMetadata) -> L0Result<()> {
     let peers = peers_dir(dir);
     fs::create_dir_all(&peers)?;
     restrict_dir(&peers)?;
@@ -625,7 +656,11 @@ fn save_peer_metadata(dir: &Path, org_id: &str, meta: &PeerMetadata) -> L0Result
     write_restricted_state_file(&peer_meta_path(dir, org_id), &bytes)
 }
 
-fn load_peer_metadata(dir: &Path, org_id: &str) -> PeerMetadata {
+pub(crate) fn remove_peer_metadata(dir: &Path, org_id: &str) {
+    let _ = fs::remove_file(peer_meta_path(dir, org_id));
+}
+
+pub fn load_peer_metadata(dir: &Path, org_id: &str) -> PeerMetadata {
     let path = peer_meta_path(dir, org_id);
     if !path.exists() {
         return PeerMetadata::default();
@@ -661,7 +696,7 @@ fn encode_pairing_envelope(
 }
 
 /// Create a short-lived, signed, tamper-evident one-time pairing offer code
-/// (`a2a-pair-v1.<base64url>`).
+/// (`a2a-pair-v1.<base64url>`), defaulting to `circle = self_device`.
 pub fn create_pairing_offer(
     dir: &Path,
     ttl_seconds: u64,
@@ -669,11 +704,68 @@ pub fn create_pairing_offer(
     allow_insecure_loopback: bool,
     now: &str,
 ) -> L0Result<PairingCreateSummary> {
+    create_scoped_pairing_offer(
+        dir,
+        ttl_seconds,
+        endpoints,
+        allow_insecure_loopback,
+        TrustCircle::SelfDevice,
+        None,
+        None,
+        now,
+    )
+}
+
+/// Create a scoped pairing offer carrying an explicit trust circle, optional
+/// display label, and signed fail-closed [`PeerPolicy`] preview.
+#[allow(clippy::too_many_arguments)]
+pub fn create_scoped_pairing_offer(
+    dir: &Path,
+    ttl_seconds: u64,
+    endpoints: PairingEndpoints,
+    allow_insecure_loopback: bool,
+    circle: TrustCircle,
+    label: Option<String>,
+    policy: Option<PeerPolicy>,
+    now: &str,
+) -> L0Result<PairingCreateSummary> {
     if !(MIN_PAIRING_TTL_SECONDS..=MAX_PAIRING_TTL_SECONDS).contains(&ttl_seconds) {
         return Err(L0Error::State(format!(
             "pairing TTL must be between {MIN_PAIRING_TTL_SECONDS}s and {MAX_PAIRING_TTL_SECONDS}s"
         )));
     }
+    if let Some(ref lbl) = label {
+        if lbl.trim().is_empty() || lbl.len() > 128 || lbl.chars().any(char::is_control) {
+            return Err(L0Error::State(
+                "pairing label must be 1..=128 non-control chars".into(),
+            ));
+        }
+    }
+    let normalized_policy = match policy {
+        Some(raw) => {
+            let norm = normalize_peer_policy(circle, raw);
+            validate_peer_policy(circle, &norm, now)?;
+            Some(norm)
+        }
+        None if circle == TrustCircle::Friend => Some(PeerPolicy::default()),
+        None if circle == TrustCircle::Guest => {
+            return Err(L0Error::State(
+                "guest invite requires an explicit scoped PeerPolicy with expires_at".into(),
+            ));
+        }
+        None => None,
+    };
+    let scoped_grant =
+        if circle == TrustCircle::SelfDevice && label.is_none() && normalized_policy.is_none() {
+            None
+        } else {
+            Some(ScopedInviteGrant {
+                circle,
+                label: label.clone(),
+                policy: normalized_policy.clone(),
+            })
+        };
+
     let state = load_state(dir)?;
     let profile = load_node_profile(dir)?;
     let effective_loopback =
@@ -704,6 +796,7 @@ pub fn create_pairing_offer(
         expires_at: expires_at.clone(),
         endpoints: resolved_endpoints.clone(),
         peer,
+        scoped_grant: scoped_grant.clone(),
     };
     let code = encode_pairing_envelope(PAIRING_OFFER_PREFIX, body, &state)?;
 
@@ -718,6 +811,7 @@ pub fn create_pairing_offer(
         consumed_at: None,
         peer_org_id: None,
         endpoints: resolved_endpoints.clone(),
+        scoped_grant,
     });
     save_pairing_store(dir, &mut store, now)?;
 
@@ -728,6 +822,9 @@ pub fn create_pairing_offer(
         expires_at,
         ttl_seconds,
         endpoints: resolved_endpoints,
+        circle,
+        label,
+        policy: normalized_policy,
     })
 }
 
@@ -876,15 +973,45 @@ fn accept_pairing_code_with_options(
                     "pairing code has already been used (replay rejected)".into(),
                 ));
             }
-            import_peer(dir, &envelope.body.peer)?;
-            save_peer_metadata(
+            let offer_circle = envelope
+                .body
+                .scoped_grant
+                .as_ref()
+                .map_or(TrustCircle::SelfDevice, |g| g.circle);
+            let offer_label = envelope
+                .body
+                .scoped_grant
+                .as_ref()
+                .and_then(|g| g.label.clone());
+            let offer_policy = envelope
+                .body
+                .scoped_grant
+                .as_ref()
+                .and_then(|g| g.policy.clone());
+            // When accepting a friend/guest scoped invite, the acceptor defaults
+            // its own inbound policy for the inviter to fail-closed `Friend`
+            // (asymmetric: inviter does not gain unrestricted access to acceptor).
+            let local_circle = match offer_circle {
+                TrustCircle::SelfDevice => TrustCircle::SelfDevice,
+                TrustCircle::Friend | TrustCircle::Guest => TrustCircle::Friend,
+            };
+            let local_policy = match local_circle {
+                TrustCircle::SelfDevice => None,
+                TrustCircle::Friend | TrustCircle::Guest => Some(PeerPolicy::default()),
+            };
+            // Zero-grace-window: atomically write PeerMetadata BEFORE import_peer
+            // under ACL_MUTATION_LOCK so the peer can never briefly default to SelfDevice.
+            crate::storage::trust::install_peer_with_metadata_atomic(
                 dir,
-                &envelope.body.peer.org_id,
+                &envelope.body.peer,
                 &PeerMetadata {
                     relay_url: envelope.body.endpoints.relay_url.clone(),
                     oracle_url: envelope.body.endpoints.oracle_url.clone(),
                     paired_at: Some(now.to_string()),
                     pairing_id: Some(envelope.body.pairing_id.clone()),
+                    circle: local_circle,
+                    label: None,
+                    policy: local_policy,
                 },
             )?;
             consumed.entries.push(ConsumedPairingEntry {
@@ -916,6 +1043,7 @@ fn accept_pairing_code_with_options(
                 expires_at: envelope.body.expires_at.clone(),
                 endpoints: local_endpoints,
                 peer: local_peer,
+                scoped_grant: None,
             };
             let ack_code = encode_pairing_envelope(PAIRING_ACK_PREFIX, ack_body, &state)?;
             if emit_audit {
@@ -927,6 +1055,7 @@ fn accept_pairing_code_with_options(
                         "pairing_id": envelope.body.pairing_id,
                         "peer_org_id": envelope.body.peer.org_id,
                         "kind": "offer",
+                        "circle": offer_circle.as_str(),
                     }),
                     now,
                 )?;
@@ -938,6 +1067,9 @@ fn accept_pairing_code_with_options(
                 imported_cards: envelope.body.peer.cards.len(),
                 endpoints: envelope.body.endpoints,
                 ack_code: Some(ack_code),
+                circle: offer_circle,
+                label: offer_label,
+                policy: offer_policy,
             })
         }
         PairingKind::Ack => {
@@ -966,15 +1098,25 @@ fn accept_pairing_code_with_options(
             if now_ts >= record_expires_ts {
                 return Err(L0Error::State("pairing offer has expired".into()));
             }
-            import_peer(dir, &envelope.body.peer)?;
-            save_peer_metadata(
+            let assigned_circle = record
+                .scoped_grant
+                .as_ref()
+                .map_or(TrustCircle::SelfDevice, |g| g.circle);
+            let assigned_label = record.scoped_grant.as_ref().and_then(|g| g.label.clone());
+            let assigned_policy = record.scoped_grant.as_ref().and_then(|g| g.policy.clone());
+            // Atomically write PeerPolicy BEFORE importing peer bundle under ACL lock
+            // so there is zero grace window where a friend/guest could execute as self_device.
+            crate::storage::trust::install_peer_with_metadata_atomic(
                 dir,
-                &envelope.body.peer.org_id,
+                &envelope.body.peer,
                 &PeerMetadata {
                     relay_url: envelope.body.endpoints.relay_url.clone(),
                     oracle_url: envelope.body.endpoints.oracle_url.clone(),
                     paired_at: Some(now.to_string()),
                     pairing_id: Some(envelope.body.pairing_id.clone()),
+                    circle: assigned_circle,
+                    label: assigned_label.clone(),
+                    policy: assigned_policy.clone(),
                 },
             )?;
             record.status = PairingStatus::Consumed;
@@ -990,6 +1132,7 @@ fn accept_pairing_code_with_options(
                         "pairing_id": envelope.body.pairing_id,
                         "peer_org_id": envelope.body.peer.org_id,
                         "kind": "ack",
+                        "circle": assigned_circle.as_str(),
                     }),
                     now,
                 )?;
@@ -1001,6 +1144,9 @@ fn accept_pairing_code_with_options(
                 imported_cards: envelope.body.peer.cards.len(),
                 endpoints: envelope.body.endpoints,
                 ack_code: None,
+                circle: assigned_circle,
+                label: assigned_label,
+                policy: assigned_policy,
             })
         }
     }
@@ -1024,6 +1170,12 @@ pub fn list_pairings(dir: &Path, now: &str) -> L0Result<Vec<PairingPublicView>> 
             consumed_at: rec.consumed_at,
             peer_org_id: rec.peer_org_id,
             endpoints: rec.endpoints,
+            circle: rec
+                .scoped_grant
+                .as_ref()
+                .map_or(TrustCircle::SelfDevice, |g| g.circle),
+            label: rec.scoped_grant.as_ref().and_then(|g| g.label.clone()),
+            policy: rec.scoped_grant.and_then(|g| g.policy),
             expired,
         });
     }
@@ -1053,6 +1205,12 @@ pub fn revoke_pairing(dir: &Path, pairing_id: &str) -> L0Result<PairingPublicVie
         consumed_at: record.consumed_at.clone(),
         peer_org_id: record.peer_org_id.clone(),
         endpoints: record.endpoints.clone(),
+        circle: record
+            .scoped_grant
+            .as_ref()
+            .map_or(TrustCircle::SelfDevice, |g| g.circle),
+        label: record.scoped_grant.as_ref().and_then(|g| g.label.clone()),
+        policy: record.scoped_grant.as_ref().and_then(|g| g.policy.clone()),
         expired: false,
     };
     save_pairing_store(dir, &mut store, &now_rfc3339_internal())?;
@@ -1239,7 +1397,7 @@ fn record_local_audit_event_with_state(
 mod tests {
     use super::*;
     use crate::storage::l0::{audit, init};
-    use crate::storage::l0_net::NodeServer;
+    use crate::storage::l0_net::{import_peer, NodeServer};
     use crate::support::TEST_ENV_LOCK;
 
     fn temp_dir(label: &str) -> PathBuf {
@@ -1401,6 +1559,7 @@ mod tests {
             expires_at: "2028-12-27T12:00:00Z".into(),
             endpoints: PairingEndpoints::default(),
             peer: peer_b,
+            scoped_grant: None,
         };
         let oversized_code = encode_pairing_envelope(PAIRING_OFFER_PREFIX, body, &state_b).unwrap();
         assert!(accept_pairing_code(&dir_a, &oversized_code, false, now).is_err());

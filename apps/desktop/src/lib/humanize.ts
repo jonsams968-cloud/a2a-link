@@ -440,6 +440,186 @@ const AUDIT_EVENT_COPY: Record<string, BilingualCopy> = {
       description: "Removed the device from trusted peers and invalidated its access.",
     },
   },
+  "peer.policy_updated": {
+    zh: {
+      title: "更新对端圈层与访问策略",
+      description: "已实时更新该对端的信任圈层、允许面与审批模式。",
+    },
+    en: {
+      title: "Updated peer trust circle & ACL",
+      description: "Live-updated the peer's trust circle, allowed surfaces, and approval mode.",
+    },
+  },
+  "knock.received": {
+    zh: {
+      title: "收到陌生访客敲门",
+      description: "有外部节点通过公开名片发起敲门请求，等待你决定是否放行。",
+    },
+    en: {
+      title: "Stranger doorbell knock received",
+      description: "An external node knocked via your public agent card and awaits disposition.",
+    },
+  },
+  "knock.reject": {
+    zh: {
+      title: "已拒绝陌生敲门",
+      description: "已拒绝本次敲门请求，未授予任何访问权限。",
+    },
+    en: {
+      title: "Rejected stranger knock",
+      description: "Declined the knock request without granting any access.",
+    },
+  },
+  "knock.rejected": {
+    zh: {
+      title: "拦截无效或关闭状态的敲门",
+      description: "门铃未开启、触发冷却限流或请求面未公开，已拦截敲门。",
+    },
+    en: {
+      title: "Blocked knock request",
+      description: "Doorbell is disabled, rate-limited, or target surface is not public.",
+    },
+  },
+  "knock.block": {
+    zh: {
+      title: "拉黑陌生访客公钥",
+      description: "已永久拉黑该访客公钥指纹，后续敲门将静默拦截。",
+    },
+    en: {
+      title: "Blocked stranger public key",
+      description: "Permanently blocked the visitor's key fingerprint; future knocks are silently dropped.",
+    },
+  },
+  "knock.allow_guest_once": {
+    zh: {
+      title: "签发单次临时访客票据",
+      description: "已授予该访客针对单一公开面的单次短时效访问权限，用完自动回收。",
+    },
+    en: {
+      title: "Issued single-use guest ticket",
+      description: "Granted one-time bounded access to the requested public surface; auto-reclaimed after use.",
+    },
+  },
+  "knock.promote_friend": {
+    zh: {
+      title: "升级访客为朋友",
+      description: "已将该访客升级至朋友圈并立即生效限权访问策略。",
+    },
+    en: {
+      title: "Promoted visitor to Friend",
+      description: "Promoted the visitor to the Friend circle with an explicit scoped ACL policy.",
+    },
+  },
+  "egress.blocked": {
+    zh: {
+      title: "出站代理拦截非法网络访问",
+      description: "内置本地受控出站代理已拦截指向局域网、回环地址或非白名单域名的出站请求。",
+    },
+    en: {
+      title: "Egress proxy blocked outbound request",
+      description: "Built-in local egress proxy blocked a LAN, loopback, SSRF, or non-allowlisted domain target.",
+    },
+  },
+  "drop.created": {
+    zh: {
+      title: "创建一次性加密盲投递槽",
+      description: "在本地隔离中转目录中分配了绑定发起方身份的一次性加密投递槽。",
+    },
+    en: {
+      title: "Created sealed drop slot",
+      description: "Allocated an owner-bound one-time encrypted drop slot in the isolated local drop directory.",
+    },
+  },
+  "drop.claimed": {
+    zh: {
+      title: "发起方已核验并提取密文",
+      description: "已验证发起方归属与密文哈希并完成盲投递槽取件。",
+    },
+    en: {
+      title: "Sealed drop claimed by owner",
+      description: "Verified owner identity and ciphertext digest and delivered the sealed payload.",
+    },
+  },
+  "drop.deleted": {
+    zh: {
+      title: "销毁本地加密盲投递槽",
+      description: "已清除中转目录中的密文文件并回收存储配额。",
+    },
+    en: {
+      title: "Deleted sealed drop slot",
+      description: "Purged ciphertext from local drop storage and reclaimed quota.",
+    },
+  },
+  "transfer.completed": {
+    zh: {
+      title: "完成跨节点高速传输",
+      description: "原生传输面已完成拉取、流式 AEAD 加密投递与哈希核验。",
+    },
+    en: {
+      title: "Completed cross-node transfer",
+      description: "Native transfer engine completed fetch, streaming AEAD encryption, and hash verification.",
+    },
+  },
+  "transfer.failed": {
+    zh: {
+      title: "跨节点传输失败",
+      description: "高速传输任务因校验失败、超时或网络受阻而终止。",
+    },
+    en: {
+      title: "Cross-node transfer failed",
+      description: "Transfer stopped due to policy denial, timeout, or upstream error.",
+    },
+  },
+  "job.cancelled": {
+    zh: {
+      title: "取消跨节点异步任务",
+      description: "已终止异步长任务并释放相关子进程与文件句柄。",
+    },
+    en: {
+      title: "Cancelled async job",
+      description: "Terminated the long-running async job and released its resources.",
+    },
+  },
+  "control.doorbell_updated": {
+    zh: {
+      title: "更新对外名片与门铃设置",
+      description: "已保存陌生人门铃开关、公开面列表或拉黑名单配置。",
+    },
+    en: {
+      title: "Updated public card & doorbell settings",
+      description: "Saved stranger doorbell toggle, public surfaces, or blocklist changes.",
+    },
+  },
+  "control.controlled_agents_updated": {
+    zh: {
+      title: "更新通用受控操控面策略",
+      description: "已保存隔离操控 Profile、域名白名单与本地出站代理护栏策略。",
+    },
+    en: {
+      title: "Updated controlled agent profiles",
+      description: "Saved isolated controlled agent profiles, allowed domains, and local egress proxy rules.",
+    },
+  },
+  "control.transfer_updated": {
+    zh: {
+      title: "更新高速传输面配额",
+      description: "已更新原生高速传输面开关、单任务体积上限与并发限制。",
+    },
+    en: {
+      title: "Updated high-speed transfer settings",
+      description: "Updated native transfer surface toggle, size caps, and concurrency limits.",
+    },
+  },
+  "control.storage_drop_updated": {
+    zh: {
+      title: "更新本地存储中转面配置",
+      description: "已更新隔离中转根目录、总空间上限、单槽上限与默认过期时间。",
+    },
+    en: {
+      title: "Updated local storage drop settings",
+      description: "Updated isolated drop root directory, space quotas, and default TTL.",
+    },
+  },
   "cap.invoke.succeeded": {
     zh: {
       title: "完成授权能力调用",
@@ -565,7 +745,25 @@ export function formatRelayHost(relayUrl: string | undefined): string {
 }
 
 export function formatPeerDisplayName(peer: TrustedPeer, locale: AppLocale): string {
+  if (peer.metadata?.label?.trim()) return peer.metadata.label.trim();
   return formatNodeDisplayName(peer.org_id, peer.principal_id, locale);
+}
+
+export function formatBytes(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) return "0 B";
+  const units = ["B", "KB", "MB", "GB", "TB"];
+  let idx = 0;
+  let val = bytes;
+  while (val >= 1024 && idx < units.length - 1) {
+    val /= 1024;
+    idx += 1;
+  }
+  return `${val >= 100 || idx === 0 ? Math.round(val) : val.toFixed(1)} ${units[idx]}`;
+}
+
+export function formatSpeed(bps: number): string {
+  if (!Number.isFinite(bps) || bps <= 0) return "0 B/s";
+  return `${formatBytes(bps)}/s`;
 }
 
 export function formatClockTime(iso: string): string {
@@ -728,8 +926,9 @@ export function humanizeAuditRow(row: AuditEventRow, locale: AppLocale): HumanAu
 
   let category: HumanAuditSummary["category"] = "policy";
   if (name.startsWith("approval.")) category = "approval";
-  else if (name.startsWith("control.") || name.startsWith("node.")) category = "control";
-  else if (name.startsWith("peer.")) category = "pairing";
+  else if (name.startsWith("control.") || name.startsWith("node.") || name.startsWith("job.") || name.startsWith("drop.") || name.startsWith("transfer.")) category = "control";
+  else if (name.startsWith("peer.") || name.startsWith("knock.")) category = "pairing";
+  else if (name.startsWith("egress.")) category = "policy";
 
   const copyEntry = AUDIT_EVENT_COPY[name];
   const baseCopy = copyEntry
@@ -788,6 +987,10 @@ export function humanizeAuditRow(row: AuditEventRow, locale: AppLocale): HumanAu
     name.includes("denied") ||
     name.includes("deny") ||
     name.includes("rejected") ||
+    name.includes("reject") ||
+    name.includes("blocked") ||
+    name === "knock.block" ||
+    name.includes("failed") ||
     name.includes("revoked") ||
     name.includes("kill") ||
     name.includes("queue_full")
