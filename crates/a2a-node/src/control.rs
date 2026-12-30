@@ -12,25 +12,33 @@
 use a2a_protocol::{AuditEvent, ErrorCode, SurfaceDescriptor, TaskReceipt};
 use a2a_runtime::{
     accept_pairing_code_deferred_audit, audit_verify_incremental, audit_with_verifying_key,
-    create_scoped_pairing_offer, decide_knock, export_public_agent_card, inspect_compute_jobs,
-    list_blocked_peers, list_pairings, list_peers, list_pending_knocks, load_agent_surface_config,
-    load_compute_surface_config, load_controlled_agents_config, load_doorbell_config,
-    load_local_node_summary_with_key, load_node_profile, load_storage_drop_config,
-    load_transfer_config, parse_ttl_seconds, resolve_surface_worker_program, revoke_pairing,
-    revoke_peer_deferred_audit, save_agent_surface_config, save_controlled_agents_config,
-    save_doorbell_config, save_storage_drop_config, save_transfer_config, summarize_compute_job,
-    unblock_peer, update_peer_policy, update_surface_roots, validate_controlled_workdir,
-    validate_surface_root, write_restricted_state_file, AgentSurfaceRuntime, ApprovalDecideError,
-    ApprovalDecisionKind, AsyncJobManager, ControlledAgentExecutor, ControlledAgentProfile,
-    ControlledAgentsConfig, DoorbellConfig, EgressAuditSink, EgressBlockedEvent, HumanApprovalGate,
-    KnockDecision, L0Error, LocalAgentRegistry, LocalAuditSigner, LocalDropStorage,
-    NativeHttpTransferEngine, NodeServer, PairingEndpoints, PeerPolicy, ProbeContext,
-    PublicSurfaceEntry, StorageDropConfig, StorageDropExecutor, SurfaceConfig, SurfaceKind,
-    SurfaceRuntime, TransferConfig, TransferSurfaceExecutor, TrustCircle, AGENT_SURFACE_VERSION,
+    create_pairing_offer, create_scoped_pairing_offer, decide_knock,
+    decrypt_pairing_mailbox_payload, encrypt_pairing_mailbox_payload, export_public_agent_card,
+    format_short_pairing_code, generate_pairing_salt_hex, generate_short_pairing_code,
+    inspect_compute_jobs, inspect_pairing_code, list_blocked_peers, list_pairings, list_peers,
+    list_pending_knocks, load_agent_surface_config, load_compute_surface_config,
+    load_controlled_agents_config, load_doorbell_config, load_local_node_summary_with_key,
+    load_node_profile, load_storage_drop_config, load_transfer_config,
+    normalize_short_pairing_code, pairing_mailbox_id, pairing_owner_secret_and_hash,
+    parse_ttl_seconds, resolve_surface_worker_program, revoke_pairing, revoke_peer_deferred_audit,
+    save_agent_surface_config, save_controlled_agents_config, save_doorbell_config,
+    save_storage_drop_config, save_transfer_config, summarize_compute_job, unblock_peer,
+    update_peer_policy, update_surface_roots, validate_controlled_workdir, validate_surface_root,
+    write_restricted_state_file, AgentSurfaceRuntime, ApprovalDecideError, ApprovalDecisionKind,
+    AsyncJobManager, ControlledAgentExecutor, ControlledAgentProfile, ControlledAgentsConfig,
+    DoorbellConfig, EgressAuditSink, EgressBlockedEvent, HumanApprovalGate, KnockDecision, L0Error,
+    LocalAgentRegistry, LocalAuditSigner, LocalDropStorage, NativeHttpTransferEngine, NodeServer,
+    PairingEndpoints, PairingPreview, PeerPolicy, ProbeContext, PublicSurfaceEntry,
+    StorageDropConfig, StorageDropExecutor, SurfaceConfig, SurfaceKind, SurfaceRuntime,
+    TransferConfig, TransferSurfaceExecutor, TrustCircle, AGENT_SURFACE_VERSION,
     DEFAULT_AGENT_MAX_OUTPUT_BYTES, DEFAULT_AGENT_TIMEOUT_MS, DEFAULT_APPROVAL_TTL_SECONDS,
     DEFAULT_MAX_PENDING_APPROVALS, DEFAULT_PAIRING_TTL_SECONDS, DEFAULT_SURFACE_WORKER_BIN_ENV,
 };
-use a2a_transport::SessionRelayClient;
+use a2a_transport::{
+    query_relay_peer_presence, relay_pairing_ack, relay_pairing_delete, relay_pairing_get,
+    relay_pairing_poll, relay_pairing_put, ClientConfig, RelayPairingPollResult,
+    RelayPairingPutRequest, RelayRegistration, SessionRelayClient, MAX_PAIRING_MAILBOX_TTL_SECS,
+};
 use ed25519_dalek::VerifyingKey;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -55,6 +63,44 @@ const CONTROL_CONNECTION_TIMEOUT: Duration = Duration::from_secs(10);
 const SSE_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(15);
 const SSE_POLL_INTERVAL: Duration = Duration::from_millis(200);
 const BOOTSTRAP_CODE_TTL: Duration = Duration::from_secs(60);
+const PEER_PRESENCE_CACHE_TTL: Duration = Duration::from_secs(8);
+const PEER_PRESENCE_QUERY_TIMEOUT: Duration = Duration::from_millis(1200);
+const MAX_ACTIVE_PAIRING_SESSIONS: usize = 32;
+
+#[derive(Debug, Clone)]
+pub struct ActiveRelayPairingSession {
+    pub pairing_id: String,
+    pub short_code: String,
+    pub salt: String,
+    pub mailbox_id: String,
+    pub owner_secret: String,
+    pub relay_url: String,
+    pub allow_insecure_loopback: bool,
+    pub expires_at: String,
+    pub ack_code: Option<String>,
+    pub responder_preview: Option<PairingPreview>,
+    pub completed: bool,
+    pub created_at: Instant,
+}
+
+#[derive(Debug, Clone)]
+pub struct PendingResponderLookup {
+    pub pairing_id: String,
+    pub short_code: String,
+    pub salt: String,
+    pub mailbox_id: String,
+    pub relay_url: String,
+    pub allow_insecure_loopback: bool,
+    pub offer_code: String,
+    pub preview: PairingPreview,
+    pub created_at: Instant,
+}
+
+#[derive(Debug, Default)]
+pub struct PeerPresenceCache {
+    pub updated_at: Option<Instant>,
+    pub states: BTreeMap<String, bool>,
+}
 
 const UI_INDEX_HTML: &str = include_str!("ui/index.html");
 const UI_APP_CSS: &str = include_str!("ui/app.css");
@@ -140,6 +186,10 @@ pub struct ControlRuntimeHandle {
     pub knock_notify: Arc<Notify>,
     pub drop_storage: Mutex<Option<Arc<LocalDropStorage>>>,
     pub control_api_port: std::sync::atomic::AtomicU16,
+    pub allow_insecure_loopback: bool,
+    pub pairing_sessions: Mutex<HashMap<String, ActiveRelayPairingSession>>,
+    pub responder_previews: Mutex<HashMap<String, PendingResponderLookup>>,
+    pub peer_presence_cache: Mutex<PeerPresenceCache>,
 }
 
 struct ControlEgressAuditSink {
@@ -177,6 +227,7 @@ impl ControlRuntimeHandle {
             .map(|p| p.revocation_oracle_urls.clone())
             .unwrap_or_default();
         let with_local_oracle = profile.as_ref().is_some_and(|p| p.with_local_oracle);
+        let allow_insecure_loopback = profile.as_ref().is_some_and(|p| p.allow_insecure_loopback);
         let max_bytes = profile
             .as_ref()
             .and_then(|p| p.surface_max_output_bytes)
@@ -225,6 +276,10 @@ impl ControlRuntimeHandle {
             knock_notify: Arc::new(Notify::new()),
             drop_storage: Mutex::new(None),
             control_api_port: std::sync::atomic::AtomicU16::new(0),
+            allow_insecure_loopback,
+            pairing_sessions: Mutex::new(HashMap::new()),
+            responder_previews: Mutex::new(HashMap::new()),
+            peer_presence_cache: Mutex::new(PeerPresenceCache::default()),
         })
     }
 
@@ -797,6 +852,7 @@ fn reason_phrase(status: u16) -> &'static str {
         431 => "Request Header Fields Too Large",
         500 => "Internal Server Error",
         501 => "Not Implemented",
+        502 => "Bad Gateway",
         _ => "Error",
     }
 }
@@ -961,6 +1017,55 @@ async fn handle_control_connection(
     if parsed.method == "GET" && parsed.path == "/api/v1/audit/stream" {
         return handle_audit_sse_stream(stream, &handle, parsed.query.as_deref(), sse_semaphore)
             .await;
+    }
+
+    // Async relay-backed control routes (Peer Presence & One-Step Short-Code Pairing).
+    match (parsed.method.as_str(), parsed.path.as_str()) {
+        ("GET", "/api/v1/peers") => {
+            let (status, body) = handle_peers_list_async(&handle).await;
+            return write_json_response(&mut stream, status, reason_phrase(status), &body).await;
+        }
+        ("POST", "/api/v1/pairings/start") => {
+            if let Err((status, body)) = require_json_body(&parsed) {
+                return write_json_response(&mut stream, status, reason_phrase(status), &body)
+                    .await;
+            }
+            let (status, body) = handle_pairing_start_async(&handle, &parsed.body).await;
+            return write_json_response(&mut stream, status, reason_phrase(status), &body).await;
+        }
+        ("POST", "/api/v1/pairings/poll") => {
+            if let Err((status, body)) = require_json_body(&parsed) {
+                return write_json_response(&mut stream, status, reason_phrase(status), &body)
+                    .await;
+            }
+            let (status, body) = handle_pairing_poll_async(&handle, &parsed.body).await;
+            return write_json_response(&mut stream, status, reason_phrase(status), &body).await;
+        }
+        ("POST", "/api/v1/pairings/confirm") => {
+            if let Err((status, body)) = require_json_body(&parsed) {
+                return write_json_response(&mut stream, status, reason_phrase(status), &body)
+                    .await;
+            }
+            let (status, body) = handle_pairing_confirm_async(&handle, &parsed.body).await;
+            return write_json_response(&mut stream, status, reason_phrase(status), &body).await;
+        }
+        ("POST", "/api/v1/pairings/lookup") => {
+            if let Err((status, body)) = require_json_body(&parsed) {
+                return write_json_response(&mut stream, status, reason_phrase(status), &body)
+                    .await;
+            }
+            let (status, body) = handle_pairing_lookup_async(&handle, &parsed.body).await;
+            return write_json_response(&mut stream, status, reason_phrase(status), &body).await;
+        }
+        ("POST", "/api/v1/pairings/respond") => {
+            if let Err((status, body)) = require_json_body(&parsed) {
+                return write_json_response(&mut stream, status, reason_phrase(status), &body)
+                    .await;
+            }
+            let (status, body) = handle_pairing_respond_async(&handle, &parsed.body).await;
+            return write_json_response(&mut stream, status, reason_phrase(status), &body).await;
+        }
+        _ => {}
     }
 
     let handle_clone = Arc::clone(&handle);
@@ -1176,6 +1281,11 @@ fn route_control_request(
             | "/api/v1/jobs/cancel"
             | "/api/v1/pairings"
             | "/api/v1/pairings/create"
+            | "/api/v1/pairings/start"
+            | "/api/v1/pairings/poll"
+            | "/api/v1/pairings/confirm"
+            | "/api/v1/pairings/lookup"
+            | "/api/v1/pairings/respond"
             | "/api/v1/pairings/accept"
             | "/api/v1/pairings/revoke"
             | "/api/v1/agents"
@@ -1370,6 +1480,109 @@ fn handle_peers_list(handle: &ControlRuntimeHandle) -> (u16, Value) {
     match list_peers(&handle.state_dir) {
         Ok(peers) => (200, json!({ "peers": peers })),
         Err(err) => map_l0_error(err),
+    }
+}
+
+async fn handle_peers_list_async(handle: &Arc<ControlRuntimeHandle>) -> (u16, Value) {
+    let dir = handle.state_dir.clone();
+    let peers = match tokio::task::spawn_blocking(move || list_peers(&dir)).await {
+        Ok(Ok(peers)) => peers,
+        Ok(Err(err)) => return map_l0_error(err),
+        Err(err) => return (500, json!({ "error": format!("peer list failed: {err}") })),
+    };
+
+    let presence_map = query_cached_peer_presence(handle, &peers).await;
+    let items: Vec<Value> = peers
+        .into_iter()
+        .map(|peer| {
+            let mut obj = serde_json::to_value(&peer).unwrap_or_else(|_| json!({}));
+            if let Some(ref map) = presence_map {
+                if let Some(&is_online) = map.get(&peer.org_id) {
+                    if let Some(m) = obj.as_object_mut() {
+                        m.insert("online".into(), Value::Bool(is_online));
+                    }
+                }
+            }
+            obj
+        })
+        .collect();
+    (200, json!({ "peers": items }))
+}
+
+async fn query_cached_peer_presence(
+    handle: &Arc<ControlRuntimeHandle>,
+    peers: &[a2a_runtime::PeerSummary],
+) -> Option<BTreeMap<String, bool>> {
+    if peers.is_empty() {
+        return None;
+    }
+    let server = handle.node_server.as_ref()?;
+    let (relay_url, relay_connected, kill_active) = {
+        let guard = handle.plane_state.lock().expect("control plane state lock");
+        (
+            guard.relay_status.relay_url.clone(),
+            guard.relay_status.state == "connected",
+            guard.kill_switch.active,
+        )
+    };
+    if !relay_connected || kill_active {
+        if let Ok(mut cache) = handle.peer_presence_cache.lock() {
+            cache.updated_at = None;
+            cache.states.clear();
+        }
+        return None;
+    }
+    let relay_url = relay_url?;
+    let org_ids: Vec<String> = peers.iter().map(|p| p.org_id.clone()).collect();
+
+    {
+        let cache = handle
+            .peer_presence_cache
+            .lock()
+            .expect("peer presence cache lock");
+        if let Some(updated_at) = cache.updated_at {
+            if updated_at.elapsed() < PEER_PRESENCE_CACHE_TTL
+                && org_ids.iter().all(|id| cache.states.contains_key(id))
+            {
+                return Some(cache.states.clone());
+            }
+        }
+    }
+
+    let org_id = server.org_id().to_string();
+    let key_id = server.relay_key_id().to_string();
+    let signing_key = server.relay_signing_key();
+    let cfg = ClientConfig {
+        allow_insecure_loopback: handle.allow_insecure_loopback
+            || a2a_transport::is_loopback_url(&relay_url),
+    };
+    match query_relay_peer_presence(
+        &relay_url,
+        RelayRegistration {
+            org_id: &org_id,
+            key_id: &key_id,
+            signing_key: &signing_key,
+        },
+        &org_ids,
+        cfg,
+        PEER_PRESENCE_QUERY_TIMEOUT,
+    )
+    .await
+    {
+        Ok(states) => {
+            if let Ok(mut cache) = handle.peer_presence_cache.lock() {
+                cache.updated_at = Some(Instant::now());
+                cache.states = states.clone();
+            }
+            Some(states)
+        }
+        Err(_) => {
+            if let Ok(mut cache) = handle.peer_presence_cache.lock() {
+                cache.updated_at = None;
+                cache.states.clear();
+            }
+            None
+        }
     }
 }
 
@@ -2000,6 +2213,29 @@ struct PairingCreateRequest {
     policy: Option<PeerPolicy>,
 }
 
+fn is_pairing_eligible_oracle_spec(spec: &str, allow_loopback_oracle: bool) -> bool {
+    let trimmed = spec.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let mut saw_any = false;
+    for item in trimmed.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+        saw_any = true;
+        let url_part = match item.split_once('=') {
+            Some((_, url)) => url.trim(),
+            None => item,
+        };
+        if a2a_transport::is_external_https_url(url_part) {
+            continue;
+        }
+        if allow_loopback_oracle && a2a_transport::is_loopback_url(url_part) {
+            continue;
+        }
+        return false;
+    }
+    saw_any
+}
+
 fn handle_pairing_create(handle: &ControlRuntimeHandle, body: &[u8]) -> (u16, Value) {
     let req: PairingCreateRequest = if body.is_empty() {
         PairingCreateRequest::default()
@@ -2027,13 +2263,24 @@ fn handle_pairing_create(handle: &ControlRuntimeHandle, body: &[u8]) -> (u16, Va
             .relay_url
             .clone()
     });
+    let allow_loopback_oracle = req.allow_insecure_loopback
+        && relay_url
+            .as_deref()
+            .is_some_and(a2a_transport::is_loopback_url);
     let oracle_url = req.oracle_url.or_else(|| {
         let guard = handle.oracle_status.lock().expect("oracle status lock");
-        guard
+        let external_endpoint = guard
             .endpoints
-            .first()
-            .cloned()
-            .or_else(|| guard.local_oracle_url.clone())
+            .iter()
+            .find(|spec| is_pairing_eligible_oracle_spec(spec, allow_loopback_oracle))
+            .cloned();
+        if external_endpoint.is_some() {
+            external_endpoint
+        } else if allow_loopback_oracle {
+            guard.local_oracle_url.clone()
+        } else {
+            None
+        }
     });
     let now = now_rfc3339();
     let circle = req.circle.unwrap_or(TrustCircle::SelfDevice);
@@ -2067,6 +2314,728 @@ fn handle_pairing_create(handle: &ControlRuntimeHandle, body: &[u8]) -> (u16, Va
         ),
         Err(err) => map_l0_error(err),
     }
+}
+
+fn prune_old_pairing_sessions(handle: &ControlRuntimeHandle) {
+    let max_age = Duration::from_secs(MAX_PAIRING_MAILBOX_TTL_SECS + 60);
+    if let Ok(mut sessions) = handle.pairing_sessions.lock() {
+        sessions.retain(|_, s| s.created_at.elapsed() < max_age);
+        while sessions.len() > MAX_ACTIVE_PAIRING_SESSIONS {
+            if let Some(oldest_key) = sessions
+                .iter()
+                .min_by_key(|(_, s)| s.created_at)
+                .map(|(k, _)| k.clone())
+            {
+                sessions.remove(&oldest_key);
+            } else {
+                break;
+            }
+        }
+    }
+    if let Ok(mut previews) = handle.responder_previews.lock() {
+        previews.retain(|_, s| s.created_at.elapsed() < max_age);
+        while previews.len() > MAX_ACTIVE_PAIRING_SESSIONS {
+            if let Some(oldest_key) = previews
+                .iter()
+                .min_by_key(|(_, s)| s.created_at)
+                .map(|(k, _)| k.clone())
+            {
+                previews.remove(&oldest_key);
+            } else {
+                break;
+            }
+        }
+    }
+}
+
+async fn handle_pairing_start_async(
+    handle: &Arc<ControlRuntimeHandle>,
+    body: &[u8],
+) -> (u16, Value) {
+    let req: PairingCreateRequest = if body.is_empty() {
+        PairingCreateRequest::default()
+    } else {
+        match serde_json::from_slice(body) {
+            Ok(v) => v,
+            Err(err) => return (400, json!({ "error": format!("invalid JSON: {err}") })),
+        }
+    };
+    let ttl_seconds = if let Some(ttl_str) = req.ttl.as_deref() {
+        match parse_ttl_seconds(ttl_str) {
+            Ok(s) => s,
+            Err(err) => return map_l0_error(err),
+        }
+    } else {
+        req.ttl_seconds.unwrap_or(DEFAULT_PAIRING_TTL_SECONDS)
+    };
+
+    let (relay_url, oracle_url, kill_active) = {
+        let plane = handle.plane_state.lock().expect("control plane state lock");
+        let relay_url = req
+            .relay_url
+            .clone()
+            .or_else(|| plane.relay_status.relay_url.clone());
+        let allow_loopback_oracle = req.allow_insecure_loopback
+            && relay_url
+                .as_deref()
+                .is_some_and(a2a_transport::is_loopback_url);
+        let oracle_url = req.oracle_url.clone().or_else(|| {
+            let guard = handle.oracle_status.lock().expect("oracle status lock");
+            let external_endpoint = guard
+                .endpoints
+                .iter()
+                .find(|spec| is_pairing_eligible_oracle_spec(spec, allow_loopback_oracle))
+                .cloned();
+            if external_endpoint.is_some() {
+                external_endpoint
+            } else if allow_loopback_oracle {
+                guard.local_oracle_url.clone()
+            } else {
+                None
+            }
+        });
+        (relay_url, oracle_url, plane.kill_switch.active)
+    };
+
+    let handle_bg = Arc::clone(handle);
+    let relay_for_offer = relay_url.clone();
+    let allow_lb = req.allow_insecure_loopback;
+    let created_res = tokio::task::spawn_blocking(move || {
+        let _mutation = handle_bg
+            .mutation_lock
+            .lock()
+            .expect("control mutation lock");
+        let now = now_rfc3339();
+        let vk = handle_bg.org_verifying_key();
+        let summary = load_local_node_summary_with_key(&handle_bg.state_dir, vk.as_ref())?;
+        let created = create_pairing_offer(
+            &handle_bg.state_dir,
+            ttl_seconds,
+            PairingEndpoints {
+                relay_url: relay_for_offer,
+                oracle_url,
+            },
+            allow_lb,
+            &now,
+        )?;
+        Ok::<_, L0Error>((summary, created))
+    })
+    .await;
+
+    let (summary, created) = match created_res {
+        Ok(Ok(pair)) => pair,
+        Ok(Err(err)) => return map_l0_error(err),
+        Err(err) => {
+            return (
+                500,
+                json!({ "error": format!("pairing start failed: {err}") }),
+            )
+        }
+    };
+
+    prune_old_pairing_sessions(handle);
+
+    let effective_relay = created.endpoints.relay_url.clone().or(relay_url);
+    let mut fallback_reason: Option<String> = None;
+
+    if let Some(ref target_relay) = effective_relay {
+        if !kill_active {
+            let mailbox_ttl = created.ttl_seconds.min(MAX_PAIRING_MAILBOX_TTL_SECS);
+            let cfg = ClientConfig {
+                allow_insecure_loopback: req.allow_insecure_loopback
+                    || handle.allow_insecure_loopback
+                    || a2a_transport::is_loopback_url(target_relay),
+            };
+            let mut uploaded: Option<ActiveRelayPairingSession> = None;
+            for _attempt in 0..3 {
+                let short_code = generate_short_pairing_code();
+                let salt = generate_pairing_salt_hex();
+                let (owner_secret, owner_hash) = pairing_owner_secret_and_hash();
+                let Ok(mailbox_id) = pairing_mailbox_id(&short_code) else {
+                    break;
+                };
+                let offer_bytes = created.code.as_bytes().to_vec();
+                let sc_clone = short_code.clone();
+                let salt_clone = salt.clone();
+                let mb_clone = mailbox_id.clone();
+                let enc_res = tokio::task::spawn_blocking(move || {
+                    encrypt_pairing_mailbox_payload(
+                        &sc_clone,
+                        &salt_clone,
+                        &mb_clone,
+                        "offer",
+                        &offer_bytes,
+                    )
+                })
+                .await;
+                let (nonce, ciphertext) = match enc_res {
+                    Ok(Ok(pair)) => pair,
+                    Ok(Err(err)) => {
+                        fallback_reason = Some(err.to_string());
+                        break;
+                    }
+                    Err(err) => {
+                        fallback_reason = Some(err.to_string());
+                        break;
+                    }
+                };
+                match relay_pairing_put(
+                    target_relay,
+                    &RelayPairingPutRequest {
+                        mailbox_id: mailbox_id.clone(),
+                        ttl_seconds: mailbox_ttl,
+                        owner_hash,
+                        salt: salt.clone(),
+                        nonce,
+                        ciphertext,
+                    },
+                    cfg,
+                )
+                .await
+                {
+                    Ok(stored) => {
+                        uploaded = Some(ActiveRelayPairingSession {
+                            pairing_id: created.pairing_id.clone(),
+                            short_code,
+                            salt,
+                            mailbox_id,
+                            owner_secret,
+                            relay_url: target_relay.clone(),
+                            allow_insecure_loopback: cfg.allow_insecure_loopback,
+                            expires_at: if stored.expires_at.is_empty() {
+                                created.expires_at.clone()
+                            } else {
+                                stored.expires_at
+                            },
+                            ack_code: None,
+                            responder_preview: None,
+                            completed: false,
+                            created_at: Instant::now(),
+                        });
+                        break;
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+                        continue;
+                    }
+                    Err(err) => {
+                        fallback_reason = Some(err.to_string());
+                        break;
+                    }
+                }
+            }
+
+            if let Some(session) = uploaded {
+                let short_code = session.short_code.clone();
+                let formatted_short_code = format_short_pairing_code(&short_code);
+                let mailbox_expires = session.expires_at.clone();
+                handle
+                    .pairing_sessions
+                    .lock()
+                    .expect("pairing sessions lock")
+                    .insert(created.pairing_id.clone(), session);
+                return (
+                    200,
+                    json!({
+                        "ok": true,
+                        "mode": "relay_one_step",
+                        "pairing_id": created.pairing_id,
+                        "short_code": short_code,
+                        "formatted_short_code": formatted_short_code,
+                        "code": created.code,
+                        "issued_at": created.issued_at,
+                        "expires_at": mailbox_expires,
+                        "ttl_seconds": mailbox_ttl,
+                        "endpoints": created.endpoints,
+                        "org_id": summary.org_id,
+                        "local_fingerprint": summary.org_key_fingerprint,
+                    }),
+                );
+            }
+        } else {
+            fallback_reason = Some("node kill switch is active".into());
+        }
+    } else {
+        fallback_reason = Some("no relay configured".into());
+    }
+
+    (
+        200,
+        json!({
+            "ok": true,
+            "mode": "offline_only",
+            "fallback_reason": fallback_reason,
+            "pairing_id": created.pairing_id,
+            "code": created.code,
+            "issued_at": created.issued_at,
+            "expires_at": created.expires_at,
+            "ttl_seconds": created.ttl_seconds,
+            "endpoints": created.endpoints,
+            "org_id": summary.org_id,
+            "local_fingerprint": summary.org_key_fingerprint,
+        }),
+    )
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PairingSessionIdRequest {
+    pairing_id: String,
+}
+
+async fn handle_pairing_poll_async(
+    handle: &Arc<ControlRuntimeHandle>,
+    body: &[u8],
+) -> (u16, Value) {
+    let req: PairingSessionIdRequest = match serde_json::from_slice(body) {
+        Ok(v) => v,
+        Err(err) => return (400, json!({ "error": format!("invalid JSON: {err}") })),
+    };
+    let session = {
+        let sessions = handle
+            .pairing_sessions
+            .lock()
+            .expect("pairing sessions lock");
+        match sessions.get(req.pairing_id.trim()) {
+            Some(s) => s.clone(),
+            None => {
+                return (
+                    404,
+                    json!({ "error": "pairing session not found or expired" }),
+                )
+            }
+        }
+    };
+    if session.completed {
+        return (
+            200,
+            json!({
+                "ok": true,
+                "status": "completed",
+                "pairing_id": session.pairing_id,
+            }),
+        );
+    }
+    if let Some(ref preview) = session.responder_preview {
+        return (
+            200,
+            json!({
+                "ok": true,
+                "status": "awaiting_confirm",
+                "pairing_id": session.pairing_id,
+                "peer": preview,
+                "sas": preview.sas,
+            }),
+        );
+    }
+
+    let cfg = ClientConfig {
+        allow_insecure_loopback: session.allow_insecure_loopback,
+    };
+    match relay_pairing_poll(
+        &session.relay_url,
+        &session.mailbox_id,
+        &session.owner_secret,
+        cfg,
+    )
+    .await
+    {
+        Ok(RelayPairingPollResult::Waiting { expires_at, .. }) => (
+            200,
+            json!({
+                "ok": true,
+                "status": "waiting",
+                "pairing_id": session.pairing_id,
+                "expires_at": expires_at,
+            }),
+        ),
+        Ok(RelayPairingPollResult::AckReady {
+            nonce, ciphertext, ..
+        }) => {
+            let dir = handle.state_dir.clone();
+            let sc = session.short_code.clone();
+            let salt = session.salt.clone();
+            let mb = session.mailbox_id.clone();
+            let allow_lb = session.allow_insecure_loopback;
+            let decoded = tokio::task::spawn_blocking(move || {
+                let plain =
+                    decrypt_pairing_mailbox_payload(&sc, &salt, &mb, "ack", &nonce, &ciphertext)?;
+                let ack_code = String::from_utf8(plain)
+                    .map_err(|_| L0Error::State("pairing ack payload is not valid UTF-8".into()))?;
+                let now = now_rfc3339();
+                let preview = inspect_pairing_code(&dir, &ack_code, allow_lb, &now)?;
+                Ok::<_, L0Error>((ack_code, preview))
+            })
+            .await;
+
+            match decoded {
+                Ok(Ok((ack_code, preview))) => {
+                    if let Ok(mut sessions) = handle.pairing_sessions.lock() {
+                        if let Some(entry) = sessions.get_mut(&session.pairing_id) {
+                            entry.ack_code = Some(ack_code);
+                            entry.responder_preview = Some(preview.clone());
+                        }
+                    }
+                    (
+                        200,
+                        json!({
+                            "ok": true,
+                            "status": "awaiting_confirm",
+                            "pairing_id": session.pairing_id,
+                            "peer": preview,
+                            "sas": preview.sas,
+                        }),
+                    )
+                }
+                Ok(Err(err)) => map_l0_error(err),
+                Err(err) => (500, json!({ "error": format!("ack decode failed: {err}") })),
+            }
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => (
+            200,
+            json!({
+                "ok": true,
+                "status": "expired",
+                "pairing_id": session.pairing_id,
+            }),
+        ),
+        Err(err) => (502, json!({ "error": format!("relay poll failed: {err}") })),
+    }
+}
+
+async fn handle_pairing_confirm_async(
+    handle: &Arc<ControlRuntimeHandle>,
+    body: &[u8],
+) -> (u16, Value) {
+    let req: PairingSessionIdRequest = match serde_json::from_slice(body) {
+        Ok(v) => v,
+        Err(err) => return (400, json!({ "error": format!("invalid JSON: {err}") })),
+    };
+    let session = {
+        let sessions = handle
+            .pairing_sessions
+            .lock()
+            .expect("pairing sessions lock");
+        match sessions.get(req.pairing_id.trim()) {
+            Some(s) => s.clone(),
+            None => {
+                return (
+                    404,
+                    json!({ "error": "pairing session not found or expired" }),
+                )
+            }
+        }
+    };
+    let Some(ack_code) = session.ack_code.clone() else {
+        return (
+            409,
+            json!({ "error": "responder has not confirmed pairing yet" }),
+        );
+    };
+
+    let handle_bg = Arc::clone(handle);
+    let allow_lb = session.allow_insecure_loopback;
+    let accept_res = tokio::task::spawn_blocking(move || {
+        let _mutation = handle_bg
+            .mutation_lock
+            .lock()
+            .expect("control mutation lock");
+        let now = now_rfc3339();
+        let accepted =
+            accept_pairing_code_deferred_audit(&handle_bg.state_dir, &ack_code, allow_lb, &now)?;
+        handle_bg.record_audit(
+            "peer.paired",
+            &json!({
+                "pairing_id": accepted.pairing_id,
+                "peer_org_id": accepted.peer_org_id,
+                "kind": "ack",
+                "mode": "relay_one_step",
+            }),
+            &now,
+        )?;
+        Ok::<_, L0Error>(accepted)
+    })
+    .await;
+
+    let accepted = match accept_res {
+        Ok(Ok(accepted)) => accepted,
+        Ok(Err(err)) => return map_l0_error(err),
+        Err(err) => return (500, json!({ "error": format!("confirm failed: {err}") })),
+    };
+
+    // Best-effort mailbox cleanup on relay now that bidirectional trust is complete.
+    let cfg = ClientConfig {
+        allow_insecure_loopback: session.allow_insecure_loopback,
+    };
+    let _ = relay_pairing_delete(
+        &session.relay_url,
+        &session.mailbox_id,
+        &session.owner_secret,
+        cfg,
+    )
+    .await;
+
+    if let Ok(mut sessions) = handle.pairing_sessions.lock() {
+        if let Some(entry) = sessions.get_mut(&session.pairing_id) {
+            entry.completed = true;
+        }
+    }
+    if let Ok(mut cache) = handle.peer_presence_cache.lock() {
+        cache.updated_at = None;
+    }
+
+    (
+        200,
+        json!({
+            "ok": true,
+            "pairing_id": accepted.pairing_id,
+            "peer_org_id": accepted.peer_org_id,
+            "imported_cards": accepted.imported_cards,
+            "endpoints": accepted.endpoints,
+        }),
+    )
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PairingLookupRequest {
+    short_code: String,
+    #[serde(default)]
+    relay_url: Option<String>,
+    #[serde(default)]
+    allow_insecure_loopback: bool,
+}
+
+async fn handle_pairing_lookup_async(
+    handle: &Arc<ControlRuntimeHandle>,
+    body: &[u8],
+) -> (u16, Value) {
+    let req: PairingLookupRequest = match serde_json::from_slice(body) {
+        Ok(v) => v,
+        Err(err) => return (400, json!({ "error": format!("invalid JSON: {err}") })),
+    };
+    let digits = match normalize_short_pairing_code(&req.short_code) {
+        Ok(d) => d,
+        Err(err) => return map_l0_error(err),
+    };
+    let mailbox_id = match pairing_mailbox_id(&digits) {
+        Ok(id) => id,
+        Err(err) => return map_l0_error(err),
+    };
+    let relay_url = req.relay_url.or_else(|| {
+        handle
+            .plane_state
+            .lock()
+            .expect("control plane state lock")
+            .relay_status
+            .relay_url
+            .clone()
+    });
+    let Some(relay_url) = relay_url else {
+        return (
+            400,
+            json!({ "error": "no relay configured for 6-digit short-code pairing" }),
+        );
+    };
+    let cfg = ClientConfig {
+        allow_insecure_loopback: req.allow_insecure_loopback
+            || handle.allow_insecure_loopback
+            || a2a_transport::is_loopback_url(&relay_url),
+    };
+    let offer_box = match relay_pairing_get(&relay_url, &mailbox_id, cfg).await {
+        Ok(b) => b,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return (
+                404,
+                json!({ "error": "pairing short code not found or expired on current relay" }),
+            );
+        }
+        Err(err) => {
+            return (
+                502,
+                json!({ "error": format!("failed to fetch pairing code from relay: {err}") }),
+            );
+        }
+    };
+    if offer_box.acked {
+        return (
+            409,
+            json!({ "error": "this 6-digit pairing code has already been claimed" }),
+        );
+    }
+
+    let dir = handle.state_dir.clone();
+    let digits_bg = digits.clone();
+    let salt_bg = offer_box.salt.clone();
+    let mb_bg = mailbox_id.clone();
+    let nonce_bg = offer_box.nonce.clone();
+    let ct_bg = offer_box.ciphertext.clone();
+    let allow_lb = cfg.allow_insecure_loopback;
+    let decoded = tokio::task::spawn_blocking(move || {
+        let plain = decrypt_pairing_mailbox_payload(
+            &digits_bg, &salt_bg, &mb_bg, "offer", &nonce_bg, &ct_bg,
+        )?;
+        let offer_code = String::from_utf8(plain)
+            .map_err(|_| L0Error::State("pairing offer payload is not valid UTF-8".into()))?;
+        let now = now_rfc3339();
+        let preview = inspect_pairing_code(&dir, &offer_code, allow_lb, &now)?;
+        Ok::<_, L0Error>((offer_code, preview))
+    })
+    .await;
+
+    let (offer_code, preview) = match decoded {
+        Ok(Ok(pair)) => pair,
+        Ok(Err(err)) => return map_l0_error(err),
+        Err(err) => {
+            return (
+                500,
+                json!({ "error": format!("offer decode failed: {err}") }),
+            )
+        }
+    };
+
+    prune_old_pairing_sessions(handle);
+    handle
+        .responder_previews
+        .lock()
+        .expect("responder previews lock")
+        .insert(
+            preview.pairing_id.clone(),
+            PendingResponderLookup {
+                pairing_id: preview.pairing_id.clone(),
+                short_code: digits,
+                salt: offer_box.salt,
+                mailbox_id,
+                relay_url,
+                allow_insecure_loopback: allow_lb,
+                offer_code,
+                preview: preview.clone(),
+                created_at: Instant::now(),
+            },
+        );
+
+    (
+        200,
+        json!({
+            "ok": true,
+            "pairing_id": preview.pairing_id,
+            "peer": preview,
+            "sas": preview.sas,
+        }),
+    )
+}
+
+async fn handle_pairing_respond_async(
+    handle: &Arc<ControlRuntimeHandle>,
+    body: &[u8],
+) -> (u16, Value) {
+    let req: PairingSessionIdRequest = match serde_json::from_slice(body) {
+        Ok(v) => v,
+        Err(err) => return (400, json!({ "error": format!("invalid JSON: {err}") })),
+    };
+    let lookup = {
+        let previews = handle
+            .responder_previews
+            .lock()
+            .expect("responder previews lock");
+        match previews.get(req.pairing_id.trim()) {
+            Some(entry) => entry.clone(),
+            None => {
+                return (
+                    404,
+                    json!({ "error": "pending pairing preview not found or expired" }),
+                )
+            }
+        }
+    };
+
+    let handle_bg = Arc::clone(handle);
+    let offer_code = lookup.offer_code.clone();
+    let allow_lb = lookup.allow_insecure_loopback;
+    let accept_res = tokio::task::spawn_blocking(move || {
+        let _mutation = handle_bg
+            .mutation_lock
+            .lock()
+            .expect("control mutation lock");
+        let now = now_rfc3339();
+        let accepted =
+            accept_pairing_code_deferred_audit(&handle_bg.state_dir, &offer_code, allow_lb, &now)?;
+        handle_bg.record_audit(
+            "peer.paired",
+            &json!({
+                "pairing_id": accepted.pairing_id,
+                "peer_org_id": accepted.peer_org_id,
+                "kind": "offer",
+                "mode": "relay_one_step",
+            }),
+            &now,
+        )?;
+        Ok::<_, L0Error>(accepted)
+    })
+    .await;
+
+    let accepted = match accept_res {
+        Ok(Ok(accepted)) => accepted,
+        Ok(Err(err)) => return map_l0_error(err),
+        Err(err) => return (500, json!({ "error": format!("respond failed: {err}") })),
+    };
+
+    let mut ack_uploaded = false;
+    let mut ack_upload_error: Option<String> = None;
+    if let Some(ref ack_code) = accepted.ack_code {
+        let sc = lookup.short_code.clone();
+        let salt = lookup.salt.clone();
+        let mb = lookup.mailbox_id.clone();
+        let ack_bytes = ack_code.as_bytes().to_vec();
+        let enc_res = tokio::task::spawn_blocking(move || {
+            encrypt_pairing_mailbox_payload(&sc, &salt, &mb, "ack", &ack_bytes)
+        })
+        .await;
+        match enc_res {
+            Ok(Ok((ack_nonce, ack_ciphertext))) => {
+                let cfg = ClientConfig {
+                    allow_insecure_loopback: lookup.allow_insecure_loopback,
+                };
+                match relay_pairing_ack(
+                    &lookup.relay_url,
+                    &lookup.mailbox_id,
+                    &ack_nonce,
+                    &ack_ciphertext,
+                    cfg,
+                )
+                .await
+                {
+                    Ok(()) => ack_uploaded = true,
+                    Err(err) => ack_upload_error = Some(err.to_string()),
+                }
+            }
+            Ok(Err(err)) => ack_upload_error = Some(err.to_string()),
+            Err(err) => ack_upload_error = Some(err.to_string()),
+        }
+    }
+
+    handle
+        .responder_previews
+        .lock()
+        .expect("responder previews lock")
+        .remove(&lookup.pairing_id);
+    if let Ok(mut cache) = handle.peer_presence_cache.lock() {
+        cache.updated_at = None;
+    }
+
+    (
+        200,
+        json!({
+            "ok": true,
+            "pairing_id": accepted.pairing_id,
+            "peer_org_id": accepted.peer_org_id,
+            "imported_cards": accepted.imported_cards,
+            "endpoints": accepted.endpoints,
+            "sas": lookup.preview.sas,
+            "ack_uploaded": ack_uploaded,
+            "ack_upload_error": ack_upload_error,
+            "ack_code": accepted.ack_code,
+        }),
+    )
 }
 
 #[derive(Deserialize)]
@@ -3875,5 +4844,413 @@ mod tests {
         let _ = tx.send(true);
         let _ = task.await;
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn pairing_create_never_injects_local_loopback_oracle_on_cross_device_wss_relay() {
+        let dir = test_state_dir("pair-wss-no-loopback-oracle");
+        let handle = Arc::new(ControlRuntimeHandle::standalone(dir.clone()).unwrap());
+        {
+            let mut plane = handle.plane_state.lock().unwrap();
+            plane.relay_status.configured = true;
+            plane.relay_status.state = "connected".into();
+            plane.relay_status.relay_url = Some("wss://relay.example.com/ws".into());
+        }
+        {
+            let mut oracle = handle.oracle_status.lock().unwrap();
+            oracle.configured = true;
+            oracle.with_local_oracle = true;
+            oracle.local_oracle_url = Some("http://127.0.0.1:45678/revocation/query".into());
+            oracle.endpoints.clear();
+        }
+
+        let server = BoundControlServer::bind("127.0.0.1:0", Arc::clone(&handle))
+            .await
+            .unwrap();
+        let addr = server.local_addr();
+        let token = server.token_for_test().to_string();
+        let (tx, rx) = watch::channel(false);
+        let task = tokio::spawn(async move {
+            let _ = server.run_until_shutdown(Some(rx)).await;
+        });
+
+        let payload = serde_json::to_string(&json!({
+            "ttl": "5m",
+            "allow_insecure_loopback": false
+        }))
+        .unwrap();
+        let req = format!(
+            "POST /api/v1/pairings/create HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+            payload.len(),
+            payload
+        );
+        let (status, _, body) = raw_http(addr, &req).await;
+        assert_eq!(status, 200, "unexpected body: {body}");
+        assert_eq!(body["ok"], true);
+        assert_eq!(body["endpoints"]["relay_url"], "wss://relay.example.com/ws");
+        assert!(
+            body["endpoints"].get("oracle_url").is_none()
+                || body["endpoints"]["oracle_url"].is_null(),
+            "cross-device wss:// pairing must never leak 127.0.0.1 local_oracle_url: {body}"
+        );
+
+        let payload_lb = serde_json::to_string(&json!({
+            "ttl": "5m",
+            "allow_insecure_loopback": true
+        }))
+        .unwrap();
+        let req_lb = format!(
+            "POST /api/v1/pairings/create HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+            payload_lb.len(),
+            payload_lb
+        );
+        let (status_lb, _, body_lb) = raw_http(addr, &req_lb).await;
+        assert_eq!(status_lb, 200, "unexpected body: {body_lb}");
+        assert!(
+            body_lb["endpoints"].get("oracle_url").is_none()
+                || body_lb["endpoints"]["oracle_url"].is_null(),
+            "wss:// relay must not embed local_oracle_url even with allow_insecure_loopback=true: {body_lb}"
+        );
+
+        {
+            let mut plane = handle.plane_state.lock().unwrap();
+            plane.relay_status.relay_url = Some("ws://127.0.0.1:9000".into());
+        }
+        let (status_local, _, body_local) = raw_http(addr, &req_lb).await;
+        assert_eq!(status_local, 200, "unexpected body: {body_local}");
+        assert_eq!(
+            body_local["endpoints"]["oracle_url"],
+            "http://127.0.0.1:45678/revocation/query"
+        );
+
+        {
+            let mut plane = handle.plane_state.lock().unwrap();
+            plane.relay_status.relay_url = Some("wss://relay.example.com/ws".into());
+            let mut oracle = handle.oracle_status.lock().unwrap();
+            oracle.endpoints = vec!["https://oracle.example.com/revocation/query".into()];
+        }
+        let (status_ext, _, body_ext) = raw_http(addr, &req).await;
+        assert_eq!(status_ext, 200, "unexpected body: {body_ext}");
+        assert_eq!(
+            body_ext["endpoints"]["oracle_url"],
+            "https://oracle.example.com/revocation/query"
+        );
+
+        let _ = tx.send(true);
+        let _ = task.await;
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn control_api_one_step_short_code_pairing_and_live_peer_presence_roundtrip() {
+        use a2a_runtime::{NodeServer, OracleIssuer, ReferenceOracle, ReferenceOracleConfig};
+        use a2a_transport::{bind_blind_relay, serve_outbound_relay_with_shutdown};
+
+        let relay = bind_blind_relay("127.0.0.1:0").await.unwrap();
+        let relay_url = format!("ws://{}", relay.local_addr());
+        let relay_task = tokio::spawn(async move {
+            let _ = relay.run().await;
+        });
+
+        let dir_a = test_state_dir("onestep-a");
+        let dir_b = test_state_dir("onestep-b");
+        let _ = fs::remove_dir_all(&dir_b);
+        fs::create_dir_all(&dir_b).unwrap();
+        init(
+            &dir_b,
+            "org-responder",
+            "bob",
+            "harness-responder",
+            "2026-12-27T12:00:00Z",
+        )
+        .unwrap();
+
+        let handle_a = Arc::new(ControlRuntimeHandle::standalone(dir_a.clone()).unwrap());
+        let handle_b = Arc::new(ControlRuntimeHandle::standalone(dir_b.clone()).unwrap());
+        for h in [&handle_a, &handle_b] {
+            let mut plane = h.plane_state.lock().unwrap();
+            plane.relay_status.configured = true;
+            plane.relay_status.state = "connected".into();
+            plane.relay_status.relay_url = Some(relay_url.clone());
+        }
+
+        let srv_a = BoundControlServer::bind("127.0.0.1:0", Arc::clone(&handle_a))
+            .await
+            .unwrap();
+        let addr_a = srv_a.local_addr();
+        let tok_a = srv_a.token_for_test().to_string();
+        let (tx_a, rx_a) = watch::channel(false);
+        let task_a = tokio::spawn(async move {
+            let _ = srv_a.run_until_shutdown(Some(rx_a)).await;
+        });
+
+        let srv_b = BoundControlServer::bind("127.0.0.1:0", Arc::clone(&handle_b))
+            .await
+            .unwrap();
+        let addr_b = srv_b.local_addr();
+        let tok_b = srv_b.token_for_test().to_string();
+        let (tx_b, rx_b) = watch::channel(false);
+        let task_b = tokio::spawn(async move {
+            let _ = srv_b.run_until_shutdown(Some(rx_b)).await;
+        });
+
+        let post_json = |addr: SocketAddr, tok: &str, path: &str, body: Value| {
+            let payload = serde_json::to_string(&body).unwrap();
+            format!(
+                "POST {path} HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {tok}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                payload.len(),
+                payload
+            )
+        };
+
+        // 1. Node A starts one-step short-code pairing over relay.
+        let (st, _, started) = raw_http(
+            addr_a,
+            &post_json(
+                addr_a,
+                &tok_a,
+                "/api/v1/pairings/start",
+                json!({ "ttl": "5m", "allow_insecure_loopback": true }),
+            ),
+        )
+        .await;
+        assert_eq!(st, 200, "{started}");
+        assert_eq!(started["mode"], "relay_one_step");
+        let short_code = started["short_code"].as_str().unwrap().to_string();
+        let pairing_id = started["pairing_id"].as_str().unwrap().to_string();
+        assert_eq!(short_code.len(), 6);
+
+        // 2. Node A polls before Node B joins -> waiting.
+        let (st, _, poll1) = raw_http(
+            addr_a,
+            &post_json(
+                addr_a,
+                &tok_a,
+                "/api/v1/pairings/poll",
+                json!({ "pairing_id": pairing_id }),
+            ),
+        )
+        .await;
+        assert_eq!(st, 200);
+        assert_eq!(poll1["status"], "waiting");
+
+        // 3. Node B enters formatted 6-digit code -> decrypts offer & computes SAS.
+        let formatted = format!("{} · {}", &short_code[..3], &short_code[3..]);
+        let (st, _, lookup) = raw_http(
+            addr_b,
+            &post_json(
+                addr_b,
+                &tok_b,
+                "/api/v1/pairings/lookup",
+                json!({ "short_code": formatted, "allow_insecure_loopback": true }),
+            ),
+        )
+        .await;
+        assert_eq!(st, 200, "{lookup}");
+        assert_eq!(lookup["peer"]["peer_org_id"], "org-ctrl");
+        let responder_sas = lookup["sas"].as_str().unwrap().to_string();
+        assert_eq!(responder_sas.split(" · ").count(), 4);
+
+        // 4. Node B clicks Confirm Trust -> imports Node A & uploads encrypted ack to relay.
+        let (st, _, responded) = raw_http(
+            addr_b,
+            &post_json(
+                addr_b,
+                &tok_b,
+                "/api/v1/pairings/respond",
+                json!({ "pairing_id": pairing_id }),
+            ),
+        )
+        .await;
+        assert_eq!(st, 200, "{responded}");
+        assert_eq!(responded["peer_org_id"], "org-ctrl");
+        assert_eq!(responded["ack_uploaded"], true);
+
+        // 5. Node A polls -> receives Node B identity + EXACT SAME 4-group SAS!
+        let (st, _, poll2) = raw_http(
+            addr_a,
+            &post_json(
+                addr_a,
+                &tok_a,
+                "/api/v1/pairings/poll",
+                json!({ "pairing_id": pairing_id }),
+            ),
+        )
+        .await;
+        assert_eq!(st, 200, "{poll2}");
+        assert_eq!(poll2["status"], "awaiting_confirm");
+        assert_eq!(poll2["peer"]["peer_org_id"], "org-responder");
+        assert_eq!(poll2["sas"].as_str().unwrap(), responder_sas);
+
+        // 6. Node A clicks Confirm Trust -> completes bidirectional trust & deletes mailbox!
+        let (st, _, confirmed) = raw_http(
+            addr_a,
+            &post_json(
+                addr_a,
+                &tok_a,
+                "/api/v1/pairings/confirm",
+                json!({ "pairing_id": pairing_id }),
+            ),
+        )
+        .await;
+        assert_eq!(st, 200, "{confirmed}");
+        assert_eq!(confirmed["peer_org_id"], "org-responder");
+
+        // Verify both nodes now trust each other.
+        assert_eq!(list_peers(&dir_a).unwrap().len(), 1);
+        assert_eq!(list_peers(&dir_b).unwrap().len(), 1);
+
+        // 7. Live Peer Presence via GET /api/v1/peers when node_server is connected to relay.
+        let issuer_a = OracleIssuer::from_state_dir(&dir_a).unwrap();
+        let ref_oracle = ReferenceOracle::new(ReferenceOracleConfig {
+            listen: "127.0.0.1:0".into(),
+            network_id: Some(a2a_runtime::DEFAULT_NETWORK_ID.into()),
+            issuers: vec![issuer_a],
+            proof_ttl_seconds: 60,
+            admin_token: None,
+            allow_non_loopback: false,
+        })
+        .unwrap();
+        let bound_oracle = ref_oracle.bind("127.0.0.1:0").await.unwrap();
+        let oracle_url = bound_oracle.query_url();
+        let oracle_task = tokio::spawn(async move {
+            let _ = bound_oracle.run().await;
+        });
+
+        let node_a = Arc::new(
+            NodeServer::load_with_revocation(
+                &dir_a,
+                &oracle_url,
+                a2a_runtime::OracleClientConfig {
+                    allow_insecure_loopback: true,
+                    ..a2a_runtime::OracleClientConfig::default()
+                },
+            )
+            .unwrap(),
+        );
+        let node_b = Arc::new(
+            NodeServer::load_with_revocation(
+                &dir_b,
+                &oracle_url,
+                a2a_runtime::OracleClientConfig {
+                    allow_insecure_loopback: true,
+                    ..a2a_runtime::OracleClientConfig::default()
+                },
+            )
+            .unwrap(),
+        );
+
+        let (r_tx_a, r_rx_a) = watch::channel(false);
+        let (r_tx_b, r_rx_b) = watch::channel(false);
+        let (ready_a_tx, ready_a_rx) = tokio::sync::oneshot::channel();
+        let (ready_b_tx, ready_b_rx) = tokio::sync::oneshot::channel();
+        let u_a = relay_url.clone();
+        let na = Arc::clone(&node_a);
+        let t_ra = tokio::spawn(async move {
+            let _ = serve_outbound_relay_with_shutdown(
+                &u_a,
+                RelayRegistration {
+                    org_id: na.org_id(),
+                    key_id: na.relay_key_id(),
+                    signing_key: &na.relay_signing_key(),
+                },
+                ClientConfig {
+                    allow_insecure_loopback: true,
+                },
+                None,
+                None,
+                Some(r_rx_a),
+                move || {
+                    let _ = ready_a_tx.send(());
+                },
+                |w| async move { w },
+            )
+            .await;
+        });
+        let u_b = relay_url.clone();
+        let nb = Arc::clone(&node_b);
+        let t_rb = tokio::spawn(async move {
+            let _ = serve_outbound_relay_with_shutdown(
+                &u_b,
+                RelayRegistration {
+                    org_id: nb.org_id(),
+                    key_id: nb.relay_key_id(),
+                    signing_key: &nb.relay_signing_key(),
+                },
+                ClientConfig {
+                    allow_insecure_loopback: true,
+                },
+                None,
+                None,
+                Some(r_rx_b),
+                move || {
+                    let _ = ready_b_tx.send(());
+                },
+                |w| async move { w },
+            )
+            .await;
+        });
+        ready_a_rx.await.unwrap();
+        ready_b_rx.await.unwrap();
+
+        let live_handle_a = Arc::new(ControlRuntimeHandle {
+            state_dir: dir_a.clone(),
+            node_server: Some(Arc::clone(&node_a)),
+            session_client: None,
+            audit_signer: None,
+            plane_state: Mutex::new(ControlPlaneState {
+                relay_status: RelayStatusSnapshot {
+                    configured: true,
+                    state: "connected".into(),
+                    relay_url: Some(relay_url.clone()),
+                    reconnect_attempts: 0,
+                    last_error: None,
+                    updated_at: Some(now_rfc3339()),
+                },
+                kill_switch: KillSwitchState::default(),
+            }),
+            oracle_status: Mutex::new(OracleStatusSnapshot::default()),
+            kill_switch_tx: None,
+            mutation_lock: Mutex::new(()),
+            surface_worker_override: None,
+            surface_max_output_bytes: 262_144,
+            surface_timeout_ms: 15_000,
+            agent_scrubbed_env_vars: Vec::new(),
+            agent_timeout_ms: DEFAULT_AGENT_TIMEOUT_MS,
+            agent_max_output_bytes: DEFAULT_AGENT_MAX_OUTPUT_BYTES,
+            audit_notify: Arc::new(Notify::new()),
+            approval_gate: None,
+            async_jobs: Arc::new(AsyncJobManager::default()),
+            knock_notify: Arc::new(Notify::new()),
+            drop_storage: Mutex::new(None),
+            control_api_port: std::sync::atomic::AtomicU16::new(0),
+            allow_insecure_loopback: true,
+            pairing_sessions: Mutex::new(HashMap::new()),
+            responder_previews: Mutex::new(HashMap::new()),
+            peer_presence_cache: Mutex::new(PeerPresenceCache::default()),
+        });
+        let (st, peers_online) = handle_peers_list_async(&live_handle_a).await;
+        assert_eq!(st, 200);
+        assert_eq!(peers_online["peers"][0]["online"], true);
+
+        // Disconnect Node B and clear cache -> online flips to false!
+        let _ = r_tx_b.send(true);
+        let _ = t_rb.await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        live_handle_a.peer_presence_cache.lock().unwrap().updated_at = None;
+        let (st, peers_offline) = handle_peers_list_async(&live_handle_a).await;
+        assert_eq!(st, 200);
+        assert_eq!(peers_offline["peers"][0]["online"], false);
+
+        let _ = r_tx_a.send(true);
+        let _ = t_ra.await;
+        let _ = tx_a.send(true);
+        let _ = tx_b.send(true);
+        let _ = task_a.await;
+        let _ = task_b.await;
+        oracle_task.abort();
+        relay_task.abort();
+        let _ = fs::remove_dir_all(&dir_a);
+        let _ = fs::remove_dir_all(&dir_b);
     }
 }

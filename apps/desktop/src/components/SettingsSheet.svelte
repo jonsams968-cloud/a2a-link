@@ -81,6 +81,7 @@
   let restartPassphrase = $state("");
   let restarting = $state(false);
   let restartError = $state<string | null>(null);
+  let mcpFormat = $state<"json" | "toml">("json");
   let mcpCopied = $state(false);
 
   let activeRelayUrl = $derived(
@@ -151,8 +152,13 @@
   }
 
   async function handleCopyMcp() {
-    if (!bootstrap?.mcp_config_json || !onCopyText) return;
-    const ok = await onCopyText(bootstrap.mcp_config_json);
+    if (!bootstrap || !onCopyText) return;
+    const snippet =
+      mcpFormat === "toml"
+        ? bootstrap.mcp_config_toml || bootstrap.mcp_config_json
+        : bootstrap.mcp_config_json;
+    if (!snippet) return;
+    const ok = await onCopyText(snippet);
     if (ok) {
       mcpCopied = true;
       window.setTimeout(() => {
@@ -310,10 +316,32 @@
 
     <!-- Host AI Tool MCP Integration -->
     <div class="sheet-section">
-      <div>
+      <div class="sec-head-row">
         <h3 class="sec-title">{m.settingsMcpSection}</h3>
-        <p class="sec-desc">{m.settingsMcpHelp}</p>
+        <div class="seg-inline" role="group" aria-label={m.settingsMcpFormatLabel}>
+          <button
+            type="button"
+            class={["seg-opt", mcpFormat === "json" && "active"]}
+            onclick={() => {
+              mcpFormat = "json";
+              mcpCopied = false;
+            }}
+          >
+            {m.settingsMcpFormatJson}
+          </button>
+          <button
+            type="button"
+            class={["seg-opt", mcpFormat === "toml" && "active"]}
+            onclick={() => {
+              mcpFormat = "toml";
+              mcpCopied = false;
+            }}
+          >
+            {m.settingsMcpFormatToml}
+          </button>
+        </div>
       </div>
+      <p class="sec-desc">{m.settingsMcpHelp}</p>
 
       {#if bootstrap.mcp_sidecar_path}
         <div class="mcp-path-row">
@@ -329,7 +357,13 @@
           onclick={() => void handleCopyMcp()}
         >
           <Icon name={mcpCopied ? "check" : "copy"} size={13} />
-          <span>{mcpCopied ? m.settingsMcpCopied : m.settingsMcpCopyBtn}</span>
+          <span>
+            {mcpCopied
+              ? m.settingsMcpCopied
+              : mcpFormat === "toml"
+                ? m.settingsMcpCopyTomlBtn
+                : m.settingsMcpCopyBtn}
+          </span>
         </button>
       </div>
     </div>
@@ -490,13 +524,24 @@
     font-size: var(--text-body);
     font-weight: var(--weight-title);
     color: var(--ink);
+    min-width: 0;
   }
 
   .sec-head-row {
     display: flex;
     align-items: center;
     justify-content: space-between;
-    gap: 10px;
+    flex-wrap: wrap;
+    gap: 8px 10px;
+  }
+
+  .sec-head-row > :first-child {
+    min-width: 0;
+  }
+
+  .sec-head-row > .btn,
+  .sec-head-row > .seg-inline {
+    flex: none;
   }
 
   .sec-desc {

@@ -122,6 +122,7 @@ pub struct BootstrapStatus {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub mcp_sidecar_path: Option<String>,
     pub mcp_config_json: String,
+    pub mcp_config_toml: String,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -346,6 +347,21 @@ pub fn resolve_sidecar_binaries() -> Result<SidecarPaths, String> {
     ))
 }
 
+fn escape_toml_basic_string(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
 pub fn build_mcp_client_config(
     mcp_path: Option<&Path>,
     state_dir: &Path,
@@ -375,6 +391,34 @@ pub fn build_mcp_client_config(
         }
     });
     serde_json::to_string_pretty(&doc).unwrap_or_else(|_| "{}".to_owned())
+}
+
+pub fn build_mcp_client_toml(
+    mcp_path: Option<&Path>,
+    state_dir: &Path,
+    relay_url: Option<&str>,
+    allow_insecure_loopback: bool,
+) -> String {
+    let command = mcp_path
+        .map(|p| p.display().to_string())
+        .unwrap_or_else(|| MCP_BIN_NAME.to_owned());
+    let mut args = vec!["--state-dir".to_owned(), state_dir.display().to_string()];
+    if let Some(relay) = relay_url.map(str::trim).filter(|s| !s.is_empty()) {
+        args.push("--relay".to_owned());
+        args.push(relay.to_owned());
+    }
+    if allow_insecure_loopback {
+        args.push("--allow-insecure-loopback".to_owned());
+    }
+    let rendered_args: Vec<String> = args
+        .iter()
+        .map(|arg| format!("\"{}\"", escape_toml_basic_string(arg)))
+        .collect();
+    format!(
+        "[mcp_servers.a2a-link]\ncommand = \"{}\"\nargs = [{}]\n\n[mcp_servers.a2a-link.env]\nA2A_KEY_PASSPHRASE = \"<your-local-passphrase>\"\n",
+        escape_toml_basic_string(&command),
+        rendered_args.join(", "),
+    )
 }
 
 pub fn is_node_initialized(state_dir: &Path) -> bool {
@@ -423,12 +467,12 @@ pub fn inspect_bootstrap_state(
         Err(err) => (false, Some(err), None),
     };
 
-    let mcp_config_json = build_mcp_client_config(
-        mcp_sidecar_path.as_deref(),
-        state_dir,
-        configured_relay_url.as_deref(),
-        allow_insecure_loopback,
-    );
+    // Default desktop MCP snippets omit `--relay` so `a2a-mcp` dynamically follows
+    // `default_relay_url` and `allow_insecure_loopback` from `state_dir/node-profile.json`.
+    let mcp_config_json =
+        build_mcp_client_config(mcp_sidecar_path.as_deref(), state_dir, None, false);
+    let mcp_config_toml =
+        build_mcp_client_toml(mcp_sidecar_path.as_deref(), state_dir, None, false);
 
     BootstrapStatus {
         stage,
@@ -448,6 +492,7 @@ pub fn inspect_bootstrap_state(
         sidecar_error,
         mcp_sidecar_path: mcp_sidecar_path.map(|p| p.display().to_string()),
         mcp_config_json,
+        mcp_config_toml,
     }
 }
 
@@ -1191,6 +1236,10 @@ mod tests {
         assert!(!s1.initialized);
         assert!(s1.mcp_config_json.contains("mcpServers"));
         assert!(s1.mcp_config_json.contains("<your-local-passphrase>"));
+        assert!(s1.mcp_config_toml.contains("[mcp_servers.a2a-link]"));
+        assert!(s1.mcp_config_toml.contains("[mcp_servers.a2a-link.env]"));
+        assert!(!s1.mcp_config_json.contains("--relay"));
+        assert!(!s1.mcp_config_toml.contains("--relay"));
 
         fs::create_dir_all(dir.join("keys")).unwrap();
         fs::write(
@@ -1210,7 +1259,26 @@ mod tests {
         assert!(s2.initialized);
         assert_eq!(s2.configured_org_id.as_deref(), Some("org-test"));
         assert_eq!(s2.configured_relay_url.as_deref(), Some("wss://relay.test"));
-        assert!(s2.mcp_config_json.contains("wss://relay.test"));
+        assert!(!s2.mcp_config_json.contains("--relay"));
+        assert!(!s2.mcp_config_toml.contains("--relay"));
+
+        // Explicit relay overrides still work in both JSON and TOML builders (including Windows backslash escaping).
+        let explicit_json = build_mcp_client_config(
+            Some(Path::new(r"C:\Program Files\A2A-Link\a2a-mcp.exe")),
+            Path::new(r"C:\Users\alice\.a2a-link"),
+            Some("wss://relay.test"),
+            false,
+        );
+        assert!(explicit_json.contains("wss://relay.test"));
+        let explicit_toml = build_mcp_client_toml(
+            Some(Path::new(r"C:\Program Files\A2A-Link\a2a-mcp.exe")),
+            Path::new(r"C:\Users\alice\.a2a-link"),
+            Some("wss://relay.test"),
+            false,
+        );
+        assert!(explicit_toml.contains("[mcp_servers.a2a-link]"));
+        assert!(explicit_toml.contains(r#"command = "C:\\Program Files\\A2A-Link\\a2a-mcp.exe""#));
+        assert!(explicit_toml.contains(r#""--relay", "wss://relay.test""#));
 
         let s3 = inspect_bootstrap_state(&dir, true, true, true, Some("ws://127.0.0.1:44123"));
         assert_eq!(s3.stage, BootstrapStage::Live);
@@ -1219,7 +1287,6 @@ mod tests {
             s3.configured_relay_url.as_deref(),
             Some("ws://127.0.0.1:44123")
         );
-        assert!(s3.mcp_config_json.contains("ws://127.0.0.1:44123"));
 
         update_profile_relay_with_mode(
             &dir,

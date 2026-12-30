@@ -148,6 +148,9 @@ fn stdio_initialize_list_and_l0_tool_roundtrip() {
         names,
         vec![
             "a2a_find",
+            "a2a_ask_peer",
+            "a2a_list_files",
+            "a2a_read_file",
             "a2a_call",
             "a2a_audit",
             "a2a_operate",
@@ -1499,6 +1502,350 @@ fn mcp_a2a_call_succeeds_with_local_oracle_inband_revocation() {
     relay_task.abort();
     oracle_task.abort();
     let _ = std::fs::remove_dir_all(&surface_root);
+    let _ = std::fs::remove_dir_all(&dir_a);
+    let _ = std::fs::remove_dir_all(&dir_b);
+}
+
+#[test]
+fn stdio_high_level_tools_and_dynamic_profile_relay_following() {
+    use a2a_mcp::{McpConfig, McpServer};
+    use a2a_runtime::{
+        save_node_profile, AgentAdapterKind, AgentInvokeRequest, AgentInvokeResponse,
+        AgentProbeResult, AgentReadiness, AgentSurfaceError, AgentSurfaceRuntime,
+        LocalAgentAdapter, LocalAgentRegistry, NodeProfile, NodeServer, OracleClientConfig,
+        OracleIssuer, ProbeContext, ReferenceOracle, ReferenceOracleConfig, RevocationOracleRouter,
+        SurfaceConfig,
+    };
+    use a2a_transport::{
+        bind_blind_relay, ClientConfig, OutboundRelayTransport, ProviderTransport,
+    };
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    struct EchoAgentAdapter;
+    #[async_trait::async_trait]
+    impl LocalAgentAdapter for EchoAgentAdapter {
+        fn id(&self) -> &str {
+            "codex"
+        }
+        fn display_name(&self) -> &str {
+            "Test Codex"
+        }
+        fn kind(&self) -> AgentAdapterKind {
+            AgentAdapterKind::Builtin
+        }
+        fn probe(&self, _ctx: &ProbeContext) -> AgentProbeResult {
+            AgentProbeResult {
+                id: "codex".into(),
+                display_name: "Test Codex".into(),
+                kind: AgentAdapterKind::Builtin,
+                installed: true,
+                readiness: AgentReadiness::Ready,
+                executable: None,
+                version: Some("1.0.0".into()),
+                detail: None,
+                selected: true,
+                default: true,
+            }
+        }
+        async fn invoke(
+            &self,
+            req: &AgentInvokeRequest,
+        ) -> Result<AgentInvokeResponse, AgentSurfaceError> {
+            Ok(AgentInvokeResponse {
+                agent_id: "codex".into(),
+                answer: format!("echo: {}", req.prompt),
+                truncated: false,
+                duration_ms: 3,
+                stderr_notice: None,
+            })
+        }
+    }
+
+    let dir_a = state_dir_for("hl-a", "org-a", "alice", "harness-a");
+    let dir_b = state_dir_for("hl-b", "org-b", "bob", "harness-b");
+    let surface_root = std::env::temp_dir().join(format!(
+        "a2a-mcp-hl-root-{}-{}",
+        std::process::id(),
+        COUNTER.fetch_add(1, Ordering::SeqCst)
+    ));
+    let workdir_b = std::env::temp_dir().join(format!(
+        "a2a-mcp-hl-work-{}-{}",
+        std::process::id(),
+        COUNTER.fetch_add(1, Ordering::SeqCst)
+    ));
+    let _ = std::fs::remove_dir_all(&surface_root);
+    let _ = std::fs::remove_dir_all(&workdir_b);
+    std::fs::create_dir_all(&surface_root).unwrap();
+    std::fs::create_dir_all(&workdir_b).unwrap();
+    std::fs::write(surface_root.join("hello.txt"), "hello-from-high-level\n").unwrap();
+
+    // Locate surface worker binary beside a2a-mcp binary.
+    let mcp_exe = PathBuf::from(bin());
+    let worker_bin = mcp_exe.parent().unwrap().join(if cfg!(windows) {
+        "a2a-surface-worker.exe"
+    } else {
+        "a2a-surface-worker"
+    });
+    assert!(
+        worker_bin.is_file(),
+        "expected a2a-surface-worker at {}",
+        worker_bin.display()
+    );
+
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+
+    let (ws_url_1, ws_url_2, tasks) = rt.block_on(async {
+        let issuer_b = OracleIssuer::from_state_dir(&dir_b).unwrap();
+        let ref_oracle = ReferenceOracle::new(ReferenceOracleConfig {
+            listen: "127.0.0.1:0".into(),
+            network_id: Some(a2a_runtime::DEFAULT_NETWORK_ID.into()),
+            issuers: vec![issuer_b],
+            proof_ttl_seconds: 60,
+            admin_token: None,
+            allow_non_loopback: false,
+        })
+        .unwrap();
+        let bound_oracle = ref_oracle.bind("127.0.0.1:0").await.unwrap();
+        let oracle_url = bound_oracle.query_url();
+        let oracle_task = tokio::spawn(async move {
+            let _ = bound_oracle.run().await;
+        });
+
+        let relay1 = bind_blind_relay("127.0.0.1:0").await.unwrap();
+        let ws_url_1 = format!("ws://{}", relay1.local_addr());
+        let relay1_task = tokio::spawn(async move {
+            let _ = relay1.run().await;
+        });
+
+        let relay2 = bind_blind_relay("127.0.0.1:0").await.unwrap();
+        let ws_url_2 = format!("ws://{}", relay2.local_addr());
+        let relay2_task = tokio::spawn(async move {
+            let _ = relay2.run().await;
+        });
+
+        let local_client = a2a_runtime::HttpRevocationOracle::with_config(
+            &oracle_url,
+            a2a_runtime::DEFAULT_NETWORK_ID,
+            OracleClientConfig {
+                allow_insecure_loopback: true,
+                ..OracleClientConfig::default()
+            },
+        )
+        .unwrap();
+        let mut routes = std::collections::BTreeMap::new();
+        routes.insert("org-b".to_string(), local_client);
+        let mut router = RevocationOracleRouter::from_parts(None, routes).unwrap();
+        router.set_inband_caller_proof_enabled(true);
+
+        let surface_cfg = SurfaceConfig::new(
+            surface_root.clone(),
+            64 * 1024,
+            Duration::from_secs(5),
+            worker_bin.clone(),
+        );
+        // Build an AgentSurfaceRuntime backed by a stub executable for `codex` on PATH
+        // or use an inline echo script on Unix / direct check.
+        let stub_bin_dir = workdir_b.join("stub-bin");
+        std::fs::create_dir_all(&stub_bin_dir).unwrap();
+        #[cfg(unix)]
+        let agent_surface = {
+            use std::os::unix::fs::PermissionsExt;
+            let script = stub_bin_dir.join("codex");
+            std::fs::write(
+                &script,
+                "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo \"codex 1.0.0\"; exit 0; fi\nshift 2\necho \"agent-reply:$*\"\n",
+            )
+            .unwrap();
+            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let ctx = ProbeContext {
+                path_env: Some(stub_bin_dir.as_os_str().to_os_string()),
+                extra_dirs: vec![],
+                home_dir: None,
+                appdata_dir: None,
+                local_appdata_dir: None,
+                run_version_check: true,
+                version_timeout: Duration::from_secs(2),
+            };
+            let reg = LocalAgentRegistry::with_builtins(ctx.clone());
+            Some(
+                AgentSurfaceRuntime::new(
+                    &reg,
+                    &["codex".into()],
+                    Some("codex"),
+                    &workdir_b,
+                    Some(&dir_b),
+                    Duration::from_secs(5),
+                    64 * 1024,
+                    vec![],
+                    &ctx,
+                )
+                .unwrap(),
+            )
+        };
+        #[cfg(not(unix))]
+        let agent_surface: Option<AgentSurfaceRuntime> = None;
+        let _ = EchoAgentAdapter;
+
+        let server_b = Arc::new(
+            NodeServer::load_with_router(&dir_b, router, Some(surface_cfg), agent_surface).unwrap(),
+        );
+
+        let mut tasks = vec![oracle_task, relay1_task, relay2_task];
+        for url in [&ws_url_1, &ws_url_2] {
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            let tx_opt = std::sync::Mutex::new(Some(tx));
+            let srv = Arc::clone(&server_b);
+            let transport = OutboundRelayTransport::new(
+                url.clone(),
+                srv.org_id(),
+                srv.relay_key_id(),
+                srv.relay_signing_key(),
+                ClientConfig {
+                    allow_insecure_loopback: true,
+                },
+            );
+            let task = tokio::spawn(async move {
+                let _ = transport
+                    .serve(
+                        None,
+                        Box::new(move || {
+                            if let Some(tx) = tx_opt.lock().unwrap().take() {
+                                let _ = tx.send(());
+                            }
+                        }),
+                        Arc::new(move |wire: Vec<u8>| {
+                            let shared = Arc::clone(&srv);
+                            Box::pin(async move {
+                                let req_now = time::OffsetDateTime::now_utc()
+                                    .format(&time::format_description::well_known::Rfc3339)
+                                    .unwrap();
+                                shared.handle_wire(&wire, &req_now).await
+                            })
+                        }),
+                    )
+                    .await;
+            });
+            rx.await.unwrap();
+            tasks.push(task);
+        }
+        (ws_url_1, ws_url_2, tasks)
+    });
+
+    let export_now = time::OffsetDateTime::now_utc()
+        .format(&time::format_description::well_known::Rfc3339)
+        .unwrap();
+    let peer_a = a2a_runtime::export_peer(&dir_a, &export_now).unwrap();
+    let peer_b = a2a_runtime::export_peer(&dir_b, &export_now).unwrap();
+    a2a_runtime::import_peer(&dir_a, &peer_b).unwrap();
+    a2a_runtime::import_peer(&dir_b, &peer_a).unwrap();
+
+    // Point node-profile.json at relay #1 (no --relay flag on McpServer!).
+    let mut profile = NodeProfile {
+        default_relay_url: Some(ws_url_1.clone()),
+        allow_insecure_loopback: true,
+        ..NodeProfile::default()
+    };
+    save_node_profile(&dir_a, &profile).unwrap();
+
+    let mut server = McpServer::new(McpConfig::new(&dir_a)).unwrap();
+
+    // 1. a2a_list_files uses relay #1 from node-profile.json automatically.
+    let list_resp = server
+        .handle_request(&tool_call("a2a_list_files", json!({ "peer": "org-b" })))
+        .unwrap();
+    assert_eq!(list_resp["result"]["isError"], false, "{list_resp}");
+    let list_json: Value = serde_json::from_str(text_of(&list_resp)).unwrap();
+    assert_eq!(list_json["relay"], ws_url_1);
+    assert_eq!(list_json["receipt"]["task_state"], "succeeded");
+
+    // 2. a2a_read_file reads hello.txt automatically.
+    let read_resp = server
+        .handle_request(&tool_call(
+            "a2a_read_file",
+            json!({ "peer": "org-b", "path": "hello.txt" }),
+        ))
+        .unwrap();
+    assert_eq!(read_resp["result"]["isError"], false, "{read_resp}");
+    let read_json: Value = serde_json::from_str(text_of(&read_resp)).unwrap();
+    assert_eq!(
+        read_json["result"]["data"]["content"],
+        "hello-from-high-level\n"
+    );
+
+    // 3. a2a_ask_peer calls the peer's allowlisted CLI agent automatically.
+    #[cfg(unix)]
+    {
+        let ask_resp = server
+            .handle_request(&tool_call(
+                "a2a_ask_peer",
+                json!({ "peer": "org-b", "prompt": "say hi", "agent": "codex" }),
+            ))
+            .unwrap();
+        assert_eq!(ask_resp["result"]["isError"], false, "{ask_resp}");
+        let ask_json: Value = serde_json::from_str(text_of(&ask_resp)).unwrap();
+        assert_eq!(ask_json["result"]["data"]["answer"], "agent-reply:say hi");
+    }
+
+    // 4. Mistakenly passing operation: "ask" to a2a_call fails closed with clear hint.
+    let bad_op = server
+        .handle_request(&tool_call(
+            "a2a_call",
+            json!({
+                "peer": "org-b",
+                "capability": "cap-org-b-harness-b",
+                "operation": "ask",
+                "resource": "a2a://org-b.local"
+            }),
+        ))
+        .unwrap();
+    assert_eq!(bad_op["result"]["isError"], true);
+    let bad_op_msg = text_of(&bad_op);
+    assert!(bad_op_msg.contains("a2a_ask_peer"), "{bad_op_msg}");
+    assert!(bad_op_msg.contains(&ws_url_1), "{bad_op_msg}");
+
+    // 5. Mistaken capability includes active relay URL and target peer's available card_ids.
+    let bad_cap = server
+        .handle_request(&tool_call(
+            "a2a_call",
+            json!({
+                "peer": "org-b",
+                "capability": "cap-wrong",
+                "operation": "resource.read",
+                "resource": "a2a://org-b.local"
+            }),
+        ))
+        .unwrap();
+    assert_eq!(bad_cap["result"]["isError"], true);
+    let bad_cap_msg = text_of(&bad_cap);
+    assert!(bad_cap_msg.contains(&ws_url_1), "{bad_cap_msg}");
+    assert!(bad_cap_msg.contains("cap-org-b-harness-b"), "{bad_cap_msg}");
+
+    // 6. Dynamically update node-profile.json to relay #2 (bump mtime): same McpServer
+    //    instance seamlessly follows the new relay without restart!
+    std::thread::sleep(Duration::from_millis(25));
+    profile.default_relay_url = Some(ws_url_2.clone());
+    save_node_profile(&dir_a, &profile).unwrap();
+
+    let list_resp_2 = server
+        .handle_request(&tool_call(
+            "a2a_list_files",
+            json!({ "peer": "org-b", "path": "." }),
+        ))
+        .unwrap();
+    assert_eq!(list_resp_2["result"]["isError"], false, "{list_resp_2}");
+    let list_json_2: Value = serde_json::from_str(text_of(&list_resp_2)).unwrap();
+    assert_eq!(list_json_2["relay"], ws_url_2);
+
+    for t in tasks {
+        t.abort();
+    }
+    let _ = std::fs::remove_dir_all(&surface_root);
+    let _ = std::fs::remove_dir_all(&workdir_b);
     let _ = std::fs::remove_dir_all(&dir_a);
     let _ = std::fs::remove_dir_all(&dir_b);
 }

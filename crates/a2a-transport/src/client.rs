@@ -9,13 +9,18 @@ use serde::{Deserialize, Serialize};
 use std::future::Future;
 use std::io;
 use std::sync::Mutex;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::net::TcpStream;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
 use url::Url;
 
 pub const DEFAULT_RELAY_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(25);
+pub const DEFAULT_WS_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+pub const DEFAULT_WS_IO_TIMEOUT: Duration = Duration::from_secs(150);
+pub const DEFAULT_WS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(20);
+pub const DEFAULT_POOL_IDLE_TTL: Duration = Duration::from_secs(45);
+const WS_CLOSE_TIMEOUT: Duration = Duration::from_secs(2);
 
 #[allow(deprecated)]
 fn ensure_rustls_provider() {
@@ -39,28 +44,37 @@ fn ws_error_to_io(err: tokio_tungstenite::tungstenite::Error) -> io::Error {
 }
 
 async fn connect_ws(url: &str) -> io::Result<PooledSocket> {
+    connect_ws_with_timeout(url, DEFAULT_WS_CONNECT_TIMEOUT).await
+}
+
+async fn connect_ws_with_timeout(url: &str, timeout: Duration) -> io::Result<PooledSocket> {
     ensure_rustls_provider();
-    #[cfg(test)]
-    if let Ok(roots) = TEST_TLS_ROOTS.try_with(std::sync::Arc::clone) {
-        let config = rustls::ClientConfig::builder()
-            .with_root_certificates((*roots).clone())
-            .with_no_client_auth();
-        let (socket, _) = tokio_tungstenite::connect_async_tls_with_config(
-            url,
-            None,
-            false,
-            Some(tokio_tungstenite::Connector::Rustls(std::sync::Arc::new(
-                config,
-            ))),
-        )
+    let connect_fut = async {
+        #[cfg(test)]
+        if let Ok(roots) = TEST_TLS_ROOTS.try_with(std::sync::Arc::clone) {
+            let config = rustls::ClientConfig::builder()
+                .with_root_certificates((*roots).clone())
+                .with_no_client_auth();
+            let (socket, _) = tokio_tungstenite::connect_async_tls_with_config(
+                url,
+                None,
+                false,
+                Some(tokio_tungstenite::Connector::Rustls(std::sync::Arc::new(
+                    config,
+                ))),
+            )
+            .await
+            .map_err(ws_error_to_io)?;
+            return Ok(socket);
+        }
+        let (socket, _) = tokio_tungstenite::connect_async(url)
+            .await
+            .map_err(ws_error_to_io)?;
+        Ok(socket)
+    };
+    tokio::time::timeout(timeout, connect_fut)
         .await
-        .map_err(ws_error_to_io)?;
-        return Ok(socket);
-    }
-    let (socket, _) = tokio_tungstenite::connect_async(url)
-        .await
-        .map_err(ws_error_to_io)?;
-    Ok(socket)
+        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "websocket connect timed out"))?
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -129,17 +143,26 @@ pub fn decode_routed_frame(frame: &[u8]) -> Result<Option<(String, &[u8])>, Erro
 
 type PooledSocket = WebSocketStream<MaybeTlsStream<TcpStream>>;
 
+struct IdleSocket {
+    socket: PooledSocket,
+    last_active: Instant,
+}
+
 /// Reusable client WebSocket connections to one gateway/relay URL.
 ///
 /// Connections are kept open across requests (so the WS handshake and TLS
 /// setup happen once per connection, not per request), handed out
-/// exclusively to one in-flight request at a time, and transparently
-/// re-established when the peer closed or a request fails mid-flight.
+/// exclusively to one in-flight request at a time, automatically evicted
+/// once idle beyond `idle_ttl`, and transparently re-established when the
+/// peer closed or a recycled connection fails/times out mid-flight.
 pub struct ConnectionPool {
     url: String,
     config: ClientConfig,
     max_idle: usize,
-    idle: Mutex<Vec<PooledSocket>>,
+    idle_ttl: Duration,
+    connect_timeout: Duration,
+    io_timeout: Duration,
+    idle: Mutex<Vec<IdleSocket>>,
 }
 
 impl ConnectionPool {
@@ -149,31 +172,74 @@ impl ConnectionPool {
             url: url.to_string(),
             config,
             max_idle: max_idle.max(1),
+            idle_ttl: DEFAULT_POOL_IDLE_TTL,
+            connect_timeout: DEFAULT_WS_CONNECT_TIMEOUT,
+            io_timeout: DEFAULT_WS_IO_TIMEOUT,
             idle: Mutex::new(Vec::new()),
         })
     }
 
+    pub fn with_idle_ttl(mut self, idle_ttl: Duration) -> Self {
+        self.idle_ttl = idle_ttl;
+        self
+    }
+
+    pub fn with_connect_timeout(mut self, connect_timeout: Duration) -> Self {
+        self.connect_timeout = connect_timeout;
+        self
+    }
+
+    pub fn with_io_timeout(mut self, io_timeout: Duration) -> Self {
+        self.io_timeout = io_timeout;
+        self
+    }
+
     async fn connect_fresh(&self) -> io::Result<PooledSocket> {
-        connect_ws(&self.url).await
+        connect_ws_with_timeout(&self.url, self.connect_timeout).await
     }
 
     /// Returns the socket plus whether it came from the idle pool (recycled).
+    /// Idle sockets older than `idle_ttl` are evicted automatically.
     async fn take_or_connect(&self) -> io::Result<(PooledSocket, bool)> {
-        if let Some(socket) = self.idle.lock().expect("pool lock").pop() {
+        let candidate = {
+            let mut idle = self.idle.lock().expect("pool lock");
+            let mut chosen = None;
+            while let Some(entry) = idle.pop() {
+                if !self.idle_ttl.is_zero() && entry.last_active.elapsed() >= self.idle_ttl {
+                    drop(entry.socket);
+                    continue;
+                }
+                chosen = Some(entry.socket);
+                break;
+            }
+            chosen
+        };
+        if let Some(socket) = candidate {
             return Ok((socket, true));
         }
         Ok((self.connect_fresh().await?, false))
     }
 
     fn recycle(&self, socket: PooledSocket) {
+        let now = Instant::now();
         let mut idle = self.idle.lock().expect("pool lock");
+        if !self.idle_ttl.is_zero() {
+            idle.retain(|entry| now.saturating_duration_since(entry.last_active) < self.idle_ttl);
+        }
         if idle.len() < self.max_idle {
-            idle.push(socket);
+            idle.push(IdleSocket {
+                socket,
+                last_active: now,
+            });
         }
     }
 
     pub fn idle_count(&self) -> usize {
-        self.idle.lock().expect("pool lock").len()
+        let mut idle = self.idle.lock().expect("pool lock");
+        if !self.idle_ttl.is_zero() {
+            idle.retain(|entry| entry.last_active.elapsed() < self.idle_ttl);
+        }
+        idle.len()
     }
 
     /// Send one request frame and wait for its response. Reuses an idle
@@ -181,26 +247,34 @@ impl ConnectionPool {
     /// connection only if a *recycled* connection failed. A freshly opened
     /// connection that fails is reported directly without a duplicate send.
     pub async fn send(&self, frame: Vec<u8>) -> io::Result<Vec<u8>> {
+        self.send_with_timeout(frame, self.io_timeout).await
+    }
+
+    pub async fn send_with_timeout(
+        &self,
+        frame: Vec<u8>,
+        io_timeout: Duration,
+    ) -> io::Result<Vec<u8>> {
         let _ = self.config;
         let (mut socket, recycled) = self.take_or_connect().await?;
-        match request_once(&mut socket, frame.clone()).await {
+        match request_once_with_timeout(&mut socket, frame.clone(), io_timeout).await {
             Ok(response) => {
                 self.recycle(socket);
                 Ok(response)
             }
             Err(error) => {
-                let _ = socket.close(None).await;
+                let _ = tokio::time::timeout(WS_CLOSE_TIMEOUT, socket.close(None)).await;
                 if !recycled {
                     return Err(error);
                 }
-                let (mut fresh, _) = (self.connect_fresh().await?, false);
-                match request_once(&mut fresh, frame).await {
+                let mut fresh = self.connect_fresh().await?;
+                match request_once_with_timeout(&mut fresh, frame, io_timeout).await {
                     Ok(response) => {
                         self.recycle(fresh);
                         Ok(response)
                     }
                     Err(error) => {
-                        let _ = fresh.close(None).await;
+                        let _ = tokio::time::timeout(WS_CLOSE_TIMEOUT, fresh.close(None)).await;
                         Err(error)
                     }
                 }
@@ -210,9 +284,29 @@ impl ConnectionPool {
 
     /// Send an envelope carrying a lightweight routing header.
     pub async fn send_routed(&self, org_id: &str, wire: Vec<u8>) -> io::Result<Vec<u8>> {
-        let frame = encode_routed_frame(org_id, &wire)?;
-        self.send(frame).await
+        self.send_routed_with_timeout(org_id, wire, self.io_timeout)
+            .await
     }
+
+    pub async fn send_routed_with_timeout(
+        &self,
+        org_id: &str,
+        wire: Vec<u8>,
+        io_timeout: Duration,
+    ) -> io::Result<Vec<u8>> {
+        let frame = encode_routed_frame(org_id, &wire)?;
+        self.send_with_timeout(frame, io_timeout).await
+    }
+}
+
+async fn request_once_with_timeout(
+    socket: &mut PooledSocket,
+    frame: Vec<u8>,
+    timeout: Duration,
+) -> io::Result<Vec<u8>> {
+    tokio::time::timeout(timeout, request_once(socket, frame))
+        .await
+        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "websocket request timed out"))?
 }
 
 async fn request_once(socket: &mut PooledSocket, frame: Vec<u8>) -> io::Result<Vec<u8>> {
@@ -257,12 +351,25 @@ pub async fn send_envelope_with_config(
     wire: Vec<u8>,
     config: ClientConfig,
 ) -> io::Result<Vec<u8>> {
+    send_envelope_with_timeout(url, wire, config, DEFAULT_WS_IO_TIMEOUT).await
+}
+
+pub async fn send_envelope_with_timeout(
+    url: &str,
+    wire: Vec<u8>,
+    config: ClientConfig,
+    io_timeout: Duration,
+) -> io::Result<Vec<u8>> {
     validate_gateway_url(url, config)?;
-    let mut socket = connect_ws(url).await?;
-    let response = request_once(&mut socket, wire).await;
-    let close_res = socket.close(None).await.map_err(ws_error_to_io);
+    let mut socket = connect_ws_with_timeout(url, DEFAULT_WS_CONNECT_TIMEOUT).await?;
+    let response = request_once_with_timeout(&mut socket, wire, io_timeout).await;
+    let close_res = tokio::time::timeout(WS_CLOSE_TIMEOUT, socket.close(None))
+        .await
+        .ok()
+        .transpose()
+        .map_err(ws_error_to_io);
     let response = response?;
-    close_res?;
+    let _ = close_res?;
     Ok(response)
 }
 
@@ -327,10 +434,441 @@ pub(crate) struct RegisterProofMessage {
     pub signature: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct PresenceQueryMessage {
+    #[serde(rename = "type")]
+    pub kind: String,
+    pub org_id: String,
+    pub nonce: String,
+    pub key_id: String,
+    pub org_public_key: String,
+    pub signature: String,
+    pub org_ids: Vec<String>,
+}
+
 pub const RELAY_REGISTER_DOMAIN: &str = "a2a-relay-register-v1";
+pub const RELAY_PRESENCE_DOMAIN: &str = "a2a-relay-presence-v1";
 
 pub fn relay_register_message(org_id: &str, nonce: &str) -> String {
     format!("{RELAY_REGISTER_DOMAIN}\n{org_id}\n{nonce}\n")
+}
+
+pub fn relay_presence_message(org_id: &str, nonce: &str) -> String {
+    format!("{RELAY_PRESENCE_DOMAIN}\n{org_id}\n{nonce}\n")
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RelayPairingPutRequest {
+    pub mailbox_id: String,
+    pub ttl_seconds: u64,
+    pub owner_hash: String,
+    pub salt: String,
+    pub nonce: String,
+    pub ciphertext: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RelayPairingStored {
+    pub mailbox_id: String,
+    pub expires_at: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RelayPairingOfferBox {
+    pub mailbox_id: String,
+    pub salt: String,
+    pub nonce: String,
+    pub ciphertext: String,
+    pub expires_at: String,
+    pub acked: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RelayPairingPollResult {
+    Waiting {
+        mailbox_id: String,
+        expires_at: String,
+    },
+    AckReady {
+        mailbox_id: String,
+        expires_at: String,
+        nonce: String,
+        ciphertext: String,
+    },
+}
+
+async fn relay_text_rpc(
+    url: &str,
+    request: &serde_json::Value,
+    config: ClientConfig,
+    timeout: Duration,
+) -> io::Result<serde_json::Value> {
+    validate_gateway_url(url, config)?;
+    let text = serde_json::to_string(request).map_err(io::Error::other)?;
+    let fut = async {
+        let mut socket = connect_ws_with_timeout(url, timeout).await?;
+        socket
+            .send(Message::Text(text.into()))
+            .await
+            .map_err(ws_error_to_io)?;
+        let reply = loop {
+            let msg = socket
+                .next()
+                .await
+                .ok_or_else(|| {
+                    io::Error::new(io::ErrorKind::UnexpectedEof, "relay closed connection")
+                })?
+                .map_err(ws_error_to_io)?;
+            match msg {
+                Message::Text(t) => break t,
+                Message::Ping(p) => {
+                    socket
+                        .send(Message::Pong(p))
+                        .await
+                        .map_err(ws_error_to_io)?;
+                }
+                Message::Pong(_) | Message::Frame(_) => {}
+                Message::Close(_) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "relay closed connection",
+                    ))
+                }
+                Message::Binary(_) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "unexpected binary frame in relay text RPC",
+                    ))
+                }
+            }
+        };
+        let _ = tokio::time::timeout(WS_CLOSE_TIMEOUT, socket.close(None)).await;
+        let parsed: serde_json::Value = serde_json::from_str(&reply).map_err(io::Error::other)?;
+        if let Some(code) = parsed.get("error").and_then(serde_json::Value::as_str) {
+            let msg = parsed
+                .get("message")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("");
+            let kind = match code {
+                "PAIRING_NOT_FOUND" => io::ErrorKind::NotFound,
+                "MAILBOX_EXISTS" | "PAIRING_ALREADY_ACKED" => io::ErrorKind::AlreadyExists,
+                "PAIRING_UNAUTHORIZED" | "UNTRUSTED_ORG_KEY" | "UNAUTHENTICATED_ORG" => {
+                    io::ErrorKind::PermissionDenied
+                }
+                "INVALID_REGISTRATION" => io::ErrorKind::Unsupported,
+                _ => io::ErrorKind::InvalidData,
+            };
+            return Err(io::Error::new(kind, format!("{code}: {msg}")));
+        }
+        Ok(parsed)
+    };
+    tokio::time::timeout(timeout, fut)
+        .await
+        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "relay RPC timed out"))?
+}
+
+pub async fn relay_pairing_put(
+    url: &str,
+    req: &RelayPairingPutRequest,
+    config: ClientConfig,
+) -> io::Result<RelayPairingStored> {
+    let payload = serde_json::json!({
+        "type": "pair_put",
+        "mailbox_id": req.mailbox_id,
+        "ttl_seconds": req.ttl_seconds,
+        "owner_hash": req.owner_hash,
+        "salt": req.salt,
+        "nonce": req.nonce,
+        "ciphertext": req.ciphertext,
+    });
+    let resp = relay_text_rpc(url, &payload, config, DEFAULT_WS_HANDSHAKE_TIMEOUT).await?;
+    Ok(RelayPairingStored {
+        mailbox_id: resp
+            .get("mailbox_id")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or(&req.mailbox_id)
+            .to_string(),
+        expires_at: resp
+            .get("expires_at")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("")
+            .to_string(),
+    })
+}
+
+pub async fn relay_pairing_get(
+    url: &str,
+    mailbox_id: &str,
+    config: ClientConfig,
+) -> io::Result<RelayPairingOfferBox> {
+    let payload = serde_json::json!({
+        "type": "pair_get",
+        "mailbox_id": mailbox_id,
+    });
+    let resp = relay_text_rpc(url, &payload, config, DEFAULT_WS_HANDSHAKE_TIMEOUT).await?;
+    let salt = resp
+        .get("salt")
+        .and_then(serde_json::Value::as_str)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "missing salt"))?
+        .to_string();
+    let nonce = resp
+        .get("nonce")
+        .and_then(serde_json::Value::as_str)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "missing nonce"))?
+        .to_string();
+    let ciphertext = resp
+        .get("ciphertext")
+        .and_then(serde_json::Value::as_str)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "missing ciphertext"))?
+        .to_string();
+    let expires_at = resp
+        .get("expires_at")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let acked = resp
+        .get("acked")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false);
+    Ok(RelayPairingOfferBox {
+        mailbox_id: mailbox_id.to_string(),
+        salt,
+        nonce,
+        ciphertext,
+        expires_at,
+        acked,
+    })
+}
+
+pub async fn relay_pairing_ack(
+    url: &str,
+    mailbox_id: &str,
+    nonce: &str,
+    ciphertext: &str,
+    config: ClientConfig,
+) -> io::Result<()> {
+    let payload = serde_json::json!({
+        "type": "pair_ack",
+        "mailbox_id": mailbox_id,
+        "nonce": nonce,
+        "ciphertext": ciphertext,
+    });
+    let _ = relay_text_rpc(url, &payload, config, DEFAULT_WS_HANDSHAKE_TIMEOUT).await?;
+    Ok(())
+}
+
+pub async fn relay_pairing_poll(
+    url: &str,
+    mailbox_id: &str,
+    owner_secret: &str,
+    config: ClientConfig,
+) -> io::Result<RelayPairingPollResult> {
+    let payload = serde_json::json!({
+        "type": "pair_poll",
+        "mailbox_id": mailbox_id,
+        "owner_secret": owner_secret,
+    });
+    let resp = relay_text_rpc(url, &payload, config, DEFAULT_WS_HANDSHAKE_TIMEOUT).await?;
+    let status = resp
+        .get("status")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("waiting");
+    let expires_at = resp
+        .get("expires_at")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    if status == "ack_ready" {
+        let nonce = resp
+            .get("nonce")
+            .and_then(serde_json::Value::as_str)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "missing ack nonce"))?
+            .to_string();
+        let ciphertext = resp
+            .get("ciphertext")
+            .and_then(serde_json::Value::as_str)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "missing ack ciphertext"))?
+            .to_string();
+        Ok(RelayPairingPollResult::AckReady {
+            mailbox_id: mailbox_id.to_string(),
+            expires_at,
+            nonce,
+            ciphertext,
+        })
+    } else {
+        Ok(RelayPairingPollResult::Waiting {
+            mailbox_id: mailbox_id.to_string(),
+            expires_at,
+        })
+    }
+}
+
+pub async fn relay_pairing_delete(
+    url: &str,
+    mailbox_id: &str,
+    owner_secret: &str,
+    config: ClientConfig,
+) -> io::Result<()> {
+    let payload = serde_json::json!({
+        "type": "pair_delete",
+        "mailbox_id": mailbox_id,
+        "owner_secret": owner_secret,
+    });
+    let _ = relay_text_rpc(url, &payload, config, DEFAULT_WS_HANDSHAKE_TIMEOUT).await?;
+    Ok(())
+}
+
+/// Authenticated peer presence query against a blind relay.
+///
+/// Authenticates `registration.org_id` via an Ed25519 challenge-response proof
+/// and queries ONLY the explicitly listed `peer_org_ids`.
+pub async fn query_relay_peer_presence(
+    url: &str,
+    registration: RelayRegistration<'_>,
+    peer_org_ids: &[String],
+    config: ClientConfig,
+    timeout: Duration,
+) -> io::Result<std::collections::BTreeMap<String, bool>> {
+    validate_gateway_url(url, config)?;
+    if registration.org_id.trim().is_empty() || registration.key_id.trim().is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "org_id and key_id must not be empty",
+        ));
+    }
+    if peer_org_ids.is_empty() {
+        return Ok(std::collections::BTreeMap::new());
+    }
+    let fut = async {
+        let mut socket = connect_ws_with_timeout(url, timeout).await?;
+        let auth_req = serde_json::json!({
+            "type": "presence_auth",
+            "org_id": registration.org_id,
+        })
+        .to_string();
+        socket
+            .send(Message::Text(auth_req.into()))
+            .await
+            .map_err(ws_error_to_io)?;
+        let challenge_frame = socket
+            .next()
+            .await
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "relay closed before presence challenge",
+                )
+            })?
+            .map_err(ws_error_to_io)?;
+        let Message::Text(challenge_text) = challenge_frame else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "relay returned non-text presence challenge",
+            ));
+        };
+        if let Ok(err_val) = serde_json::from_str::<serde_json::Value>(&challenge_text) {
+            if let Some(code) = err_val.get("error").and_then(serde_json::Value::as_str) {
+                let kind = if code == "INVALID_REGISTRATION" {
+                    io::ErrorKind::Unsupported
+                } else {
+                    io::ErrorKind::PermissionDenied
+                };
+                return Err(io::Error::new(
+                    kind,
+                    format!(
+                        "{code}: {}",
+                        err_val
+                            .get("message")
+                            .and_then(serde_json::Value::as_str)
+                            .unwrap_or("")
+                    ),
+                ));
+            }
+        }
+        let challenge: RelayChallengeMessage =
+            serde_json::from_str(&challenge_text).map_err(io::Error::other)?;
+        if challenge.kind != "challenge"
+            || challenge.org_id != registration.org_id
+            || challenge.nonce.is_empty()
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "unexpected relay presence challenge",
+            ));
+        }
+        let message = relay_presence_message(registration.org_id, &challenge.nonce);
+        let signature = registration.signing_key.sign(message.as_bytes());
+        let query = PresenceQueryMessage {
+            kind: "presence_query".into(),
+            org_id: registration.org_id.to_string(),
+            nonce: challenge.nonce,
+            key_id: registration.key_id.to_string(),
+            org_public_key: registration
+                .signing_key
+                .verifying_key()
+                .to_bytes()
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect(),
+            signature: URL_SAFE_NO_PAD.encode(signature.to_bytes()),
+            org_ids: peer_org_ids.to_vec(),
+        };
+        socket
+            .send(Message::Text(
+                serde_json::to_string(&query)
+                    .map_err(io::Error::other)?
+                    .into(),
+            ))
+            .await
+            .map_err(ws_error_to_io)?;
+        let result_frame = socket
+            .next()
+            .await
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "relay closed before presence result",
+                )
+            })?
+            .map_err(ws_error_to_io)?;
+        let _ = tokio::time::timeout(WS_CLOSE_TIMEOUT, socket.close(None)).await;
+        let Message::Text(result_text) = result_frame else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "relay returned non-text presence result",
+            ));
+        };
+        let parsed: serde_json::Value =
+            serde_json::from_str(&result_text).map_err(io::Error::other)?;
+        if let Some(code) = parsed.get("error").and_then(serde_json::Value::as_str) {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!(
+                    "{code}: {}",
+                    parsed
+                        .get("message")
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or("")
+                ),
+            ));
+        }
+        let online_obj = parsed
+            .get("online")
+            .and_then(serde_json::Value::as_object)
+            .ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidData, "missing presence online map")
+            })?;
+        let mut out = std::collections::BTreeMap::new();
+        for (org, val) in online_obj {
+            if let Some(b) = val.as_bool() {
+                out.insert(org.clone(), b);
+            }
+        }
+        Ok(out)
+    };
+    tokio::time::timeout(timeout, fut)
+        .await
+        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "relay presence query timed out"))?
 }
 
 pub struct RelayRegistration<'a> {
@@ -550,7 +1088,14 @@ where
         _ = wait_for_shutdown(&mut shutdown) => {
             return Ok(());
         }
-        res = connect_and_register => res?,
+        res = tokio::time::timeout(DEFAULT_WS_HANDSHAKE_TIMEOUT, connect_and_register) => {
+            res.map_err(|_| {
+                io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "relay registration handshake timed out",
+                )
+            })??
+        }
     };
     if shutdown.as_ref().is_some_and(|rx| *rx.borrow()) {
         let _ = socket.close(None).await;
@@ -795,6 +1340,19 @@ fn is_loopback(url: &Url) -> bool {
         Some(url::Host::Ipv6(address)) => address.is_loopback(),
         Some(url::Host::Domain(_)) | None => false,
     }
+}
+
+/// Returns `true` when `value` parses as a URL targeting an IPv4 or IPv6
+/// loopback literal (`127.0.0.1` / `[::1]`).
+pub fn is_loopback_url(value: &str) -> bool {
+    Url::parse(value.trim()).is_ok_and(|url| is_loopback(&url))
+}
+
+/// Returns `true` when `value` parses as an `https://` URL pointing to a
+/// non-loopback host (suitable for cross-device pairing endpoints).
+pub fn is_external_https_url(value: &str) -> bool {
+    Url::parse(value.trim())
+        .is_ok_and(|url| url.scheme() == "https" && url.host().is_some() && !is_loopback(&url))
 }
 
 #[cfg(test)]
@@ -1307,5 +1865,149 @@ mod tests {
         .expect("heartbeat must not time out during slow max_requests=1 handler");
 
         server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn connection_pool_evicts_expired_idle_connections() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let accepted = std::sync::Arc::new(AtomicUsize::new(0));
+        let accepted_srv = std::sync::Arc::clone(&accepted);
+
+        let server = tokio::spawn(async move {
+            for _ in 0..2 {
+                let (stream, _) = listener.accept().await.unwrap();
+                accepted_srv.fetch_add(1, Ordering::SeqCst);
+                tokio::spawn(async move {
+                    let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+                    while let Some(Ok(msg)) = ws.next().await {
+                        match msg {
+                            Message::Binary(b) => {
+                                let _ = ws.send(Message::Binary(b)).await;
+                            }
+                            Message::Close(_) => break,
+                            _ => {}
+                        }
+                    }
+                });
+            }
+        });
+
+        let pool = ConnectionPool::new(
+            &format!("ws://{addr}"),
+            ClientConfig {
+                allow_insecure_loopback: true,
+            },
+            2,
+        )
+        .unwrap()
+        .with_idle_ttl(Duration::from_millis(60));
+
+        let r1 = pool.send(b"ping-1".to_vec()).await.unwrap();
+        assert_eq!(r1, b"ping-1");
+        assert_eq!(pool.idle_count(), 1);
+        assert_eq!(accepted.load(Ordering::SeqCst), 1);
+
+        tokio::time::sleep(Duration::from_millis(90)).await;
+        assert_eq!(pool.idle_count(), 0);
+
+        let r2 = pool.send(b"ping-2".to_vec()).await.unwrap();
+        assert_eq!(r2, b"ping-2");
+        assert_eq!(accepted.load(Ordering::SeqCst), 2);
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn connection_pool_times_out_half_open_socket_and_retries_fresh_connection() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let conn_idx = std::sync::Arc::new(AtomicUsize::new(0));
+        let conn_idx_srv = std::sync::Arc::clone(&conn_idx);
+
+        let server = tokio::spawn(async move {
+            for _ in 0..2 {
+                let (stream, _) = listener.accept().await.unwrap();
+                let idx = conn_idx_srv.fetch_add(1, Ordering::SeqCst);
+                tokio::spawn(async move {
+                    let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+                    let mut req_num = 0usize;
+                    while let Some(Ok(msg)) = ws.next().await {
+                        if let Message::Binary(b) = msg {
+                            req_num += 1;
+                            if idx == 0 && req_num == 2 {
+                                // Simulate a half-open / blackholed proxy socket: never reply.
+                                tokio::time::sleep(Duration::from_secs(5)).await;
+                                break;
+                            }
+                            let _ = ws.send(Message::Binary(b)).await;
+                        }
+                    }
+                });
+            }
+        });
+
+        let pool = ConnectionPool::new(
+            &format!("ws://{addr}"),
+            ClientConfig {
+                allow_insecure_loopback: true,
+            },
+            2,
+        )
+        .unwrap()
+        .with_idle_ttl(Duration::from_secs(60))
+        .with_io_timeout(Duration::from_millis(120));
+
+        // 1. First request succeeds and leaves socket #0 in the pool.
+        let r1 = pool.send(b"first".to_vec()).await.unwrap();
+        assert_eq!(r1, b"first");
+        assert_eq!(conn_idx.load(Ordering::SeqCst), 1);
+
+        // 2. Second request reuses socket #0 which blackholes; must time out quickly
+        //    and transparently reconnect on socket #1 without hanging.
+        let started = Instant::now();
+        let r2 = pool.send(b"second".to_vec()).await.unwrap();
+        assert_eq!(r2, b"second");
+        assert_eq!(conn_idx.load(Ordering::SeqCst), 2);
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "expected bounded timeout + retry, took {:?}",
+            started.elapsed()
+        );
+
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn connection_pool_fresh_unresponsive_socket_fails_with_timed_out() {
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+            let _ = ws.next().await;
+            tokio::time::sleep(Duration::from_secs(5)).await;
+        });
+
+        let pool = ConnectionPool::new(
+            &format!("ws://{addr}"),
+            ClientConfig {
+                allow_insecure_loopback: true,
+            },
+            2,
+        )
+        .unwrap()
+        .with_io_timeout(Duration::from_millis(100));
+
+        let err = pool.send(b"never-replied".to_vec()).await.unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+        server.abort();
     }
 }

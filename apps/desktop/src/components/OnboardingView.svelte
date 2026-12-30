@@ -780,7 +780,12 @@
     display: flex;
     align-items: center;
     justify-content: flex-end;
+    flex-wrap: wrap;
     gap: 8px;
+  }
+
+  .manual-actions > .btn {
+    flex: none;
   }
 
   @media (max-width: 560px) {

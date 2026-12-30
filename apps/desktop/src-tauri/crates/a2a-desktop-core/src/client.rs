@@ -255,6 +255,65 @@ impl ControlClient {
         .await
     }
 
+    pub async fn start_pairing(
+        &self,
+        ttl: &str,
+        allow_insecure_loopback: bool,
+    ) -> Result<Value, ControlError> {
+        self.request_json(
+            Method::POST,
+            "/api/v1/pairings/start",
+            Some(json!({
+                "ttl": ttl,
+                "allow_insecure_loopback": allow_insecure_loopback,
+            })),
+        )
+        .await
+    }
+
+    pub async fn poll_pairing(&self, pairing_id: &str) -> Result<Value, ControlError> {
+        self.request_json(
+            Method::POST,
+            "/api/v1/pairings/poll",
+            Some(json!({ "pairing_id": pairing_id })),
+        )
+        .await
+    }
+
+    pub async fn confirm_pairing(&self, pairing_id: &str) -> Result<Value, ControlError> {
+        self.request_json(
+            Method::POST,
+            "/api/v1/pairings/confirm",
+            Some(json!({ "pairing_id": pairing_id })),
+        )
+        .await
+    }
+
+    pub async fn lookup_pairing(
+        &self,
+        short_code: &str,
+        allow_insecure_loopback: bool,
+    ) -> Result<Value, ControlError> {
+        self.request_json(
+            Method::POST,
+            "/api/v1/pairings/lookup",
+            Some(json!({
+                "short_code": short_code,
+                "allow_insecure_loopback": allow_insecure_loopback,
+            })),
+        )
+        .await
+    }
+
+    pub async fn respond_pairing(&self, pairing_id: &str) -> Result<Value, ControlError> {
+        self.request_json(
+            Method::POST,
+            "/api/v1/pairings/respond",
+            Some(json!({ "pairing_id": pairing_id })),
+        )
+        .await
+    }
+
     pub async fn accept_pairing(
         &self,
         code: &str,

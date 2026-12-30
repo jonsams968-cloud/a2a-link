@@ -19,14 +19,20 @@ use a2a_crypto::sha256_jcs;
 use a2a_protocol::{AuditEvent, ErrorCode, IdentityChain, Signature};
 use a2a_transport::{validate_gateway_url, ClientConfig};
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
+use chacha20poly1305::{
+    aead::{Aead, KeyInit, Payload},
+    ChaCha20Poly1305, Nonce,
+};
 use ed25519_dalek::{SigningKey, VerifyingKey};
 use rand08::{rngs::OsRng, RngCore};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 use time::{format_description::well_known::Rfc3339, Duration, OffsetDateTime};
+use zeroize::Zeroizing;
 
 pub const PAIRING_OFFER_PREFIX: &str = "a2a-pair-v1.";
 pub const PAIRING_ACK_PREFIX: &str = "a2a-pair-ack-v1.";
@@ -216,6 +222,24 @@ pub struct PairingAcceptSummary {
     pub label: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub policy: Option<PeerPolicy>,
+}
+
+/// Cryptographically verified preview of an incoming pairing offer or ack
+/// before local trust import is finalized.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PairingPreview {
+    pub kind: PairingKind,
+    pub pairing_id: String,
+    pub peer_org_id: String,
+    pub peer_principal_id: String,
+    pub peer_harness_id: String,
+    pub peer_org_public_key: String,
+    pub peer_key_fingerprint: String,
+    pub cards_count: usize,
+    pub issued_at: String,
+    pub expires_at: String,
+    pub endpoints: PairingEndpoints,
+    pub sas: String,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -825,6 +849,386 @@ pub fn create_scoped_pairing_offer(
         circle,
         label,
         policy: normalized_policy,
+    })
+}
+
+const PAIRING_SCRYPT_LOG_N: u8 = 14;
+const PAIRING_SCRYPT_R: u32 = 8;
+const PAIRING_SCRYPT_P: u32 = 1;
+const SAS_ALPHABET: &[u8; 32] = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";
+
+fn sha256_hex_bytes(data: &[u8]) -> String {
+    let digest = Sha256::digest(data);
+    let mut out = String::with_capacity(64);
+    for byte in digest {
+        out.push_str(&format!("{byte:02x}"));
+    }
+    out
+}
+
+/// Generate a uniform random 6-digit numeric pairing short code (`000000..=999999`).
+pub fn generate_short_pairing_code() -> String {
+    // Rejection sampling to avoid modulo bias over 1,000,000.
+    const RANGE: u32 = 1_000_000;
+    const LIMIT: u32 = (u32::MAX / RANGE) * RANGE;
+    loop {
+        let mut buf = [0u8; 4];
+        OsRng.fill_bytes(&mut buf);
+        let value = u32::from_be_bytes(buf);
+        if value < LIMIT {
+            return format!("{:06}", value % RANGE);
+        }
+    }
+}
+
+/// Normalize a user-entered 6-digit pairing short code (stripping spaces, `·`, `-`, `_`).
+pub fn normalize_short_pairing_code(raw: &str) -> L0Result<String> {
+    let cleaned: String = raw
+        .chars()
+        .filter(|ch| !ch.is_whitespace() && !matches!(ch, '·' | '-' | '_' | '•' | '.'))
+        .collect();
+    if cleaned.len() != 6 || !cleaned.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(L0Error::State(
+            "pairing short code must be exactly 6 digits (e.g. 482 · 917)".into(),
+        ));
+    }
+    Ok(cleaned)
+}
+
+/// Format a 6-digit pairing short code for human reading (`482 · 917`).
+pub fn format_short_pairing_code(digits: &str) -> String {
+    if digits.len() == 6 {
+        format!("{} · {}", &digits[..3], &digits[3..])
+    } else {
+        digits.to_string()
+    }
+}
+
+/// Deterministically derive the blind relay mailbox routing ID from a 6-digit short code.
+pub fn pairing_mailbox_id(short_code: &str) -> L0Result<String> {
+    let digits = normalize_short_pairing_code(short_code)?;
+    let mut hasher = Sha256::new();
+    hasher.update(b"a2a-pair-mailbox-v1:");
+    hasher.update(digits.as_bytes());
+    Ok(sha256_hex_bytes(&hasher.finalize()))
+}
+
+/// Generate a random 16-byte hex salt for pairing AEAD key derivation.
+pub fn generate_pairing_salt_hex() -> String {
+    random_hex(16)
+}
+
+/// Generate a high-entropy mailbox owner secret and its SHA-256 hex digest.
+pub fn pairing_owner_secret_and_hash() -> (String, String) {
+    let secret = random_hex(32);
+    let hash = sha256_hex_bytes(secret.as_bytes());
+    (secret, hash)
+}
+
+fn derive_pairing_aead_key(
+    short_code: &str,
+    salt_hex: &str,
+    purpose: &str,
+) -> L0Result<Zeroizing<[u8; 32]>> {
+    let digits = normalize_short_pairing_code(short_code)?;
+    let mut salt_hasher = Sha256::new();
+    salt_hasher.update(b"a2a-pair-kdf-v1:");
+    salt_hasher.update(purpose.as_bytes());
+    salt_hasher.update(b":");
+    salt_hasher.update(salt_hex.as_bytes());
+    let derived_salt = salt_hasher.finalize();
+    let mut key = Zeroizing::new([0u8; 32]);
+    crate::storage::keystore::scrypt(
+        digits.as_bytes(),
+        &derived_salt,
+        PAIRING_SCRYPT_LOG_N,
+        PAIRING_SCRYPT_R,
+        PAIRING_SCRYPT_P,
+        key.as_mut(),
+    )?;
+    Ok(key)
+}
+
+/// End-to-end encrypt a pairing payload (`offer` or `ack`) for a blind relay mailbox.
+pub fn encrypt_pairing_mailbox_payload(
+    short_code: &str,
+    salt_hex: &str,
+    mailbox_id: &str,
+    purpose: &str,
+    plaintext: &[u8],
+) -> L0Result<(String, String)> {
+    let key = derive_pairing_aead_key(short_code, salt_hex, purpose)?;
+    let cipher = ChaCha20Poly1305::new_from_slice(key.as_ref())
+        .map_err(|_| L0Error::State("failed to initialize pairing AEAD cipher".into()))?;
+    let mut nonce_bytes = [0u8; 12];
+    OsRng.fill_bytes(&mut nonce_bytes);
+    let aad = format!("a2a-pair-mailbox-v1:{mailbox_id}:{purpose}");
+    let ciphertext = cipher
+        .encrypt(
+            Nonce::from_slice(&nonce_bytes),
+            Payload {
+                msg: plaintext,
+                aad: aad.as_bytes(),
+            },
+        )
+        .map_err(|_| L0Error::State("failed to encrypt pairing mailbox payload".into()))?;
+    Ok((
+        URL_SAFE_NO_PAD.encode(nonce_bytes),
+        URL_SAFE_NO_PAD.encode(ciphertext),
+    ))
+}
+
+/// Decrypt an end-to-end encrypted pairing payload retrieved from a blind relay mailbox.
+pub fn decrypt_pairing_mailbox_payload(
+    short_code: &str,
+    salt_hex: &str,
+    mailbox_id: &str,
+    purpose: &str,
+    nonce_b64: &str,
+    ciphertext_b64: &str,
+) -> L0Result<Vec<u8>> {
+    let key = derive_pairing_aead_key(short_code, salt_hex, purpose)?;
+    let cipher = ChaCha20Poly1305::new_from_slice(key.as_ref())
+        .map_err(|_| L0Error::State("failed to initialize pairing AEAD cipher".into()))?;
+    let nonce_vec = URL_SAFE_NO_PAD
+        .decode(nonce_b64.trim())
+        .map_err(|_| L0Error::State("invalid pairing mailbox nonce".into()))?;
+    let nonce_arr: [u8; 12] = nonce_vec
+        .try_into()
+        .map_err(|_| L0Error::State("invalid pairing mailbox nonce length".into()))?;
+    let ciphertext = URL_SAFE_NO_PAD
+        .decode(ciphertext_b64.trim())
+        .map_err(|_| L0Error::State("invalid pairing mailbox ciphertext".into()))?;
+    let aad = format!("a2a-pair-mailbox-v1:{mailbox_id}:{purpose}");
+    cipher
+        .decrypt(
+            Nonce::from_slice(&nonce_arr),
+            Payload {
+                msg: &ciphertext,
+                aad: aad.as_bytes(),
+            },
+        )
+        .map_err(|_| {
+            L0Error::State(
+                "failed to decrypt pairing payload (wrong 6-digit code or tampered ciphertext)"
+                    .into(),
+            )
+        })
+}
+
+/// Compute a deterministic 4-group mutual Short Authentication String (SAS)
+/// shared between initiator and responder from `pairing_id` and both org public keys.
+pub fn compute_pairing_sas(pairing_id: &str, org_pub_a: &str, org_pub_b: &str) -> String {
+    let (first, second) = if org_pub_a <= org_pub_b {
+        (org_pub_a, org_pub_b)
+    } else {
+        (org_pub_b, org_pub_a)
+    };
+    let mut hasher = Sha256::new();
+    hasher.update(b"a2a-pair-sas-v1:");
+    hasher.update(pairing_id.as_bytes());
+    hasher.update(b":");
+    hasher.update(first.as_bytes());
+    hasher.update(b":");
+    hasher.update(second.as_bytes());
+    let digest = hasher.finalize();
+
+    // Encode first 80 bits (10 bytes) into 16 Crockford Base32 characters -> 4 groups of 4.
+    let mut chars = String::with_capacity(19);
+    let mut bit_buf: u32 = 0;
+    let mut bit_count: u32 = 0;
+    let mut emitted = 0usize;
+    for &byte in &digest[..10] {
+        bit_buf = (bit_buf << 8) | u32::from(byte);
+        bit_count += 8;
+        while bit_count >= 5 && emitted < 16 {
+            bit_count -= 5;
+            let idx = ((bit_buf >> bit_count) & 0x1f) as usize;
+            if emitted > 0 && emitted % 4 == 0 {
+                chars.push_str(" · ");
+            }
+            chars.push(SAS_ALPHABET[idx] as char);
+            emitted += 1;
+        }
+    }
+    chars
+}
+
+/// Verify a pairing offer or ack without modifying local peer trust state,
+/// returning a safe preview including the mutual 4-group SAS verification code.
+pub fn inspect_pairing_code(
+    dir: &Path,
+    code: &str,
+    allow_insecure_loopback: bool,
+    now: &str,
+) -> L0Result<PairingPreview> {
+    let trimmed = code.trim();
+    if trimmed.is_empty() || trimmed.len() > MAX_PAIRING_CODE_BYTES {
+        return Err(L0Error::State(
+            "pairing code is empty or exceeds size limit".into(),
+        ));
+    }
+    let (expected_kind, payload_b64) =
+        if let Some(rest) = trimmed.strip_prefix(PAIRING_OFFER_PREFIX) {
+            (PairingKind::Offer, rest)
+        } else if let Some(rest) = trimmed.strip_prefix(PAIRING_ACK_PREFIX) {
+            (PairingKind::Ack, rest)
+        } else {
+            return Err(L0Error::State(
+                "invalid pairing code prefix; expected `a2a-pair-v1.` or `a2a-pair-ack-v1.`".into(),
+            ));
+        };
+
+    let raw = URL_SAFE_NO_PAD
+        .decode(payload_b64)
+        .map_err(|_| L0Error::State("invalid pairing code base64url encoding".into()))?;
+    let envelope: PairingEnvelope = serde_json::from_slice(&raw)
+        .map_err(|_| L0Error::State("invalid pairing code payload".into()))?;
+    if envelope.body.version != PAIRING_PROTOCOL_VERSION || envelope.body.kind != expected_kind {
+        return Err(L0Error::State(
+            "pairing code version or kind mismatch".into(),
+        ));
+    }
+    validate_identifier("pairing_id", &envelope.body.pairing_id)?;
+    if envelope.body.nonce.len() < 16
+        || !envelope
+            .body
+            .nonce
+            .bytes()
+            .all(|byte| byte.is_ascii_hexdigit())
+    {
+        return Err(L0Error::State("invalid pairing nonce".into()));
+    }
+
+    let expected_digest =
+        sha256_jcs(&envelope.body).map_err(|_| L0Error::Protocol(ErrorCode::EnvPayloadInvalid))?;
+    if !constant_time_eq_str(&envelope.digest, &expected_digest) {
+        return Err(L0Error::State(
+            "pairing code digest verification failed (tampered payload)".into(),
+        ));
+    }
+
+    let state = load_state(dir)?;
+    if envelope.body.peer.org_id == state.config.org_id {
+        return Err(L0Error::State(
+            "cannot accept pairing code issued by local org_id".into(),
+        ));
+    }
+    if envelope.body.peer.network_id != state.config.network_id
+        || envelope.body.peer.constitution_hash != state.config.constitution_hash
+    {
+        return Err(L0Error::Protocol(ErrorCode::EnvNetworkMismatch));
+    }
+
+    let (peer_org_key, _, _, _) = verify_peer_bundle(&envelope.body.peer)?;
+    if envelope.signature.key_id != envelope.body.peer.org_key_id {
+        return Err(L0Error::State("pairing signature key_id mismatch".into()));
+    }
+    a2a_identity_policy::verify_record(
+        &envelope,
+        &envelope.signature,
+        &["signature"],
+        &peer_org_key,
+    )?;
+
+    let now_ts = OffsetDateTime::parse(now, &Rfc3339)
+        .map_err(|_| L0Error::Protocol(ErrorCode::EnvPayloadInvalid))?;
+    let issued_ts = OffsetDateTime::parse(&envelope.body.issued_at, &Rfc3339)
+        .map_err(|_| L0Error::Protocol(ErrorCode::EnvPayloadInvalid))?;
+    let expires_ts = OffsetDateTime::parse(&envelope.body.expires_at, &Rfc3339)
+        .map_err(|_| L0Error::Protocol(ErrorCode::EnvPayloadInvalid))?;
+    if expires_ts <= issued_ts {
+        return Err(L0Error::Protocol(ErrorCode::EnvPayloadInvalid));
+    }
+    let max_ttl = Duration::seconds(MAX_PAIRING_TTL_SECONDS as i64);
+    if (expires_ts - issued_ts) > max_ttl {
+        return Err(L0Error::State(format!(
+            "pairing code lifetime exceeds maximum {MAX_PAIRING_TTL_SECONDS}s"
+        )));
+    }
+    if issued_ts > now_ts + Duration::seconds(30) {
+        return Err(L0Error::State(
+            "pairing code issued_at is too far in the future".into(),
+        ));
+    }
+    if now_ts >= expires_ts {
+        return Err(L0Error::State("pairing code has expired".into()));
+    }
+    if (expires_ts - now_ts) > max_ttl {
+        return Err(L0Error::State(format!(
+            "pairing code remaining lifetime exceeds maximum {MAX_PAIRING_TTL_SECONDS}s"
+        )));
+    }
+
+    let profile = load_node_profile(dir)?;
+    let effective_loopback =
+        allow_insecure_loopback || profile.as_ref().is_some_and(|p| p.allow_insecure_loopback);
+    validate_pairing_endpoints(&envelope.body.endpoints, effective_loopback)?;
+
+    match expected_kind {
+        PairingKind::Offer => {
+            let consumed = load_consumed_store(dir)?;
+            if consumed.entries.iter().any(|entry| {
+                entry.pairing_id == envelope.body.pairing_id
+                    && constant_time_eq_str(&entry.nonce, &envelope.body.nonce)
+            }) {
+                return Err(L0Error::State(
+                    "pairing code has already been used (replay rejected)".into(),
+                ));
+            }
+        }
+        PairingKind::Ack => {
+            let store = load_pairing_store(dir)?;
+            let record = store
+                .records
+                .iter()
+                .find(|rec| rec.pairing_id == envelope.body.pairing_id)
+                .ok_or_else(|| {
+                    L0Error::State(format!(
+                        "unknown pairing_id `{}`: no matching pending offer exists",
+                        envelope.body.pairing_id
+                    ))
+                })?;
+            if record.status != PairingStatus::Pending {
+                return Err(L0Error::State(format!(
+                    "pairing `{}` is already consumed or revoked",
+                    envelope.body.pairing_id
+                )));
+            }
+            if !record.nonce.is_empty()
+                && !constant_time_eq_str(&record.nonce, &envelope.body.nonce)
+            {
+                return Err(L0Error::State(
+                    "pairing ack nonce does not match local offer".into(),
+                ));
+            }
+        }
+    }
+
+    let mut local_org_pub = String::with_capacity(64);
+    for byte in state.org_key.verifying_key().to_bytes() {
+        local_org_pub.push_str(&format!("{byte:02x}"));
+    }
+    let sas = compute_pairing_sas(
+        &envelope.body.pairing_id,
+        &local_org_pub,
+        &envelope.body.peer.org_public_key,
+    );
+    let peer_key_fingerprint = peer_key_fingerprint(&envelope.body.peer)?;
+
+    Ok(PairingPreview {
+        kind: expected_kind,
+        pairing_id: envelope.body.pairing_id,
+        peer_org_id: envelope.body.peer.org_id,
+        peer_principal_id: envelope.body.peer.principal_id,
+        peer_harness_id: envelope.body.peer.harness_id,
+        peer_org_public_key: envelope.body.peer.org_public_key,
+        peer_key_fingerprint,
+        cards_count: envelope.body.peer.cards.len(),
+        issued_at: envelope.body.issued_at,
+        expires_at: envelope.body.expires_at,
+        endpoints: envelope.body.endpoints,
+        sas,
     })
 }
 

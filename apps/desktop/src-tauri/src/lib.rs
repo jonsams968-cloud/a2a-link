@@ -811,6 +811,68 @@ async fn control_create_pairing(
 }
 
 #[tauri::command]
+async fn control_start_pairing(
+    ttl: String,
+    allow_insecure_loopback: bool,
+    state: State<'_, Arc<DesktopState>>,
+) -> Result<Value, String> {
+    let client = current_client(&state).await?;
+    client
+        .start_pairing(&ttl, allow_insecure_loopback)
+        .await
+        .map_err(map_control_err)
+}
+
+#[tauri::command]
+async fn control_poll_pairing(
+    pairing_id: String,
+    state: State<'_, Arc<DesktopState>>,
+) -> Result<Value, String> {
+    let client = current_client(&state).await?;
+    client
+        .poll_pairing(&pairing_id)
+        .await
+        .map_err(map_control_err)
+}
+
+#[tauri::command]
+async fn control_confirm_pairing(
+    pairing_id: String,
+    state: State<'_, Arc<DesktopState>>,
+) -> Result<Value, String> {
+    let client = current_client(&state).await?;
+    client
+        .confirm_pairing(&pairing_id)
+        .await
+        .map_err(map_control_err)
+}
+
+#[tauri::command]
+async fn control_lookup_pairing(
+    short_code: String,
+    allow_insecure_loopback: bool,
+    state: State<'_, Arc<DesktopState>>,
+) -> Result<Value, String> {
+    let client = current_client(&state).await?;
+    client
+        .lookup_pairing(&short_code, allow_insecure_loopback)
+        .await
+        .map_err(map_control_err)
+}
+
+#[tauri::command]
+async fn control_respond_pairing(
+    pairing_id: String,
+    state: State<'_, Arc<DesktopState>>,
+) -> Result<Value, String> {
+    let client = current_client(&state).await?;
+    client
+        .respond_pairing(&pairing_id)
+        .await
+        .map_err(map_control_err)
+}
+
+#[tauri::command]
 async fn control_accept_pairing(
     code: String,
     allow_insecure_loopback: bool,
@@ -1123,6 +1185,11 @@ pub fn run() {
             control_pairings,
             control_create_pairing,
             control_create_scoped_pairing,
+            control_start_pairing,
+            control_poll_pairing,
+            control_confirm_pairing,
+            control_lookup_pairing,
+            control_respond_pairing,
             control_accept_pairing,
             control_revoke_pairing,
             control_knocks,

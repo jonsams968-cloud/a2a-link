@@ -239,6 +239,28 @@ export interface Messages {
   pairCopyAck: string;
   pairLoopbackOption: string;
   pairClose: string;
+  pairGlobeLabel: string;
+  pairShortCodeLabel: string;
+  pairSaveImageBtn: string;
+  pairCopyImageBtn: string;
+  pairCopyShortCodeBtn: string;
+  pairImageCopied: string;
+  pairImageSaved: string;
+  pairWaitingPeer: string;
+  pairStatusExpired: string;
+  pairOfflineFallbackNotice: string;
+  pairSasLabel: string;
+  pairConfirmTrustBtn: string;
+  pairResponderDoneHint: string;
+  pairBidirectionalDone: string;
+  pairShortInputLabel: string;
+  pairShortInputPlaceholder: string;
+  pairLookupBtn: string;
+  pairDropzoneHint: string;
+  pairChooseImageBtn: string;
+  pairImageInvalid: string;
+  pairAdvancedRawToggle: string;
+  pairImageExportError: string;
 
   accessCapsTitle: string;
   accessCapsSubtitle: string;
@@ -311,8 +333,12 @@ export interface Messages {
   settingsRestarting: string;
   settingsMcpSection: string;
   settingsMcpHelp: string;
+  settingsMcpFormatLabel: string;
+  settingsMcpFormatJson: string;
+  settingsMcpFormatToml: string;
   settingsMcpPathLabel: string;
   settingsMcpCopyBtn: string;
+  settingsMcpCopyTomlBtn: string;
   settingsMcpCopied: string;
   settingsAdvancedConnToggle: string;
 
@@ -610,22 +636,44 @@ const ZH: Messages = {
   deviceDetailTitle: "设备详单",
   deviceFieldId: "设备标识",
   pairModalTitle: "配对新设备",
-  pairTabCreate: "生成配对码",
-  pairTabAccept: "输入对端码",
+  pairTabCreate: "发起配对",
+  pairTabAccept: "接受配对",
   pairTtlLabel: "有效期",
-  pairGenerateBtn: "生成一次性配对码",
+  pairGenerateBtn: "生成 6 位配对码",
   pairRegenerateBtn: "重新生成",
-  pairCopyCode: "复制配对码",
+  pairCopyCode: "复制原始码",
   pairCopied: "已复制",
   pairValidUntil: "有效至",
-  pairInputLabel: "粘贴对端配对码或确认回执",
-  pairInputPlaceholder: "在此粘贴一次性配对码…",
+  pairInputLabel: "粘贴原始配对码或回执码（兼容旧版）",
+  pairInputPlaceholder: "在此粘贴 a2a-pair-v1.… 或 a2a-pair-ack-v1.…",
   pairAcceptBtn: "导入并建立信任",
   pairTrustedSuccess: "已建立设备信任",
   pairAckHint: "将下方回执码发回发起方以完成双向确认。",
   pairCopyAck: "复制回执码",
   pairLoopbackOption: "本地调试：允许本机回环地址配对",
   pairClose: "关闭",
+  pairGlobeLabel: "设备粒子地球信任卡",
+  pairShortCodeLabel: "6 位一步配对短码",
+  pairSaveImageBtn: "保存图片",
+  pairCopyImageBtn: "复制图片",
+  pairCopyShortCodeBtn: "复制短码",
+  pairImageCopied: "已复制图片",
+  pairImageSaved: "已保存图片",
+  pairWaitingPeer: "等待对方输入 6 位短码或拖入配对图…",
+  pairStatusExpired: "当前配对码已过期，请重新生成新的 6 位配对码。",
+  pairOfflineFallbackNotice: "当前中继未开启一步信箱，已自动切换为离线粒子地球配对图。",
+  pairSasLabel: "双方校验短指纹（请核对一致）",
+  pairConfirmTrustBtn: "确认信任",
+  pairResponderDoneHint: "已信任发起方，等待对方在屏幕上点一次「确认信任」即完成双向建信。",
+  pairBidirectionalDone: "双向加密建信已完成",
+  pairShortInputLabel: "输入对方 6 位数字短码",
+  pairShortInputPlaceholder: "例如 482 · 917",
+  pairLookupBtn: "识别对端",
+  pairDropzoneHint: "拖入粒子地球 PNG 配对图、Ctrl+V 粘贴图片，或选择文件",
+  pairChooseImageBtn: "选择图片",
+  pairImageInvalid: "未在图片中识别到有效配对载荷，请直接输入图片上的 6 位数字短码。",
+  pairAdvancedRawToggle: "高级：手动粘贴 / 复制原始配对码",
+  pairImageExportError: "导出配对图失败，请使用 6 位短码或高级配对码。",
 
   accessCapsTitle: "本机能力边界",
   accessCapsSubtitle: "精细控制远端可调用的 AI 助手、只读共享文件夹与受控计算模板，保存即热重载生效。",
@@ -668,7 +716,7 @@ const ZH: Messages = {
   settingsHeading: "节点设置",
   settingsModeSection: "手动连接控制面",
   settingsModeHelp: "仅允许连接本机回环地址（127.0.0.1），控制令牌仅保存在本机内存中。",
-  settingsProbeBtn: "自动探测节点",
+  settingsProbeBtn: "探测节点",
   settingsConnectBtn: "连接",
   settingsConnecting: "连接中…",
   settingsUrlLabel: "本地控制地址",
@@ -696,9 +744,13 @@ const ZH: Messages = {
   settingsUnlockStartBtn: "解锁并启动节点",
   settingsRestarting: "正在启动节点…",
   settingsMcpSection: "宿主 AI 工具接入（a2a-mcp）",
-  settingsMcpHelp: "一键复制下方配置至 Claude Code、Codex、Cursor 或 Antigravity 的 MCP 设置中并填入本机口令。",
+  settingsMcpHelp: "默认动态跟随当前桌面端中继，无需切换中继后重改配置；选择 JSON 或 Codex TOML 后一键复制并填入本机口令。",
+  settingsMcpFormatLabel: "MCP 配置格式",
+  settingsMcpFormatJson: "JSON",
+  settingsMcpFormatToml: "Codex TOML",
   settingsMcpPathLabel: "内置 a2a-mcp 路径",
-  settingsMcpCopyBtn: "一键复制 MCP 配置",
+  settingsMcpCopyBtn: "复制 JSON 配置",
+  settingsMcpCopyTomlBtn: "复制 Codex TOML",
   settingsMcpCopied: "已复制配置",
   settingsAdvancedConnToggle: "手动控制面连接（开发者）",
 
@@ -991,22 +1043,44 @@ const EN: Messages = {
   deviceDetailTitle: "Device detail",
   deviceFieldId: "Device ID",
   pairModalTitle: "Pair new device",
-  pairTabCreate: "Create code",
-  pairTabAccept: "Enter code",
+  pairTabCreate: "Initiate",
+  pairTabAccept: "Accept",
   pairTtlLabel: "Expires in",
-  pairGenerateBtn: "Generate one-time code",
+  pairGenerateBtn: "Generate 6-digit code",
   pairRegenerateBtn: "Regenerate",
-  pairCopyCode: "Copy code",
+  pairCopyCode: "Copy raw code",
   pairCopied: "Copied",
   pairValidUntil: "Valid until",
-  pairInputLabel: "Paste the peer pairing code or acknowledgement code",
-  pairInputPlaceholder: "Paste pairing code…",
+  pairInputLabel: "Paste raw pairing code or ack code (legacy)",
+  pairInputPlaceholder: "Paste a2a-pair-v1.… or a2a-pair-ack-v1.…",
   pairAcceptBtn: "Import and trust",
   pairTrustedSuccess: "Device added to trusted list",
   pairAckHint: "Send this acknowledgement code back to complete mutual pairing.",
   pairCopyAck: "Copy ack code",
   pairLoopbackOption: "Local testing: allow loopback relay address",
   pairClose: "Close",
+  pairGlobeLabel: "Device particle globe trust card",
+  pairShortCodeLabel: "6-digit one-step code",
+  pairSaveImageBtn: "Save image",
+  pairCopyImageBtn: "Copy image",
+  pairCopyShortCodeBtn: "Copy code",
+  pairImageCopied: "Image copied",
+  pairImageSaved: "Image saved",
+  pairWaitingPeer: "Waiting for peer to enter the 6-digit code or drop the PNG card…",
+  pairStatusExpired: "This pairing code has expired. Generate a new 6-digit code to try again.",
+  pairOfflineFallbackNotice: "Relay mailbox unavailable; switched to offline particle globe PNG card.",
+  pairSasLabel: "Shared verification code (verify both sides match)",
+  pairConfirmTrustBtn: "Confirm trust",
+  pairResponderDoneHint: "Initiator trusted. Ask them to click Confirm trust once to finish mutual pairing.",
+  pairBidirectionalDone: "Mutual encrypted trust established",
+  pairShortInputLabel: "Enter peer 6-digit short code",
+  pairShortInputPlaceholder: "e.g. 482 · 917",
+  pairLookupBtn: "Find device",
+  pairDropzoneHint: "Drop a Particle Globe PNG card, press Ctrl+V to paste an image, or select a file",
+  pairChooseImageBtn: "Choose PNG",
+  pairImageInvalid: "No valid A2A-Link pairing payload found in this PNG. Enter the 6-digit code printed on the card.",
+  pairAdvancedRawToggle: "Advanced: paste or copy raw pairing text",
+  pairImageExportError: "Could not export PNG card. Use the 6-digit code or raw code instead.",
 
   accessCapsTitle: "Local capability boundaries",
   accessCapsSubtitle: "Choose which local AI agents, read-only folders, and compute templates are exposed. Changes hot-reload immediately.",
@@ -1049,7 +1123,7 @@ const EN: Messages = {
   settingsHeading: "Node settings",
   settingsModeSection: "Manual control plane",
   settingsModeHelp: "Connections are restricted to loopback addresses (127.0.0.1). Tokens stay in memory.",
-  settingsProbeBtn: "Detect local node",
+  settingsProbeBtn: "Detect node",
   settingsConnectBtn: "Connect",
   settingsConnecting: "Connecting…",
   settingsUrlLabel: "Control URL",
@@ -1077,9 +1151,13 @@ const EN: Messages = {
   settingsUnlockStartBtn: "Unlock & start node",
   settingsRestarting: "Starting node…",
   settingsMcpSection: "Host AI tool integration (a2a-mcp)",
-  settingsMcpHelp: "Copy this JSON snippet into Claude Code, Codex, Cursor, or Antigravity MCP settings and fill in your local passphrase.",
+  settingsMcpHelp: "Follows your active desktop relay automatically. Pick JSON (Claude/Cursor) or Codex TOML, copy, and fill in your passphrase.",
+  settingsMcpFormatLabel: "MCP config format",
+  settingsMcpFormatJson: "JSON",
+  settingsMcpFormatToml: "Codex TOML",
   settingsMcpPathLabel: "Bundled a2a-mcp path",
-  settingsMcpCopyBtn: "Copy MCP config",
+  settingsMcpCopyBtn: "Copy JSON config",
+  settingsMcpCopyTomlBtn: "Copy Codex TOML",
   settingsMcpCopied: "Copied",
   settingsAdvancedConnToggle: "Manual control-plane connection (developer)",
 

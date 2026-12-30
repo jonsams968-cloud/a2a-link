@@ -18,7 +18,12 @@
     ControlledAgentsResponse,
     DiscoveredAgent,
     DoorbellResponse,
+    PairingConfirmResponse,
+    PairingLookupResponse,
+    PairingPollResponse,
     PairingRecord,
+    PairingRespondResponse,
+    PairingStartResponse,
     PeerPolicy,
     StorageDropResponse,
     SurfacesResponse,
@@ -38,6 +43,9 @@
     transfer?: TransferResponse;
     storageDrop?: StorageDropResponse;
     pairModalOpen: boolean;
+    localOrgId?: string;
+    localFingerprint?: string;
+    relayUrl?: string;
     locale: AppLocale;
     m: Messages;
     onOpenPairModal: () => void;
@@ -58,6 +66,14 @@
         policy?: PeerPolicy;
       },
     ) => Promise<{ pairing_id: string; code: string; expires_at: string }>;
+    onStartPairing?: (ttl: string, allowLoopback: boolean) => Promise<PairingStartResponse>;
+    onPollPairing?: (pairingId: string) => Promise<PairingPollResponse>;
+    onConfirmPairing?: (pairingId: string) => Promise<PairingConfirmResponse>;
+    onLookupPairing?: (
+      shortCode: string,
+      allowLoopback: boolean,
+    ) => Promise<PairingLookupResponse>;
+    onRespondPairing?: (pairingId: string) => Promise<PairingRespondResponse>;
     onAcceptPairing: (
       code: string,
       allowLoopback: boolean,
@@ -82,6 +98,9 @@
     transfer,
     storageDrop,
     pairModalOpen,
+    localOrgId,
+    localFingerprint,
+    relayUrl,
     locale,
     m,
     onOpenPairModal,
@@ -89,6 +108,11 @@
     onRevokePeer,
     onUpdatePeerPolicy,
     onCreatePairing,
+    onStartPairing,
+    onPollPairing,
+    onConfirmPairing,
+    onLookupPairing,
+    onRespondPairing,
     onAcceptPairing,
     onRevokePairing,
     onSaveAgents,
@@ -1061,8 +1085,16 @@
   open={pairModalOpen}
   initialCircle={pairInitialCircle}
   {m}
+  {localOrgId}
+  {localFingerprint}
+  {relayUrl}
   onClose={onClosePairModal}
   {onCreatePairing}
+  {onStartPairing}
+  {onPollPairing}
+  {onConfirmPairing}
+  {onLookupPairing}
+  {onRespondPairing}
   {onAcceptPairing}
 />
 

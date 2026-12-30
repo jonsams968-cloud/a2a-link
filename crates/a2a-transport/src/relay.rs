@@ -1,6 +1,6 @@
 use crate::client::{
-    decode_routed_frame, relay_register_message, RegisterMessage, RegisterProofMessage,
-    RegisteredMessage, RelayChallengeMessage,
+    decode_routed_frame, relay_presence_message, relay_register_message, PresenceQueryMessage,
+    RegisterMessage, RegisterProofMessage, RegisteredMessage, RelayChallengeMessage,
 };
 use crate::codec::MAX_ENVELOPE_BYTES;
 use a2a_protocol::{parse_strict_ijson, Envelope, ErrorCode};
@@ -11,15 +11,29 @@ use futures_util::{SinkExt, StreamExt};
 use rand08::{rngs::OsRng, RngCore};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use std::collections::{BTreeMap, HashMap};
+use sha2::{Digest, Sha256};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::io;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+use time::{format_description::well_known::Rfc3339, OffsetDateTime};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{mpsc, oneshot};
 use tokio_tungstenite::tungstenite::Message;
+
+pub const MIN_PAIRING_MAILBOX_TTL_SECS: u64 = 10;
+pub const MAX_PAIRING_MAILBOX_TTL_SECS: u64 = 900;
+pub const MAX_PAIRING_MAILBOX_ENTRIES: usize = 256;
+pub const MAX_PAIRING_MAILBOX_CIPHERTEXT_BYTES: usize = 192 * 1024;
+pub const MAX_PAIRING_MAILBOX_GETS: u32 = 8;
+pub const MAX_PAIRING_OPS_PER_IP_PER_MINUTE: usize = 30;
+pub const MAX_PAIRING_POLL_OPS_PER_IP_PER_MINUTE: usize = 120;
+pub const MAX_PAIRING_MAILBOXES_PER_IP: usize = 8;
+pub const MAX_PRESENCE_QUERY_ORGS: usize = 128;
+pub const MAX_PRESENCE_OPS_PER_IP_PER_MINUTE: usize = 120;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RelayPacket {
@@ -75,6 +89,66 @@ struct RegisteredOrg {
     tx: mpsc::Sender<RelayForward>,
 }
 
+struct PairingMailboxEntry {
+    owner_ip: IpAddr,
+    owner_hash: String,
+    salt: String,
+    offer_nonce: String,
+    offer_ciphertext: String,
+    ack_nonce: Option<String>,
+    ack_ciphertext: Option<String>,
+    expires_at: Instant,
+    expires_at_rfc3339: String,
+    get_count: u32,
+}
+
+#[derive(Default)]
+struct PairingMailboxTable {
+    entries: HashMap<String, PairingMailboxEntry>,
+}
+
+impl PairingMailboxTable {
+    fn purge_expired(&mut self, now: Instant) {
+        self.entries.retain(|_, entry| entry.expires_at > now);
+    }
+
+    fn count_for_ip(&self, ip: IpAddr) -> usize {
+        self.entries
+            .values()
+            .filter(|entry| entry.owner_ip == ip)
+            .count()
+    }
+}
+
+#[derive(Default)]
+struct IpRateLimiter {
+    windows: HashMap<IpAddr, VecDeque<Instant>>,
+}
+
+impl IpRateLimiter {
+    fn allow(&mut self, ip: IpAddr, limit: usize, window: Duration, now: Instant) -> bool {
+        if self.windows.len() > 2048 {
+            self.windows.retain(|_, queue| {
+                queue
+                    .back()
+                    .is_some_and(|last| now.saturating_duration_since(*last) < window)
+            });
+        }
+        let queue = self.windows.entry(ip).or_default();
+        while queue
+            .front()
+            .is_some_and(|ts| now.saturating_duration_since(*ts) >= window)
+        {
+            queue.pop_front();
+        }
+        if queue.len() >= limit {
+            return false;
+        }
+        queue.push_back(now);
+        true
+    }
+}
+
 struct RelayState {
     orgs: Mutex<HashMap<String, RegisteredOrg>>,
     next_id: AtomicU64,
@@ -82,6 +156,10 @@ struct RelayState {
     pinned_org_keys: Mutex<HashMap<String, VerifyingKey>>,
     pin_write: Mutex<()>,
     pin_path: Option<PathBuf>,
+    pairing_mailboxes: Mutex<PairingMailboxTable>,
+    pairing_rate: Mutex<IpRateLimiter>,
+    pairing_poll_rate: Mutex<IpRateLimiter>,
+    presence_rate: Mutex<IpRateLimiter>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -117,12 +195,16 @@ impl BoundRelay {
             pinned_org_keys: Mutex::new(loaded_pins),
             pin_write: Mutex::new(()),
             pin_path: self.pin_path,
+            pairing_mailboxes: Mutex::new(PairingMailboxTable::default()),
+            pairing_rate: Mutex::new(IpRateLimiter::default()),
+            pairing_poll_rate: Mutex::new(IpRateLimiter::default()),
+            presence_rate: Mutex::new(IpRateLimiter::default()),
         });
         loop {
-            let (stream, _) = self.listener.accept().await?;
+            let (stream, peer_addr) = self.listener.accept().await?;
             let state = Arc::clone(&state);
             tokio::spawn(async move {
-                let _ = handle_connection(stream, state).await;
+                let _ = handle_connection(stream, peer_addr.ip(), state).await;
             });
         }
     }
@@ -442,7 +524,105 @@ fn verify_registration_proof(
     Ok(())
 }
 
-async fn handle_connection(stream: TcpStream, state: Arc<RelayState>) -> io::Result<()> {
+fn sha256_hex(input: &[u8]) -> String {
+    let digest = Sha256::digest(input);
+    let mut out = String::with_capacity(64);
+    for byte in digest {
+        out.push_str(&format!("{byte:02x}"));
+    }
+    out
+}
+
+fn constant_time_eq_str(a: &str, b: &str) -> bool {
+    let a = a.as_bytes();
+    let b = b.as_bytes();
+    let mut diff = a.len() ^ b.len();
+    for i in 0..a.len().max(b.len()) {
+        let left = a.get(i).copied().unwrap_or(0);
+        let right = b.get(i).copied().unwrap_or(0);
+        diff |= usize::from(left ^ right);
+    }
+    diff == 0
+}
+
+fn is_valid_hex_64(value: &str) -> bool {
+    value.len() == 64 && value.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn verify_presence_proof(
+    state: &RelayState,
+    proof: &PresenceQueryMessage,
+    expected_org: &str,
+    expected_nonce: &str,
+) -> Result<(), (&'static str, String)> {
+    if proof.kind != "presence_query"
+        || proof.org_id != expected_org
+        || proof.nonce != expected_nonce
+        || proof.key_id.trim().is_empty()
+    {
+        return Err((
+            "INVALID_PRESENCE_PROOF",
+            "presence proof fields do not match the challenge".into(),
+        ));
+    }
+    let key = parse_org_key_hex(&proof.org_public_key)
+        .map_err(|message| ("INVALID_PRESENCE_PROOF", message))?;
+    let signature_bytes = URL_SAFE_NO_PAD.decode(&proof.signature).map_err(|_| {
+        (
+            "INVALID_PRESENCE_PROOF",
+            "invalid base64 signature".to_string(),
+        )
+    })?;
+    let signature = Signature::from_slice(&signature_bytes).map_err(|_| {
+        (
+            "INVALID_PRESENCE_PROOF",
+            "invalid signature length".to_string(),
+        )
+    })?;
+    let message = relay_presence_message(expected_org, expected_nonce);
+    key.verify_strict(message.as_bytes(), &signature)
+        .map_err(|_| {
+            (
+                "INVALID_PRESENCE_PROOF",
+                "presence signature verification failed".to_string(),
+            )
+        })?;
+
+    // Only authenticated nodes whose org key is already trusted or pinned on
+    // this relay may query peer presence (prevents anonymous org probing).
+    let expected_key = if let Some(trusted_hex) = state.trusted_org_keys.get(expected_org) {
+        Some(
+            parse_org_key_hex(trusted_hex)
+                .map_err(|_| ("INVALID_PRESENCE_PROOF", "invalid trusted key".to_string()))?,
+        )
+    } else {
+        state
+            .pinned_org_keys
+            .lock()
+            .expect("relay pin lock")
+            .get(expected_org)
+            .copied()
+    };
+    let Some(expected_key) = expected_key else {
+        return Err((
+            "UNAUTHENTICATED_ORG",
+            format!("org `{expected_org}` must register with the relay before querying presence"),
+        ));
+    };
+    if expected_key != key {
+        return Err((
+            "UNTRUSTED_ORG_KEY",
+            format!("presence key does not match pinned key for org `{expected_org}`"),
+        ));
+    }
+    Ok(())
+}
+
+async fn handle_connection(
+    stream: TcpStream,
+    peer_ip: IpAddr,
+    state: Arc<RelayState>,
+) -> io::Result<()> {
     let mut socket = tokio_tungstenite::accept_async(stream)
         .await
         .map_err(io::Error::other)?;
@@ -454,9 +634,58 @@ async fn handle_connection(stream: TcpStream, state: Arc<RelayState>) -> io::Res
 
     match first {
         Message::Text(text) => {
-            let register = match serde_json::from_str::<RegisterMessage>(&text) {
-                Ok(parsed) if parsed.kind == "register" && !parsed.org_id.trim().is_empty() => {
-                    parsed
+            let parsed_val = serde_json::from_str::<serde_json::Value>(&text).ok();
+            let msg_type = parsed_val
+                .as_ref()
+                .and_then(|v| v.get("type"))
+                .and_then(serde_json::Value::as_str);
+            match msg_type {
+                Some("register") => {
+                    let register = match serde_json::from_str::<RegisterMessage>(&text) {
+                        Ok(parsed)
+                            if parsed.kind == "register" && !parsed.org_id.trim().is_empty() =>
+                        {
+                            parsed
+                        }
+                        _ => {
+                            let err = json!({
+                                "error": "INVALID_REGISTRATION",
+                                "message": "expected {\"type\":\"register\",\"org_id\":\"...\"}"
+                            })
+                            .to_string();
+                            let _ = socket.send(Message::Text(err.into())).await;
+                            let _ = socket.close(None).await;
+                            return Ok(());
+                        }
+                    };
+                    serve_provider_socket(socket, state, register.org_id).await
+                }
+                Some("presence_auth") => {
+                    let org_id = parsed_val
+                        .as_ref()
+                        .and_then(|v| v.get("org_id"))
+                        .and_then(serde_json::Value::as_str)
+                        .map(str::trim)
+                        .unwrap_or("")
+                        .to_string();
+                    if org_id.is_empty() {
+                        let err = json!({
+                            "error": "INVALID_PRESENCE_REQUEST",
+                            "message": "presence_auth requires non-empty org_id"
+                        })
+                        .to_string();
+                        let _ = socket.send(Message::Text(err.into())).await;
+                        let _ = socket.close(None).await;
+                        return Ok(());
+                    }
+                    serve_presence_query_socket(socket, state, peer_ip, org_id).await
+                }
+                Some("pair_put" | "pair_get" | "pair_ack" | "pair_poll" | "pair_delete") => {
+                    let val = parsed_val.unwrap_or_default();
+                    let reply = handle_pairing_mailbox_command(&state, peer_ip, &val);
+                    let _ = socket.send(Message::Text(reply.to_string().into())).await;
+                    let _ = socket.close(None).await;
+                    Ok(())
                 }
                 _ => {
                     let err = json!({
@@ -466,10 +695,9 @@ async fn handle_connection(stream: TcpStream, state: Arc<RelayState>) -> io::Res
                     .to_string();
                     let _ = socket.send(Message::Text(err.into())).await;
                     let _ = socket.close(None).await;
-                    return Ok(());
+                    Ok(())
                 }
-            };
-            serve_provider_socket(socket, state, register.org_id).await
+            }
         }
         Message::Binary(wire) => serve_caller_socket(socket, state, wire.to_vec()).await,
         Message::Close(_) => Ok(()),
@@ -483,6 +711,363 @@ async fn handle_connection(stream: TcpStream, state: Arc<RelayState>) -> io::Res
             let _ = socket.close(None).await;
             Ok(())
         }
+    }
+}
+
+async fn serve_presence_query_socket(
+    mut socket: tokio_tungstenite::WebSocketStream<TcpStream>,
+    state: Arc<RelayState>,
+    peer_ip: IpAddr,
+    org_id: String,
+) -> io::Result<()> {
+    let allowed = state
+        .presence_rate
+        .lock()
+        .expect("presence rate lock")
+        .allow(
+            peer_ip,
+            MAX_PRESENCE_OPS_PER_IP_PER_MINUTE,
+            Duration::from_secs(60),
+            Instant::now(),
+        );
+    if !allowed {
+        let err = json!({
+            "error": "RATE_LIMITED",
+            "message": "too many presence queries from this IP"
+        })
+        .to_string();
+        let _ = socket.send(Message::Text(err.into())).await;
+        let _ = socket.close(None).await;
+        return Ok(());
+    }
+    let nonce = random_nonce_hex();
+    let challenge = serde_json::to_string(&RelayChallengeMessage {
+        kind: "challenge".into(),
+        org_id: org_id.clone(),
+        nonce: nonce.clone(),
+    })
+    .map_err(io::Error::other)?;
+    socket
+        .send(Message::Text(challenge.into()))
+        .await
+        .map_err(io::Error::other)?;
+    let reply_frame = match socket.next().await {
+        Some(Ok(message)) => message,
+        Some(Err(error)) => return Err(io::Error::other(error)),
+        None => return Ok(()),
+    };
+    let proof = match reply_frame {
+        Message::Text(text) => serde_json::from_str::<PresenceQueryMessage>(&text).ok(),
+        _ => None,
+    };
+    let Some(proof) = proof else {
+        let err = json!({
+            "error": "INVALID_PRESENCE_PROOF",
+            "message": "expected signed presence_query response to nonce challenge"
+        })
+        .to_string();
+        let _ = socket.send(Message::Text(err.into())).await;
+        let _ = socket.close(None).await;
+        return Ok(());
+    };
+    if let Err((code, message)) = verify_presence_proof(&state, &proof, &org_id, &nonce) {
+        let err = json!({ "error": code, "message": message }).to_string();
+        let _ = socket.send(Message::Text(err.into())).await;
+        let _ = socket.close(None).await;
+        return Ok(());
+    }
+    if proof.org_ids.len() > MAX_PRESENCE_QUERY_ORGS {
+        let err = json!({
+            "error": "PRESENCE_QUERY_TOO_LARGE",
+            "message": format!("at most {MAX_PRESENCE_QUERY_ORGS} org_ids may be queried at once")
+        })
+        .to_string();
+        let _ = socket.send(Message::Text(err.into())).await;
+        let _ = socket.close(None).await;
+        return Ok(());
+    }
+    let mut online = BTreeMap::new();
+    {
+        let orgs = state.orgs.lock().expect("relay org map lock");
+        for target in &proof.org_ids {
+            let trimmed = target.trim();
+            if trimmed.is_empty() || trimmed.len() > 128 {
+                continue;
+            }
+            online.insert(trimmed.to_string(), orgs.contains_key(trimmed));
+        }
+    }
+    let resp = json!({
+        "type": "presence_result",
+        "online": online,
+    })
+    .to_string();
+    let _ = socket.send(Message::Text(resp.into())).await;
+    let _ = socket.close(None).await;
+    Ok(())
+}
+
+fn handle_pairing_mailbox_command(
+    state: &RelayState,
+    peer_ip: IpAddr,
+    value: &serde_json::Value,
+) -> serde_json::Value {
+    let now = Instant::now();
+    let kind = value
+        .get("type")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("");
+    let allowed = if kind == "pair_poll" {
+        state
+            .pairing_poll_rate
+            .lock()
+            .expect("pairing poll rate lock")
+            .allow(
+                peer_ip,
+                MAX_PAIRING_POLL_OPS_PER_IP_PER_MINUTE,
+                Duration::from_secs(60),
+                now,
+            )
+    } else {
+        state.pairing_rate.lock().expect("pairing rate lock").allow(
+            peer_ip,
+            MAX_PAIRING_OPS_PER_IP_PER_MINUTE,
+            Duration::from_secs(60),
+            now,
+        )
+    };
+    if !allowed {
+        return json!({
+            "error": "PAIRING_RATE_LIMITED",
+            "message": "too many pairing mailbox requests from this IP"
+        });
+    }
+
+    let mut table = state
+        .pairing_mailboxes
+        .lock()
+        .expect("pairing mailbox lock");
+    table.purge_expired(now);
+
+    let mailbox_id = value
+        .get("mailbox_id")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("");
+    if !is_valid_hex_64(mailbox_id) {
+        return json!({
+            "error": "INVALID_PAIRING_MAILBOX",
+            "message": "mailbox_id must be a 64-character hex digest"
+        });
+    }
+
+    match kind {
+        "pair_put" => {
+            let ttl_seconds = value
+                .get("ttl_seconds")
+                .and_then(serde_json::Value::as_u64)
+                .unwrap_or(300);
+            if !(MIN_PAIRING_MAILBOX_TTL_SECS..=MAX_PAIRING_MAILBOX_TTL_SECS).contains(&ttl_seconds)
+            {
+                return json!({
+                    "error": "INVALID_PAIRING_TTL",
+                    "message": format!("pairing mailbox TTL must be between {MIN_PAIRING_MAILBOX_TTL_SECS}s and {MAX_PAIRING_MAILBOX_TTL_SECS}s")
+                });
+            }
+            let owner_hash = value
+                .get("owner_hash")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("");
+            let salt = value
+                .get("salt")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("");
+            let nonce = value
+                .get("nonce")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("");
+            let ciphertext = value
+                .get("ciphertext")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("");
+            if !is_valid_hex_64(owner_hash)
+                || salt.is_empty()
+                || salt.len() > 128
+                || nonce.is_empty()
+                || nonce.len() > 64
+                || ciphertext.is_empty()
+                || ciphertext.len() > MAX_PAIRING_MAILBOX_CIPHERTEXT_BYTES
+            {
+                return json!({
+                    "error": "INVALID_PAIRING_PAYLOAD",
+                    "message": "pairing mailbox payload missing required fields or exceeds size limit"
+                });
+            }
+            if table.entries.contains_key(mailbox_id) {
+                return json!({
+                    "error": "MAILBOX_EXISTS",
+                    "message": "pairing mailbox slot already occupied; retry with a new short code"
+                });
+            }
+            if table.entries.len() >= MAX_PAIRING_MAILBOX_ENTRIES
+                || table.count_for_ip(peer_ip) >= MAX_PAIRING_MAILBOXES_PER_IP
+            {
+                return json!({
+                    "error": "PAIRING_CAPACITY_EXCEEDED",
+                    "message": "relay pairing mailbox capacity exceeded"
+                });
+            }
+            let expires_at = now + Duration::from_secs(ttl_seconds);
+            let expires_at_rfc3339 = (OffsetDateTime::now_utc()
+                + time::Duration::seconds(ttl_seconds as i64))
+            .format(&Rfc3339)
+            .unwrap_or_default();
+            table.entries.insert(
+                mailbox_id.to_string(),
+                PairingMailboxEntry {
+                    owner_ip: peer_ip,
+                    owner_hash: owner_hash.to_ascii_lowercase(),
+                    salt: salt.to_string(),
+                    offer_nonce: nonce.to_string(),
+                    offer_ciphertext: ciphertext.to_string(),
+                    ack_nonce: None,
+                    ack_ciphertext: None,
+                    expires_at,
+                    expires_at_rfc3339: expires_at_rfc3339.clone(),
+                    get_count: 0,
+                },
+            );
+            json!({
+                "type": "pair_stored",
+                "mailbox_id": mailbox_id,
+                "expires_at": expires_at_rfc3339,
+            })
+        }
+        "pair_get" => {
+            let Some(entry) = table.entries.get_mut(mailbox_id) else {
+                return json!({
+                    "error": "PAIRING_NOT_FOUND",
+                    "message": "pairing code not found or expired"
+                });
+            };
+            if entry.get_count >= MAX_PAIRING_MAILBOX_GETS {
+                return json!({
+                    "error": "PAIRING_ATTEMPTS_EXCEEDED",
+                    "message": "pairing mailbox fetch limit reached"
+                });
+            }
+            entry.get_count += 1;
+            json!({
+                "type": "pair_offer",
+                "mailbox_id": mailbox_id,
+                "salt": entry.salt,
+                "nonce": entry.offer_nonce,
+                "ciphertext": entry.offer_ciphertext,
+                "expires_at": entry.expires_at_rfc3339,
+                "acked": entry.ack_ciphertext.is_some(),
+            })
+        }
+        "pair_ack" => {
+            let nonce = value
+                .get("nonce")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("");
+            let ciphertext = value
+                .get("ciphertext")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("");
+            if nonce.is_empty()
+                || nonce.len() > 64
+                || ciphertext.is_empty()
+                || ciphertext.len() > MAX_PAIRING_MAILBOX_CIPHERTEXT_BYTES
+            {
+                return json!({
+                    "error": "INVALID_PAIRING_PAYLOAD",
+                    "message": "invalid pairing ack payload"
+                });
+            }
+            let Some(entry) = table.entries.get_mut(mailbox_id) else {
+                return json!({
+                    "error": "PAIRING_NOT_FOUND",
+                    "message": "pairing code not found or expired"
+                });
+            };
+            if entry.ack_ciphertext.is_some() {
+                return json!({
+                    "error": "PAIRING_ALREADY_ACKED",
+                    "message": "pairing mailbox already received a response"
+                });
+            }
+            entry.ack_nonce = Some(nonce.to_string());
+            entry.ack_ciphertext = Some(ciphertext.to_string());
+            json!({
+                "type": "pair_acked",
+                "mailbox_id": mailbox_id,
+            })
+        }
+        "pair_poll" => {
+            let owner_secret = value
+                .get("owner_secret")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("");
+            let Some(entry) = table.entries.get(mailbox_id) else {
+                return json!({
+                    "error": "PAIRING_NOT_FOUND",
+                    "message": "pairing mailbox not found or expired"
+                });
+            };
+            let presented_hash = sha256_hex(owner_secret.as_bytes());
+            if owner_secret.is_empty() || !constant_time_eq_str(&presented_hash, &entry.owner_hash)
+            {
+                return json!({
+                    "error": "PAIRING_UNAUTHORIZED",
+                    "message": "invalid mailbox owner secret"
+                });
+            }
+            if let (Some(ref ack_nonce), Some(ref ack_ciphertext)) =
+                (&entry.ack_nonce, &entry.ack_ciphertext)
+            {
+                json!({
+                    "type": "pair_status",
+                    "mailbox_id": mailbox_id,
+                    "status": "ack_ready",
+                    "expires_at": entry.expires_at_rfc3339,
+                    "nonce": ack_nonce,
+                    "ciphertext": ack_ciphertext,
+                })
+            } else {
+                json!({
+                    "type": "pair_status",
+                    "mailbox_id": mailbox_id,
+                    "status": "waiting",
+                    "expires_at": entry.expires_at_rfc3339,
+                })
+            }
+        }
+        "pair_delete" => {
+            let owner_secret = value
+                .get("owner_secret")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("");
+            let authorized = table.entries.get(mailbox_id).is_some_and(|entry| {
+                !owner_secret.is_empty()
+                    && constant_time_eq_str(&sha256_hex(owner_secret.as_bytes()), &entry.owner_hash)
+            });
+            if !authorized {
+                return json!({
+                    "error": "PAIRING_UNAUTHORIZED",
+                    "message": "mailbox not found or invalid owner secret"
+                });
+            }
+            table.entries.remove(mailbox_id);
+            json!({
+                "type": "pair_deleted",
+                "mailbox_id": mailbox_id,
+            })
+        }
+        _ => json!({
+            "error": "INVALID_PAIRING_COMMAND",
+            "message": "unsupported pairing command"
+        }),
     }
 }
 
@@ -735,6 +1320,10 @@ mod tests {
             pinned_org_keys: Mutex::new(HashMap::new()),
             pin_write: Mutex::new(()),
             pin_path: None,
+            pairing_mailboxes: Mutex::new(PairingMailboxTable::default()),
+            pairing_rate: Mutex::new(IpRateLimiter::default()),
+            pairing_poll_rate: Mutex::new(IpRateLimiter::default()),
+            presence_rate: Mutex::new(IpRateLimiter::default()),
         }
     }
 
@@ -907,5 +1496,367 @@ mod tests {
         assert_eq!(persisted.get("org-a"), Some(&first_key));
         assert!(!persisted.contains_key("org-b"));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn relay_ephemeral_pairing_mailbox_supports_e2e_one_step_flow_and_enforces_limits() {
+        use crate::client::{
+            relay_pairing_ack, relay_pairing_delete, relay_pairing_get, relay_pairing_poll,
+            relay_pairing_put, ClientConfig, RelayPairingPollResult, RelayPairingPutRequest,
+        };
+
+        let relay = bind_blind_relay("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}", relay.local_addr());
+        let relay_task = tokio::spawn(async move {
+            let _ = relay.run().await;
+        });
+        let cfg = ClientConfig {
+            allow_insecure_loopback: true,
+        };
+
+        let mailbox_id = sha256_hex(b"a2a-pair-mailbox-v1:482917");
+        let owner_secret = "owner-secret-token-for-test-1234";
+        let owner_hash = sha256_hex(owner_secret.as_bytes());
+
+        // TTL > 15m rejected.
+        let bad_ttl = relay_pairing_put(
+            &url,
+            &RelayPairingPutRequest {
+                mailbox_id: mailbox_id.clone(),
+                ttl_seconds: MAX_PAIRING_MAILBOX_TTL_SECS + 1,
+                owner_hash: owner_hash.clone(),
+                salt: "aabbccdd".into(),
+                nonce: "nonce123".into(),
+                ciphertext: "opaque-offer-ciphertext".into(),
+            },
+            cfg,
+        )
+        .await;
+        assert!(bad_ttl.is_err());
+
+        // Valid put succeeds.
+        let stored = relay_pairing_put(
+            &url,
+            &RelayPairingPutRequest {
+                mailbox_id: mailbox_id.clone(),
+                ttl_seconds: 300,
+                owner_hash: owner_hash.clone(),
+                salt: "aabbccdd".into(),
+                nonce: "nonce123".into(),
+                ciphertext: "opaque-offer-ciphertext".into(),
+            },
+            cfg,
+        )
+        .await
+        .unwrap();
+        assert_eq!(stored.mailbox_id, mailbox_id);
+
+        // Duplicate mailbox_id collides cleanly with AlreadyExists.
+        let dup = relay_pairing_put(
+            &url,
+            &RelayPairingPutRequest {
+                mailbox_id: mailbox_id.clone(),
+                ttl_seconds: 300,
+                owner_hash: owner_hash.clone(),
+                salt: "aabbccdd".into(),
+                nonce: "nonce123".into(),
+                ciphertext: "opaque-offer-ciphertext".into(),
+            },
+            cfg,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(dup.kind(), io::ErrorKind::AlreadyExists);
+
+        // Initiator poll before responder ack returns Waiting.
+        let poll_wait = relay_pairing_poll(&url, &mailbox_id, owner_secret, cfg)
+            .await
+            .unwrap();
+        assert!(matches!(poll_wait, RelayPairingPollResult::Waiting { .. }));
+
+        // Poll with wrong owner secret is rejected.
+        let wrong_poll = relay_pairing_poll(&url, &mailbox_id, "wrong-secret", cfg)
+            .await
+            .unwrap_err();
+        assert_eq!(wrong_poll.kind(), io::ErrorKind::PermissionDenied);
+
+        // Responder fetches offer ciphertext.
+        let offer = relay_pairing_get(&url, &mailbox_id, cfg).await.unwrap();
+        assert_eq!(offer.salt, "aabbccdd");
+        assert_eq!(offer.nonce, "nonce123");
+        assert_eq!(offer.ciphertext, "opaque-offer-ciphertext");
+        assert!(!offer.acked);
+
+        // Responder posts ack ciphertext.
+        relay_pairing_ack(&url, &mailbox_id, "acknonce1", "opaque-ack-ciphertext", cfg)
+            .await
+            .unwrap();
+
+        // Duplicate ack is rejected.
+        let dup_ack = relay_pairing_ack(&url, &mailbox_id, "acknonce2", "second-ack", cfg)
+            .await
+            .unwrap_err();
+        assert_eq!(dup_ack.kind(), io::ErrorKind::AlreadyExists);
+
+        // Initiator poll now receives AckReady.
+        let poll_ready = relay_pairing_poll(&url, &mailbox_id, owner_secret, cfg)
+            .await
+            .unwrap();
+        match poll_ready {
+            RelayPairingPollResult::AckReady {
+                nonce, ciphertext, ..
+            } => {
+                assert_eq!(nonce, "acknonce1");
+                assert_eq!(ciphertext, "opaque-ack-ciphertext");
+            }
+            other => panic!("expected AckReady, got {other:?}"),
+        }
+
+        // Initiator deletes mailbox; subsequent get returns NotFound.
+        relay_pairing_delete(&url, &mailbox_id, owner_secret, cfg)
+            .await
+            .unwrap();
+        let gone = relay_pairing_get(&url, &mailbox_id, cfg).await.unwrap_err();
+        assert_eq!(gone.kind(), io::ErrorKind::NotFound);
+
+        relay_task.abort();
+    }
+
+    #[tokio::test]
+    async fn relay_peer_presence_requires_auth_and_only_returns_requested_orgs() {
+        use crate::client::{
+            query_relay_peer_presence, serve_outbound_relay_with_shutdown, ClientConfig,
+            RelayRegistration,
+        };
+        use tokio::sync::{oneshot, watch};
+
+        let relay = bind_blind_relay("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}", relay.local_addr());
+        let relay_task = tokio::spawn(async move {
+            let _ = relay.run().await;
+        });
+        let cfg = ClientConfig {
+            allow_insecure_loopback: true,
+        };
+
+        let (sig_a, _) = keypair(41);
+        let (sig_b, _) = keypair(42);
+        let (sig_c, _) = keypair(43);
+        let (sig_rogue, _) = keypair(44);
+
+        // Register org-a and org-b as online; org-c is online too but NOT queried by org-a.
+        let (tx_a, rx_a) = watch::channel(false);
+        let (tx_b, rx_b) = watch::channel(false);
+        let (tx_c, rx_c) = watch::channel(false);
+        let (ready_a_tx, ready_a_rx) = oneshot::channel();
+        let (ready_b_tx, ready_b_rx) = oneshot::channel();
+        let (ready_c_tx, ready_c_rx) = oneshot::channel();
+
+        let u1 = url.clone();
+        let sa = sig_a.clone();
+        let t_a = tokio::spawn(async move {
+            let _ = serve_outbound_relay_with_shutdown(
+                &u1,
+                RelayRegistration {
+                    org_id: "org-a",
+                    key_id: "org-a-root",
+                    signing_key: &sa,
+                },
+                cfg,
+                None,
+                None,
+                Some(rx_a),
+                move || {
+                    let _ = ready_a_tx.send(());
+                },
+                |w| async move { w },
+            )
+            .await;
+        });
+        let u2 = url.clone();
+        let sb = sig_b.clone();
+        let t_b = tokio::spawn(async move {
+            let _ = serve_outbound_relay_with_shutdown(
+                &u2,
+                RelayRegistration {
+                    org_id: "org-b",
+                    key_id: "org-b-root",
+                    signing_key: &sb,
+                },
+                cfg,
+                None,
+                None,
+                Some(rx_b),
+                move || {
+                    let _ = ready_b_tx.send(());
+                },
+                |w| async move { w },
+            )
+            .await;
+        });
+        let u3 = url.clone();
+        let sc = sig_c.clone();
+        let t_c = tokio::spawn(async move {
+            let _ = serve_outbound_relay_with_shutdown(
+                &u3,
+                RelayRegistration {
+                    org_id: "org-c-secret",
+                    key_id: "org-c-root",
+                    signing_key: &sc,
+                },
+                cfg,
+                None,
+                None,
+                Some(rx_c),
+                move || {
+                    let _ = ready_c_tx.send(());
+                },
+                |w| async move { w },
+            )
+            .await;
+        });
+
+        ready_a_rx.await.unwrap();
+        ready_b_rx.await.unwrap();
+        ready_c_rx.await.unwrap();
+
+        // Authenticated org-a queries org-b (online) and org-offline (offline).
+        // Must NEVER return unrequested org-c-secret!
+        let presence = query_relay_peer_presence(
+            &url,
+            RelayRegistration {
+                org_id: "org-a",
+                key_id: "org-a-root",
+                signing_key: &sig_a,
+            },
+            &["org-b".to_string(), "org-offline".to_string()],
+            cfg,
+            Duration::from_secs(5),
+        )
+        .await
+        .unwrap();
+        assert_eq!(presence.get("org-b"), Some(&true));
+        assert_eq!(presence.get("org-offline"), Some(&false));
+        assert!(!presence.contains_key("org-c-secret"));
+        assert_eq!(presence.len(), 2);
+
+        // Unregistered/unauthenticated org cannot query presence.
+        let unauth = query_relay_peer_presence(
+            &url,
+            RelayRegistration {
+                org_id: "org-unregistered",
+                key_id: "org-u-root",
+                signing_key: &sig_rogue,
+            },
+            &["org-b".to_string()],
+            cfg,
+            Duration::from_secs(5),
+        )
+        .await;
+        assert!(unauth.is_err());
+
+        // Wrong signing key impersonating org-a is rejected.
+        let spoofed = query_relay_peer_presence(
+            &url,
+            RelayRegistration {
+                org_id: "org-a",
+                key_id: "org-a-root",
+                signing_key: &sig_rogue,
+            },
+            &["org-b".to_string()],
+            cfg,
+            Duration::from_secs(5),
+        )
+        .await;
+        assert!(spoofed.is_err());
+
+        // Disconnect org-b and verify presence flips to false.
+        let _ = tx_b.send(true);
+        let _ = t_b.await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let presence2 = query_relay_peer_presence(
+            &url,
+            RelayRegistration {
+                org_id: "org-a",
+                key_id: "org-a-root",
+                signing_key: &sig_a,
+            },
+            &["org-b".to_string()],
+            cfg,
+            Duration::from_secs(5),
+        )
+        .await
+        .unwrap();
+        assert_eq!(presence2.get("org-b"), Some(&false));
+
+        let _ = tx_a.send(true);
+        let _ = tx_c.send(true);
+        let _ = t_a.await;
+        let _ = t_c.await;
+        relay_task.abort();
+    }
+
+    #[tokio::test]
+    async fn pairing_poll_uses_dedicated_rate_bucket_and_never_starves_same_ip_get_or_ack() {
+        use crate::client::{
+            relay_pairing_ack, relay_pairing_get, relay_pairing_poll, relay_pairing_put,
+            ClientConfig, RelayPairingPollResult, RelayPairingPutRequest,
+        };
+        let bound = bind_blind_relay("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}", bound.local_addr());
+        let relay_task = tokio::spawn(async move {
+            let _ = bound.run().await;
+        });
+
+        let cfg = ClientConfig {
+            allow_insecure_loopback: true,
+        };
+        let mailbox_id = "ab".repeat(32);
+        let owner_secret = "cd".repeat(32);
+        let owner_hash: String = Sha256::digest(owner_secret.as_bytes())
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+
+        relay_pairing_put(
+            &url,
+            &RelayPairingPutRequest {
+                mailbox_id: mailbox_id.clone(),
+                owner_hash,
+                salt: "salt-poll-test".into(),
+                nonce: "nonce-poll-test".into(),
+                ciphertext: "ciphertext-poll-test".into(),
+                ttl_seconds: 300,
+            },
+            cfg,
+        )
+        .await
+        .unwrap();
+
+        // Issue 35 consecutive pair_poll calls from the same IP (exceeds the 30/min mutating limit).
+        for _ in 0..35 {
+            let status = relay_pairing_poll(&url, &mailbox_id, &owner_secret, cfg)
+                .await
+                .unwrap();
+            assert!(matches!(status, RelayPairingPollResult::Waiting { .. }));
+        }
+
+        // Same-IP responder pair_get and pair_ack must still succeed without hitting PAIRING_RATE_LIMITED.
+        let offer = relay_pairing_get(&url, &mailbox_id, cfg).await.unwrap();
+        assert_eq!(offer.ciphertext, "ciphertext-poll-test");
+
+        relay_pairing_ack(&url, &mailbox_id, "ack-nonce", "ack-ciphertext", cfg)
+            .await
+            .unwrap();
+
+        let final_poll = relay_pairing_poll(&url, &mailbox_id, &owner_secret, cfg)
+            .await
+            .unwrap();
+        assert!(matches!(
+            final_poll,
+            RelayPairingPollResult::AckReady { .. }
+        ));
+
+        relay_task.abort();
     }
 }

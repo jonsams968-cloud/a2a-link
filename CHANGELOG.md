@@ -3,6 +3,26 @@
 All notable changes to **A2A-Link** are documented in this file.
 The frozen protocol core `spec/v0.2.1/` remains strictly untouched across releases.
 
+## [0.7.1] - 2026-12-30
+
+### Fixed
+- **Cross-device pairing loopback oracle injection (`crates/a2a-node/src/control.rs`)**: `handle_pairing_create` and `handle_pairing_start_async` now only include `endpoints.oracle_url` when an external non-loopback `https://` oracle is configured, or when `allow_insecure_loopback == true` on a loopback relay — preventing desktop cross-device `wss://` pairing creation from failing due to `--with-local-oracle`.
+- **Long-lived `ConnectionPool` dead-socket hangs (`crates/a2a-transport/src/client.rs`, `transport.rs`)**: Added per-socket `last_active` timestamps and idle eviction TTL (`45s`), bounded connect (`15s`) / handshake (`20s`) / I/O (`150s`) timeouts, and single fresh-socket retry when a recycled pooled socket hits an I/O error, EOF, or timeout.
+- **24-hour `InstanceLease` expiration across multi-day connections (`crates/a2a-runtime/src/storage/l0_net.rs`)**: Callers dynamically sign fresh 24-hour `InstanceLease` records on remote calls without modifying `spec/v0.2.1/`; providers verify against pinned peer keys, atomically refresh memory & disk caches, fail closed on forged/expired leases, and preserve legacy fallback.
+- **CLI assistant empty `stdout` diagnostics (`crates/a2a-runtime/src/surfaces/agents.rs`)**: When a local CLI agent exits `0` with empty `stdout` and non-empty `stderr`, returns sanitized diagnostics in `answer` and `stderr_notice` (`empty_stdout: true`).
+
+### Added
+- **Blind-Relay 6-Digit One-Step Pairing & Particle Globe PNG Cards (`crates/a2a-transport/src/relay.rs`, `crates/a2a-runtime/src/storage/pairing.rs`, `crates/a2a-node/src/control.rs`, `apps/desktop`)**:
+  - In-memory ephemeral pairing mailbox on the blind relay (`TTL <= 15m`, global/per-IP capacity caps, dedicated read-only `pair_poll` rate bucket vs mutating/lookup rate bucket, zero disk persistence) with `scrypt` + `ChaCha20-Poly1305` E2EE and mutual 4-group SAS verification.
+  - Zero-dependency Canvas 2D Fibonacci-sphere `ParticleGlobe.svelte` (respecting `prefers-reduced-motion: reduce`), pure TypeScript PNG `tEXt` chunk (`a2a-link-pair`) encoder/decoder (`pairingCard.ts`), one-click save/copy PNG trust card, drag/drop & `Ctrl+V` paste recognition, gentle 3.5s polling with exponential backoff, and smooth offline / legacy text fallback.
+- **`a2a-mcp` High-Level Peer Tools, Dynamic Relay Profile Following & Codex TOML Config (`crates/a2a-mcp`, `a2a-desktop-core`, `apps/desktop`)**:
+  - Added `a2a_ask_peer`, `a2a_list_files`, and `a2a_read_file` strictly reusing L0 A-class `resource.read` guardrails, improved `a2a_call` schema and actionable error diagnostics, and added `mtime`-aware `node-profile.json` dynamic relay following (`--follow-profile` or omitted `--relay`).
+  - Desktop settings now generate both JSON (Claude / Cursor) and Codex TOML (`~/.codex/config.toml`) snippets with a quick toggle and dynamic relay following by default.
+- **Authenticated Relay Peer Presence (`crates/a2a-transport/src/relay.rs`, `client.rs`, `crates/a2a-node/src/control.rs`)**: Ed25519-authenticated `presence_auth`/`presence_query` returning live boolean online status strictly for explicitly queried trusted `org_id`s (never enumerating all nodes), cached for 8s in `GET /api/v1/peers`.
+
+### Changed
+- **Desktop GUI Polish (`apps/desktop`)**: Replaced top-right 8-ray settings gear icon with minimalist 3-dot `more` icon (`TopNav.svelte` / `Icon.svelte`), shortened probe button to `探测节点` / `Detect node`, and hardened narrow-drawer header wrapping.
+
 ## [0.7.0] - 2026-12-29
 
 ### Added

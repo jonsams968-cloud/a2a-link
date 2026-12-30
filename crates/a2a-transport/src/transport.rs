@@ -3,9 +3,9 @@
 //! `EncryptedOutbox` idempotent retry.
 
 use crate::client::{
-    send_envelope_with_config, serve_outbound_relay_with_heartbeat,
+    send_envelope_with_config, send_envelope_with_timeout, serve_outbound_relay_with_heartbeat,
     serve_outbound_relay_with_shutdown, ClientConfig, ConnectionPool, RelayRegistration,
-    DEFAULT_RELAY_HEARTBEAT_INTERVAL,
+    DEFAULT_RELAY_HEARTBEAT_INTERVAL, DEFAULT_WS_HANDSHAKE_TIMEOUT,
 };
 use crate::outbox::EncryptedOutbox;
 use crate::session::{
@@ -33,6 +33,17 @@ struct WireReceipt {
 pub trait RelayClient: Send + Sync {
     /// Send a frame intended for `recipient_org_id` and await its reply bytes.
     async fn send_frame(&self, recipient_org_id: &str, frame: Vec<u8>) -> io::Result<Vec<u8>>;
+
+    /// Send a frame with an explicit per-request I/O timeout (e.g. tighter
+    /// timeout for session handshake frames). Defaults to [`Self::send_frame`].
+    async fn send_frame_with_timeout(
+        &self,
+        recipient_org_id: &str,
+        frame: Vec<u8>,
+        _timeout: Duration,
+    ) -> io::Result<Vec<u8>> {
+        self.send_frame(recipient_org_id, frame).await
+    }
 }
 
 /// Single-shot HPKE-compatible caller transport using a fresh WebSocket per call.
@@ -63,6 +74,20 @@ impl RelayClient for SinglePacketRelayClient {
         };
         send_envelope_with_config(&self.url, outbound, self.config).await
     }
+
+    async fn send_frame_with_timeout(
+        &self,
+        recipient_org_id: &str,
+        frame: Vec<u8>,
+        timeout: Duration,
+    ) -> io::Result<Vec<u8>> {
+        let outbound = if self.use_route_header {
+            crate::client::encode_routed_frame(recipient_org_id, &frame)?
+        } else {
+            frame
+        };
+        send_envelope_with_timeout(&self.url, outbound, self.config, timeout).await
+    }
 }
 
 /// Pooled caller transport reusing long-lived WebSocket connections and `A2RH`
@@ -91,6 +116,17 @@ impl PooledRelayClient {
 impl RelayClient for PooledRelayClient {
     async fn send_frame(&self, recipient_org_id: &str, frame: Vec<u8>) -> io::Result<Vec<u8>> {
         self.pool.send_routed(recipient_org_id, frame).await
+    }
+
+    async fn send_frame_with_timeout(
+        &self,
+        recipient_org_id: &str,
+        frame: Vec<u8>,
+        timeout: Duration,
+    ) -> io::Result<Vec<u8>> {
+        self.pool
+            .send_routed_with_timeout(recipient_org_id, frame, timeout)
+            .await
     }
 }
 
@@ -339,7 +375,7 @@ impl SessionRelayClient {
 
         let response = self
             .transport
-            .send_frame(&peer.org_id, request_frame)
+            .send_frame_with_timeout(&peer.org_id, request_frame, DEFAULT_WS_HANDSHAKE_TIMEOUT)
             .await?;
 
         if let Some((code, message)) = decode_session_error(&response) {
