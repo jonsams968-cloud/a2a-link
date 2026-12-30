@@ -65,6 +65,7 @@
   import { formatNodeDisplayName } from "./lib/humanize";
   import { getMessages } from "./lib/i18n";
   import type {
+    AgentExecutionMode,
     AgentsResponse,
     AppLocale,
     AppTheme,
@@ -763,12 +764,18 @@
     }
   }
 
-  async function handleSaveAgents(selectedIds: string[], defaultAgent: string, workdir: string) {
+  async function handleSaveAgents(
+    selectedIds: string[],
+    defaultAgent: string,
+    workdir: string,
+    executionModes?: Record<string, AgentExecutionMode>,
+  ) {
     try {
       await selectAgents({
         selected_agents: selectedIds,
         default_agent: defaultAgent || undefined,
         allowed_workdir: workdir || undefined,
+        ...(executionModes ? { agent_execution_modes: executionModes } : {}),
       });
       await refreshLive();
       showToast(m.toastAgentsSaved);

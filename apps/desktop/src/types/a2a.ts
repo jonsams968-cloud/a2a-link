@@ -3,6 +3,7 @@ export type AppTheme = "light" | "dark";
 export type AppLocale = "zh-CN" | "en";
 export type SseConnectionState = "connected" | "reconnecting" | "offline" | "unauthorized";
 export type TrustCircle = "self_device" | "friend" | "guest";
+export type AgentExecutionMode = "safe" | "auto_tools";
 export type StandardSurfaceKind = "data" | "controlled_agent" | "transfer" | "storage_drop" | "compute";
 export type PeerApprovalMode = "always_ask" | "auto_read_only" | "bounded_budget";
 
@@ -278,17 +279,20 @@ export interface PairingRecord {
 export interface DiscoveredAgent {
   id: string;
   display_name?: string;
+  kind?: "builtin" | "custom";
   installed: boolean;
   selected: boolean;
   default?: boolean;
   readiness?: string;
   version?: string;
+  execution_mode?: AgentExecutionMode;
 }
 
 export interface AgentsResponse {
   agents: DiscoveredAgent[];
   allowed_workdir?: string;
   default_agent?: string;
+  agent_execution_modes?: Record<string, AgentExecutionMode>;
 }
 
 export interface SurfacesResponse {

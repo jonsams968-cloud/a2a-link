@@ -18,16 +18,16 @@ use a2a_runtime::{
     revoke_peer, rotate_keystore_passphrase, save_agent_surface_config,
     save_compute_surface_config, save_doorbell_config, save_node_profile, save_storage_drop_config,
     save_transfer_config, unblock_peer, update_peer_policy, validate_controlled_workdir,
-    validate_surface_root, write_restricted_state_file, AgentProbeResult, AgentSurfaceConfig,
-    AgentSurfaceRuntime, ApprovalAuditSink, ApprovalDecisionKind, ApprovalExecutionPrecheck,
-    ApprovalTicketStore, AsyncJobManager, ComputeApprovalGate, ComputeApprovalPolicy,
-    ComputeDevice, ComputeJobAdminView, ComputeJobSpec, ComputeParamSpec, ComputeParamType,
-    ComputeSurfaceExecutor, ControlledAgentExecutor, CustomAgentSpec, CustomPromptMode,
-    DropStorageBackend, EgressAuditSink, EgressBlockedEvent, HttpRevocationOracle,
-    HumanApprovalGate, HumanApprovalGateConfig, KnockDecision, L0CardFormat, L0Error,
-    LocalAgentRegistry, LocalDropStorage, NativeHttpTransferEngine, NodeClient, NodeServer,
-    OracleClientConfig, OracleIssuer, PairingEndpoints, PeerApprovalMode, PeerBundle, PeerPolicy,
-    PersistentSessionClient, ProbeContext, PublicSurfaceEntry, ReferenceOracle,
+    validate_surface_root, write_restricted_state_file, AgentExecutionMode, AgentProbeResult,
+    AgentSurfaceConfig, AgentSurfaceRuntime, ApprovalAuditSink, ApprovalDecisionKind,
+    ApprovalExecutionPrecheck, ApprovalTicketStore, AsyncJobManager, ComputeApprovalGate,
+    ComputeApprovalPolicy, ComputeDevice, ComputeJobAdminView, ComputeJobSpec, ComputeParamSpec,
+    ComputeParamType, ComputeSurfaceExecutor, ControlledAgentExecutor, CustomAgentSpec,
+    CustomPromptMode, DropStorageBackend, EgressAuditSink, EgressBlockedEvent,
+    HttpRevocationOracle, HumanApprovalGate, HumanApprovalGateConfig, KnockDecision, L0CardFormat,
+    L0Error, LocalAgentRegistry, LocalDropStorage, NativeHttpTransferEngine, NodeClient,
+    NodeServer, OracleClientConfig, OracleIssuer, PairingEndpoints, PeerApprovalMode, PeerBundle,
+    PeerPolicy, PersistentSessionClient, ProbeContext, PublicSurfaceEntry, ReferenceOracle,
     ReferenceOracleConfig, RevocationOracleRouter, StorageDropExecutor, SurfaceConfig,
     TransferSurfaceExecutor, TrustCircle, AGENT_SURFACE_VERSION, BUILTIN_AGENT_IDS,
     COMPUTE_SURFACE_VERSION, DEFAULT_AGENT_MAX_OUTPUT_BYTES, DEFAULT_AGENT_TIMEOUT_MS,
@@ -2547,7 +2547,7 @@ fn handle_agents_subcommand(
     let Some(sub) = positionals.first().map(String::as_str) else {
         return Err((
             2,
-            "usage: a2a-node [--state-dir <path>] agents <discover|select|custom> ...".into(),
+            "usage: a2a-node [--state-dir <path>] agents <discover|select|mode|custom> ...".into(),
         ));
     };
     let ctx = ProbeContext::from_env();
@@ -2570,6 +2570,7 @@ fn handle_agents_subcommand(
                         "selected_agents": existing.as_ref().map(|c| &c.selected_agents).cloned().unwrap_or_default(),
                         "default_agent": existing.as_ref().and_then(|c| c.default_agent.clone()),
                         "allowed_workdir": existing.as_ref().and_then(|c| c.allowed_workdir.clone()),
+                        "agent_execution_modes": existing.as_ref().map(|c| &c.agent_execution_modes).cloned().unwrap_or_default(),
                         "agents": agents,
                     }))
                     .map_err(|error| (1, error.to_string()))?
@@ -2649,11 +2650,121 @@ fn handle_agents_subcommand(
                     "selected_agents": config.selected_agents,
                     "default_agent": config.default_agent,
                     "allowed_workdir": config.allowed_workdir,
+                    "agent_execution_modes": config.agent_execution_modes,
                     "custom_agents": config.custom_agents.iter().map(|c| &c.id).collect::<Vec<_>>(),
                 }))
                 .map_err(|error| (1, error.to_string()))?
             );
             Ok(())
+        }
+        "mode" => {
+            let mut config = existing.unwrap_or_default();
+            match positionals.len() {
+                1 => {
+                    let modes: BTreeMap<String, AgentExecutionMode> = BUILTIN_AGENT_IDS
+                        .iter()
+                        .map(|id| ((*id).to_string(), config.execution_mode_for(id)))
+                        .collect();
+                    if options.contains_key("json") {
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(&json!({
+                                "state_dir": state_dir,
+                                "agent_execution_modes": modes,
+                                "self_device_only": true,
+                            }))
+                            .map_err(|error| (1, error.to_string()))?
+                        );
+                    } else {
+                        println!("{:<12} {:<12} SCOPE", "ID", "MODE");
+                        for (id, mode) in &modes {
+                            let scope = if *mode == AgentExecutionMode::AutoTools {
+                                "self_device only (friend/guest forced safe)"
+                            } else {
+                                "chat only (all circles)"
+                            };
+                            println!("{:<12} {:<12} {}", id, mode.as_str(), scope);
+                        }
+                    }
+                    Ok(())
+                }
+                2 => {
+                    let id = positionals[1].trim();
+                    if !BUILTIN_AGENT_IDS.contains(&id) {
+                        return Err((
+                            2,
+                            format!(
+                                "agent `{id}` is not a built-in CLI agent; built-ins are {BUILTIN_AGENT_IDS:?}"
+                            ),
+                        ));
+                    }
+                    let mode = config.execution_mode_for(id);
+                    if options.contains_key("json") {
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(&json!({
+                                "agent": id,
+                                "execution_mode": mode,
+                                "self_device_only": true,
+                            }))
+                            .map_err(|error| (1, error.to_string()))?
+                        );
+                    } else {
+                        println!("{id}: {}", mode.as_str());
+                    }
+                    Ok(())
+                }
+                3 => {
+                    let id = positionals[1].trim();
+                    if !BUILTIN_AGENT_IDS.contains(&id) {
+                        return Err((
+                            2,
+                            format!(
+                                "execution mode can only be set for built-in CLI agents ({BUILTIN_AGENT_IDS:?}); `{id}` is not built-in"
+                            ),
+                        ));
+                    }
+                    let Some(mode) = AgentExecutionMode::parse(&positionals[2]) else {
+                        return Err((
+                            2,
+                            format!(
+                                "invalid execution mode `{}`; expected `safe` or `auto_tools`",
+                                positionals[2]
+                            ),
+                        ));
+                    };
+                    match mode {
+                        AgentExecutionMode::AutoTools => {
+                            config
+                                .agent_execution_modes
+                                .insert(id.to_string(), AgentExecutionMode::AutoTools);
+                        }
+                        AgentExecutionMode::Safe => {
+                            config.agent_execution_modes.remove(id);
+                        }
+                    }
+                    config.version = AGENT_SURFACE_VERSION.into();
+                    let saved_path =
+                        save_agent_surface_config(state_dir, &config).map_err(to_exit)?;
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&json!({
+                            "config_path": saved_path,
+                            "agent": id,
+                            "execution_mode": mode,
+                            "agent_execution_modes": config.agent_execution_modes,
+                            "self_device_only": true,
+                        }))
+                        .map_err(|error| (1, error.to_string()))?
+                    );
+                    Ok(())
+                }
+                _ => Err((
+                    2,
+                    "usage: a2a-node [--state-dir <path>] agents mode [<id> [safe|auto_tools]] [--json]"
+                        .into(),
+                )),
+            }
         }
         "custom" => {
             if positionals.len() != 2 {
@@ -2748,7 +2859,9 @@ fn handle_agents_subcommand(
         }
         other => Err((
             2,
-            format!("unknown agents subcommand `{other}`; expected discover, select, or custom"),
+            format!(
+                "unknown agents subcommand `{other}`; expected discover, select, mode, or custom"
+            ),
         )),
     }
 }
@@ -2783,8 +2896,8 @@ fn dedup_agent_ids(
 
 fn print_agents_table(agents: &[AgentProbeResult], config: Option<&AgentSurfaceConfig>) {
     println!(
-        "{:<12} {:<8} {:<20} {:<18} {:<10} EXECUTABLE",
-        "ID", "KIND", "STATUS", "VERSION", "SELECTED"
+        "{:<12} {:<8} {:<20} {:<18} {:<10} {:<12} EXECUTABLE",
+        "ID", "KIND", "STATUS", "VERSION", "SELECTED", "MODE"
     );
     for agent in agents {
         let kind = format!("{:?}", agent.kind).to_lowercase();
@@ -2795,14 +2908,15 @@ fn print_agents_table(agents: &[AgentProbeResult], config: Option<&AgentSurfaceC
             (true, false) => "yes",
             (false, _) => "no",
         };
+        let mode = agent.execution_mode.as_str();
         let exe = agent
             .executable
             .as_ref()
             .map(|p| p.display().to_string())
             .unwrap_or_else(|| "-".into());
         println!(
-            "{:<12} {:<8} {:<20} {:<18} {:<10} {}",
-            agent.id, kind, status, version, selected, exe
+            "{:<12} {:<8} {:<20} {:<18} {:<10} {:<12} {}",
+            agent.id, kind, status, version, selected, mode, exe
         );
     }
     if let Some(cfg) = config {
@@ -2906,7 +3020,13 @@ fn build_agent_surface_for_serve(
         scrubbed_env_vars,
         &ctx,
     )
-    .map_err(|error| (2, error.to_string()))?;
+    .map_err(|error| (2, error.to_string()))?
+    .with_execution_modes(
+        saved_config
+            .as_ref()
+            .map(|cfg| cfg.agent_execution_modes.clone())
+            .unwrap_or_default(),
+    );
     Ok(Some(runtime))
 }
 

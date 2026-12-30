@@ -1,7 +1,7 @@
 # A2A-Link
 
 [![CI](https://github.com/jonsams968-cloud/a2a-link/actions/workflows/ci.yml/badge.svg)](https://github.com/jonsams968-cloud/a2a-link/actions/workflows/ci.yml)
-[![Release](https://img.shields.io/badge/release-v0.7.2-blue.svg)](https://github.com/jonsams968-cloud/a2a-link/releases/tag/v0.7.2)
+[![Release](https://img.shields.io/badge/release-v0.7.3-blue.svg)](https://github.com/jonsams968-cloud/a2a-link/releases/tag/v0.7.3)
 [![License: MITNC-1.0](https://img.shields.io/badge/License-MITNC--1.0-red.svg)](LICENSE)
 
 **English** | [简体中文](README.zh-CN.md)
@@ -36,26 +36,26 @@ paired with extension schemas `spec/m2/bounded-preauth-v0.2.json`,
 - **Pluggable Controllable Compute / GPU Surface & Cryptographic Approval Gate**: `a2a-node compute list|register|remove` + `serve --compute` exposes explicitly allowlisted CPU/GPU/NPU job templates (`<state-dir>/compute-surface.json`) with typed parameter validation, bound `workdir`, `A2A_*` env scrubbing, and hard timeout/output caps (no arbitrary shell execution). High-risk remote compute or B/C actions require a cryptographically bound single-use `ApprovalTicket` (`x-a2a-link.approval_ticket/v1`, canonical JCS `request_hash`, 128-bit nonce, ≤60s TTL, fail-closed) approved in `a2a-node ui`, the desktop app, or `serve --interactive-approval`.
 - **Three-Circle Trust, Fail-Closed Per-Peer ACL & Stranger Doorbell (`Knock`)**: Differentiates `self_device`, `friend`, and `guest` peers with fail-closed `PeerPolicy` (surface allowlists, call/byte budgets, TTL expiry, guest auto-reclaim), signed Scoped Invites, zero-leak Public Agent Cards, and anti-abuse Doorbell (`doorbell_enabled = false` default, persistent blocklist, cooldown, 4-way owner disposition).
 - **Universal Controlled Agent Surface + Local Egress Policy Proxy + Sealed Drop Multi-Hop**: Unifies 5 standard surfaces (`data`, `controlled_agent`, `transfer`, `storage_drop`, `compute`) under `SurfaceDescriptor v0.2`, enforces deterministic anti-SSRF/anti-LAN/anti-DNS-Rebinding outbound proxying, isolated browser profile validation, and output credential redaction, and enables pure-star 4-node orchestration (`a2a_operate`, `a2a_drop_create`, `a2a_transfer_run` with streaming ChaCha20-Poly1305 `A2SD` v1 AEAD, `a2a_drop_claim`, `a2a_job_status`, `a2a_job_cancel`) with zero-knowledge local drop storage.
-- **Cross-Device MCP Gateway & Zero-Runtime-Dep TypeScript SDK**: Warm stdio MCP server (`a2a-mcp`, default-locked `--state-dir`, dynamic `node-profile.json` relay following, high-level `a2a_ask_peer` / `a2a_list_files` / `a2a_read_file` tools, `circle`/`surface_kind` discovery filters, and 4-node star Sealed Drop orchestration), plus `@a2a-link/sdk` `0.7.2` (`sdk/typescript/`, Node 22+ built-ins only).
+- **Cross-Device MCP Gateway & Zero-Runtime-Dep TypeScript SDK**: Warm stdio MCP server (`a2a-mcp`, default-locked `--state-dir`, dynamic `node-profile.json` relay following, high-level `a2a_ask_peer` / `a2a_list_files` / `a2a_read_file` tools, `circle`/`surface_kind` discovery filters, and 4-node star Sealed Drop orchestration), plus `@a2a-link/sdk` `0.7.3` (`sdk/typescript/`, Node 22+ built-ins only).
 
 ## Install & 3-Minute Quick Start
 
 ### 1. Download Desktop Installers or Prebuilt CLI Binaries (recommended)
 
-Grab the latest `v0.7.2` release assets from [GitHub Releases](https://github.com/jonsams968-cloud/a2a-link/releases/tag/v0.7.2):
+Grab the latest `v0.7.3` release assets from [GitHub Releases](https://github.com/jonsams968-cloud/a2a-link/releases/tag/v0.7.3):
 
 - **Desktop App Installers (Rust Tauri v2 + Svelte 5, bundled with native `a2a-node` + `a2a-surface-worker` + `a2a-mcp`, `SHA256SUMS-desktop.txt`)**:
-  - **Windows (`x64`)**: `A2A-Link_0.7.2_x64_en-US.msi` / `A2A-Link_0.7.2_x64-setup.exe`
-  - **macOS (`arm64`)**: `A2A-Link_0.7.2_aarch64.dmg`
-  - **Linux (`x64`)**: `A2A-Link_0.7.2_amd64.AppImage` / `A2A-Link_0.7.2_amd64.deb`
+  - **Windows (`x64`)**: `A2A-Link_0.7.3_x64_en-US.msi` / `A2A-Link_0.7.3_x64-setup.exe`
+  - **macOS (`arm64`)**: `A2A-Link_0.7.3_aarch64.dmg`
+  - **Linux (`x64`)**: `A2A-Link_0.7.3_amd64.AppImage` / `A2A-Link_0.7.3_amd64.deb`
   - **Zero-CLI out-of-the-box**: install and open the desktop app with no terminal setup required—complete the 2-step setup (memory-only `Zeroize` passphrase + Local Quickstart or Cross-Device `wss://` relay) to launch the bundled node automatically, unlock an existing keystore, or attach automatically to a running local `a2a-node`.
 - **5-Platform CLI Archives (`linux-x86_64`, `linux-aarch64`, `windows-x86_64`, `macos-arm64`, `macos-x86_64`, with `SHA256SUMS.txt`)**: each archive bundles `a2a-node`, `a2a-mcp`, `a2a-surface-worker`, `README.md`, and `LICENSE`:
 
 ```bash
-tar -xzf a2a-link-v0.7.2-linux-x86_64.tar.gz
-export PATH="$PWD/a2a-link-v0.7.2-linux-x86_64:$PATH"
-a2a-node --version             # a2a-node 0.7.2 (protocol 0.2.1)
-a2a-surface-worker --version   # a2a-surface-worker 0.7.2
+tar -xzf a2a-link-v0.7.3-linux-x86_64.tar.gz
+export PATH="$PWD/a2a-link-v0.7.3-linux-x86_64:$PATH"
+a2a-node --version             # a2a-node 0.7.3 (protocol 0.2.1)
+a2a-surface-worker --version   # a2a-surface-worker 0.7.3
 ```
 
 Or build natively from source on Linux, macOS, or Windows:
@@ -122,7 +122,7 @@ harness A / a2a-mcp ── a2a-node ─┐                      ┌─ a2a-node 
 | `a2a-mcp` | warm stdio MCP server exposing `a2a_find`, `a2a_call` (local + cross-Relay `list`/`read`/`ask`), `a2a_audit` |
 | `a2a-conformance` | 82-vector conformance matrix (73 live + 9 M3 deferred) and surface/digest/identity vectors |
 | `apps/desktop` | standalone cross-platform desktop workbench (`Rust Tauri v2 + Svelte 5 + TypeScript` + `a2a-desktop-core`, excluded from root Cargo workspace) |
-| `sdk/typescript` | Zero-runtime-dep TypeScript SDK (`@a2a-link/sdk` `0.7.2`, Node 22+ built-ins only) |
+| `sdk/typescript` | Zero-runtime-dep TypeScript SDK (`@a2a-link/sdk` `0.7.3`, Node 22+ built-ins only) |
 
 ## Cross-Node Blind Relay, Local Agents & Read-Only Surface Gateway
 
@@ -326,7 +326,7 @@ For local loopback testing, add `--allow-insecure-loopback` with `ws://127.0.0.1
 
 ## TypeScript SDK (`sdk/typescript`)
 
-`@a2a-link/sdk` (`0.7.2`) requires Node.js >= 22 with zero third-party runtime dependencies (`node:crypto` + `WebSocket`), passing 21/21 unit and Rust cross-implementation E2E tests. Verified tarball contents (`npm pack --dry-run`) include compiled `.js` + `.d.ts` declarations, `README.md`, and `LICENSE` (`MITNC-1.0` §1). See [`sdk/typescript/README.md`](sdk/typescript/README.md) for API examples and installation details.
+`@a2a-link/sdk` (`0.7.3`) requires Node.js >= 22 with zero third-party runtime dependencies (`node:crypto` + `WebSocket`), passing 21/21 unit and Rust cross-implementation E2E tests. Verified tarball contents (`npm pack --dry-run`) include compiled `.js` + `.d.ts` declarations, `README.md`, and `LICENSE` (`MITNC-1.0` §1). See [`sdk/typescript/README.md`](sdk/typescript/README.md) for API examples and installation details.
 
 ## Security & Performance
 
@@ -380,7 +380,7 @@ Release artifacts are published seamlessly to the same GitHub Release when pushi
 
 ## Documentation
 
-- [`CHANGELOG.md`](CHANGELOG.md) — release history (`v0.7.2`, `v0.7.1`, `v0.7.0`, `v0.6.2`, `v0.6.1`, `v0.6.0`, `v0.5.5`, `v0.5.4`, `v0.5.3`, `v0.5.2`, `v0.5.1`, `v0.5.0`, `v0.4.0`, `v0.3.0`).
+- [`CHANGELOG.md`](CHANGELOG.md) — release history (`v0.7.3`, `v0.7.2`, `v0.7.1`, `v0.7.0`, `v0.6.2`, `v0.6.1`, `v0.6.0`, `v0.5.5`, `v0.5.4`, `v0.5.3`, `v0.5.2`, `v0.5.1`, `v0.5.0`, `v0.4.0`, `v0.3.0`).
 - [`ROADMAP.md`](ROADMAP.md) — milestone execution history, `v0.5.0` closure, and M3–M4 roadmap.
 - [`docs/CONFORMANCE_MATRIX.md`](docs/CONFORMANCE_MATRIX.md) — 82/82 vector conformance matrix.
 - [`docs/ONBOARDING.md`](docs/ONBOARDING.md) — multi-org static genesis and OIDC/JWKS onboarding.

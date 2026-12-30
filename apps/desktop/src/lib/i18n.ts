@@ -273,6 +273,9 @@ export interface Messages {
   capAgentUnavailable: string;
   capAgentMissing: string;
   capAgentUnavailableHint: string;
+  capAgentModeSafe: string;
+  capAgentModeAutoTools: string;
+  capAgentModeGroupLabel: string;
   capFoldersMultiHint: string;
   capNoAgents: string;
   capNoFolders: string;
@@ -350,6 +353,7 @@ export interface Messages {
   tooltipAuditVerified: string;
   tooltipAuditBroken: string;
   tooltipFolderAlias: string;
+  tooltipAgentExecMode: string;
 
   // Relay 2-choice selector
   relayModeLocalTitle: string;
@@ -686,6 +690,9 @@ const ZH: Messages = {
   capAgentUnavailable: "暂不可用",
   capAgentMissing: "未安装",
   capAgentUnavailableHint: "当前包装脚本或运行环境暂不兼容，无法开启开关",
+  capAgentModeSafe: "纯对话",
+  capAgentModeAutoTools: "允许执行",
+  capAgentModeGroupLabel: "工具执行权限",
   capFoldersMultiHint: "已共享多个目录时，远端将按目录别名隔离访问，无法跨目录读取。",
   capNoAgents: "未检测到已安装的命令行 AI 助手。",
   capNoFolders: "尚未添加只读共享文件夹。",
@@ -761,6 +768,7 @@ const ZH: Messages = {
   tooltipAuditVerified: "每条审计事件均经 SHA-256 哈希链防篡改签名校验，任何修改都会立即检出",
   tooltipAuditBroken: "检测到审计哈希链校验异常，请排查本地日志完整性",
   tooltipFolderAlias: "远端仅能通过此目录别名在独立沙箱中只读访问，无法跨目录越权",
+  tooltipAgentExecMode: "开启后允许自有设备（self_device）通过此助手在本机执行命令与工具；朋友与访客圈始终限制为安全模式。",
 
   relayModeLocalTitle: "本机快速中继",
   relayModeLocalDesc: "自动使用内嵌本地中继（ws://127.0.0.1:9000，默认自动启用回环），无需手动填写地址。",
@@ -1093,6 +1101,9 @@ const EN: Messages = {
   capAgentUnavailable: "Unavailable",
   capAgentMissing: "Not installed",
   capAgentUnavailableHint: "Wrapper script or runtime is not compatible yet",
+  capAgentModeSafe: "Chat only",
+  capAgentModeAutoTools: "Allow tools",
+  capAgentModeGroupLabel: "Tool execution permission",
   capFoldersMultiHint: "When multiple folders are shared, remote callers access each folder by its isolated alias without cross-folder traversal.",
   capNoAgents: "No local CLI agents detected.",
   capNoFolders: "No read-only folders shared yet.",
@@ -1168,6 +1179,7 @@ const EN: Messages = {
   tooltipAuditVerified: "Every audit entry is SHA-256 hash-chained; tampering is detected immediately.",
   tooltipAuditBroken: "Audit hash chain verification failed; inspect local log integrity.",
   tooltipFolderAlias: "Remote callers access this folder via its isolated alias without cross-folder traversal.",
+  tooltipAgentExecMode: "Allows your own devices (self_device) to run local commands and tools via this agent; Friends and Guests are always restricted to safe chat-only mode.",
 
   relayModeLocalTitle: "Local Quickstart Relay",
   relayModeLocalDesc: "Automatically uses the bundled local relay (ws://127.0.0.1:9000 with loopback enabled)—no manual URL needed.",

@@ -564,6 +564,7 @@ fn main() {
         default_agent: Some("codex".into()),
         allowed_workdir: Some(agent_workdir.clone()),
         custom_agents: vec![],
+        agent_execution_modes: Default::default(),
     };
     save_agent_surface_config(&dir_b, &agent_cfg).unwrap();
     let loaded_agent_cfg = load_agent_surface_config(&dir_b).unwrap().unwrap();
@@ -1546,6 +1547,7 @@ fn stdio_high_level_tools_and_dynamic_profile_relay_following() {
                 detail: None,
                 selected: true,
                 default: true,
+                execution_mode: Default::default(),
             }
         }
         async fn invoke(
@@ -1558,6 +1560,7 @@ fn stdio_high_level_tools_and_dynamic_profile_relay_following() {
                 truncated: false,
                 duration_ms: 3,
                 stderr_notice: None,
+                execution_mode: req.execution_mode,
             })
         }
     }

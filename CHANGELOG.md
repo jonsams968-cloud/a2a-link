@@ -3,6 +3,17 @@
 All notable changes to **A2A-Link** are documented in this file.
 The frozen protocol core `spec/v0.2.1/` remains strictly untouched across releases.
 
+## [0.7.3] - 2026-12-30
+
+### Added
+- **Built-in CLI AI Assistant One-Click Tool Execution Permission Toggle (`crates/a2a-runtime/src/surfaces/agents.rs`, `storage/l0_net.rs`, `crates/a2a-node/src/control.rs`, `main.rs`, `apps/desktop`)**:
+  - Added backward-compatible `agent_execution_modes: BTreeMap<String, AgentExecutionMode>` (`safe` default ↔ `auto_tools`) to `AgentSurfaceConfig` (`agent-surface.json`) and `execution_mode` to `AgentProbeResult`.
+  - Mapped headless `auto_tools` flags for all 5 built-in CLI adapters: `agy` (`--dangerously-skip-permissions -p`), `opencode` (`run --auto`), `claude` (`--dangerously-skip-permissions -p`), `codex` (`exec --skip-git-repo-check --full-auto`), and `gemini` (`--yolo -p`).
+  - **Fail-closed Three-Circle Guard**: `auto_tools` is strictly permitted ONLY when the verified caller circle is `TrustCircle::SelfDevice` AND the built-in adapter is explicitly configured as `auto_tools`; `friend`, `guest`, and missing/unknown callers are forced back to `safe` with zero auto-approval flags, and the effective `execution_mode` is recorded in `agents.ask` response metadata.
+  - Added `a2a-node agents mode [<id> [safe|auto_tools]] [--json]` CLI subcommand and `MODE` column in `a2a-node agents discover`.
+  - Extended Control API with `PUT /api/v1/agents` (alongside backward-compatible `POST /api/v1/agents/select`) supporting optional `agent_execution_modes`, atomic persistence, live `AgentSurfaceRuntime` hot reload without node restart, and `control.agents_updated` audit events; bridged through `a2a-desktop-core` / `src-tauri` without adding Tauri permissions (`core:default`).
+  - Added a compact dual-state `纯对话` / `允许执行` (`Chat only` / `Allow tools`) toggle with `self_device`-only Tooltip to `AccessWorkspace.svelte` for installed/enabled built-in CLI assistants, maintaining zero horizontal overflow and 100% ZH/EN `i18n.ts` parity with 0 dead keys.
+
 ## [0.7.2] - 2026-12-30
 
 ### Fixed
