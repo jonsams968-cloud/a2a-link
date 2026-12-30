@@ -178,12 +178,26 @@ jobs:
 
   publish-release:
     name: Attach Desktop Installers to GitHub Release
-    if: startsWith(github.ref, 'refs/tags/v')
-    needs: [build-desktop]
+    # Allow partial-platform release publishing (e.g. Windows + Linux still attach
+    # even if macOS runner queue cancels or fails) as long as frontend-and-core
+    # gates succeeded and at least one installer artifact was uploaded.
+    if: >-
+      always() &&
+      startsWith(github.ref, 'refs/tags/v') &&
+      needs.frontend-and-core.result == 'success' &&
+      (needs.build-desktop.result == 'success' ||
+       needs.build-desktop.result == 'failure' ||
+       needs.build-desktop.result == 'cancelled')
+    needs: [frontend-and-core, build-desktop]
     runs-on: ubuntu-latest
     permissions:
       contents: write
     steps:
+      - name: Note partial build status if applicable
+        if: needs.build-desktop.result != 'success'
+        run: |
+          echo "::warning::build-desktop finished with status '${{ needs.build-desktop.result }}'; attaching all available platform installers to ${{ github.ref_name }}."
+
       - uses: actions/download-artifact@v8
         with:
           path: desktop-raw

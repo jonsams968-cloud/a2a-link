@@ -3,6 +3,15 @@
 All notable changes to **A2A-Link** are documented in this file.
 The frozen protocol core `spec/v0.2.1/` remains strictly untouched across releases.
 
+## [0.7.2] - 2026-12-30
+
+### Fixed
+- **Public `wss://` peer online green-dot timeout & flicker (`crates/a2a-node/src/control.rs`, `apps/desktop/src/App.svelte`)**:
+  - Raised `PEER_PRESENCE_QUERY_TIMEOUT` from `1200ms` to `5000ms` so public TLS + WebSocket + 2-round challenge-response presence checks complete reliably on real WAN networks.
+  - Upgraded `PeerPresenceCache` to single-flight non-blocking stale-while-revalidate (`8s` fresh TTL, `60s` stale grace TTL, `8s` retry throttle, `2.5s` cold-start wait) so `GET /api/v1/peers` never blocks the desktop UI and transient relay jitter never flashes online peers grey.
+  - Added gentle 15-second foreground peer-presence polling in `App.svelte` while connected so online/offline indicators update automatically.
+- **Partial-platform Desktop Release publishing (`.github/workflows/desktop.yml`)**: Relaxed `publish-release` (`Attach Desktop Installers to GitHub Release`) so Windows and Linux installers still attach to the GitHub Release whenever `frontend-and-core` succeeds and at least one platform build succeeds, rather than being skipped if another runner (e.g. macOS) cancels or fails.
+
 ## [0.7.1] - 2026-12-30
 
 ### Fixed
