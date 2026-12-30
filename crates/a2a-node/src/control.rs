@@ -64,7 +64,9 @@ const SSE_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(15);
 const SSE_POLL_INTERVAL: Duration = Duration::from_millis(200);
 const BOOTSTRAP_CODE_TTL: Duration = Duration::from_secs(60);
 const PEER_PRESENCE_CACHE_TTL: Duration = Duration::from_secs(8);
-const PEER_PRESENCE_QUERY_TIMEOUT: Duration = Duration::from_millis(1200);
+const PEER_PRESENCE_STALE_TTL: Duration = Duration::from_secs(60);
+const PEER_PRESENCE_QUERY_TIMEOUT: Duration = Duration::from_secs(5);
+const PEER_PRESENCE_COLD_WAIT: Duration = Duration::from_millis(2500);
 const MAX_ACTIVE_PAIRING_SESSIONS: usize = 32;
 
 #[derive(Debug, Clone)]
@@ -99,7 +101,11 @@ pub struct PendingResponderLookup {
 #[derive(Debug, Default)]
 pub struct PeerPresenceCache {
     pub updated_at: Option<Instant>,
+    pub last_attempt_at: Option<Instant>,
     pub states: BTreeMap<String, bool>,
+    pub relay_url: Option<String>,
+    pub refresh_in_flight: bool,
+    pub notify: Arc<Notify>,
 }
 
 const UI_INDEX_HTML: &str = include_str!("ui/index.html");
@@ -1509,6 +1515,57 @@ async fn handle_peers_list_async(handle: &Arc<ControlRuntimeHandle>) -> (u16, Va
     (200, json!({ "peers": items }))
 }
 
+fn spawn_peer_presence_refresh(
+    handle: Arc<ControlRuntimeHandle>,
+    relay_url: String,
+    org_ids: Vec<String>,
+) {
+    tokio::spawn(async move {
+        let Some(server) = handle.node_server.as_ref() else {
+            if let Ok(mut cache) = handle.peer_presence_cache.lock() {
+                cache.refresh_in_flight = false;
+                cache.notify.notify_waiters();
+            }
+            return;
+        };
+
+        let org_id = server.org_id().to_string();
+        let key_id = server.relay_key_id().to_string();
+        let signing_key = server.relay_signing_key();
+        let cfg = ClientConfig {
+            allow_insecure_loopback: handle.allow_insecure_loopback
+                || a2a_transport::is_loopback_url(&relay_url),
+        };
+
+        let result = query_relay_peer_presence(
+            &relay_url,
+            RelayRegistration {
+                org_id: &org_id,
+                key_id: &key_id,
+                signing_key: &signing_key,
+            },
+            &org_ids,
+            cfg,
+            PEER_PRESENCE_QUERY_TIMEOUT,
+        )
+        .await;
+
+        if let Ok(mut cache) = handle.peer_presence_cache.lock() {
+            cache.refresh_in_flight = false;
+            if let Ok(states) = result {
+                if cache.relay_url.as_deref() == Some(relay_url.as_str()) {
+                    cache.updated_at = Some(Instant::now());
+                    cache.states = states;
+                }
+            }
+            // On transient query timeout/error, intentionally keep the last valid
+            // cached snapshot until `PEER_PRESENCE_STALE_TTL` expires so public
+            // network jitter does not make online peers flash grey in the GUI.
+            cache.notify.notify_waiters();
+        }
+    });
+}
+
 async fn query_cached_peer_presence(
     handle: &Arc<ControlRuntimeHandle>,
     peers: &[a2a_runtime::PeerSummary],
@@ -1516,7 +1573,7 @@ async fn query_cached_peer_presence(
     if peers.is_empty() {
         return None;
     }
-    let server = handle.node_server.as_ref()?;
+    handle.node_server.as_ref()?;
     let (relay_url, relay_connected, kill_active) = {
         let guard = handle.plane_state.lock().expect("control plane state lock");
         (
@@ -1528,62 +1585,107 @@ async fn query_cached_peer_presence(
     if !relay_connected || kill_active {
         if let Ok(mut cache) = handle.peer_presence_cache.lock() {
             cache.updated_at = None;
+            cache.last_attempt_at = None;
             cache.states.clear();
+            cache.relay_url = None;
         }
         return None;
     }
     let relay_url = relay_url?;
     let org_ids: Vec<String> = peers.iter().map(|p| p.org_id.clone()).collect();
 
+    let (cached_to_return, should_spawn, notify) = {
+        let mut cache = handle
+            .peer_presence_cache
+            .lock()
+            .expect("peer presence cache lock");
+        if cache.relay_url.as_deref() != Some(relay_url.as_str()) {
+            cache.updated_at = None;
+            cache.last_attempt_at = None;
+            cache.states.clear();
+            cache.relay_url = Some(relay_url.clone());
+        }
+        let all_present = org_ids.iter().all(|id| cache.states.contains_key(id));
+        if let Some(updated_at) = cache.updated_at {
+            let age = updated_at.elapsed();
+            if age < PEER_PRESENCE_CACHE_TTL && all_present {
+                return Some(cache.states.clone());
+            }
+            if age < PEER_PRESENCE_STALE_TTL && all_present {
+                // Stale-while-revalidate: return the last known good state
+                // immediately without blocking GET /api/v1/peers, and trigger a
+                // single-flight background refresh (throttled to at most once
+                // per PEER_PRESENCE_CACHE_TTL on repeated transient errors).
+                let throttled = cache
+                    .last_attempt_at
+                    .is_some_and(|t| t.elapsed() < PEER_PRESENCE_CACHE_TTL);
+                let spawn = !cache.refresh_in_flight && !throttled;
+                if spawn {
+                    cache.refresh_in_flight = true;
+                    cache.last_attempt_at = Some(Instant::now());
+                }
+                (Some(cache.states.clone()), spawn, Arc::clone(&cache.notify))
+            } else {
+                let spawn = !cache.refresh_in_flight;
+                if spawn {
+                    cache.refresh_in_flight = true;
+                    cache.last_attempt_at = Some(Instant::now());
+                }
+                (None, spawn, Arc::clone(&cache.notify))
+            }
+        } else {
+            let spawn = !cache.refresh_in_flight;
+            if spawn {
+                cache.refresh_in_flight = true;
+                cache.last_attempt_at = Some(Instant::now());
+            }
+            (None, spawn, Arc::clone(&cache.notify))
+        }
+    };
+
+    if should_spawn {
+        spawn_peer_presence_refresh(Arc::clone(handle), relay_url.clone(), org_ids.clone());
+    }
+
+    if let Some(stale) = cached_to_return {
+        return Some(stale);
+    }
+
+    // Cold cache: register waiter before rechecking so a fast background
+    // refresh cannot race past `notified()`, then wait up to
+    // `PEER_PRESENCE_COLD_WAIT` without cancelling the 5s background task.
+    let notified = notify.notified();
     {
         let cache = handle
             .peer_presence_cache
             .lock()
             .expect("peer presence cache lock");
         if let Some(updated_at) = cache.updated_at {
-            if updated_at.elapsed() < PEER_PRESENCE_CACHE_TTL
+            if updated_at.elapsed() < PEER_PRESENCE_STALE_TTL
                 && org_ids.iter().all(|id| cache.states.contains_key(id))
             {
                 return Some(cache.states.clone());
             }
         }
+        if !cache.refresh_in_flight {
+            return None;
+        }
     }
 
-    let org_id = server.org_id().to_string();
-    let key_id = server.relay_key_id().to_string();
-    let signing_key = server.relay_signing_key();
-    let cfg = ClientConfig {
-        allow_insecure_loopback: handle.allow_insecure_loopback
-            || a2a_transport::is_loopback_url(&relay_url),
-    };
-    match query_relay_peer_presence(
-        &relay_url,
-        RelayRegistration {
-            org_id: &org_id,
-            key_id: &key_id,
-            signing_key: &signing_key,
-        },
-        &org_ids,
-        cfg,
-        PEER_PRESENCE_QUERY_TIMEOUT,
-    )
-    .await
-    {
-        Ok(states) => {
-            if let Ok(mut cache) = handle.peer_presence_cache.lock() {
-                cache.updated_at = Some(Instant::now());
-                cache.states = states.clone();
-            }
-            Some(states)
-        }
-        Err(_) => {
-            if let Ok(mut cache) = handle.peer_presence_cache.lock() {
-                cache.updated_at = None;
-                cache.states.clear();
-            }
-            None
+    let _ = tokio::time::timeout(PEER_PRESENCE_COLD_WAIT, notified).await;
+
+    let cache = handle
+        .peer_presence_cache
+        .lock()
+        .expect("peer presence cache lock");
+    if let Some(updated_at) = cache.updated_at {
+        if updated_at.elapsed() < PEER_PRESENCE_STALE_TTL
+            && org_ids.iter().all(|id| cache.states.contains_key(id))
+        {
+            return Some(cache.states.clone());
         }
     }
+    None
 }
 
 #[derive(Deserialize)]
@@ -5242,6 +5344,38 @@ mod tests {
         assert_eq!(st, 200);
         assert_eq!(peers_offline["peers"][0]["online"], false);
 
+        // Verify v0.7.2 timeout and stale-while-revalidate retention:
+        // 1) Public wss:// presence timeout is 5s (not 1.2s).
+        assert_eq!(PEER_PRESENCE_QUERY_TIMEOUT, Duration::from_secs(5));
+        // 2) Seed cache as stale (>8s, <60s) and abort relay to simulate transient
+        //    public network hiccup: GET /api/v1/peers must return immediately
+        //    without blocking AND preserve the cached `online: true` snapshot
+        //    instead of flashing grey.
+        relay_task.abort();
+        {
+            let mut cache = live_handle_a.peer_presence_cache.lock().unwrap();
+            cache.updated_at = Some(Instant::now() - Duration::from_secs(12));
+            cache.last_attempt_at = None;
+            cache.states.clear();
+            cache.states.insert(node_b.org_id().to_string(), true);
+            cache.relay_url = Some(relay_url.clone());
+            cache.refresh_in_flight = false;
+        }
+        let t0 = Instant::now();
+        let (st, peers_stale) = handle_peers_list_async(&live_handle_a).await;
+        assert_eq!(st, 200);
+        assert_eq!(peers_stale["peers"][0]["online"], true);
+        assert!(
+            t0.elapsed() < Duration::from_millis(500),
+            "stale-while-revalidate must not block GET /api/v1/peers"
+        );
+        // Wait briefly for the failed background refresh to complete, then verify
+        // the cached state is still retained within PEER_PRESENCE_STALE_TTL.
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        let (st, peers_retained) = handle_peers_list_async(&live_handle_a).await;
+        assert_eq!(st, 200);
+        assert_eq!(peers_retained["peers"][0]["online"], true);
+
         let _ = r_tx_a.send(true);
         let _ = t_ra.await;
         let _ = tx_a.send(true);
@@ -5249,7 +5383,6 @@ mod tests {
         let _ = task_a.await;
         let _ = task_b.await;
         oracle_task.abort();
-        relay_task.abort();
         let _ = fs::remove_dir_all(&dir_a);
         let _ = fs::remove_dir_all(&dir_b);
     }

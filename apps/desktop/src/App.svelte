@@ -427,6 +427,28 @@
     };
   });
 
+  // Gently refresh live peer presence while connected so green/grey online
+  // indicators update automatically after cold-start or remote reconnects
+  // without waiting for manual clicks.
+  $effect(() => {
+    if (!connected || livePeers.length === 0) return;
+    let cancelled = false;
+    const timer = window.setInterval(() => {
+      if (cancelled || (typeof document !== "undefined" && document.hidden)) return;
+      void fetchPeers()
+        .then((res) => {
+          if (!cancelled) livePeers = res.peers;
+        })
+        .catch(() => {
+          // Ignore transient poll errors; next tick will retry.
+        });
+    }, 15_000);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
+  });
+
   function onGlobalKeydown(e: KeyboardEvent) {
     if (!connected) return;
     if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") {
